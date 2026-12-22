@@ -245,7 +245,8 @@ layer, the pause and save screens and a blackout.
 Nothing waits for you and nothing is faster than light: the clock runs one second per second, and a command takes minutes to
 reach the rover and its news as long to come back. A first drive, in about a quarter of an hour:
 
-1. **Start.** `make run`, then New game: F7 / F8 pick a place (Gale is a fine first one), F4 a good date (a working radio link
+1. **Start.** `make run`, then New game: F7 / F8 pick a place (Gale is a fine first one; 44 are listed), Shift+F7 / F8 a moment of
+   history (a landing day, a dust storm, a solar conjunction ...), F4 a good date (a working radio link
    and an afternoon sun), Enter starts. Or at once: `./target/release/marsrover play --new --lon 137.4417 --lat -4.5895 --date best`.
 2. **Look** (F1). Arrows turn the camera, + / - or the wheel zoom, Tab changes the picture (visible, night, infrared ...). It is the
    rover as it was one light time ago.
@@ -273,7 +274,7 @@ reach the rover and its news as long to come back. A first drive, in about a qua
 | charts | Up/Down pick a channel, 1..7 window, + / - stretch or shrink it (E types its length), Left/Right scroll (Shift faster, Ctrl slower), Home oldest, End live, U change the unit, L log scale on / off (readings that are never negative) |
 | objects | Up/Down, G drive next to it, M show on the map, C look at it |
 | settings | Up/Down pick a row, Left/Right, a click or Enter change it (Shift: big steps, Ctrl: tiny ones; E or the TYPE button types a number): unit system, coordinates, old-TV effect, random level, radio level and max slope (all three locked unless the game was started with `--allow-params-edit`), scan lines, camera resolution, volume, sound, window size, full screen, Save game and Load game (Enter opens the slot list), then every display unit |
-| new game | Tab / Up / Down pick a field, F2 random place, F3 random date, F4 best date, F5 / F6 randomness, **F1 / F12 radio level**, F9 / F10 max slope (Shift: big steps, Ctrl: tiny ones), F7 / F8 places, Enter starts |
+| new game | Tab / Up / Down pick a field, F2 random place, F3 random date, F4 best date, F5 / F6 randomness, **F1 / F12 radio level**, F9 / F10 max slope (Shift: big steps, Ctrl: tiny ones), F7 / F8 or PageUp / PageDown the 44 places (the wheel scrolls the list, a click picks), **Shift+F7 / F8 or Shift+PageUp / PageDown the 27 dates** (landing days with their places, dust storms, closest approaches, solar conjunctions, seasons), Enter starts |
 
 ## Saving and loading
 
@@ -366,7 +367,7 @@ download is thrown away and fetched again, and a tile that arrives while you dri
 imported, is worked into the ground you see. Closing the game stops a download or conversion that is running (the
 partial download is kept and resumed later) and the next start removes the scratch files a killed program left. If the
 download is impossible the game starts with the 232 m colour map. To fetch tiles
-ahead of time: `marsrover ctx-fetch presets` (the tiles of all preset places) or `marsrover ctx-fetch E136_N-08 ...`;
+ahead of time: `marsrover ctx-fetch presets` (the tiles of the first 14 places of the New game list, the classic ones) or `marsrover ctx-fetch E136_N-08 ...`;
 tiles downloaded by hand are imported with `marsrover ctx-import ZIP...`.
 
 Below the resolution of the maps (a few metres) the terrain is invented: rocks, sand ripples, pebbles and small craters

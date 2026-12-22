@@ -44,6 +44,8 @@ pub mod save;
 pub mod screens;
 pub mod session;
 pub mod setup;
+#[cfg(test)]
+mod repro_temp; // REPRO_TEMP
 pub mod sim;
 pub mod sky;
 pub mod spk;
@@ -132,7 +134,7 @@ pub fn run_cli() {
             let mut tiles: Vec<ctx::TileId> = Vec::new();
             for a in &args[1..] {
                 if a == "presets" {
-                    for p in setup::PRESETS.iter() {
+                    for p in setup::PRESETS.iter().take(setup::CORE_PLACES) {
                         if let Some(t) = ctx::TileId::containing(p.lon, p.lat) {
                             if !tiles.contains(&t) {
                                 tiles.push(t);

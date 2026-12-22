@@ -18,6 +18,7 @@ pub const LIST_FIELD: u16 = 20;
 pub const LIST_PRESET: u16 = 21;
 pub const LIST_SLOT: u16 = 22;
 pub const LIST_MENU: u16 = 23;
+pub const LIST_WHEN: u16 = 24;
 
 fn key(c: char) -> Act {
     Act::Key(Key::Char(c), Mods::NONE)
@@ -166,6 +167,43 @@ pub fn field_rect(i: usize) -> Rect {
 /// Where the word for a level starts (after the - and + buttons); the longest word ends before the places panel at 616.
 const LEVEL_WORD_X: i32 = 534;
 
+/// Height of a row of the places and dates lists, and the most characters a row shows (the scroll bar is beside them).
+const LIST_ROW_H: i32 = 15;
+const LIST_ROW_CHARS: usize = 27;
+
+/// The list of places on the right of the start form, and under it the list of dates.
+pub fn places_rect() -> Rect {
+    Rect::new(616, 84, 178, 14 + PLACE_ROWS as i32 * LIST_ROW_H)
+}
+
+pub fn when_rect() -> Rect {
+    Rect::new(616, places_rect().bottom() + 14, 178, 14 + WHEN_ROWS as i32 * LIST_ROW_H)
+}
+
+/// A list in a panel: `window` is (the first row shown, the rows that fit, the rows there are); the selected row is marked, a
+/// row is a click target (`Row(list, its number in the whole list)`) and a thin bar at the right edge shows where the window is.
+fn list_panel(c: &mut Canvas, ui: &mut Ui, r: Rect, title: &str, list: u16, window: (usize, usize, usize), selected: Option<usize>, name: &dyn Fn(usize) -> &'static str) {
+    let (top, rows, len) = window;
+    panel(c, r, title);
+    for k in 0..rows.min(len.saturating_sub(top)) {
+        let i = top + k;
+        let row = Rect::new(r.x + 2, r.y + 8 + k as i32 * LIST_ROW_H, r.w - 4, LIST_ROW_H);
+        let on = selected == Some(i);
+        if on {
+            c.fill_rect(row.x, row.y, row.w, row.h, pal::PANEL2);
+        }
+        txt(c, row.x + 4, row.y + 1, &ellipsize(name(i), LIST_ROW_CHARS), if on { pal::AMBER } else { pal::TEXT });
+        ui.add(row, Act::Row(list, i));
+    }
+    if len > rows {
+        let track = Rect::new(r.right() - 5, r.y + 8, 3, rows as i32 * LIST_ROW_H);
+        c.fill_rect(track.x, track.y, track.w, track.h, pal::BORDER);
+        let h = ((track.h as f32 * rows as f32 / len as f32).round() as i32).max(6);
+        let y = track.y + ((track.h - h) as f32 * top as f32 / (len - rows) as f32).round() as i32;
+        c.fill_rect(track.x, y, track.w, h, pal::CYAN);
+    }
+}
+
 /// What a randomness level is called beside its field.
 fn level_word(lv: f32) -> &'static str {
     if lv == 0.0 {
@@ -204,17 +242,10 @@ pub fn setup(c: &mut Canvas, ui: &mut Ui, s: &Setup, preview: Option<&Preview>, 
     ui.button(c, Rect::new(506, field_rect(F_SLOPE).y, 22, 22), "+", fkey(10), false);
     txt(c, LEVEL_WORD_X, field_rect(F_SLOPE).y + 5, slope_name(s.slope_value().unwrap_or(SLOPE_DEFAULT_DEG)), pal::DIM);
 
-    // the places
-    let pr = Rect::new(616, 84, 178, 14 + PRESETS.len() as i32 * 16);
-    panel(c, pr, "PLACES  F7/F8");
-    for (i, p) in PRESETS.iter().enumerate() {
-        let r = Rect::new(pr.x + 2, pr.y + 8 + i as i32 * 16, pr.w - 4, 16);
-        if i == s.preset {
-            c.fill_rect(r.x, r.y, r.w, r.h, pal::PANEL2);
-        }
-        txt(c, r.x + 4, r.y + 2, &ellipsize(p.name, 28), if i == s.preset { pal::AMBER } else { pal::TEXT });
-        ui.add(r, Act::Row(LIST_PRESET, i));
-    }
+    // the places and the dates: two lists that scroll
+    list_panel(c, ui, places_rect(), &format!("PLACES {}/{}  F7/F8", s.preset + 1, PRESETS.len()), LIST_PRESET, (s.place_top, PLACE_ROWS, PRESETS.len()), Some(s.preset), &|i| PRESETS[i].name);
+    let when_mark = s.when_selected().map_or("-".to_string(), |i| (i + 1).to_string());
+    list_panel(c, ui, when_rect(), &format!("WHEN {}/{}  Shift F7/F8", when_mark, WHENS.len()), LIST_WHEN, (s.when_top, WHEN_ROWS, WHENS.len()), s.when_selected(), &|i| WHENS[i].name);
 
     // what the choice means
     let pv = Rect::new(20, 336, 760, 136);
@@ -260,7 +291,7 @@ pub fn setup(c: &mut Canvas, ui: &mut Ui, s: &Setup, preview: Option<&Preview>, 
     if !s.message.is_empty() {
         txt(c, 20, 482, &ellipsize(&s.message, 128), pal::AMBER);
     }
-    txt(c, 20, 496, "Tab / Up / Down: next field    Left / Right / Home / End: edit    PageUp / PageDown or F7 / F8: places", pal::DIM);
+    txt(c, 20, 496, "Tab / Up / Down: field    Left / Right / Home / End: edit    F7 / F8 or PageUp / PageDown: places, with Shift: dates", pal::DIM);
     txt(c, 20, 509, "F5 / F6 randomness    F1 / F12 radio level    F9 / F10 max slope    (Shift: big steps, Ctrl: tiny steps)", pal::DIM);
     ui.button(c, Rect::new(20, 526, 120, 30), "ESC  BACK", Act::Key(Key::Escape, Mods::NONE), false);
     ui.button(c, Rect::new(270, 522, 260, 36), "ENTER  START THE GAME", Act::Key(Key::Enter, Mods::NONE), true);
@@ -517,7 +548,9 @@ mod tests {
         let rows = ui.hits.iter().filter(|h| matches!(h.act, Act::Row(LIST_FIELD, _))).count();
         assert_eq!(rows, FIELDS);
         let places = ui.hits.iter().filter(|h| matches!(h.act, Act::Row(LIST_PRESET, _))).count();
-        assert_eq!(places, PRESETS.len());
+        assert_eq!(places, PLACE_ROWS.min(PRESETS.len()), "the places list shows a window of its rows");
+        let whens = ui.hits.iter().filter(|h| matches!(h.act, Act::Row(LIST_WHEN, _))).count();
+        assert_eq!(whens, WHEN_ROWS.min(WHENS.len()), "and so does the dates list");
         assert!(ui.hits.iter().any(|h| h.act == Act::Key(Key::Enter, Mods::NONE)));
         // clicking inside a field row finds that field
         let r = field_rect(F_DATE);
@@ -526,8 +559,8 @@ mod tests {
 
     #[test]
     fn the_hints_beside_the_places_stop_before_them() {
-        // the places panel is drawn over whatever is at its right: a hint that runs into it is cut off
-        let (places_x, places_bottom) = (616, 84 + 14 + PRESETS.len() as i32 * 16);
+        // the lists are drawn over whatever is at their right: a hint that runs into them is cut off
+        let (places_x, places_bottom) = (places_rect().x, when_rect().bottom());
         for (i, hint) in FIELD_HINTS.iter().enumerate() {
             let r = field_rect(i);
             if r.y + 25 < places_bottom {

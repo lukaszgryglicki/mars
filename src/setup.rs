@@ -55,8 +55,9 @@ pub struct Preset {
     pub note: &'static str,
 }
 
-/// Interesting places (east longitude, planetocentric latitude).
-pub const PRESETS: [Preset; 14] = [
+/// Interesting places (east longitude, planetocentric latitude). The first `CORE_PLACES` are the ones that
+/// `marsrover ctx-fetch presets` downloads the 5 m tiles of; the start screen lists them all.
+pub const PRESETS: [Preset; 44] = [
     Preset { name: "Gale crater", lon: 137.4417, lat: -4.5895, note: "Curiosity's plains below Mount Sharp" },
     Preset { name: "Jezero crater", lon: 77.4509, lat: 18.4447, note: "river delta, Perseverance" },
     Preset { name: "Meridiani Planum", lon: -5.5265, lat: -1.9462, note: "flat hematite plain, Opportunity" },
@@ -64,13 +65,96 @@ pub const PRESETS: [Preset; 14] = [
     Preset { name: "Utopia Planitia", lon: 109.925, lat: 25.066, note: "Zhurong, ice-rich plains" },
     Preset { name: "Chryse Planitia", lon: -47.9497, lat: 22.2697, note: "Viking 1, outflow plain" },
     Preset { name: "Elysium Planitia", lon: 135.6234, lat: 4.5024, note: "InSight, smooth lava" },
-    Preset { name: "Olympus Mons", lon: -133.8, lat: 18.65, note: "the summit caldera, 22 km up" },
+    Preset { name: "Olympus Mons", lon: -133.8, lat: 18.65, note: "the summit caldera, 20 km up (the rim is at 21)" },
     Preset { name: "Valles Marineris", lon: -73.0, lat: -10.3, note: "Melas Chasma, canyon floor" },
     Preset { name: "Hellas Planitia", lon: 70.0, lat: -42.0, note: "the deepest basin" },
     Preset { name: "Noctis Labyrinthus", lon: -100.0, lat: -7.0, note: "maze of canyons" },
     Preset { name: "Cydonia Mensae", lon: -9.5, lat: 40.75, note: "mesas and knobs" },
     Preset { name: "Arsia Mons", lon: -120.1, lat: -8.35, note: "volcano flank" },
     Preset { name: "Planum Boreum edge", lon: 0.0, lat: 80.0, note: "polar ice cap margin" },
+    // the poles and the caps
+    Preset { name: "North Pole", lon: 0.0, lat: 90.0, note: "the exact pole: the Sun circles the horizon, CO2 frost in winter" },
+    Preset { name: "South Pole", lon: 0.0, lat: -90.0, note: "the exact pole: the residual CO2 cap, 3.9 km up" },
+    Preset { name: "Planum Australe", lon: 0.0, lat: -87.0, note: "the south polar layered deposits, 4.7 km up" },
+    Preset { name: "Korolev crater", lon: 165.0, lat: 73.0, note: "an 82 km crater of ice, far north" },
+    Preset { name: "Mars Polar Lander", lon: 165.0, lat: -76.0, note: "the far south, where a lander was lost in 1999" },
+    Preset { name: "Phoenix", lon: -125.75, lat: 68.22, note: "ice just under the soil, far north" },
+    // landers
+    Preset { name: "Viking 2", lon: 134.2809, lat: 47.6673, note: "Utopia Planitia, frost on the stones in winter" },
+    Preset { name: "Pathfinder", lon: -33.22, lat: 19.13, note: "Ares Vallis, a flood plain, Sojourner" },
+    Preset { name: "Beagle 2", lon: 90.4314, lat: 11.5288, note: "Isidis Planitia, the lander that was lost" },
+    Preset { name: "Schiaparelli crash", lon: -6.21, lat: -2.07, note: "Meridiani, where the 2016 lander fell" },
+    Preset { name: "Mars 3", lon: -158.0, lat: -45.0, note: "the first soft landing, 1971" },
+    Preset { name: "Mars 2", lon: 47.0, lat: -45.0, note: "the first thing to reach the ground, 1971" },
+    // volcanoes
+    Preset { name: "Ascraeus Mons", lon: -104.6, lat: 11.74, note: "the summit, 18 km up" },
+    Preset { name: "Pavonis Mons", lon: -113.06, lat: 0.02, note: "the summit, 14 km up, on the equator" },
+    Preset { name: "Elysium Mons", lon: 146.66, lat: 24.6, note: "a volcano 14 km up" },
+    Preset { name: "Alba Mons", lon: -109.6, lat: 40.5, note: "the widest volcano, a low dome 6 km up" },
+    Preset { name: "Apollinaris Mons", lon: 173.6, lat: -8.92, note: "a volcano beside Gusev, 3.5 km up" },
+    // basins and canyons
+    Preset { name: "Hellas floor", lon: 62.14, lat: -32.8, note: "the lowest ground: 8.5 km down, the thickest air" },
+    Preset { name: "Lyot crater", lon: 29.16, lat: 50.58, note: "7 km down, a deep crater of the northern plains" },
+    Preset { name: "Argyre Planitia", lon: -44.66, lat: -44.84, note: "a southern basin, 5 km down" },
+    Preset { name: "Isidis Planitia", lon: 84.86, lat: 12.58, note: "an impact basin, 5 km down" },
+    Preset { name: "Coprates Chasma", lon: -57.76, lat: -14.36, note: "a canyon floor, 5.8 km down" },
+    Preset { name: "Candor Chasma", lon: -71.2, lat: -6.04, note: "a canyon floor with layered hills" },
+    Preset { name: "Ius Chasma", lon: -83.26, lat: -7.22, note: "the western canyon, 4.3 km down" },
+    // other places worth a look
+    Preset { name: "Oxia Planum", lon: -24.5, lat: 18.2, note: "a plain rich in clay, the ExoMars site" },
+    Preset { name: "Eberswalde delta", lon: -33.7, lat: -23.9, note: "an old river delta inside a crater" },
+    Preset { name: "Nili Fossae", lon: 74.5, lat: 21.0, note: "trenches rich in clay and carbonate" },
+    Preset { name: "Nili Patera", lon: 67.3, lat: 8.9, note: "dark dunes on a volcano, Syrtis Major" },
+    Preset { name: "Airy-0", lon: 0.0, lat: -5.07, note: "the crater that defines longitude zero" },
+    Preset { name: "Acidalia Planitia", lon: -21.0, lat: 49.0, note: "a dark northern plain, 4.9 km down" },
+];
+
+/// How many of the first places `marsrover ctx-fetch presets` fetches the 5 m tiles of (a tile is about 2 GB).
+pub const CORE_PLACES: usize = 14;
+/// Rows of the places list and of the dates list on the start screen; both scroll.
+pub const PLACE_ROWS: usize = 9;
+pub const WHEN_ROWS: usize = 4;
+
+/// A moment worth starting at: a landing, a planet-wide dust storm, a close approach or a conjunction of Earth, a season.
+pub struct When {
+    pub name: &'static str,
+    /// UTC, in the format of the date field.
+    pub utc: &'static str,
+    /// The place that goes with it (a name in `PRESETS`), if there is one.
+    pub place: Option<&'static str>,
+    pub note: &'static str,
+}
+
+/// The dates of the start screen. Landings are the touchdown on the rover's clock to within a few minutes; the rest
+/// is the geometry of the ephemeris and the storms of the environment model (both are checked by tests).
+pub const WHENS: [When; 27] = [
+    When { name: "Viking 1 lands", utc: "1976-07-20 11:53:06", place: Some("Chryse Planitia"), note: "the first lander that sent pictures from the ground" },
+    When { name: "Viking 2 lands", utc: "1976-09-03 22:37:50", place: Some("Viking 2"), note: "Utopia Planitia, where frost later covered the stones" },
+    When { name: "Pathfinder lands", utc: "1997-07-04 16:56:55", place: Some("Pathfinder"), note: "airbags, and the first rover, Sojourner" },
+    When { name: "Spirit lands", utc: "2004-01-04 04:25:00", place: Some("Gusev crater"), note: "the first of the twin rovers" },
+    When { name: "Opportunity lands", utc: "2004-01-25 04:54:00", place: Some("Meridiani Planum"), note: "it landed in a small crater and drove for fourteen years" },
+    When { name: "Phoenix lands", utc: "2008-05-25 23:38:00", place: Some("Phoenix"), note: "it dug into the ice just under the soil" },
+    When { name: "Curiosity lands", utc: "2012-08-06 05:17:57", place: Some("Gale crater"), note: "the sky crane, in Gale crater" },
+    When { name: "InSight lands", utc: "2018-11-26 19:44:52", place: Some("Elysium Planitia"), note: "a seismometer on smooth lava" },
+    When { name: "Perseverance lands", utc: "2021-02-18 20:43:38", place: Some("Jezero crater"), note: "Jezero crater, at the foot of an ancient delta" },
+    When { name: "Ingenuity's first flight", utc: "2021-04-19 07:34:00", place: Some("Jezero crater"), note: "the first powered flight on another planet" },
+    When { name: "Zhurong lands", utc: "2021-05-14 23:00:00", place: Some("Utopia Planitia"), note: "the first Chinese rover, on the plains of Utopia" },
+    When { name: "Mariner 9 storm 1971", utc: "1971-11-14 12:00:00", place: None, note: "Mariner 9 arrived to find a planet-wide dust storm hiding the surface" },
+    When { name: "Global dust storm 1977", utc: "1977-06-13 00:00:00", place: None, note: "the second storm of the Viking years, at its height" },
+    When { name: "Global dust storm 2001", utc: "2001-07-31 00:00:00", place: None, note: "it began in Hellas in late June and covered the planet within weeks" },
+    When { name: "Global dust storm 2007", utc: "2007-07-21 00:00:00", place: None, note: "Spirit and Opportunity ran short of sunlight" },
+    When { name: "Global dust storm 2018", utc: "2018-07-05 00:00:00", place: None, note: "the storm that ended Opportunity's mission, a dark orange sky" },
+    When { name: "Closest to Earth 2003", utc: "2003-08-27 09:51:00", place: None, note: "55.8 million km, one-way light time 3 min 6 s: the closest in nearly 60 000 years" },
+    When { name: "Closest to Earth 2018", utc: "2018-07-31 07:49:00", place: None, note: "57.6 million km, 3 min 12 s, in the middle of a global dust storm" },
+    When { name: "Closest to Earth 2020", utc: "2020-10-06 14:18:00", place: None, note: "62.1 million km, 3 min 27 s" },
+    When { name: "Solar conjunction 2021", utc: "2021-10-08 05:25:00", place: None, note: "the Sun is in the way: no link, 22 minutes one way" },
+    When { name: "Solar conjunction 2023", utc: "2023-11-18 05:45:00", place: None, note: "the Sun is in the way: no link, 21 minutes one way" },
+    When { name: "Solar conjunction 2026", utc: "2026-01-09 10:07:00", place: None, note: "the Sun is in the way: no link, 20 minutes one way" },
+    When { name: "Ls 0, northern spring", utc: "2024-11-12 09:32:00", place: None, note: "northern spring equinox: the north polar cap starts to retreat" },
+    When { name: "Ls 90, northern summer", utc: "2025-05-29 23:01:00", place: None, note: "the far side of the orbit: cold, clear air and the aphelion clouds" },
+    When { name: "Ls 180, northern autumn", utc: "2025-11-29 12:07:00", place: None, note: "autumn equinox: the dusty season is about to start" },
+    When { name: "Ls 251, perihelion", utc: "2026-03-26 03:23:00", place: None, note: "closest to the Sun: the season of the dust storms" },
+    When { name: "Ls 270, southern summer", utc: "2026-04-25 03:50:00", place: None, note: "southern summer solstice: the Sun never sets at the south pole" },
 ];
 
 pub const F_LON: usize = 0;
@@ -101,6 +185,10 @@ pub struct Setup {
     pub seed: TextField,
     pub focus: usize,
     pub preset: usize,
+    /// The first row of the places list and of the dates list that is shown (both scroll), and the date picked last.
+    pub place_top: usize,
+    pub when_top: usize,
+    pub when: Option<usize>,
     pub message: String,
     rng: Rng,
     /// The typed seed the random stream was started from (None: from chance).
@@ -136,6 +224,23 @@ fn is_word(text: &str, words: &[&str]) -> bool {
     words.iter().any(|w| t == *w)
 }
 
+/// The first row of a window of `rows` rows over a list of `len` that shows row `sel`, moving the window `top` as little as possible.
+fn show_row(top: usize, sel: usize, rows: usize, len: usize) -> usize {
+    let top = if sel < top {
+        sel
+    } else if sel >= top + rows {
+        sel + 1 - rows
+    } else {
+        top
+    };
+    top.min(len.saturating_sub(rows))
+}
+
+/// The first row of the window after it is moved by `by` rows, kept inside the list.
+fn scrolled(top: usize, by: i32, rows: usize, len: usize) -> usize {
+    (top as i64 + by as i64).clamp(0, len.saturating_sub(rows) as i64) as usize
+}
+
 impl Setup {
     pub fn new(level: f32, now: f64, astro: Option<&Astro>) -> Setup {
         Setup::with_params(level, crate::radio::DEFAULT_LEVEL, SLOPE_DEFAULT_DEG, now, astro)
@@ -154,6 +259,9 @@ impl Setup {
             seed: TextField::new("", 20),
             focus: F_LON,
             preset: 0,
+            place_top: 0,
+            when_top: 0,
+            when: None,
             message: String::new(),
             rng,
             seeded: None,
@@ -189,6 +297,7 @@ impl Setup {
 
     pub fn apply_preset(&mut self, i: usize) {
         self.preset = i % PRESETS.len();
+        self.place_top = show_row(self.place_top, self.preset, PLACE_ROWS, PRESETS.len());
         let p = &PRESETS[self.preset];
         self.lon.set(&lon_text(p.lon));
         self.lat.set(&lat_text(p.lat));
@@ -198,6 +307,42 @@ impl Setup {
     pub fn next_preset(&mut self, step: i32) {
         let n = PRESETS.len() as i32;
         self.apply_preset((self.preset as i32 + step).rem_euclid(n) as usize);
+    }
+
+    /// Picks a moment of the dates list: the date field gets it, and so do the fields of its place, when it has one.
+    pub fn apply_when(&mut self, i: usize) {
+        let i = i % WHENS.len();
+        let w = &WHENS[i];
+        if let Some(p) = w.place.and_then(|name| PRESETS.iter().position(|p| p.name == name)) {
+            self.apply_preset(p);
+        }
+        self.date.set(w.utc);
+        self.when = Some(i);
+        self.when_top = show_row(self.when_top, i, WHEN_ROWS, WHENS.len());
+        self.message = format!("{}: {}", w.name, w.note);
+    }
+
+    /// The next (or previous) moment of the dates list: the first one when none is picked, the last one going back.
+    pub fn next_when(&mut self, step: i32) {
+        let n = WHENS.len() as i32;
+        let from = self.when_selected().map_or(if step < 0 { 0 } else { -1 }, |i| i as i32);
+        self.apply_when((from + step).rem_euclid(n) as usize);
+    }
+
+    /// The listed moment that the date field holds, if it holds one: typing another date takes the mark away.
+    pub fn when_selected(&self) -> Option<usize> {
+        let i = self.when?;
+        (self.date.text.trim() == WHENS[i].utc).then_some(i)
+    }
+
+    /// Moves the window of the places list (the mouse wheel) by `rows`, down when positive.
+    pub fn scroll_places(&mut self, rows: i32) {
+        self.place_top = scrolled(self.place_top, rows, PLACE_ROWS, PRESETS.len());
+    }
+
+    /// Moves the window of the dates list by `rows`, down when positive.
+    pub fn scroll_whens(&mut self, rows: i32) {
+        self.when_top = scrolled(self.when_top, rows, WHEN_ROWS, WHENS.len());
     }
 
     /// A typed seed drives the random shortcuts too: their stream starts over when the seed changes, and goes back to
@@ -478,6 +623,186 @@ mod tests {
         for p in PRESETS.iter() {
             assert!(parse_lon(&lon_text(p.lon)).is_some(), "{}", p.name);
             assert!(parse_lat(&lat_text(p.lat)).is_some(), "{}", p.name);
+        }
+    }
+
+    #[test]
+    fn the_places_and_the_dates_are_listed_once_fit_their_rows_and_are_dates_a_game_can_start_at() {
+        let mut seen = std::collections::HashSet::new();
+        for p in PRESETS.iter() {
+            assert!(seen.insert(p.name), "{} is listed twice", p.name);
+            assert!(p.name.chars().count() <= 27 && !p.note.is_empty(), "{}", p.name);
+        }
+        assert_eq!(PRESETS[0].name, "Gale crater", "the first place is the one the form starts at");
+        assert!(CORE_PLACES <= PRESETS.len());
+        let latest = clock::unix_from_ymdhms(2026, 12, 22, 0, 0, 0.0);
+        let mut seen = std::collections::HashSet::new();
+        for w in WHENS.iter() {
+            assert!(seen.insert(w.name), "{} is listed twice", w.name);
+            assert!(w.name.chars().count() <= 27 && !w.note.is_empty(), "{}", w.name);
+            let t = clock::parse_utc(w.utc).unwrap_or_else(|| panic!("{}: {:?} is not a date", w.name, w.utc));
+            assert_eq!(clock::format_utc(t), w.utc, "{} is written as the date field writes a date", w.name);
+            assert!((MIN_UNIX..=latest).contains(&t), "{}: a game starts between 1970 and today", w.name);
+            if let Some(place) = w.place {
+                assert!(PRESETS.iter().any(|p| p.name == place), "{}: there is no place called {}", w.name, place);
+            }
+        }
+        // every moment makes a game, with or without its place
+        let now = clock::unix_from_ymdhms(2026, 12, 22, 12, 0, 0.0);
+        let mut s = Setup::new(1.0, now, None);
+        for (i, w) in WHENS.iter().enumerate() {
+            s.apply_when(i);
+            let c = s.choice(now, None).unwrap_or_else(|e| panic!("{}: {}", w.name, e));
+            assert_eq!(c.spec.unix, clock::parse_utc(w.utc).unwrap());
+        }
+    }
+
+    #[test]
+    fn the_places_list_keeps_the_choice_in_view_and_the_wheel_moves_only_the_window() {
+        let mut s = Setup::new(1.0, 1.6e9, None);
+        assert_eq!((s.preset, s.place_top), (0, 0));
+        // stepping through the places moves the window only when the choice would leave it, and never past the end
+        for k in 1..PRESETS.len() {
+            s.next_preset(1);
+            assert_eq!(s.preset, k);
+            assert!((s.place_top..s.place_top + PLACE_ROWS).contains(&k), "place {} is in view with the window at {}", k, s.place_top);
+            assert!(s.place_top + PLACE_ROWS <= PRESETS.len());
+        }
+        s.next_preset(1);
+        assert_eq!((s.preset, s.place_top), (0, 0), "after the last place comes the first");
+        s.next_preset(-1);
+        assert_eq!((s.preset, s.place_top), (PRESETS.len() - 1, PRESETS.len() - PLACE_ROWS), "and before the first the last");
+        // the wheel moves the window and leaves the choice and the fields alone, and stops at both ends
+        let fields = (s.lon.text.clone(), s.lat.text.clone());
+        s.scroll_places(-1000);
+        assert_eq!((s.place_top, s.preset), (0, PRESETS.len() - 1));
+        s.scroll_places(3);
+        assert_eq!(s.place_top, 3);
+        s.scroll_places(1000);
+        assert_eq!(s.place_top, PRESETS.len() - PLACE_ROWS);
+        assert_eq!((s.lon.text.clone(), s.lat.text.clone()), fields);
+        // clicking a place far down the list shows it in the window as well
+        s.apply_preset(0);
+        s.apply_preset(PLACE_ROWS + 2);
+        assert_eq!(s.place_top, 3, "the window moves just far enough");
+        s.scroll_whens(1000);
+        assert_eq!(s.when_top, WHENS.len() - WHEN_ROWS);
+        s.scroll_whens(-1000);
+        assert_eq!(s.when_top, 0);
+    }
+
+    #[test]
+    fn a_moment_of_the_dates_list_sets_the_date_and_its_place_and_is_marked_only_while_the_field_holds_it() {
+        let now = clock::unix_from_ymdhms(2026, 12, 21, 12, 0, 0.0);
+        let mut s = Setup::new(1.0, now, None);
+        assert_eq!(s.when_selected(), None, "nothing is picked at first");
+        s.next_when(1);
+        assert_eq!((s.when_selected(), s.date.text.as_str()), (Some(0), WHENS[0].utc));
+        // a landing brings its place: the form then starts there at that moment, and the place is marked in its list
+        let curiosity = WHENS.iter().position(|w| w.name == "Curiosity lands").unwrap();
+        s.apply_when(curiosity);
+        let c = s.choice(now, None).unwrap();
+        assert!((c.spec.lon - 137.4417).abs() < 1e-3 && (c.spec.lat + 4.5895).abs() < 1e-3);
+        assert_eq!(c.spec.unix, clock::unix_from_ymdhms(2012, 8, 6, 5, 17, 57.0));
+        assert_eq!(PRESETS[s.preset].name, "Gale crater");
+        assert!(s.message.starts_with("Curiosity lands: "), "{}", s.message);
+        // a moment without a place leaves the place as it was
+        let storm = WHENS.iter().position(|w| w.place.is_none()).unwrap();
+        let fields = (s.lon.text.clone(), s.lat.text.clone(), s.preset);
+        s.apply_when(storm);
+        assert_eq!((s.lon.text.clone(), s.lat.text.clone(), s.preset), fields);
+        // typing another date takes the mark away; stepping then starts from the ends of the list
+        s.date.set("2020-01-01 00:00:00");
+        assert_eq!(s.when_selected(), None);
+        s.next_when(1);
+        assert_eq!(s.when_selected(), Some(0));
+        s.date.set("2020-01-01 00:00:00");
+        s.next_when(-1);
+        assert_eq!(s.when_selected(), Some(WHENS.len() - 1), "going back from nothing is the last moment");
+        s.next_when(1);
+        assert_eq!(s.when_selected(), Some(0), "and after the last comes the first");
+        assert_eq!(s.when_top, 0);
+    }
+
+    #[test]
+    fn the_listed_moments_are_what_their_names_say() {
+        let Some(astro) = astro() else { return };
+        let moment = |name: &str| clock::parse_utc(WHENS.iter().find(|w| w.name == name).unwrap().utc).unwrap();
+        // the closest approaches: the distance is the one in the note and a minimum of the days around it
+        for (name, million_km) in [("Closest to Earth 2003", 55.8), ("Closest to Earth 2018", 57.6), ("Closest to Earth 2020", 62.1)] {
+            let et = clock::et_from_unix(moment(name));
+            let d = astro.earth_distance_km(et).unwrap();
+            assert!((d / 1e6 - million_km).abs() < 0.05, "{}: {:.2} million km", name, d / 1e6);
+            for dt in [-86_400.0, 86_400.0] {
+                assert!(astro.earth_distance_km(et + dt).unwrap() > d, "{}: a day {} it is closer", name, if dt < 0.0 { "before" } else { "after" });
+            }
+        }
+        // the conjunctions: the Sun nearly on the line to Earth, and no way to talk to the rover from anywhere
+        for name in ["Solar conjunction 2021", "Solar conjunction 2023", "Solar conjunction 2026"] {
+            let t = moment(name);
+            let sep = astro.sep_deg(clock::et_from_unix(t)).unwrap();
+            assert!(sep < 1.5, "{}: the Sun is {:.2} degrees from Mars", name, sep);
+            for (lon, lat) in [(137.44, -4.59), (-133.8, 18.65), (0.0, 80.0)] {
+                assert!(!preview(&astro, lon, lat, t).unwrap().link.up(), "{} at {} {}: there is a link", name, lon, lat);
+            }
+        }
+        // the seasons: the solar longitude of the name
+        for (name, ls) in [("Ls 0, northern spring", 0.0), ("Ls 90, northern summer", 90.0), ("Ls 180, northern autumn", 180.0), ("Ls 251, perihelion", 251.0), ("Ls 270, southern summer", 270.0)] {
+            let got = astro.ls_deg(clock::et_from_unix(moment(name))).unwrap();
+            assert!(((got - ls + 540.0).rem_euclid(360.0) - 180.0).abs() < 0.2, "{}: Ls {:.2}", name, got);
+        }
+        // the storms: the dust of the environment model is thick over Gale, thicker than in the clear season of the year
+        let gale = crate::env::Site { lon: 137.4, lat: -4.6, alt_m: -4400.0 };
+        let tau_at = |t: f64| {
+            let m = astro.mars_date(t, gale.lon).unwrap();
+            (crate::env::dust_tau(&gale, m.ls, m.year, t, &Chaos::new(1.0, 7)), m)
+        };
+        let clear = tau_at(moment("Ls 90, northern summer")).0;
+        assert!(clear < 1.0, "the clear season is {:.2}", clear);
+        for name in ["Mariner 9 storm 1971", "Global dust storm 1977", "Global dust storm 2001", "Global dust storm 2007", "Global dust storm 2018"] {
+            let (tau, m) = tau_at(moment(name));
+            assert!(tau >= 2.5 && tau > 2.0 * clear, "{}: the optical depth is {:.2} (Mars year {}, Ls {:.0}), {:.2} in the clear season", name, tau, m.year, m.ls, clear);
+        }
+    }
+
+    #[test]
+    fn the_named_places_are_where_the_elevation_model_says_they_are() {
+        let data = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data");
+        if !data.join(crate::geo::DEM_FILE).exists() {
+            eprintln!("SKIP: the elevation model is not downloaded");
+            return;
+        }
+        let geo = crate::geo::Geo::open(&data);
+        // the height of the ground (metres) in the model, with room for the way it is read
+        for (name, height) in [
+            ("Olympus Mons", 19_970.0),
+            ("Ascraeus Mons", 18_300.0),
+            ("Pavonis Mons", 14_050.0),
+            ("Elysium Mons", 14_120.0),
+            ("Alba Mons", 5_940.0),
+            ("Apollinaris Mons", 3_510.0),
+            ("Hellas floor", -8_530.0),
+            ("Lyot crater", -7_110.0),
+            ("Argyre Planitia", -5_230.0),
+            ("Isidis Planitia", -5_010.0),
+            ("Coprates Chasma", -5_760.0),
+            ("Candor Chasma", -5_120.0),
+            ("Ius Chasma", -4_310.0),
+            ("Acidalia Planitia", -4_860.0),
+            ("Viking 2", -4_460.0),
+            ("Phoenix", -4_130.0),
+            ("Pathfinder", -3_670.0),
+            ("Beagle 2", -3_730.0),
+            ("Schiaparelli crash", -1_430.0),
+            ("Korolev crater", -4_430.0),
+            ("North Pole", -1_980.0),
+            ("Planum Australe", 4_685.0),
+            ("Airy-0", -2_360.0),
+            ("Oxia Planum", -3_125.0),
+        ] {
+            let p = PRESETS.iter().find(|p| p.name == name).unwrap_or_else(|| panic!("no place called {}", name));
+            let h = geo.height(p.lon, p.lat).unwrap_or(f32::NAN) as f64;
+            assert!((h - height).abs() < 250.0, "{} ({}, {}) is at {:.0} m, the model said {:.0} m", name, p.lon, p.lat, h, height);
         }
     }
 

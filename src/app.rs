@@ -13,7 +13,7 @@ use crate::panels::*;
 use crate::prefs::Prefs;
 use crate::radio;
 use crate::save::{self, SlotInfo, MAX_SLOT};
-use crate::screens::{self, SaveMode, MenuItem, LIST_FIELD, LIST_PRESET, LIST_SLOT, PAUSE_ITEMS};
+use crate::screens::{self, SaveMode, MenuItem, LIST_FIELD, LIST_PRESET, LIST_SLOT, LIST_WHEN, PAUSE_ITEMS};
 use crate::session::{self, Assets, Job, Loaded, Request};
 use crate::setup::{self, Preview, Setup, F_DATE, F_LON, FIELDS};
 use crate::ui::*;
@@ -440,6 +440,10 @@ impl App {
                 self.setup.apply_preset(i);
                 self.after_place_change();
             }
+            LIST_WHEN => {
+                self.setup.apply_when(i);
+                self.after_when_change();
+            }
             LIST_SLOT => {
                 self.slot_sel = i.min(MAX_SLOT as usize);
                 self.delete_armed = false;
@@ -555,6 +559,16 @@ impl App {
         }
         match self.screen {
             Screen::Saves => self.saves_key(if dy > 0 { Key::Up } else { Key::Down }),
+            Screen::Setup => {
+                // the wheel moves the window of the list under the pointer (three rows a turn), not the choice
+                let rows = -3 * dy.signum();
+                let at = |r: Rect| (r.x..r.right()).contains(&x) && (r.y..r.bottom()).contains(&y);
+                if at(screens::places_rect()) {
+                    self.setup.scroll_places(rows);
+                } else if at(screens::when_rect()) {
+                    self.setup.scroll_whens(rows);
+                }
+            }
             Screen::Game => {
                 let area = self.ui.at(x, y).map(|h| h.act);
                 let Some(g) = self.game.as_mut() else { return };
@@ -676,6 +690,11 @@ impl App {
         }
     }
 
+    /// A date of the dates list is a choice of the date: a later change of the place keeps it.
+    fn after_when_change(&mut self) {
+        self.date_auto = false;
+    }
+
     fn setup_key(&mut self, k: Key, m: Mods) {
         let now = clock::now_unix();
         let astro = self.assets.astro.clone();
@@ -704,12 +723,22 @@ impl App {
             Key::F(9) => self.setup.adjust_slope(-m.pace().pick(0.01, 0.1, 1.0)),
             Key::F(10) => self.setup.adjust_slope(m.pace().pick(0.01, 0.1, 1.0)),
             Key::F(7) | Key::PageUp => {
-                self.setup.next_preset(-1);
-                self.after_place_change();
+                if m.shift {
+                    self.setup.next_when(-1);
+                    self.after_when_change();
+                } else {
+                    self.setup.next_preset(-1);
+                    self.after_place_change();
+                }
             }
             Key::F(8) | Key::PageDown => {
-                self.setup.next_preset(1);
-                self.after_place_change();
+                if m.shift {
+                    self.setup.next_when(1);
+                    self.after_when_change();
+                } else {
+                    self.setup.next_preset(1);
+                    self.after_place_change();
+                }
             }
             other => {
                 let f = self.setup.focus;
@@ -1325,6 +1354,76 @@ mod tests {
         assert_eq!(a.screen, Screen::Menu);
         press(&mut a, Char('q'));
         assert!(a.quit);
+    }
+
+    #[test]
+    fn the_new_game_form_picks_places_and_dates_from_its_lists_by_keys_the_wheel_and_clicks() {
+        let Some((mut a, _dir)) = app() else { return };
+        press(&mut a, Char('n'));
+        assert_eq!(a.screen, Screen::Setup);
+        assert!(a.date_auto, "the date follows the place until a date is chosen");
+        // F8 walks down the places and the window of the list follows the choice
+        for k in 1..setup::PRESETS.len() {
+            press(&mut a, F(8));
+            assert_eq!(a.setup.preset, k);
+            assert!((a.setup.place_top..a.setup.place_top + setup::PLACE_ROWS).contains(&k), "place {} is in view", k);
+        }
+        press(&mut a, F(8));
+        assert_eq!((a.setup.preset, a.setup.place_top), (0, 0), "after the last place comes the first");
+        press(&mut a, PageUp);
+        assert_eq!(a.setup.preset, setup::PRESETS.len() - 1, "PageUp goes back");
+        a.draw();
+        assert!(a.ui.hits.iter().any(|h| h.act == Act::Row(LIST_PRESET, setup::PRESETS.len() - 1)), "and the place is in view");
+        assert!(a.date_auto, "the places leave the date to the best moment");
+
+        // Shift+F8 walks the dates: a date with a place brings the place, and the date is then a choice of its own
+        a.handle(Ev::Key(F(8), Mods::SHIFT));
+        let first = &setup::WHENS[0];
+        assert_eq!((a.setup.date.text.as_str(), a.setup.when_selected(), a.date_auto), (first.utc, Some(0), false));
+        assert_eq!(setup::PRESETS[a.setup.preset].name, first.place.unwrap());
+        press(&mut a, F(8));
+        assert_eq!(a.setup.date.text, first.utc, "a later place keeps the date");
+        a.handle(Ev::Key(PageDown, Mods::SHIFT));
+        assert_eq!(a.setup.when_selected(), Some(1));
+        a.handle(Ev::Key(PageUp, Mods::SHIFT));
+        a.handle(Ev::Key(F(7), Mods::SHIFT));
+        assert_eq!(a.setup.when_selected(), Some(setup::WHENS.len() - 1), "before the first date is the last one");
+        // typing another date takes the mark off the list
+        a.setup.focus = F_DATE;
+        press(&mut a, Backspace);
+        assert_eq!(a.setup.when_selected(), None);
+
+        // the wheel moves the list under the pointer by three rows and leaves the choices alone
+        let (places, whens) = (screens::places_rect(), screens::when_rect());
+        a.setup.place_top = 0;
+        a.setup.when_top = 0;
+        let chosen = (a.setup.preset, a.setup.when_selected());
+        a.handle(Ev::Wheel { x: places.x + 20, y: places.y + 40, dy: -1 });
+        assert_eq!((a.setup.place_top, a.setup.when_top), (3, 0));
+        a.handle(Ev::Wheel { x: whens.x + 20, y: whens.y + 30, dy: -1 });
+        assert_eq!((a.setup.place_top, a.setup.when_top), (3, 3));
+        a.handle(Ev::Wheel { x: places.x + 20, y: places.y + 40, dy: 1 });
+        assert_eq!(a.setup.place_top, 0);
+        a.handle(Ev::Wheel { x: 100, y: 200, dy: -1 });
+        assert_eq!((a.setup.place_top, a.setup.when_top), (0, 3), "over the fields it does nothing");
+        assert_eq!((a.setup.preset, a.setup.when_selected()), chosen);
+
+        // a click on a row of a list is that choice
+        a.draw();
+        click_row(&mut a, LIST_PRESET, 3, 1);
+        assert_eq!(a.setup.preset, 3);
+        let phoenix = setup::WHENS.iter().position(|w| w.name == "Phoenix lands").unwrap();
+        a.setup.when_top = phoenix - 1;
+        a.draw();
+        click_row(&mut a, LIST_WHEN, phoenix, 1);
+        let w = &setup::WHENS[phoenix];
+        assert_eq!((a.setup.when_selected(), a.setup.date.text.as_str(), a.date_auto), (Some(phoenix), w.utc, false));
+        assert_eq!(setup::PRESETS[a.setup.preset].name, w.place.unwrap());
+        a.draw();
+        // and the game starts at that place and moment
+        let c = a.setup.choice(clock::now_unix(), Some(&*a.assets.astro)).unwrap();
+        assert_eq!(c.spec.unix, clock::parse_utc(w.utc).unwrap());
+        assert!((c.spec.lat - setup::PRESETS[a.setup.preset].lat).abs() < 2e-4);
     }
 
     #[test]

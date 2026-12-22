@@ -34,6 +34,12 @@ pub const LOW_RANGE_MAX_LEG_M: f64 = 1000.0;
 const CREEP_MS: f64 = 0.12;
 /// No ground is climbed beyond this, whatever the ability and the gear.
 const CLIMB_CAP_DEG: f64 = 80.0;
+/// What ground that a slab of CO2 ice covers all over takes from the climb limit of every kind of ground, degrees.
+pub const ICE_CLIMB_LOSS_DEG: f64 = 4.0;
+/// Weak spots in the crust of a thawing slab: the chance that a cell of `CRUST_CELL_M` metres has one, per metre of its
+/// length, where the slab covers the ground all over and thaws at full speed.
+const CRUST_BREAK_PER_M: f64 = 0.0004;
+const CRUST_CELL_M: f64 = 3.0;
 
 /// How steep the ground may be for the rover. The climb ability the game was set up with (`max_slope`, the limit on loose
 /// sand) sets the climb limits of every kind of ground, the low range adds to them, and the limits that are not about
@@ -285,6 +291,12 @@ pub struct Rover {
     pub plan: Plan,
     /// The steepest slope the rover climbs on loose sand, degrees (`Limits` has the rest of its abilities).
     pub max_slope: f64,
+    /// How much of the ground under the wheels a slab of CO2 ice covers, 0..1 (set from the weather at the rover; not saved).
+    pub frost: f64,
+    /// How fast that slab thaws, 0..1: the sunlight that turns to gas, against 120 W/m2 (not saved).
+    pub thaw: f64,
+    /// The cell of the ground where the crust was last looked at (not saved).
+    crust_cell: Option<(i64, i64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -318,6 +330,9 @@ impl Rover {
             power_use_w: BASE_LOAD_W,
             plan: Plan::default(),
             max_slope: SLOPE_DEFAULT_DEG,
+            frost: 0.0,
+            thaw: 0.0,
+            crust_cell: None,
         };
         r.settle(g);
         r
@@ -325,7 +340,7 @@ impl Rover {
 
     /// What the ground may be like for the rover now.
     pub fn limits(&self, ctx: &DriveCtx) -> Limits {
-        Limits::new(self.max_slope, ctx.low_range)
+        Limits::new(self.max_slope - ICE_CLIMB_LOSS_DEG * self.frost.clamp(0.0, 1.0), ctx.low_range)
     }
 
     /// Reads height, attitude and surface class under the wheels.
@@ -400,7 +415,7 @@ impl Rover {
         self.power_use_w = BASE_LOAD_W;
     }
 
-    fn die(&mut self, why: &str) -> DriveOutcome {
+    pub fn die(&mut self, why: &str) -> DriveOutcome {
         self.dead = Some(why.to_string());
         self.speed = 0.0;
         self.health = 0.0;
@@ -515,6 +530,19 @@ impl Rover {
         self.y = ny;
         self.odometer += step;
         self.settle(g);
+        // the crust of a thawing slab of CO2 ice breaks under the wheels in weak spots, a fixed pattern on the ground
+        if self.frost > 0.3 && self.thaw > 0.05 && step > 0.01 {
+            let cell = ((nx / CRUST_CELL_M).floor() as i64, (ny / CRUST_CELL_M).floor() as i64);
+            if self.crust_cell != Some(cell) {
+                self.crust_cell = Some(cell);
+                let weak = hash2f(cell.0, cell.1, ctx.chaos.feature_seed(cell.0 ^ cell.1, 0xC2A5)) as f64;
+                if weak < CRUST_BREAK_PER_M * CRUST_CELL_M * self.frost * self.thaw * ctx.chaos.boost() as f64 {
+                    self.halt();
+                    self.health = (self.health - 3.0).max(1.0);
+                    return DriveOutcome::Aborted("ICE CRUST GAVE WAY: THE WHEELS BROKE THROUGH A THAWING CO2 SLAB - RECOVER (R) OR TRY ANOTHER WAY".to_string());
+                }
+            }
+        }
         let p_drive = drive_power_w(MASS_KG, self.speed, up, rolling_resistance(mat));
         self.power_use_w = BASE_LOAD_W + p_drive.min(avail);
         DriveOutcome::Driving
@@ -989,5 +1017,82 @@ mod tests {
         assert!(slow <= MAX_SPEED_MS / 5.0 + 1e-9 && slow > 1.0, "{}", slow);
         assert!(fast > 4.0 * slow, "{} against {}", fast, slow);
         assert_eq!(LOW_RANGE_SPEED_MS * 3.6, 5.0, "5 km/h");
+    }
+
+    #[test]
+    fn ice_on_the_ground_takes_up_to_four_degrees_off_the_climb_but_never_below_the_hardest_game() {
+        let chaos = Chaos::deterministic();
+        let g = sand_ramp(12.0, 20.0);
+        let ctx = DriveCtx { ground: &g, chaos: &chaos, rtg_w: 50_000.0, sensing_m: 20.0, low_range: false };
+        let mut r = Rover::new(&g, 0.0, 0.0, 0.0);
+        assert_eq!(r.limits(&ctx), Limits::new(SLOPE_DEFAULT_DEG, false));
+        r.frost = 0.5;
+        assert_eq!(r.limits(&ctx), Limits::new(SLOPE_DEFAULT_DEG - 2.0, false));
+        r.frost = 1.0;
+        assert_eq!(r.limits(&ctx), Limits::new(SLOPE_DEFAULT_DEG - ICE_CLIMB_LOSS_DEG, false));
+        r.frost = 7.0;
+        assert_eq!(r.limits(&ctx), Limits::new(SLOPE_DEFAULT_DEG - ICE_CLIMB_LOSS_DEG, false), "a share of the ground is never more than all of it");
+        r.max_slope = SLOPE_MIN_DEG;
+        assert_eq!(r.limits(&ctx).max_slope, SLOPE_MIN_DEG);
+        // 12 degrees straight ahead are no trouble for a rover of 14 on bare ground, but too much on ice
+        let ahead = probe_of(12.0, 0.0, 0.0);
+        let mut r = Rover::new(&g, 0.0, 0.0, 0.0);
+        assert!(!verdict(&r.limits(&ctx), MAT_SAND, &ahead, 0.0).blocked());
+        r.frost = 0.2;
+        assert!(!verdict(&r.limits(&ctx), MAT_SAND, &ahead, 0.0).blocked(), "a little frost is not enough to stop it");
+        r.frost = 1.0;
+        assert!(matches!(verdict(&r.limits(&ctx), MAT_SAND, &ahead, 0.0), Verdict::Steep(_)));
+        // and so it is for the drive: the same slope slows a rover of 14 degrees much less than one that ice made weaker
+        let g = sand_ramp(9.0, 0.0);
+        let mut bare = Rover::new(&g, 0.0, 5.0, 0.0);
+        let (_, _, fast) = run(&g, &chaos, &mut bare, (0.0, 400.0), 3.0, 60.0);
+        let mut iced = Rover::new(&g, 0.0, 5.0, 0.0);
+        iced.frost = 1.0;
+        let (_, _, slow) = run(&g, &chaos, &mut iced, (0.0, 400.0), 3.0, 60.0);
+        assert!(fast > 1.4 && slow > CREEP_MS && fast > 2.0 * slow, "{} m/s on bare sand, {} m/s on ice", fast, slow);
+    }
+
+    /// Drives 20 km of flat ground north at full speed with the given ice under the wheels; where it stopped.
+    fn drive_over_ice(chaos: &Chaos, frost: f64, thaw: f64, from_y: f64) -> (DriveOutcome, Rover) {
+        let g = FnGround::flat(10.0, 0.0, 100.0);
+        let mut r = Rover::new(&g, 0.0, from_y, 0.0);
+        r.frost = frost;
+        r.thaw = thaw;
+        let (out, _, _) = run(&g, chaos, &mut r, (0.0, 20_000.0), MAX_SPEED_MS, 6000.0);
+        (out, r)
+    }
+
+    #[test]
+    fn the_crust_of_a_thawing_slab_breaks_in_weak_spots_that_stay_where_they_are() {
+        let chaos = Chaos::deterministic();
+        let (out, r) = drive_over_ice(&chaos, 1.0, 1.0, 0.0);
+        let DriveOutcome::Aborted(msg) = out else { panic!("{:?} at y = {}", out, r.y) };
+        assert!(msg.contains("ICE CRUST") && msg.contains("RECOVER"), "{}", msg);
+        assert!(r.dead.is_none() && r.health == 97.0 && r.speed == 0.0, "health {} speed {}", r.health, r.speed);
+        // a weak spot is part of the ground: the same drive breaks through at the same place, and the way on is open
+        let (again, r2) = drive_over_ice(&chaos, 1.0, 1.0, 0.0);
+        assert!(matches!(again, DriveOutcome::Aborted(_)) && (r2.y - r.y).abs() < 1e-9, "{} against {}", r2.y, r.y);
+        let g = FnGround::flat(10.0, 0.0, 100.0);
+        let ctx = DriveCtx { ground: &g, chaos: &chaos, rtg_w: 50_000.0, sensing_m: 20.0, low_range: false };
+        let mut on = r;
+        let first = on.y;
+        for _ in 0..50 {
+            assert_eq!(on.drive_step(0.1, (0.0, 20_000.0), MAX_SPEED_MS, &ctx), DriveOutcome::Driving, "the next try goes through the spot it broke at");
+        }
+        assert!(on.y > first);
+    }
+
+    #[test]
+    fn the_crust_holds_where_the_ice_is_patchy_or_not_thawing_and_breaks_the_more_often_the_more_it_thaws() {
+        let chaos = Chaos::deterministic();
+        for (frost, thaw) in [(0.0, 1.0), (0.3, 1.0), (1.0, 0.0), (1.0, 0.05)] {
+            let (out, r) = drive_over_ice(&chaos, frost, thaw, 0.0);
+            assert_eq!(out, DriveOutcome::Arrived, "frost {} thaw {}: stopped at y = {}", frost, thaw, r.y);
+            assert_eq!(r.health, 100.0);
+        }
+        // counted over many drives from different starting points: the chance grows with the thaw, and with the randomness
+        let breaks = |chaos: &Chaos, thaw: f64| (0..60).filter(|k| matches!(drive_over_ice(chaos, 1.0, thaw, *k as f64 * 5_000.0).0, DriveOutcome::Aborted(_))).count();
+        let (slow, fast, wild) = (breaks(&chaos, 0.1), breaks(&chaos, 1.0), breaks(&Chaos::new(2.0, 11), 0.1));
+        assert!(fast >= 55 && slow < fast && wild > slow, "{} breaks in 60 drives with a slow thaw, {} with a fast one, {} with a slow one in a wild world", slow, fast, wild);
     }
 }

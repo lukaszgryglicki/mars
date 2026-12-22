@@ -628,26 +628,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
-    fn print_raw_rings_at_the_pole() {
-        let Some(g) = geo() else { return };
-        for (lon, lat, pole) in [(0.0, 90.0, 90.0), (120.0, -90.0, -90.0)] {
-            let r = Region::load(&g, lon, lat).unwrap();
-            println!("pole {}: near {}x{} far {}x{}", pole, r.dem_near.nx, r.dem_near.ny, r.dem_far.nx, r.dem_far.ny);
-            for d in [0.0, 60.0, 150.0, 400.0, 1000.0, 3000.0, 10_000.0, 30_000.0] {
-                let ring: Vec<f32> = (0..24)
-                    .map(|k| {
-                        let (lo, la) = destination(0.0, pole, k as f64 * 15.0, d);
-                        r.elevation(lo, la)
-                    })
-                    .collect();
-                let mean = ring.iter().sum::<f32>() / 24.0;
-                println!("{:>7} m mean {:8.1}: {}", d, mean, ring.iter().map(|v| format!("{:+.0}", v - mean)).collect::<Vec<_>>().join(" "));
-            }
-        }
-    }
-
-    #[test]
     fn polar_and_antimeridian_regions_load() {
         let Some(g) = geo() else { return };
         for (lon, lat) in [(179.9, 10.0), (-179.95, -30.0), (10.0, 84.0), (0.0, -86.0), (0.0, 90.0), (45.0, -90.0), (-170.0, 89.5), (30.0, -88.7)] {
@@ -664,7 +644,7 @@ mod tests {
     #[test]
     fn the_poles_have_smooth_ground_in_every_direction() {
         let Some(g) = geo() else { return };
-        for (lon, lat, pole) in [(0.0, 90.0, 90.0), (0.0, 89.2, 90.0), (120.0, -90.0, -90.0), (-60.0, -88.9, -90.0)] {
+        for (lon, lat, pole) in [(0.0, 90.0, 90.0), (0.0, 89.2, 90.0), (120.0, -90.0, -90.0), (-60.0, -89.2, -90.0)] {
             let r = Region::load(&g, lon, lat).unwrap();
             let sign = if pole > 0.0 { 1.0 } else { -1.0 };
             let at = |d_m: f64, dir_deg: f64| {

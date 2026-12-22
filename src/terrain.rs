@@ -693,6 +693,58 @@ mod tests {
     }
 
     #[test]
+    fn the_grid_round_trips_from_the_exact_poles() {
+        for (lon0, lat0) in [(30.0, 90.0), (-120.0, -90.0), (0.0, 89.99)] {
+            let w = World::new(lon0, lat0);
+            assert_eq!((w.lon0, w.lat0), (wrap180(lon0), lat0), "the pole is not moved off the pole");
+            for (x, y) in [(0.0, 0.0), (1000.0, 0.0), (0.0, -5000.0), (-3000.0, 4000.0), (60_000.0, 1_000.0), (-420_000.0, -10.0)] {
+                let (lon, lat) = w.to_lonlat(x, y);
+                assert!((-180.0..=180.0).contains(&lon) && lat.abs() <= 90.0, "{:?}: ({},{}) -> ({},{})", (lon0, lat0), x, y, lon, lat);
+                let (bx, by) = w.to_xy(lon, lat);
+                assert!((bx - x).hypot(by - y) < 0.01, "{:?}: ({},{}) -> ({},{}) -> ({},{})", (lon0, lat0), x, y, lon, lat, bx, by);
+                let (d, _) = dist_bearing(w.lon0, w.lat0, lon, lat);
+                assert!((d - x.hypot(y)).abs() < 0.5 + 1e-6 * d, "distance from the pole is exact: {} vs {}", d, x.hypot(y));
+            }
+        }
+    }
+
+    #[test]
+    fn the_meridians_converge_and_the_grid_azimuth_tells_the_true_one() {
+        // no convergence at the origin, wherever it is, and a pole is a plain with every direction its own
+        for (lon0, lat0) in [(137.44, -4.59), (-179.9, 60.0), (10.0, 85.0), (0.0, 90.0), (0.0, -90.0)] {
+            assert!(World::new(lon0, lat0).convergence(0.0, 0.0).abs() < 1e-6, "{:?}", (lon0, lat0));
+        }
+        // east of the origin in the north the true north lies west of the grid's: the grid's north is east of the true one
+        // by about (x / R) tan(lat0)
+        let w = World::new(10.0, 60.0);
+        let g = w.convergence(50_000.0, 0.0);
+        let expect = 50_000.0 / R_MARS * (60.0 * DEG).tan();
+        assert!((g - expect).abs() < 0.03 * expect, "{} vs {}", g, expect);
+        assert!((w.convergence(-50_000.0, 0.0) + g).abs() < 1e-3 * g, "the other way in the south it is the other way round");
+        assert!(World::new(10.0, -60.0).convergence(50_000.0, 0.0) < 0.0, "mirrored in the southern hemisphere");
+        // near the north pole a point P at azimuth a from the origin has the grid north at the true azimuth 180 - a; at the
+        // south pole it is -a; what the camera sees at a grid azimuth is a true one turned by it
+        for lat0 in [90.0, -90.0] {
+            let w = World::new(33.0, lat0);
+            for a in [0.0_f64, 30.0, 90.0, 200.0, 300.0] {
+                let (x, y) = (3_000.0 * (a * DEG).sin(), 3_000.0 * (a * DEG).cos());
+                let g = w.convergence(x, y);
+                let want = if lat0 > 0.0 { 180.0 - a } else { -a };
+                let diff = wrap180(g / DEG - want);
+                assert!(diff.abs() < 0.01, "pole {}: azimuth {}: convergence {} deg, expected {}", lat0, a, g / DEG, want);
+                // a walk along true north from P is, in the grid, a direction that the convergence turns into true north
+                let (lon, lat) = w.to_lonlat(x, y);
+                let (lo2, la2) = destination(lon, lat, 0.0, 400.0);
+                let (x2, y2) = w.to_xy(lo2, la2);
+                let (dx, dy) = (x2 - x, y2 - y);
+                let grid_az = wrap360(dx.atan2(dy) / DEG);
+                let true_az = wrap180(grid_az + g / DEG);
+                assert!(true_az.abs() < 0.05, "pole {}: azimuth {}: a walk north is the true azimuth {}", lat0, a, true_az);
+            }
+        }
+    }
+
+    #[test]
     fn ground_poleward_of_the_night_mosaic_is_not_driven_to_extremes_by_the_missing_data() {
         let data = std::env::var("MARS_DATA").unwrap_or_else(|_| "data".into());
         let geo = Geo::open(Path::new(&data));

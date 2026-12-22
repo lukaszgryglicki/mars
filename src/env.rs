@@ -856,39 +856,86 @@ mod tests {
         assert!((140.0..155.0).contains(&frost_point_k(650.0)));
     }
 
+    /// The ground at a place (`lat`, `alt_m`) at local time `ltst` in season `ls`.
+    fn place(lat: f64, alt_m: f64, ltst: f64, ls: f64, surf: Surface) -> Env {
+        sample_env(&Site { lon: 0.0, lat, alt_m }, &sky(ltst, ls, lat), &surf, &Chaos::deterministic())
+    }
+
     #[test]
-    #[ignore]
-    fn print_places() {
-        let ch = Chaos::deterministic();
-        let places = [("Gale", -4.6, -4400.0), ("Olympus", 18.65, 21_000.0), ("Hellas", -42.0, -7000.0), ("N cap", 85.0, -3000.0), ("S cap", -86.0, 2500.0), ("N 60", 60.0, -4000.0)];
-        for (name, lat, alt) in places {
-            let site = Site { lon: 0.0, lat, alt_m: alt };
-            for ls in [0.0, 45.0, 90.0, 180.0, 270.0] {
-                for ltst in [3.0, 12.0, 15.0] {
-                    let e = sample_env(&site, &sky(ltst, ls, lat), &Surface::default(), &ch);
-                    println!(
-                        "{:8} Ls {:3.0} LT {:2.0}: p {:6.1} air {:6.1} ground {:6.1} tau {:5.2} lux {:9.1} wind {:5.1} ice {:.2} {:.2} m sub {:6.2} kg/m2/h thaw {:4.1} jet {:.2}@{:3.0} water {:?} boil {:.1} frost {}",
-                        name, ls, ltst, e.pressure_pa, e.air_temp_c, e.ground_temp_c, e.tau, e.lux, e.wind_ms, e.ice_cover, e.ice_m, e.sublimation, e.thaw_wind_ms, e.outburst, e.outburst_m, e.water, e.boil_k, e.frost
-                    );
-                }
-            }
+    fn the_air_is_very_thin_on_olympus_and_thick_in_the_deepest_basin_in_every_season() {
+        for ls in [0.0, 90.0, 180.0, 270.0] {
+            let top = place(18.65, 21_000.0, 12.0, ls, Surface::default());
+            let gale = place(-4.6, -4400.0, 12.0, ls, Surface::default());
+            let hellas = place(-42.0, -7100.0, 12.0, ls, Surface::default());
+            assert!((60.0..130.0).contains(&top.pressure_pa), "Olympus at Ls {}: {} Pa", ls, top.pressure_pa);
+            assert!(hellas.pressure_pa > 950.0, "Hellas at Ls {}: {} Pa", ls, hellas.pressure_pa);
+            assert!(top.pressure_pa < 0.2 * gale.pressure_pa && gale.pressure_pa < hellas.pressure_pa);
+            // the air of the top weighs next to nothing, that of the basin a good deal more than at the usual levels
+            assert!(top.density < 0.01 && hellas.density > 0.02, "{} {}", top.density, hellas.density);
         }
     }
 
     #[test]
-    #[ignore]
-    fn print_hellas() {
+    fn water_is_never_liquid_on_olympus_but_can_be_on_a_warm_floor_of_hellas() {
         let ch = Chaos::deterministic();
-        let site = Site { lon: 70.0, lat: -42.0, alt_m: -7100.0 };
-        for (alb, ti) in [(0.25, 200.0), (0.15, 100.0), (0.12, 60.0)] {
-            for ls in [240.0, 270.0, 300.0] {
-                let row: Vec<String> = (8..19)
-                    .map(|h| {
-                        let e = sample_env(&site, &sky(h as f64, ls, -42.0), &Surface { albedo: alb, ti }, &ch);
-                        format!("{}:{:.0}{}", h, e.ground_temp_c, match e.water { Water::Ice => "i", Water::Vapour => "v", Water::Liquid => "L", Water::Boils => "B" })
-                    })
-                    .collect();
-                println!("alb {:.2} ti {:3.0} Ls {:3.0}: {}", alb, ti, ls, row.join(" "));
+        let olympus = Site { lon: -134.0, lat: 18.65, alt_m: 21_000.0 };
+        for ls in [0.0, 90.0, 180.0, 270.0] {
+            for ltst in [3.0, 12.0, 15.0] {
+                let e = sample_env(&olympus, &sky(ltst, ls, 18.65), &Surface::default(), &ch);
+                assert!(matches!(e.water, Water::Ice | Water::Vapour), "Ls {} LT {}: {:?}", ls, ltst, e.water);
+                assert_eq!(e.boil_k, 0.0, "below the triple point there is no boiling point");
+            }
+        }
+        let hellas = Site { lon: 70.0, lat: -42.0, alt_m: -7100.0 };
+        let dark_dust = Surface { albedo: 0.12, ti: 60.0 };
+        let warm = sample_env(&hellas, &sky(12.0, 270.0, -42.0), &dark_dust, &ch);
+        assert_eq!(warm.water, Water::Liquid, "ground {} C, {} Pa", warm.ground_temp_c, warm.pressure_pa);
+        assert!(warm.ground_temp_c > 0.0 && (warm.boil_k as f64) > 273.16 + warm.ground_temp_c as f64, "{} {}", warm.ground_temp_c, warm.boil_k);
+        // the same ground at night, and brighter ground at noon, is ice
+        assert_eq!(sample_env(&hellas, &sky(3.0, 270.0, -42.0), &dark_dust, &ch).water, Water::Ice);
+        assert_eq!(sample_env(&hellas, &sky(12.0, 270.0, -42.0), &Surface::default(), &ch).water, Water::Ice);
+    }
+
+    #[test]
+    fn the_northern_cap_is_white_ice_held_at_the_frost_point_that_thaws_in_the_spring_and_is_gone_in_the_summer() {
+        let frost_c = frost_point_k(760.0) - 273.15;
+        // winter: the gas freezes out, the ground stays at the frost point and nothing blows
+        let winter = place(85.0, -3000.0, 12.0, 0.0, Surface::default());
+        assert_eq!(winter.ice_cover, 1.0);
+        assert!((winter.ice_m as f64) > 0.2, "{} m", winter.ice_m);
+        assert!((winter.ground_temp_c as f64 - frost_c).abs() < 6.0, "{} C against the frost point {} C", winter.ground_temp_c, frost_c);
+        assert!(winter.sublimation < 0.0 && winter.thaw_wind_ms == 0.0 && winter.outburst == 0.0);
+        assert!(winter.frost);
+        // spring: the Sun turns the slab to gas, the ground is still held at the frost point, and the gas blows a gale
+        let spring = place(85.0, -3000.0, 12.0, 45.0, Surface::default());
+        assert_eq!(spring.ice_cover, 1.0);
+        assert!(spring.sublimation > 0.1, "{} kg/m2/h", spring.sublimation);
+        assert!((8.0..24.0).contains(&spring.thaw_wind_ms), "{} m/s", spring.thaw_wind_ms);
+        assert!((spring.ground_temp_c as f64 - frost_c).abs() < 6.0, "{}", spring.ground_temp_c);
+        assert!(spring.wind_ms > winter.wind_ms + 5.0, "{} against {}", spring.wind_ms, winter.wind_ms);
+        // summer: bare ground
+        let summer = place(85.0, -3000.0, 12.0, 100.0, Surface::default());
+        assert_eq!((summer.ice_cover, summer.ice_m, summer.sublimation, summer.thaw_wind_ms), (0.0, 0.0, 0.0, 0.0));
+        assert!(!summer.frost && summer.ground_temp_c > -80.0, "{}", summer.ground_temp_c);
+    }
+
+    #[test]
+    fn the_southern_cap_keeps_its_ice_all_year_and_thaws_hard_in_the_spring() {
+        for ls in [0.0, 90.0, 180.0] {
+            let e = place(-86.0, 2500.0, 12.0, ls, Surface::default());
+            assert_eq!(e.ice_cover, 1.0, "Ls {}", ls);
+            assert!(e.ice_m > 0.01, "Ls {}: {} m", ls, e.ice_m);
+        }
+        let spring = place(-86.0, 2500.0, 12.0, 270.0, Surface::default());
+        assert!(spring.sublimation > 0.2 && spring.thaw_wind_ms > 10.0, "{} kg/m2/h, {} m/s", spring.sublimation, spring.thaw_wind_ms);
+    }
+
+    #[test]
+    fn the_equator_and_the_middle_latitudes_never_freeze_out_carbon_dioxide() {
+        for (lat, alt) in [(0.0, 0.0), (-4.6, -4400.0), (18.65, 21_000.0), (30.0, 0.0), (-30.0, 0.0)] {
+            for ls in [0.0, 90.0, 180.0, 270.0] {
+                let e = place(lat, alt, 3.0, ls, Surface::default());
+                assert_eq!((e.ice_cover, e.sublimation, e.thaw_wind_ms, e.outburst), (0.0, 0.0, 0.0, 0.0), "lat {} Ls {}", lat, ls);
             }
         }
     }

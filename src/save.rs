@@ -228,6 +228,7 @@ impl Sim {
             fast_forward: false,
             step_acc: st.step_acc,
             ff_limit_s: FF_LIMIT_S,
+            jet_id: None,
         };
         // the link was down when the game was saved and is up now: what was stored arrives before anything new is stamped
         if sim.link.up() && sim.has_unsent() {

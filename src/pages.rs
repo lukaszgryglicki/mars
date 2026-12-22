@@ -7,6 +7,7 @@ use crate::env::{dust_class, Env};
 use crate::fx;
 use crate::game::*;
 use crate::gfx::*;
+use crate::polar;
 use crate::prefs::Prefs;
 use crate::render::{CamMode, PLANET_R};
 use crate::sim::Level;
@@ -733,13 +734,24 @@ pub fn sensors(d: &mut Draw, g: &mut Game) {
     if r.env.dust_devil {
         say!("dust devil passing the rover", pal::AMBER);
     }
-    if r.env.frost {
+    if let Some(s) = ice_line(&r.env) {
+        say!(&s, pal::CYAN);
+    } else if r.env.frost {
         say!("frost on the ground", pal::CYAN);
+    }
+    if let Some(s) = thaw_line(&r.env) {
+        say!(&s, if r.env.outburst >= 0.05 && (r.env.outburst_m as f64) < polar::JET_BLAST_M { pal::RED } else { pal::AMBER });
     }
     if r.env.tau > 3.0 {
         say!(&format!("DUST STORM: opacity {:.1}, the sun is dim", r.env.tau), pal::AMBER);
     }
     say!(&format!("Clouds: {} (cover {:.0} %)", r.env.clouds.kind.label(), r.env.clouds.cover * 100.0), pal::TEXT);
+    say!(&water_line(&r.env), match r.env.water {
+        polar::Water::Ice => pal::DIM,
+        polar::Water::Vapour => pal::TEXT,
+        polar::Water::Liquid => pal::GREEN,
+        polar::Water::Boils => pal::AMBER,
+    });
     txt(c, alerts.x + 8, y, &format!("Sound speed {:.0} m/s   air density {:.4} kg/m3", r.env.sound_speed, r.env.density), pal::DIM);
     for (i, b) in [("U", 'u'), ("S", 's'), ("C", 'c')].iter().enumerate() {
         d.ui.button(c, Rect::new(alerts.x + 8 + i as i32 * 60, alerts.bottom() - 24, 54, 18), b.0, Act::Key(Key::Char(b.1), Mods::NONE), false);
@@ -782,6 +794,45 @@ pub fn row_click(g: &mut Game, prefs: &mut Prefs, list: u16, i: usize) -> bool {
 /// How long the game has been going on, in Earth seconds: from the start moment, not from when its light has reached Earth.
 fn elapsed_since_start(sim: &crate::sim::Sim) -> f64 {
     (sim.earth_time() - sim.start_e).max(0.0)
+}
+
+/// The slab of dry ice at the rover, on one line of the alerts panel (none where the ground has none).
+fn ice_line(e: &Env) -> Option<String> {
+    if e.ice_cover <= 0.05 {
+        return None;
+    }
+    let thick = if e.ice_m < 1.0 { format!("{:.0} cm", e.ice_m * 100.0) } else { format!("{:.1} m", e.ice_m) };
+    let mm_h = e.sublimation as f64 / polar::RHO_ICE * 1000.0;
+    let flux = if mm_h > 0.005 {
+        format!("sublimating {:.2} mm/h", mm_h)
+    } else if mm_h < -0.005 {
+        format!("freezing out {:.2} mm/h", -mm_h)
+    } else {
+        "holding".to_string()
+    };
+    Some(format!("CO2 ICE: slab {}, covers {:.0} %, {}", thick, e.ice_cover * 100.0, flux))
+}
+
+/// What the thaw does at the rover now: the wind of the gas leaving the ice, and a jet breaking out of it.
+fn thaw_line(e: &Env) -> Option<String> {
+    let wind = e.thaw_wind_ms >= 1.0;
+    let jet = e.outburst >= 0.05;
+    match (wind, jet) {
+        (false, false) => None,
+        (true, false) => Some(format!("THAW WIND: gas leaving the ice blows {:.0} m/s", e.thaw_wind_ms)),
+        (false, true) => Some(format!("GAS JET breaking out of the ice {:.0} m away", e.outburst_m)),
+        (true, true) => Some(format!("THAW WIND {:.0} m/s   GAS JET {:.0} m away", e.thaw_wind_ms, e.outburst_m)),
+    }
+}
+
+/// What water would do on the ground here: it is liquid only between the triple point and the boiling point.
+fn water_line(e: &Env) -> String {
+    let why = match e.water {
+        polar::Water::Ice => format!("ground colder than 273 K, {:.0} Pa", e.pressure_pa),
+        _ if e.boil_k <= 0.0 => format!("{:.0} Pa, below the 612 Pa triple point", e.pressure_pa),
+        _ => format!("{:.0} Pa, boils above {:.0} K", e.pressure_pa, e.boil_k),
+    };
+    format!("Water: {} - {}", e.water.label(), why)
 }
 
 #[cfg(test)]
@@ -1020,5 +1071,39 @@ mod tests {
         assert!(channel_text(&prefs, ch::WIND_DIR, 91.0).contains("E"));
         let metric = Prefs::default();
         assert!(channel_text(&metric, ch::RADIATION, 5e-8).contains("nSv"), "{}", channel_text(&metric, ch::RADIATION, 5e-8));
+    }
+
+    #[test]
+    fn the_ice_thaw_and_water_lines_tell_the_state_of_the_ground_and_fit_the_alerts_panel() {
+        use polar::Water;
+        let room = 384 - 16;
+        let fits = |s: &str| assert!(SMALL.width_of(s, 1) <= room as usize, "{:?} is {} px wide, the panel has {}", s, SMALL.width_of(s, 1), room);
+        let bare = Env::default();
+        assert_eq!(ice_line(&bare), None, "no slab, no line");
+        assert_eq!(thaw_line(&bare), None);
+        let slab = Env { ice_cover: 0.87, ice_m: 0.31, sublimation: 0.74, thaw_wind_ms: 12.4, ..Env::default() };
+        let line = ice_line(&slab).unwrap();
+        assert!(line.contains("31 cm") && line.contains("87 %") && line.contains("sublimating 0.49 mm/h"), "{}", line);
+        let frozen = ice_line(&Env { ice_cover: 1.0, ice_m: 2.54, sublimation: -0.4, ..Env::default() }).unwrap();
+        assert!(frozen.contains("2.5 m") && frozen.contains("freezing out 0.27 mm/h"), "{}", frozen);
+        assert!(ice_line(&Env { ice_cover: 1.0, ice_m: 1.0, ..Env::default() }).unwrap().contains("holding"));
+        assert!(thaw_line(&slab).unwrap().contains("12 m/s"));
+        let jet = Env { outburst: 0.8, outburst_m: 215.0, ..Env::default() };
+        assert!(thaw_line(&jet).unwrap().contains("215 m away"));
+        let both = thaw_line(&Env { outburst: 0.8, outburst_m: 215.0, thaw_wind_ms: 30.0, ..Env::default() }).unwrap();
+        assert!(both.contains("30 m/s") && both.contains("215 m away"), "{}", both);
+        let worst = Env { ice_cover: 1.0, ice_m: 0.99, sublimation: -20.0, ..Env::default() };
+        fits(&ice_line(&worst).unwrap());
+        fits(&ice_line(&Env { ice_cover: 1.0, ice_m: 2.9, sublimation: 1.0, ..Env::default() }).unwrap());
+        fits(&both);
+        fits(&thaw_line(&Env { thaw_wind_ms: 36.0, ..Env::default() }).unwrap());
+        for (water, boil_k, p) in [(Water::Ice, 0.0, 1020.0), (Water::Vapour, 0.0, 340.0), (Water::Liquid, 281.0, 1020.0), (Water::Boils, 281.0, 1020.0)] {
+            let e = Env { water, boil_k, pressure_pa: p, ..Env::default() };
+            let w = water_line(&e);
+            assert!(w.contains(water.label()) && w.contains(&format!("{:.0} Pa", p)), "{}", w);
+            fits(&w);
+        }
+        assert!(water_line(&Env { water: Water::Vapour, pressure_pa: 340.0, ..Env::default() }).contains("below the 612 Pa triple point"));
+        assert!(water_line(&Env { water: Water::Liquid, boil_k: 281.4, pressure_pa: 1020.0, ..Env::default() }).contains("boils above 281 K"));
     }
 }

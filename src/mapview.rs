@@ -24,6 +24,11 @@ pub const ZOOM_COARSE: f64 = 2.5;
 pub const ZOOM_FINE: f64 = 1.0594;
 /// Extra pixels rendered around the visible map so the rover can move a little before a re-render.
 pub const MARGIN: i32 = 32;
+/// A map of a part of the planet whose centre is this far from the equator (degrees) is drawn round the pole: the usual map
+/// of longitudes and latitudes would have an east-west scale that shrinks to nothing there. It stays a polar map until the
+/// centre is `POLAR_MAP_LEAVE_LAT` or less from the equator, so that a rover near the border does not flip it back and forth.
+pub const POLAR_MAP_LAT: f64 = 75.0;
+pub const POLAR_MAP_LEAVE_LAT: f64 = 70.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layer {
@@ -53,7 +58,9 @@ impl Layer {
     }
 }
 
-/// Map geometry: an equirectangular projection around a centre (longitude scaled by the cosine of the centre latitude).
+/// Map geometry: an equirectangular projection around a centre (longitude scaled by the cosine of the centre latitude), or,
+/// within some 15 degrees of a pole, a map round the pole (`pole` is not 0), where the equirectangular one would stretch
+/// the east-west scale without bound and could not show the pole itself.
 #[derive(Clone, Copy, Debug)]
 pub struct Geom {
     pub lon_c: f64,
@@ -63,17 +70,29 @@ pub struct Geom {
     pub cos_c: f64,
     pub w: i32,
     pub h: i32,
+    /// 1 for a map round the north pole, -1 round the south pole, 0 for the usual map.
+    pub pole: f64,
+    /// A map round a pole has the pole fixed in the plane and this meridian leading up from it, whatever its centre.
+    pub lon_up: f64,
 }
 
 impl Geom {
     pub fn local(lon_c: f64, lat_c: f64, extent_km: f64, w: i32, h: i32) -> Geom {
         let lat_c = lat_c.clamp(-88.0, 88.0);
         let ppd = h as f64 / (extent_km * 1000.0 / M_PER_DEG);
-        Geom { lon_c: wrap180(lon_c), lat_c, ppd, cos_c: (lat_c * DEG).cos().max(0.02), w, h }
+        Geom { lon_c: wrap180(lon_c), lat_c, ppd, cos_c: (lat_c * DEG).cos().max(0.02), w, h, pole: 0.0, lon_up: 0.0 }
     }
 
     pub fn global(w: i32, h: i32) -> Geom {
-        Geom { lon_c: 0.0, lat_c: 0.0, ppd: (w as f64 / 360.0).min(h as f64 / 180.0), cos_c: 1.0, w, h }
+        Geom { lon_c: 0.0, lat_c: 0.0, ppd: (w as f64 / 360.0).min(h as f64 / 180.0), cos_c: 1.0, w, h, pole: 0.0, lon_up: 0.0 }
+    }
+
+    /// A map `extent_km` across its height round the pole of the hemisphere of a centre (an azimuthal equidistant projection: a
+    /// distance from the pole is a distance on the map, whatever the direction), with the meridian `lon_up` leading up.
+    pub fn polar(lon_up: f64, lon_c: f64, lat_c: f64, extent_km: f64, w: i32, h: i32) -> Geom {
+        let lat_c = lat_c.clamp(-90.0, 90.0);
+        let ppd = h as f64 / (extent_km * 1000.0 / M_PER_DEG);
+        Geom { lon_c: wrap180(lon_c), lat_c, ppd, cos_c: 1.0, w, h, pole: if lat_c < 0.0 { -1.0 } else { 1.0 }, lon_up: wrap180(lon_up) }
     }
 
     /// The geometry of a map `extent_km` across (0: the whole planet) around a centre.
@@ -85,12 +104,56 @@ impl Geom {
         }
     }
 
+    /// Where a place is on a map round a pole, in pixels from the pole (right, down). Seen from above a pole the longitudes
+    /// run against the clock at the north pole and with it at the south pole.
+    fn from_pole(&self, lon: f64, lat: f64) -> (f64, f64) {
+        let r = (90.0 - self.pole * lat).clamp(0.0, 180.0) * self.ppd;
+        let t = wrap180(lon - self.lon_up) * DEG;
+        (-self.pole * r * t.sin(), -r * t.cos())
+    }
+
     pub fn to_px(&self, lon: f64, lat: f64) -> (f64, f64) {
+        if self.pole != 0.0 {
+            let ((x, y), (cx, cy)) = (self.from_pole(lon, lat), self.from_pole(self.lon_c, self.lat_c));
+            return (self.w as f64 / 2.0 + x - cx, self.h as f64 / 2.0 + y - cy);
+        }
         (self.w as f64 / 2.0 + wrap180(lon - self.lon_c) * self.cos_c * self.ppd, self.h as f64 / 2.0 - (lat - self.lat_c) * self.ppd)
     }
 
     pub fn to_lonlat(&self, px: f64, py: f64) -> (f64, f64) {
+        if self.pole != 0.0 {
+            let (cx, cy) = self.from_pole(self.lon_c, self.lat_c);
+            let (x, y) = (px - self.w as f64 / 2.0 + cx, py - self.h as f64 / 2.0 + cy);
+            let r = x.hypot(y);
+            let t = if r < 1e-9 { 0.0 } else { (-self.pole * x).atan2(-y) };
+            return (wrap180(self.lon_up + t / DEG), self.pole * (90.0 - (r / self.ppd).min(180.0)));
+        }
         (wrap180(self.lon_c + (px - self.w as f64 / 2.0) / (self.cos_c * self.ppd)), (self.lat_c - (py - self.h as f64 / 2.0) / self.ppd).clamp(-90.0, 90.0))
+    }
+
+    /// Whether a pixel is on the planet: the usual map has a black margin beyond the poles.
+    pub fn on_planet(&self, px: f64, py: f64) -> bool {
+        if self.pole != 0.0 {
+            let (cx, cy) = self.from_pole(self.lon_c, self.lat_c);
+            return (px - self.w as f64 / 2.0 + cx).hypot(py - self.h as f64 / 2.0 + cy) <= 180.0 * self.ppd;
+        }
+        (self.lat_c - (py - self.h as f64 / 2.0) / self.ppd).abs() <= 90.0
+    }
+
+    /// The direction on the map, as a unit vector (right, down), of a true bearing (degrees clockwise from north) at a place.
+    pub fn bearing_dir(&self, lon: f64, lat: f64, bearing: f64) -> (f64, f64) {
+        let (lo, la) = destination(lon, lat, bearing, 100.0);
+        let ((x0, y0), (x1, y1)) = (self.to_px(lon, lat), self.to_px(lo, la));
+        // a step across the antimeridian is the same step in the other way round
+        let dx = if self.pole == 0.0 { wrap180(lo - lon) * self.cos_c * self.ppd } else { x1 - x0 };
+        let dy = y1 - y0;
+        let n = dx.hypot(dy);
+        if n < 1e-12 {
+            let (s, c) = (bearing * DEG).sin_cos();
+            (s, -c)
+        } else {
+            (dx / n, dy / n)
+        }
     }
 
     /// Metres per pixel along a meridian.
@@ -357,8 +420,7 @@ pub fn render_raster(layer: Layer, geom: Geom, src: &Sources) -> Raster {
         for x in 0..w {
             let (lon, lat) = geom.to_lonlat(x as f64 + 0.5, y as f64 + 0.5);
             // above the poles of the picture: black
-            let lat_raw = geom.lat_c - (y as f64 + 0.5 - h as f64 / 2.0) / geom.ppd;
-            let c = if lat_raw.abs() > 90.0 { [0, 0, 0] } else { src.pixel(layer, lon, lat, mpp, range) };
+            let c = if !geom.on_planet(x as f64 + 0.5, y as f64 + 0.5) { [0, 0, 0] } else { src.pixel(layer, lon, lat, mpp, range) };
             row[x * 3..x * 3 + 3].copy_from_slice(&c);
         }
     });
@@ -366,11 +428,16 @@ pub fn render_raster(layer: Layer, geom: Geom, src: &Sources) -> Raster {
 }
 
 /// Whether a raster rendered for `cached` still shows `view`: the view centre is well inside its margin and the longitude
-/// scale (the cosine of the centre latitude) is the same to a fraction of a pixel at the far edges.
+/// scale (the cosine of the centre latitude) is the same to a fraction of a pixel at the far edges; a map round a pole keeps
+/// the pole and the meridian that leads up the same.
 fn shows(cached: &Geom, view: &Geom) -> bool {
     let (px, py) = cached.to_px(view.lon_c, view.lat_c);
     let (dx, dy) = (px - cached.w as f64 / 2.0, py - cached.h as f64 / 2.0);
-    dx.abs() < (MARGIN - 4) as f64 && dy.abs() < (MARGIN - 4) as f64 && (view.cos_c / cached.cos_c - 1.0).abs() < 0.002
+    cached.pole == view.pole
+        && cached.lon_up == view.lon_up
+        && dx.abs() < (MARGIN - 4) as f64
+        && dy.abs() < (MARGIN - 4) as f64
+        && (view.cos_c / cached.cos_c - 1.0).abs() < 0.002
 }
 
 /// A rendered map kept while the view stays near it.
@@ -394,16 +461,31 @@ pub struct MapState {
     pub drag_moved: bool,
     /// Geometry of the last drawn map (so mouse positions can be turned into places).
     pub last: Option<Geom>,
+    /// The meridian that leads up on the map while it is round a pole; kept for as long as the map stays near the pole.
+    pub polar_up: Option<f64>,
     cache: Option<Cached>,
 }
 
 impl Default for MapState {
     fn default() -> Self {
-        MapState { layer: Layer::Colour, extent_km: DEFAULT_EXTENT_KM, centre: None, cursor: None, drag_from: None, drag_moved: false, last: None, cache: None }
+        MapState { layer: Layer::Colour, extent_km: DEFAULT_EXTENT_KM, centre: None, cursor: None, drag_from: None, drag_moved: false, last: None, polar_up: None, cache: None }
     }
 }
 
 impl MapState {
+    /// The geometry of the map for a centre: round the pole from `POLAR_MAP_LAT` on (and until the centre is `POLAR_MAP_LEAVE_LAT`
+    /// again), with north up at the place the map first was a polar one (at a pole itself, as it is up for the camera, which
+    /// has its azimuths from the grid of the start); the usual map of longitudes and latitudes elsewhere.
+    pub fn geom(&mut self, lon: f64, lat: f64, w: i32, h: i32) -> Geom {
+        let polar = !self.is_global() && (lat.abs() >= POLAR_MAP_LAT || (self.polar_up.is_some() && lat.abs() >= POLAR_MAP_LEAVE_LAT));
+        if !polar {
+            self.polar_up = None;
+            return Geom::for_extent(self.extent_km, lon, lat, w, h);
+        }
+        let up = *self.polar_up.get_or_insert_with(|| wrap180(if lat > 0.0 { lon + 180.0 } else { lon }));
+        Geom::polar(up, lon, lat, self.extent_km, w, h)
+    }
+
     /// One step closer (the whole planet goes to the widest map); the closest map stays.
     pub fn zoom_in(&mut self, pace: Pace) {
         self.extent_km = if self.is_global() { MAX_EXTENT_KM } else { (self.extent_km / pace.pick(ZOOM_FINE, ZOOM_PLAIN, ZOOM_COARSE)).max(MIN_EXTENT_KM) };
@@ -566,6 +648,87 @@ mod tests {
         assert!(px.abs() < 1e-9 && py.abs() < 1e-9);
         let (lo, la) = g.to_lonlat(400.0, 200.0);
         assert!(lo.abs() < 1e-9 && la.abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_map_round_a_pole_round_trips_keeps_distances_and_puts_north_where_it_belongs() {
+        for (lat_c, lon_c) in [(90.0, 30.0), (89.99, -170.0), (-90.0, 0.0), (-80.0, 120.0), (80.0, 179.9)] {
+            let g = Geom::polar(40.0, lon_c, lat_c, 12.0, 560, 440);
+            assert_eq!(g.pole, lat_c.signum());
+            let (px, py) = g.to_px(lon_c, lat_c);
+            assert!((px - 280.0).abs() < 1e-6 && (py - 220.0).abs() < 1e-6, "{:?}", (px, py));
+            for (x, y) in [(10.0, 20.0), (500.0, 400.0), (280.0, 5.0), (280.0, 220.0), (0.5, 439.5)] {
+                let (lo, la) = g.to_lonlat(x, y);
+                let (bx, by) = g.to_px(lo, la);
+                assert!((bx - x).abs() < 1e-5 && (by - y).abs() < 1e-5, "{:?}: ({},{}) -> ({},{}) -> ({},{})", (lat_c, lon_c), x, y, lo, la, bx, by);
+                assert!(g.on_planet(x, y));
+            }
+        }
+        // the pole stays where it is in the picture while the centre moves, and a metre is a metre in every direction round it
+        let (a, b) = (Geom::polar(0.0, 0.0, 89.0, 500.0, 560, 440), Geom::polar(0.0, 90.0, 85.0, 500.0, 560, 440));
+        let (pa, pb) = (a.to_px(0.0, 90.0), b.to_px(0.0, 90.0));
+        let (ca, cb) = (a.to_px(b.lon_c, b.lat_c), b.to_px(b.lon_c, b.lat_c));
+        assert!(((pa.0 - ca.0) - (pb.0 - cb.0)).abs() < 1e-6 && ((pa.1 - ca.1) - (pb.1 - cb.1)).abs() < 1e-6);
+        for bearing in [0.0, 70.0, 180.0, 300.0] {
+            let (lo, la) = destination(0.0, 90.0, bearing, 20_000.0);
+            let (x, y) = a.to_px(lo, la);
+            let (x0, y0) = a.to_px(0.0, 90.0);
+            assert!(((x - x0).hypot(y - y0) * a.m_per_px() - 20_000.0).abs() < 1.0, "{}", bearing);
+        }
+        // seen from above the north pole the meridian that leads up is straight above it and the longitudes run against the clock;
+        // at the south pole with it
+        for (pole, east_is_right) in [(1.0, false), (-1.0, true)] {
+            let g = Geom::polar(25.0, 25.0, pole * 85.0, 500.0, 560, 440);
+            let (px, py) = g.to_px(0.0, pole * 90.0);
+            let (x, y) = g.to_px(25.0, pole * 80.0);
+            assert!((x - px).abs() < 1e-6 && y < py, "{} {} {} {}", x, y, px, py);
+            let (x, y) = g.to_px(25.0 + 90.0, pole * 80.0);
+            assert!((y - py).abs() < 1e-6 && ((x > px) == east_is_right), "pole {}: {} {} {} {}", pole, x, y, px, py);
+        }
+    }
+
+    #[test]
+    fn a_bearing_has_its_direction_on_every_map() {
+        let g = Geom::local(10.0, 40.0, 12.0, 560, 440);
+        let (dx, dy) = g.bearing_dir(10.0, 40.0, 0.0);
+        assert!(dx.abs() < 1e-3 && dy < -0.999, "{} {}", dx, dy);
+        let (dx, dy) = g.bearing_dir(10.0, 40.0, 90.0);
+        assert!(dx > 0.999 && dy.abs() < 1e-3, "{} {}", dx, dy);
+        // round a pole north is up for a place under it on the map and down for one above it; east is to the right at the
+        // bottom of a north polar map and to the left at the top
+        let p = Geom::polar(-170.0, 10.0, 85.0, 500.0, 560, 440);
+        let (dx, dy) = p.bearing_dir(10.0, 85.0, 0.0);
+        assert!(dx.abs() < 1e-3 && dy < -0.999, "{} {}", dx, dy);
+        let (dx, dy) = p.bearing_dir(10.0, 85.0, 90.0);
+        assert!(dx > 0.999 && dy.abs() < 1e-3, "{} {}", dx, dy);
+        let (dx, dy) = p.bearing_dir(-170.0, 85.0, 0.0);
+        assert!(dx.abs() < 1e-3 && dy > 0.999, "{} {}", dx, dy);
+        let (dx, dy) = p.bearing_dir(-170.0, 85.0, 90.0);
+        assert!(dx < -0.999 && dy.abs() < 1e-3, "{} {}", dx, dy);
+        // and from the pole itself a direction is one of the map as well
+        let (dx, dy) = p.bearing_dir(10.0, 90.0, 0.0);
+        assert!(dx.hypot(dy) > 0.999, "{} {}", dx, dy);
+    }
+
+    #[test]
+    fn the_map_is_round_a_pole_near_it_and_keeps_its_orientation_until_it_leaves() {
+        let mut m = MapState::default();
+        assert_eq!(m.geom(10.0, 60.0, 560, 440).pole, 0.0);
+        let g = m.geom(10.0, 80.0, 560, 440);
+        assert_eq!((g.pole, g.lon_up), (1.0, -170.0), "north is up at the place the polar map began at");
+        let g = m.geom(100.0, 85.0, 560, 440);
+        assert_eq!((g.pole, g.lon_up), (1.0, -170.0), "moving about does not turn the map");
+        assert_eq!(m.geom(100.0, 72.0, 560, 440).pole, 1.0, "a little way back from the border it stays a polar map");
+        assert_eq!(m.geom(100.0, 69.0, 560, 440).pole, 0.0);
+        assert_eq!(m.polar_up, None);
+        let g = m.geom(-30.0, -88.0, 560, 440);
+        assert_eq!((g.pole, g.lon_up), (-1.0, -30.0), "at the south pole the meridian that leads away from it is the one of the start");
+        let g = m.geom(10.0, 90.0, 560, 440);
+        assert_eq!(g.pole, 1.0, "the pole itself is a map too");
+        m.polar_up = None;
+        assert_eq!(m.geom(10.0, 90.0, 560, 440).lon_up, -170.0, "at the north pole the camera's north is the meridian 180 degrees away");
+        m.extent_km = 0.0;
+        assert_eq!(m.geom(0.0, 89.0, 800, 400).pole, 0.0, "the whole planet is the usual map");
     }
 
     #[test]

@@ -408,6 +408,33 @@ mod tests {
     }
 
     #[test]
+    fn a_walk_from_a_pole_goes_along_the_meridian_of_its_bearing() {
+        for (lat, north) in [(90.0, true), (-90.0, false)] {
+            for lon in [0.0, 137.4, -170.0] {
+                for bearing in [0.0, 45.0, 90.0, 180.0, 271.0] {
+                    let (lo, la) = destination(lon, lat, bearing, 1_000.0);
+                    assert!((la.abs() - (90.0 - 1_000.0 / M_PER_DEG)).abs() < 1e-9, "1 km from the pole: {}", la);
+                    let (d, _) = dist_bearing(lon, lat, lo, la);
+                    assert!((d - 1_000.0).abs() < 1e-3, "{} m", d);
+                    // from the north pole bearing 0 leads along the meridian lon + 180 and the bearings turn against the longitudes;
+                    // from the south pole it is the meridian lon, and the bearing is counted along the longitudes
+                    let want = if north { lon + 180.0 - bearing } else { lon + bearing };
+                    assert!(wrap180(lo - want).abs() < 1e-6, "pole {} lon {} bearing {}: {} vs {}", lat, lon, bearing, lo, want);
+                }
+            }
+        }
+        // from near a pole the way to the pole itself leads there
+        let (lo, la) = destination(40.0, 90.0, 123.0, 2_500.0);
+        let (d, b) = dist_bearing(lo, la, 0.0, 90.0);
+        assert!((d - 2_500.0).abs() < 1e-3 && (b < 1e-6 || b > 360.0 - 1e-6), "{} m at {}", d, b);
+        let (_, la2) = destination(lo, la, b, d);
+        assert!((la2 - 90.0).abs() < 1e-9, "{}", la2);
+        // and across it: a walk north along meridian 100 goes on along the opposite meridian, -80, after the pole
+        let (lo, la) = destination(100.0, 89.999, 0.0, 200.0);
+        assert!(wrap180(lo + 80.0).abs() < 1e-6 && (la - (90.0 - (200.0 - 0.001 * M_PER_DEG) / M_PER_DEG)).abs() < 1e-9, "{} {}", lo, la);
+    }
+
+    #[test]
     fn dms_roundtrip() {
         let v = parse_dms("18 26 47.3 N", 'N', 'S').unwrap();
         assert!((v - 18.446472).abs() < 1e-5);

@@ -478,6 +478,12 @@ fn selftest(args: &[String]) -> Result<(), String> {
         Err(e) => rep.check(false, &format!("blackout scenario: {}", e)),
     }
 
+    rep.lines.push("the north polar cap and the pole in the spring".to_string());
+    match polar_scenario(&mut app, &assets, &out, &mut rep) {
+        Ok(()) => {}
+        Err(e) => rep.check(false, &format!("polar scenario: {}", e)),
+    }
+
     let _ = std::fs::remove_dir_all(&scratch);
     for l in &rep.lines {
         println!("{}", l);
@@ -532,6 +538,46 @@ fn blackout_scenario(app: &mut App, assets: &Arc<Assets>, out: &std::path::Path,
     rep.check(real <= 62.0, "the black screen lasts at most about a minute");
     rep.check(g.sim.earth_time() > earth_before + real, &format!("time skipped ahead by {:.0} s while the screen was black", g.sim.earth_time() - earth_before));
     shot(app, out, "51_after_blackout", rep, 25_000)?;
+    Ok(())
+}
+
+/// Starts on the northern cap (85 N) and at the pole itself in the spring, when the Sun is up for good and turns the slab of
+/// dry ice to gas: the rover must feel the ice, and every page, the polar map included, must draw.
+fn polar_scenario(app: &mut App, assets: &Arc<Assets>, out: &std::path::Path, rep: &mut Report) -> Result<(), String> {
+    let astro = &assets.astro;
+    let now = clock::now_unix();
+    let in_spring = |t: f64| astro.ls_deg(clock::et_from_unix(t)).is_some_and(|ls| (25.0..=75.0).contains(&ls));
+    for (lon, lat, tag) in [(20.0, 85.0, "cap"), (0.0, 90.0, "pole")] {
+        let moment = (0..72)
+            .find_map(|k| crate::setup::best_moment(astro, lon, lat, now - 10.0 * 86_400.0 * k as f64).filter(|t| in_spring(*t)))
+            .ok_or(format!("no spring moment with the Sun up and a link at {} N in the last Mars year", lat))?;
+        app.open_new_game_screen();
+        {
+            let form = app.setup_form();
+            form.lon.set(&lon.to_string());
+            form.lat.set(&lat.to_string());
+            form.date.set(&clock::format_utc(moment));
+            form.level.set("0");
+        }
+        start_blocking(app, assets)?;
+        let mut real = 0.0;
+        while app.game().is_some_and(|g| g.sim.blackout().is_some()) && real < 90.0 {
+            app.update(1.0);
+            real += 1.0;
+        }
+        let g = app.game().ok_or("no game")?;
+        let (frost, thaw, health) = (g.sim.rover().frost, g.sim.rover().thaw, g.sim.rover().health);
+        rep.lines.push(format!("  {} at {} UTC: the ice covers {:.0} % of the ground, thaw {:.2}", tag, clock::format_utc(moment), frost * 100.0, thaw));
+        rep.check(frost > 0.9 && health == 100.0, &format!("{}: the rover stands on a complete slab of dry ice", tag));
+        for (page, name) in [(Page::Camera, "camera"), (Page::Sensors, "sensors"), (Page::Map, "map")] {
+            if let Some(g) = app.game_mut() {
+                g.page = page;
+                g.map.forget();
+                g.dirty = true;
+            }
+            shot(app, out, &format!("60_{}_{}", tag, name), rep, 20_000)?;
+        }
+    }
     Ok(())
 }
 

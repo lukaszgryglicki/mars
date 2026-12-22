@@ -14,9 +14,10 @@ use crate::astro::Astro;
 use crate::chaos::Chaos;
 use crate::clock::et_from_unix;
 use crate::comms::{link_state, LinkKind, LinkState};
-use crate::env::Site;
+use crate::env::{Env, Site};
 use crate::ground::{Ground, HorizonMask};
 use crate::objects::Catalog;
+use crate::polar;
 use crate::recover::{way_out, RecoverPlan};
 use crate::rover::{is_slope_fault, DriveCtx, DriveOutcome, Limits, Rover, LOW_RANGE_MAX_LEG_M, LOW_RANGE_SPEED_MS};
 use crate::telemetry::*;
@@ -41,6 +42,8 @@ const REBASE_M: f64 = 25_000.0;
 const MASK_REBUILD_M: f64 = 150.0;
 const TRACK_STEP_M: f64 = 4.0;
 const SCAN_PERIOD_S: f64 = 0.5;
+/// The rover reports a gas jet that breaks out of the ice within this distance (farther ones are on the alerts page only), metres.
+const JET_REPORT_M: f64 = 400.0;
 const SIGHT_RANGE_M: f64 = 300.0;
 /// The game start leaves machines within this distance out of the proximity stop; the exemption ends once the rover is farther away.
 const START_EXEMPT_M: f64 = 60.0;
@@ -312,6 +315,9 @@ pub struct Sim {
     pub(crate) step_acc: f64,
     /// The longest stretch of time one blackout skips (the next one begins at once if the link is still down).
     pub(crate) ff_limit_s: f64,
+    /// The gas jet last seen near the rover (0: none); `None` until the first look, so that a jet already blowing when a game
+    /// starts or is loaded is not taken for a new one (not saved).
+    pub(crate) jet_id: Option<i64>,
 }
 
 impl Sim {
@@ -372,6 +378,7 @@ impl Sim {
             fast_forward: false,
             step_acc: 0.0,
             ff_limit_s: FF_LIMIT_S,
+            jet_id: None,
         };
         sim.prehistory()?;
         sim.check_blackout();
@@ -611,10 +618,44 @@ impl Sim {
         (self.rover.odometer - since).max(0.0)
     }
 
-    fn sample_values(&mut self, t: f64, rp: &RingPt) -> Option<[f32; NCH]> {
+    /// The sensors at rover time `t`. What they say about the ground (a slab of dry ice, how fast it thaws) is also what
+    /// the wheels feel, so the rover is told as well.
+    fn sample_reading(&mut self, t: f64, rp: &RingPt) -> Option<Reading> {
         let r = self.reading_for(t, rp, self.link)?;
         self.tau = r.env.tau;
-        Some(r.values())
+        self.rover.frost = r.env.ice_cover as f64;
+        // the sunlight that turns to gas, against the 120 W/m2 of a full thaw (nothing while the gas freezes out)
+        self.rover.thaw = (r.env.sublimation as f64 / 3600.0 * polar::LATENT_J_KG / 120.0).clamp(0.0, 1.0);
+        Some(r)
+    }
+
+    fn sample_values(&mut self, t: f64, rp: &RingPt) -> Option<[f32; NCH]> {
+        self.sample_reading(t, rp).map(|r| r.values())
+    }
+
+    /// A jet of gas and dust bursting from the ice, seen once as it begins: one that is far is only reported, one that is
+    /// close hurts the rover and stops what it is doing, and one that breaks out right under it is the end of the game.
+    fn gas_jet(&mut self, t: f64, env: &Env) {
+        let id = if env.outburst >= 0.05 { env.outburst_id } else { 0 };
+        let before = self.jet_id.replace(id);
+        if before.is_none() || before == Some(id) || id == 0 || self.rover.dead.is_some() {
+            return;
+        }
+        let (dist, strength) = (env.outburst_m as f64, env.outburst_strength as f64);
+        if polar::jet_breaks_ground(dist, strength) {
+            let msg = "A GAS JET BURST THE GROUND UNDER THE ROVER AND THREW IT OVER".to_string();
+            self.rover.die(&msg);
+            self.lose_rover(t, msg);
+        } else if dist < polar::JET_BLAST_M {
+            let hurt = polar::jet_damage_pct(dist, strength);
+            self.rover.halt();
+            self.rover.health = (self.rover.health - hurt).max(1.0);
+            let health = self.rover.health;
+            self.say(t, Level::Alert, format!("GAS JET {:.0} m AWAY: BLAST AND DUST, HEALTH {:.0}%", dist, health));
+            self.abort_exec(t, "GAS JET BLAST - ROVER IN SAFE MODE".to_string());
+        } else if dist < JET_REPORT_M {
+            self.say(t, Level::Warn, format!("GAS JET BREAKS OUT OF THE ICE {:.0} m AWAY", dist));
+        }
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -1191,8 +1232,9 @@ impl Sim {
             let ts = self.next_sample_t;
             self.next_sample_t += SAMPLE_PERIOD;
             let rp = self.ring_point(ts);
-            if let Some(v) = self.sample_values(ts, &rp) {
-                self.push_sample(ts, v);
+            if let Some(r) = self.sample_reading(ts, &rp) {
+                self.push_sample(ts, r.values());
+                self.gas_jet(ts, &r.env);
             }
         }
     }
@@ -2003,6 +2045,122 @@ pub(crate) mod tests {
         sim.scan_objects(sim.earth);
         assert!(sim.exec.is_none());
         assert!(matches!(sim.cmds[0].truth_state(), CmdState::Aborted(m) if m.contains("PROXIMITY")), "{:?}", sim.cmds[0].truth_state());
+    }
+
+    #[test]
+    fn the_rover_drives_across_a_pole_to_the_other_side_and_keeps_its_bearings() {
+        let Some(a) = astro() else { return };
+        let now = unix_from_ymdhms(2026, 12, 21, 12, 0, 0.0);
+        // 118 m from the pole (on the meridian 10), straight at it and 400 m on: through the pole and 282 m beyond
+        for (lat, bearing) in [(89.998, 0.0), (-89.998, 180.0)] {
+            let lon = 10.0;
+            let t = crate::setup::best_moment_before(&a, lon, lat, now).expect("a moment with the Sun and Earth up");
+            let start = linked_start(&a, lon, lat, t, 25);
+            let mut sim = flat_sim(&a, lon, lat, start, Chaos::deterministic());
+            let target = destination(lon, lat, bearing, 400.0);
+            assert!((dist_bearing(lon, lat, 0.0, lat.signum() * 90.0).0 - 0.002 * M_PER_DEG).abs() < 1.0);
+            assert!(wrap180(target.0 - (lon + 180.0)).abs() < 1e-6 && target.1.abs() > 89.99, "the way beyond the pole leads along the opposite meridian: {:?}", target);
+            sim.send_drive(vec![target], 2.0).unwrap();
+            let mut steps = 0;
+            while !sim.cmds[0].truth_state().is_final() && steps < 6000 {
+                sim.update(0.5);
+                steps += 1;
+            }
+            assert_eq!(sim.cmds[0].truth_state(), &CmdState::Completed, "pole {}: {:?} after {} steps", lat, sim.cmds[0].truth_state(), steps);
+            let (lo, la) = sim.ground.to_lonlat(sim.rover.x, sim.rover.y);
+            let off = dist_bearing(lo, la, target.0, target.1).0;
+            assert!(off < 6.0, "pole {}: {} m from the target, now at {:?}", lat, off, (lo, la));
+            assert!((sim.rover().odometer - 400.0).abs() < 20.0, "pole {}: odometer {}", lat, sim.rover().odometer);
+        }
+    }
+
+    /// A moment (UTC) of Mars year 36 at solar longitude `ls`.
+    fn at_ls(a: &Astro, ls: f64) -> f64 {
+        let mut t = unix_from_ymdhms(2021, 2, 12, 0, 0, 0.0);
+        while a.ls_deg(et_from_unix(t)).unwrap() < ls {
+            t += 86_400.0;
+        }
+        t
+    }
+
+    fn jet(id: i64, shape: f32, dist_m: f32, strength: f32) -> Env {
+        Env { outburst: shape, outburst_id: id, outburst_m: dist_m, outburst_strength: strength, ..Env::default() }
+    }
+
+    #[test]
+    fn the_sensors_tell_the_wheels_about_the_ice_on_the_cap_in_spring_and_not_on_bare_ground() {
+        let Some(a) = astro() else { return };
+        let spring = flat_sim(&a, 20.0, 85.0, at_ls(&a, 45.0) + 12.0 * 3600.0, Chaos::deterministic());
+        assert!(spring.rover().frost > 0.99, "a complete slab on the cap in the spring: {}", spring.rover().frost);
+        assert!(spring.rover().thaw > 0.05 && spring.rover().thaw <= 1.0, "the Sun turns it to gas: {}", spring.rover().thaw);
+        let summer = flat_sim(&a, 20.0, 85.0, at_ls(&a, 120.0), Chaos::deterministic());
+        assert_eq!((summer.rover().frost, summer.rover().thaw), (0.0, 0.0), "bare ground in the northern summer");
+        let equator = flat_sim(&a, 77.0, 0.0, at_ls(&a, 45.0), Chaos::deterministic());
+        assert_eq!((equator.rover().frost, equator.rover().thaw), (0.0, 0.0));
+    }
+
+    #[test]
+    fn a_jet_far_away_is_reported_a_close_one_hurts_and_stops_the_rover_and_a_strong_one_under_it_ends_the_game() {
+        let Some(a) = astro() else { return };
+        let (lon, lat) = (77.0, 0.0);
+        let start = linked_start(&a, lon, lat, unix_from_ymdhms(2021, 3, 10, 0, 0, 0.0), 30);
+        let mut sim = flat_sim(&a, lon, lat, start, Chaos::deterministic());
+        // the first look only learns what blows: a jet that is there when the game starts is not a new one
+        sim.gas_jet(start, &jet(5, 0.9, 40.0, 1.0));
+        assert_eq!(sim.rover().health, 100.0);
+        assert!(!logged(&sim, "GAS JET"));
+        sim.gas_jet(start + 10.0, &jet(0, 0.0, 0.0, 0.0));
+        // a new one far away is a line in the log and no harm, and is told once
+        sim.gas_jet(start + 20.0, &jet(6, 0.3, 300.0, 0.9));
+        assert!(logged(&sim, "GAS JET BREAKS OUT OF THE ICE 300 m AWAY"));
+        assert_eq!(sim.rover().health, 100.0);
+        let lines = sim.log.len();
+        sim.gas_jet(start + 30.0, &jet(6, 1.0, 300.0, 0.9));
+        sim.gas_jet(start + 40.0, &jet(7, 0.5, 900.0, 1.0));
+        sim.gas_jet(start + 50.0, &jet(8, 0.02, 20.0, 1.0));
+        assert_eq!(sim.log.len(), lines, "a jet that has been told, a jet too far to tell, and one that has barely begun");
+        // one that has begun and is close: the blast hurts, the drive is stopped, the rest of the queue is dropped
+        sim.send_drive(vec![destination(lon, lat, 0.0, 2000.0)], 2.0).unwrap();
+        sim.exec = Some(Exec { cmd: 0, wp: 0 });
+        sim.rover.speed = 2.0;
+        sim.gas_jet(start + 60.0, &jet(9, 0.5, 80.0, 1.0));
+        let hurt = 100.0 - sim.rover().health;
+        assert!((hurt - polar::jet_damage_pct(80.0, 1.0)).abs() < 1e-9 && hurt > 5.0 && hurt < 8.0, "{}", hurt);
+        assert!(logged(&sim, "GAS JET 80 m AWAY: BLAST AND DUST, HEALTH 93%"), "{:?}", sim.log.last());
+        assert!(sim.exec.is_none() && sim.rover().speed == 0.0 && sim.rover().dead.is_none());
+        assert!(matches!(sim.cmds[0].truth_state(), CmdState::Aborted(m) if m.contains("GAS JET")), "{:?}", sim.cmds[0].truth_state());
+        // the rover is never lost to the blast alone
+        sim.rover.health = 2.0;
+        sim.gas_jet(start + 70.0, &jet(10, 0.5, 10.0, 0.7));
+        assert_eq!(sim.rover().health, 1.0);
+        assert!(sim.game_over.is_none());
+        // a strong one that bursts the ground under the wheels (the news is stamped to reach Earth a light time later)
+        sim.gas_jet(start + 80.0, &jet(11, 0.5, 12.0, 0.9));
+        assert!(sim.rover().dead.is_some());
+        assert!(sim.game_over.as_ref().is_some_and(|g| g.v.contains("GAS JET")), "{:?}", sim.game_over);
+        assert!(logged(&sim, "ROVER LOST: A GAS JET BURST THE GROUND"));
+        // and a lost rover is not hurt again
+        let lines = sim.log.len();
+        sim.gas_jet(start + 90.0, &jet(12, 0.5, 50.0, 1.0));
+        assert_eq!(sim.log.len(), lines);
+    }
+
+    #[test]
+    fn a_day_on_the_thawing_cap_has_jets_that_the_rover_tells_of_and_a_day_at_the_equator_has_none() {
+        let Some(a) = astro() else { return };
+        let day = |lon: f64, lat: f64| {
+            let mut sim = flat_sim(&a, lon, lat, at_ls(&a, 45.0), Chaos::deterministic());
+            for _ in 0..8640 {
+                sim.step(10.0);
+            }
+            sim
+        };
+        let cap = day(20.0, 85.0);
+        let told = cap.log.iter().filter(|l| l.v.text.contains("GAS JET")).count();
+        assert!(told >= 3, "{} jets told in a day on the cap", told);
+        assert!(cap.rover().dead.is_none() || logged(&cap, "ROVER LOST: A GAS JET"));
+        let equator = day(77.0, 0.0);
+        assert!(!logged(&equator, "GAS JET") && equator.rover().health == 100.0);
     }
 
     #[test]

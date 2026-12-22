@@ -345,6 +345,23 @@ impl Outburst {
     }
 }
 
+/// How far from the mouth of a jet its blast still hurts a machine, metres.
+pub const JET_BLAST_M: f64 = 150.0;
+/// A strong jet that breaks out this close to a machine bursts the ground under it.
+pub const JET_BREAKOUT_M: f64 = 30.0;
+
+/// What the blast of a jet (`strength` 0.3..1) takes from the health of a rover `dist_m` from its mouth, percentage points:
+/// nothing beyond `JET_BLAST_M`, falling off with the square of the distance.
+pub fn jet_damage_pct(dist_m: f64, strength: f64) -> f64 {
+    let near = (1.0 - dist_m / JET_BLAST_M).clamp(0.0, 1.0);
+    (3.0 + 27.0 * strength.clamp(0.0, 1.0)) * near * near
+}
+
+/// Whether a jet bursts the ground under a machine: only a strong one, right under the wheels.
+pub fn jet_breaks_ground(dist_m: f64, strength: f64) -> bool {
+    dist_m < JET_BREAKOUT_M && strength > 0.75
+}
+
 // ---------------------------------------------------------------------------------------------
 // water
 
@@ -401,13 +418,160 @@ pub fn water_phase(p_pa: f64, ground_k: f64) -> Water {
 mod tests {
     use super::*;
 
+    const ALBEDO: f64 = 0.25;
+    const TI: f64 = 250.0;
+
     #[test]
-    #[ignore]
-    fn print_table() {
-        for (lat, alt) in [(40.0, 0.0), (45.0, 0.0), (50.0, 0.0), (55.0, 0.0), (60.0, 0.0), (65.0, 0.0), (70.0, 0.0), (75.0, 0.0), (80.0, 0.0), (85.0, 0.0), (89.0, 0.0), (-40.0, 0.0), (-45.0, 0.0), (-50.0, 0.0), (-55.0, 0.0), (-60.0, 0.0), (-65.0, 0.0), (-70.0, 0.0), (-75.0, 0.0), (-80.0, 0.0), (-85.0, 0.0), (-89.0, 0.0)] {
-            let a = annual(lat, alt, 0.25, 250.0);
-            let row: Vec<String> = (0..24).map(|i| format!("{:5.0}", a.mass_at(i as f64 * 15.0))).collect();
-            println!("lat {:5.0} peak {:6.0}: {}", lat, a.peak(), row.join(""));
+    fn the_tropics_and_the_middle_latitudes_have_no_dry_ice_in_any_season() {
+        for lat in [0.0, 20.0, 34.9, -34.9, -20.0] {
+            assert_eq!(annual(lat, 0.0, ALBEDO, TI).peak(), 0.0, "lat {}", lat);
+            for ls in [0.0, 90.0, 180.0, 270.0] {
+                assert_eq!(ice(lat, 0.0, ALBEDO, TI, ls), Ice::default());
+            }
         }
+    }
+
+    #[test]
+    fn the_northern_cap_freezes_out_in_autumn_and_winter_and_is_gone_by_summer() {
+        let a = annual(85.0, 0.0, ALBEDO, TI);
+        let heaviest = a.peak();
+        assert!((300.0..900.0).contains(&heaviest), "the seasonal slab at 85 N peaks at {} kg/m2", heaviest);
+        // it is already thick when the northern spring begins and thins out until it is gone, in the order of the seasons
+        let (spring, mid, late) = (a.mass_at(15.0), a.mass_at(45.0), a.mass_at(75.0));
+        assert!(spring > 0.8 * heaviest && spring > mid && mid > late && late > 0.0, "{} {} {}", spring, mid, late);
+        for ls in [100.0, 120.0, 150.0] {
+            assert_eq!(a.mass_at(ls), 0.0, "bare ground in the northern summer, Ls {}", ls);
+        }
+        // and freezes out again from the end of summer, thickest in the polar night
+        assert!(a.mass_at(190.0) > 0.0 && a.mass_at(260.0) > a.mass_at(200.0));
+        // the farther from the pole, the thinner and the shorter the slab
+        let low = annual(65.0, 0.0, ALBEDO, TI);
+        assert!(low.peak() < heaviest && low.mass_at(60.0) < a.mass_at(60.0));
+        assert_eq!(annual(45.0, 0.0, ALBEDO, TI).mass_at(180.0), 0.0);
+    }
+
+    #[test]
+    fn the_southern_cap_never_goes_away_at_the_pole_and_is_heavier_than_the_northern() {
+        let s = annual(-85.0, 0.0, ALBEDO, TI);
+        let n = annual(85.0, 0.0, ALBEDO, TI);
+        let lightest = (0..24).map(|i| s.mass_at(i as f64 * 15.0)).fold(f64::MAX, f64::min);
+        assert!(lightest > 100.0, "a residual slab all year, not {} kg/m2", lightest);
+        assert!(s.peak() > 1.4 * n.peak(), "the southern night is longer and colder: {} against {}", s.peak(), n.peak());
+        // the slab is thickest in the southern winter and thinnest at the end of the southern summer
+        assert!(s.mass_at(200.0) > s.mass_at(330.0) && s.mass_at(200.0) > s.mass_at(60.0));
+    }
+
+    #[test]
+    fn a_slab_covers_the_ground_in_proportion_to_its_mass() {
+        assert_eq!(cover_of(0.0), 0.0);
+        assert_eq!(cover_of(COVER_LO_KG), 0.0);
+        assert_eq!(cover_of(COVER_HI_KG), 1.0);
+        assert_eq!(cover_of(500.0), 1.0);
+        let mut last = 0.0;
+        for k in 0..=20 {
+            let c = cover_of(COVER_LO_KG + (COVER_HI_KG - COVER_LO_KG) * k as f64 / 20.0);
+            assert!(c >= last);
+            last = c;
+        }
+        let slab = ice(85.0, 0.0, ALBEDO, TI, 15.0);
+        assert_eq!(slab.cover, 1.0);
+        assert!((slab.thick_m - slab.mass / RHO_ICE).abs() < 1e-12 && slab.thick_m > 0.2 && slab.thick_m < 0.6, "{}", slab.thick_m);
+    }
+
+    #[test]
+    fn the_thaw_blows_the_harder_the_more_sunlight_turns_to_gas_and_only_over_ice() {
+        assert_eq!(thaw_wind_ms(0.0, 1.0), 0.0);
+        assert_eq!(thaw_wind_ms(-30.0, 1.0), 0.0, "gas that freezes out blows nothing");
+        assert_eq!(thaw_wind_ms(120.0, 0.0), 0.0, "bare ground has no thaw");
+        let (a, b, c) = (thaw_wind_ms(30.0, 1.0), thaw_wind_ms(60.0, 1.0), thaw_wind_ms(120.0, 1.0));
+        assert!(a > 5.0 && a < b && b < c && (24.0..28.0).contains(&c), "{} {} {}", a, b, c);
+        assert!(thaw_wind_ms(60.0, 0.5) < b);
+        assert!(thaw_wind_ms(1000.0, 1.0) < 40.0, "a gale, not a shock wave");
+        assert_eq!(outflow_dir_deg(85.0), 35.0);
+        assert_eq!(outflow_dir_deg(-85.0), 145.0);
+    }
+
+    fn jets_over(site: &Site, ch: &Chaos, cover: f64, latent: f64, from: f64, hours: f64) -> Vec<(i64, f64, f64, f64)> {
+        let mut seen: Vec<(i64, f64, f64, f64)> = Vec::new();
+        let mut t = from;
+        while t < from + hours * 3600.0 {
+            if let Some(j) = outburst(site, t, cover, latent, ch) {
+                assert!((0.0..=1.0).contains(&j.shape), "{:?}", j);
+                assert!((0.3..=1.0).contains(&j.strength), "{:?}", j);
+                assert!((8.0..=808.0).contains(&j.dist_m), "{:?}", j);
+                match seen.iter_mut().find(|s| s.0 == j.id) {
+                    Some(s) => assert_eq!((s.2, s.3), (j.strength, j.dist_m), "a jet keeps its strength and its place while it blows"),
+                    None => seen.push((j.id, j.shape, j.strength, j.dist_m)),
+                }
+            }
+            t += 5.0;
+        }
+        seen
+    }
+
+    #[test]
+    fn jets_break_out_of_sunlit_ice_now_and_then_in_the_same_places_and_moments_every_time() {
+        let site = Site { lon: 20.0, lat: 85.0, alt_m: -2000.0 };
+        let ch = Chaos::deterministic();
+        let from = 1.6e9;
+        let day = jets_over(&site, &ch, 1.0, 40.0, from, 24.0);
+        // the chance is 0.3 * (40 / 60) = 0.2 per five minutes: some 58 a day
+        assert!((30..=90).contains(&day.len()), "{} jets in a day", day.len());
+        assert_eq!(day, jets_over(&site, &ch, 1.0, 40.0, from, 24.0), "the same game, the same jets");
+        let other = jets_over(&Site { lon: 21.0, ..site }, &ch, 1.0, 40.0, from, 24.0);
+        assert_ne!(day.iter().map(|j| j.0).collect::<Vec<_>>(), other.iter().map(|j| j.0).collect::<Vec<_>>(), "another place, other jets");
+        // strong and weak, near and far ones
+        assert!(day.iter().any(|j| j.2 > 0.8) && day.iter().any(|j| j.2 < 0.5));
+        assert!(day.iter().any(|j| j.3 < 200.0) && day.iter().any(|j| j.3 > 500.0));
+        // the more random the world, the more of them
+        let wild = jets_over(&site, &Chaos::new(2.0, 9), 1.0, 40.0, from, 24.0);
+        assert!(wild.len() > day.len(), "{} against {}", wild.len(), day.len());
+    }
+
+    #[test]
+    fn there_are_no_jets_without_sunlit_ice() {
+        let site = Site { lon: 20.0, lat: 85.0, alt_m: 0.0 };
+        let ch = Chaos::deterministic();
+        assert!(jets_over(&site, &ch, 1.0, 0.0, 1.6e9, 6.0).is_empty(), "no sunlight, no gas");
+        assert!(jets_over(&site, &ch, 1.0, -20.0, 1.6e9, 6.0).is_empty(), "gas that freezes out does not burst");
+        assert!(jets_over(&site, &ch, 0.0, 60.0, 1.6e9, 6.0).is_empty(), "bare ground has no gas pockets");
+        assert!(jets_over(&site, &ch, 1.0, 3.0, 1.6e9, 6.0).is_empty(), "too little sunlight");
+    }
+
+    #[test]
+    fn a_jet_hurts_what_is_close_to_its_mouth_and_breaks_the_ground_only_right_under_a_machine() {
+        assert_eq!(jet_damage_pct(JET_BLAST_M, 1.0), 0.0);
+        assert_eq!(jet_damage_pct(1000.0, 1.0), 0.0);
+        let strong = jet_damage_pct(0.0, 1.0);
+        assert!((strong - 30.0).abs() < 1e-9, "{}", strong);
+        assert!((jet_damage_pct(0.0, 0.3) - 11.1).abs() < 1e-9);
+        let mut last = f64::MAX;
+        for d in (0..=150).step_by(10) {
+            let h = jet_damage_pct(d as f64, 0.7);
+            assert!(h <= last && h >= 0.0);
+            last = h;
+        }
+        assert!(jet_damage_pct(30.0, 0.5) > jet_damage_pct(30.0, 0.3));
+        assert!(jet_breaks_ground(10.0, 0.9) && !jet_breaks_ground(10.0, 0.6) && !jet_breaks_ground(JET_BREAKOUT_M, 1.0));
+        let j = Outburst { id: 1, shape: 1.0, strength: 1.0, dist_m: 625.0 };
+        assert!((j.reach() - 0.5).abs() < 1e-12);
+        assert_eq!(Outburst { dist_m: 2000.0, ..j }.reach(), 0.0);
+    }
+
+    #[test]
+    fn water_is_liquid_only_between_the_triple_point_and_the_boiling_point() {
+        assert_eq!(boiling_k(500.0), None, "below the triple point there is no boiling point");
+        assert!((boiling_k(TRIPLE_PA).unwrap() - TRIPLE_K).abs() < 1e-6);
+        // in the deep Hellas the boiling point is a few degrees above the melting point
+        let deep = boiling_k(1100.0).unwrap();
+        assert!((280.0..284.0).contains(&deep), "{}", deep);
+        assert!(boiling_k(1300.0).unwrap() > deep);
+        assert_eq!(water_phase(1000.0, 250.0), Water::Ice);
+        assert_eq!(water_phase(500.0, 280.0), Water::Vapour);
+        assert_eq!(water_phase(100.0, 290.0), Water::Vapour, "the air at the top of Olympus");
+        assert_eq!(water_phase(1000.0, 276.0), Water::Liquid);
+        assert_eq!(water_phase(1000.0, 290.0), Water::Boils);
+        assert_eq!(water_phase(TRIPLE_PA - 1.0, TRIPLE_K + 5.0), Water::Vapour);
+        assert_eq!(Water::Liquid.label(), "LIQUID POSSIBLE");
     }
 }

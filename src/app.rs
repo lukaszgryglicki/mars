@@ -1962,7 +1962,13 @@ mod tests {
         g.map.centre = Some((137.0, 90.0));
         g.plan = vec![(137.0, 80.0)];
         press(&mut a, Char('w'));
-        assert_eq!(a.game().unwrap().plan.last(), Some(&(137.0, 88.0)), "the cross of a map at a pole is drawn 2 degrees short of it");
+        assert_eq!(a.game().unwrap().plan.last(), Some(&(137.0, 90.0)), "a map round a pole has its cross at the pole itself");
+        // a polar map's middle is a place that W can name wherever it is: 3 km from the pole, on the other side
+        let g = a.game_mut().unwrap();
+        g.plan = vec![(-43.0, 89.0)];
+        g.map.centre = Some((-43.0, 89.95));
+        press(&mut a, Char('w'));
+        assert_eq!(a.game().unwrap().plan.last(), Some(&(-43.0, 89.95)), "{:?}", a.game().unwrap().toast_text());
     }
 
     #[test]

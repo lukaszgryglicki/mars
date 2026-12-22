@@ -46,7 +46,7 @@ pub fn view_geom(g: &mut Game) -> Geom {
             (p.lon, p.lat)
         }
     };
-    Geom::for_extent(g.map.extent_km, lon, lat, MAP.w, MAP.h)
+    g.map.geom(lon, lat, MAP.w, MAP.h)
 }
 
 pub fn map(d: &mut Draw, g: &mut Game) {
@@ -71,28 +71,32 @@ pub fn map(d: &mut Draw, g: &mut Game) {
     };
     // graticule
     let step = grid_step(1.0 / view.ppd);
-    let lon_half = MAP.w as f64 / 2.0 / (view.cos_c * view.ppd);
-    let mut l = ((view.lon_c - lon_half) / step).floor() * step;
-    while l <= view.lon_c + lon_half + step {
-        let (x, _) = to_screen(l, view.lat_c);
-        if x >= MAP.x as f64 && x < MAP.right() as f64 {
-            c.fill_rect_alpha(x as i32, MAP.y, 1, MAP.h, pal::WHITE, 0.18);
-            c.text_shadow(x as i32 + 2, MAP.y + 2, &trim_deg(wrap180(l)), pal::WHITE, &SMALL);
+    if view.pole != 0.0 {
+        polar_graticule(c, &view, step);
+    } else {
+        let lon_half = MAP.w as f64 / 2.0 / (view.cos_c * view.ppd);
+        let mut l = ((view.lon_c - lon_half) / step).floor() * step;
+        while l <= view.lon_c + lon_half + step {
+            let (x, _) = to_screen(l, view.lat_c);
+            if x >= MAP.x as f64 && x < MAP.right() as f64 {
+                c.fill_rect_alpha(x as i32, MAP.y, 1, MAP.h, pal::WHITE, 0.18);
+                c.text_shadow(x as i32 + 2, MAP.y + 2, &trim_deg(wrap180(l)), pal::WHITE, &SMALL);
+            }
+            l += step;
         }
-        l += step;
-    }
-    let lat_half = MAP.h as f64 / 2.0 / view.ppd;
-    let mut a = ((view.lat_c - lat_half) / step).floor() * step;
-    while a <= view.lat_c + lat_half + step {
-        let (_, y) = to_screen(view.lon_c, a);
-        if y >= MAP.y as f64 && y < MAP.bottom() as f64 && a.abs() <= 90.0 {
-            c.fill_rect_alpha(MAP.x, y as i32, MAP.w, 1, pal::WHITE, 0.18);
-            c.text_shadow(MAP.x + 2, y as i32 - 14, &trim_deg(a), pal::WHITE, &SMALL);
+        let lat_half = MAP.h as f64 / 2.0 / view.ppd;
+        let mut a = ((view.lat_c - lat_half) / step).floor() * step;
+        while a <= view.lat_c + lat_half + step {
+            let (_, y) = to_screen(view.lon_c, a);
+            if y >= MAP.y as f64 && y < MAP.bottom() as f64 && a.abs() <= 90.0 {
+                c.fill_rect_alpha(MAP.x, y as i32, MAP.w, 1, pal::WHITE, 0.18);
+                c.text_shadow(MAP.x + 2, y as i32 - 14, &trim_deg(a), pal::WHITE, &SMALL);
+            }
+            a += step;
         }
-        a += step;
     }
-    // the path driven so far
-    let half_world = 180.0 * view.cos_c * view.ppd;
+    // the path driven so far (a map round a pole has no antimeridian to wrap around)
+    let half_world = if view.pole != 0.0 { f64::MAX } else { 180.0 * view.cos_c * view.ppd };
     let mut prev: Option<(f64, f64)> = None;
     for p in g.sim.track_visible() {
         let s = to_screen(p.v.lon, p.v.lat);
@@ -150,8 +154,13 @@ pub fn map(d: &mut Draw, g: &mut Game) {
     }
     // the rover as the operator sees it
     let (rx, ry) = to_screen(pose.lon, pose.lat);
-    let th = (pose.heading as f64 + g.grid_deg(pose.lon, pose.lat)) * DEG;
-    let (s, co) = (th.sin(), th.cos());
+    let true_heading = pose.heading as f64 + g.grid_deg(pose.lon, pose.lat);
+    let (s, co) = if view.pole != 0.0 {
+        let (dx, dy) = view.bearing_dir(pose.lon, pose.lat, true_heading);
+        (dx, -dy)
+    } else {
+        (true_heading * DEG).sin_cos()
+    };
     let tip = (rx + 11.0 * s, ry - 11.0 * co);
     let (l1, l2) = ((rx - 7.0 * co - 6.0 * s, ry - 7.0 * s + 6.0 * co), (rx + 7.0 * co - 6.0 * s, ry + 7.0 * s + 6.0 * co));
     for (a, b) in [(tip, l1), (l1, l2), (l2, tip)] {
@@ -190,7 +199,21 @@ pub fn map(d: &mut Draw, g: &mut Game) {
     c.reset_clip();
     c.frame(MAP.x, MAP.y, MAP.w, MAP.h, pal::BORDER);
     c.fill_rect(MAP.right() - 36, MAP.bottom() - 18, 34, 15, pal::BLACK);
-    c.text_aligned(MAP.right() - 6, MAP.bottom() - 16, "N \u{2191}", pal::WHITE, &SMALL, 1, Align::Right);
+    if view.pole != 0.0 {
+        // north is not one direction round a pole: the arrow points where it is at the middle of the map
+        let boxr = Rect::new(MAP.right() - 36, MAP.bottom() - 18, 34, 15);
+        c.text(MAP.right() - 33, MAP.bottom() - 16, "N", pal::WHITE, &SMALL, 1);
+        let (dx, dy) = view.bearing_dir(view.lon_c, view.lat_c, 0.0);
+        let (cx, cy) = ((MAP.right() - 15) as f64, (MAP.bottom() - 11) as f64);
+        let (tip, tail) = ((cx + 6.0 * dx, cy + 6.0 * dy), (cx - 6.0 * dx, cy - 6.0 * dy));
+        draw_line(c, tail, tip, pal::WHITE, boxr);
+        for a in [0.5f64, -0.5] {
+            let (sa, ca) = a.sin_cos();
+            draw_line(c, tip, (tip.0 + 4.0 * (-dx * ca + dy * sa), tip.1 + 4.0 * (-dx * sa - dy * ca)), pal::WHITE, boxr);
+        }
+    } else {
+        c.text_aligned(MAP.right() - 6, MAP.bottom() - 16, "N \u{2191}", pal::WHITE, &SMALL, 1, Align::Right);
+    }
     if g.assets.overview().is_none() {
         if let Some(st) = g.assets.overview_status() {
             c.text_shadow(MAP.x + 6, MAP.bottom() - 26, &st, pal::AMBER, &SMALL);
@@ -205,6 +228,120 @@ fn trim_deg(v: f64) -> String {
     let t = format!("{:.4}", v);
     let t = t.trim_end_matches('0').trim_end_matches('.');
     format!("{}\u{b0}", if t.is_empty() || t == "-" { "0" } else { t })
+}
+
+/// A faint one-pixel line over the map (light over dark ground, dark over bright ground such as a polar cap).
+fn faint_line(c: &mut Canvas, a: (f64, f64), b: (f64, f64)) {
+    if !near_rect(a, b, MAP) || a.0.abs() > 1e5 || a.1.abs() > 1e5 || b.0.abs() > 1e5 || b.1.abs() > 1e5 {
+        return;
+    }
+    let (mut x, mut y, x1, y1) = (a.0.round() as i32, a.1.round() as i32, b.0.round() as i32, b.1.round() as i32);
+    let (dx, dy) = ((x1 - x).abs(), -(y1 - y).abs());
+    let (sx, sy) = (if x < x1 { 1 } else { -1 }, if y < y1 { 1 } else { -1 });
+    let mut err = dx + dy;
+    loop {
+        let [red, green, blue] = unpack(c.get(x, y));
+        let bright = 0.299 * red as f32 + 0.587 * green as f32 + 0.114 * blue as f32 > 150.0;
+        c.blend(x, y, if bright { pal::BLACK } else { pal::WHITE }, 0.22);
+        if x == x1 && y == y1 {
+            break;
+        }
+        let e2 = 2 * err;
+        if e2 >= dy {
+            err += dy;
+            x += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y += sy;
+        }
+    }
+}
+
+/// The part (distances from `o` along the unit vector `d`, from, to) of a ray that is inside a rectangle.
+fn ray_in_rect(o: (f64, f64), d: (f64, f64), r: Rect) -> Option<(f64, f64)> {
+    let (mut t0, mut t1) = (0.0f64, f64::MAX);
+    for (o, d, lo, hi) in [(o.0, d.0, r.x as f64, r.right() as f64), (o.1, d.1, r.y as f64, r.bottom() as f64)] {
+        if d.abs() < 1e-12 {
+            if o < lo || o > hi {
+                return None;
+            }
+        } else {
+            let (a, b) = ((lo - o) / d, (hi - o) / d);
+            t0 = t0.max(a.min(b));
+            t1 = t1.min(a.max(b));
+        }
+    }
+    (t0 <= t1).then_some((t0, t1))
+}
+
+/// The directions (radians, x = o.x + cos a, y = o.y + sin a) in which a rectangle is seen from `o`: the middle one and the
+/// half-width of the view; from a point inside it, all round.
+fn cone_to_rect(o: (f64, f64), r: Rect) -> (f64, f64) {
+    let (x0, y0, x1, y1) = (r.x as f64, r.y as f64, r.right() as f64, r.bottom() as f64);
+    if o.0 >= x0 && o.0 <= x1 && o.1 >= y0 && o.1 <= y1 {
+        return (0.0, std::f64::consts::PI);
+    }
+    let base = ((y0 + y1) / 2.0 - o.1).atan2((x0 + x1) / 2.0 - o.0);
+    let spread = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        .iter()
+        .map(|c| {
+            let d = (c.1 - o.1).atan2(c.0 - o.0) - base;
+            (d - std::f64::consts::TAU * (d / std::f64::consts::TAU).round()).abs()
+        })
+        .fold(0.0, f64::max);
+    (base, spread)
+}
+
+/// The graticule of a map round a pole: circles of latitude every `step` degrees and rays of longitude.
+fn polar_graticule(c: &mut Canvas, view: &Geom, step: f64) {
+    let pole = view.to_px(view.lon_up, 90.0 * view.pole);
+    let o = (pole.0 + MAP.x as f64, pole.1 + MAP.y as f64);
+    let (x0, y0, x1, y1) = (MAP.x as f64, MAP.y as f64, MAP.right() as f64, MAP.bottom() as f64);
+    let near = (o.0.clamp(x0, x1) - o.0).hypot(o.1.clamp(y0, y1) - o.1);
+    let far = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].iter().map(|p| (p.0 - o.0).hypot(p.1 - o.1)).fold(0.0, f64::max);
+    let (base, spread) = cone_to_rect(o, MAP);
+    // circles of latitude: a polyline over the arc that is on the map
+    let mut k = (near / (step * view.ppd)).ceil().max(1.0);
+    while k * step * view.ppd <= far {
+        let r = k * step * view.ppd;
+        let n = (2.0 * spread / (6.0 / r).clamp(1e-4, 0.1)).ceil().max(1.0) as usize;
+        let pts: Vec<(f64, f64)> = (0..=n).map(|i| base - spread + 2.0 * spread * i as f64 / n as f64).map(|a| (o.0 + r * a.cos(), o.1 + r * a.sin())).collect();
+        for w in pts.windows(2) {
+            faint_line(c, w[0], w[1]);
+        }
+        // named where it is nearest to the left edge of the map
+        if let Some(p) = pts.iter().filter(|p| p.0 >= x0 && p.0 < x1 && p.1 >= y0 && p.1 < y1).min_by(|a, b| a.0.total_cmp(&b.0)) {
+            c.text_shadow(p.0 as i32 + 2, p.1 as i32 + 2, &trim_deg(view.pole * (90.0 - k * step)), pal::WHITE, &SMALL);
+        }
+        k += 1.0;
+    }
+    // rays of longitude, as far apart as the circles are, over the directions in which the map is seen from the pole: a ray
+    // of longitude t from the meridian that leads up is in the direction -pi/2 - pole t
+    let spacing = if near == 0.0 { 150.0 } else { (near + far) / 2.0 };
+    let lstep = [0.0001, 0.0002, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 45.0, 90.0]
+        .iter()
+        .copied()
+        .find(|s| spacing * s * DEG >= 90.0)
+        .unwrap_or(90.0);
+    let from_dir = |a: f64| view.lon_up - view.pole * (a + std::f64::consts::FRAC_PI_2) / DEG;
+    let (l0, l1) = (from_dir(base - spread), from_dir(base + spread));
+    let (lo, hi) = (l0.min(l1), l0.max(l1));
+    let mut k = (lo / lstep).ceil();
+    while k * lstep <= hi {
+        let lon = k * lstep;
+        let t = (lon - view.lon_up) * DEG;
+        let d = (-view.pole * t.sin(), -t.cos());
+        if let Some((t0, t1)) = ray_in_rect(o, d, MAP) {
+            faint_line(c, (o.0 + d.0 * t0, o.1 + d.1 * t0), (o.0 + d.0 * t1, o.1 + d.1 * t1));
+            // named at the far end of the part that is on the map
+            let at = t1 - 16.0;
+            if at > t0 + 4.0 {
+                c.text_shadow((o.0 + d.0 * at) as i32 + 2, (o.1 + d.1 * at) as i32 - 5, &trim_deg(wrap180(lon)), pal::WHITE, &SMALL);
+            }
+        }
+        k += 1.0;
+    }
 }
 
 fn marker(c: &mut Canvas, at: (f64, f64), col: Color, n: usize) {
@@ -407,7 +544,7 @@ pub fn place_at(g: &Game, x: i32, y: i32) -> Option<(f64, f64)> {
         return None;
     }
     let (px, py) = ((x - MAP.x) as f64 + 0.5, (y - MAP.y) as f64 + 0.5);
-    if (view.lat_c - (py - view.h as f64 / 2.0) / view.ppd).abs() > 90.0 {
+    if !view.on_planet(px, py) {
         return None;
     }
     Some(view.to_lonlat(px, py))
@@ -515,5 +652,21 @@ mod tests {
         assert_eq!(trim_deg(137.5), "137.5\u{b0}");
         assert_eq!(trim_deg(10.0), "10\u{b0}");
         assert_eq!(trim_deg(0.0), "0\u{b0}");
+    }
+
+    #[test]
+    fn rays_and_circles_of_a_polar_graticule_are_cut_to_the_map() {
+        let r = Rect::new(0, 0, 100, 80);
+        // a ray from the middle of the map goes out to the edge in its direction, one that points away does not meet it
+        assert_eq!(ray_in_rect((50.0, 40.0), (1.0, 0.0), r), Some((0.0, 50.0)));
+        assert_eq!(ray_in_rect((50.0, 40.0), (0.0, -1.0), r), Some((0.0, 40.0)));
+        assert_eq!(ray_in_rect((150.0, 40.0), (1.0, 0.0), r), None);
+        let (t0, t1) = ray_in_rect((150.0, 40.0), (-1.0, 0.0), r).unwrap();
+        assert!((t0 - 50.0).abs() < 1e-9 && (t1 - 150.0).abs() < 1e-9, "{} {}", t0, t1);
+        assert_eq!(ray_in_rect((-10.0, 200.0), (1.0, 0.0), r), None, "a ray beside the map");
+        // from a point inside the map it is seen all round, from one far outside in a narrow cone towards it
+        assert_eq!(cone_to_rect((50.0, 40.0), r).1, std::f64::consts::PI);
+        let (base, spread) = cone_to_rect((1_000_100.0, 40.0), r);
+        assert!((base - std::f64::consts::PI).abs() < 1e-3 && spread > 0.0 && spread < 1e-3, "{} {}", base, spread);
     }
 }

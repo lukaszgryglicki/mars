@@ -150,7 +150,7 @@ pub fn menu(c: &mut Canvas, ui: &mut Ui, frame: u32, t: f64, sel: usize, items: 
 
 const FIELD_HINTS: [&str; FIELDS] = [
     "137\u{b0}26'30\"E  or  137 26 30 E  or  137.4417 (negative = west)  or  random",
-    "4\u{b0}35'22\"S  or  -4.5895 (north positive, up to 85\u{b0})  or  random",
+    "4\u{b0}35'22\"S  or  -4.5895 (north positive, up to 90\u{b0}: the poles)  or  random",
     "YYYY-MM-DD HH:MI:SS (UTC), 1970-01-01 .. today  or  random  or  best",
     "0 = deterministic, 1 = default, 2 = most random; any value, e.g. 0.755",
     "0 = ideal link, no quality loss, 1 = default, 2 = rescue mode; e.g. 0.5",

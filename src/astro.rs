@@ -448,6 +448,21 @@ mod tests {
     }
 
     #[test]
+    fn a_turned_grid_sees_the_sky_turned_the_other_way() {
+        let t = enu(20.0, 40.0);
+        let v = t.e * 0.6 + t.n * 0.8 + t.u * 0.3;
+        let (az, el) = az_el(t.local(v));
+        // a grid whose north lies 30 degrees east of true north sees a direction 30 degrees further to the west of its north
+        let grid = 30.0 * DEG;
+        let (gaz, gel) = az_el(t.rotated(grid).local(v));
+        assert!((wrap180((az - gaz) / DEG) - 30.0).abs() < 1e-9 && (el - gel).abs() < 1e-12, "{} {} -> {} {}", az / DEG, el / DEG, gaz / DEG, gel / DEG);
+        let (a, b) = (to_grid(t.local(v), grid), t.rotated(grid).local(v));
+        assert!((a - b).norm() < 1e-12, "turning the vector or the axes is the same");
+        assert!((to_grid(t.local(v), 0.0) - t.local(v)).norm() < 1e-15);
+        assert!((to_grid(t.local(v), 2.0).norm() - t.local(v).norm()).abs() < 1e-12, "a turn keeps lengths");
+    }
+
+    #[test]
     fn pole_maps_to_z() {
         let a = match astro() {
             Some(a) => a,

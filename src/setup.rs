@@ -11,6 +11,8 @@ use crate::util::*;
 
 pub const MIN_UNIX: f64 = 0.0;
 pub const MAX_LAT: f64 = 90.0;
+/// Two-month windows that "best" looks through, the nearest to `now` first: about a Mars year back.
+const BEST_WINDOWS: usize = 12;
 /// Mixed into a typed seed to make the stream of random picks.
 const SEED_MIX: u64 = 0x57A2_7C0D_E5EE_D001;
 /// The year (1 January) before which the random dates of a game with a typed seed fall.
@@ -235,7 +237,7 @@ impl Setup {
             return;
         };
         let from = (now - 120.0 * 86_400.0).max(MIN_UNIX);
-        let t = best_moment(astro, lon, lat, from).unwrap_or(from);
+        let t = best_moment_before(astro, lon, lat, now).unwrap_or(from);
         self.date.set(&clock::format_utc(t));
         self.message = "best date: link up, afternoon light".to_string();
     }
@@ -405,6 +407,14 @@ impl Setup {
     }
 }
 
+/// The best moment (see `best_moment`) in the year before `now`: the first one found from four months before it, else from
+/// two months earlier, and so on back for about a Mars year in all (near a pole the Sun and Earth are above the horizon
+/// together for only a part of it).
+pub fn best_moment_before(astro: &Astro, lon: f64, lat: f64, now: f64) -> Option<f64> {
+    let from = (now - 120.0 * 86_400.0).max(MIN_UNIX);
+    (0..BEST_WINDOWS).find_map(|k| best_moment(astro, lon, lat, (from - k as f64 * 60.0 * 86_400.0).max(MIN_UNIX)))
+}
+
 /// First moment from `from` (up to four sols later) with a working link and a pleasant afternoon sun; failing that,
 /// the first daylight moment with a link in the next two months.
 pub fn best_moment(astro: &Astro, lon: f64, lat: f64, from: f64) -> Option<f64> {
@@ -455,7 +465,9 @@ mod tests {
         assert!((parse_lon("200").unwrap() + 160.0).abs() < 1e-9, "east longitudes beyond 180 wrap");
         assert!(parse_lon("400").is_none() && parse_lon("east").is_none());
         assert!((parse_lat("4 35 22 S").unwrap() + 4.589_444).abs() < 1e-4);
-        assert!(parse_lat("86").is_none() && parse_lat("-90").is_none());
+        assert_eq!((parse_lat("86"), parse_lat("-90"), parse_lat("90 N")), (Some(86.0), Some(-90.0), Some(90.0)));
+        assert!((parse_lat("89 59 59.9 S").unwrap() + 89.999_972).abs() < 1e-6);
+        assert!(parse_lat("90.1").is_none() && parse_lat("95").is_none() && parse_lat("-91 S").is_none());
         assert_eq!(parse_lat("N"), None);
         let text = lat_text(-4.5895);
         assert!((parse_lat(&text).unwrap() + 4.5895).abs() < 2e-4, "{}", text);
@@ -894,5 +906,26 @@ mod tests {
         assert!(link.kind != LinkKind::None, "{}", clock::format_utc(t));
         let at = crate::world::atmosphere(&a, &Chaos::default(), &crate::env::Site { lon, lat, alt_m: -4400.0 }, 0.0, t, &Default::default()).unwrap();
         assert!(at.sky.sun_el > 5.0 * DEG, "sun {:.1} deg at {}", at.sky.sun_el / DEG, clock::format_utc(t));
+    }
+
+    #[test]
+    fn the_best_moment_at_a_pole_has_the_link_and_the_sun_up() {
+        let Some(a) = astro() else {
+            eprintln!("SKIP: no ephemeris");
+            return;
+        };
+        let now = clock::unix_from_ymdhms(2026, 12, 21, 12, 0, 0.0);
+        for (lon, lat) in [(0.0, 90.0), (0.0, -90.0), (100.0, 89.5), (-40.0, -88.0)] {
+            let mut s = Setup::new(1.0, now, Some(&*a));
+            s.lon.set(&lon_text(lon));
+            s.lat.set(&lat_text(lat));
+            s.best_date(now, Some(&*a));
+            let t = clock::parse_utc(&s.date.text).unwrap();
+            assert!(t <= now && t > now - 900.0 * 86_400.0, "{} {}: {}", lon, lat, s.date.text);
+            let link = comms::link_state(&a, clock::et_from_unix(t), lon, lat, 0.0, 0.5, &|_| 0.0).unwrap();
+            assert!(link.kind != LinkKind::None, "{} {}: no link at {}", lon, lat, s.date.text);
+            let at = crate::world::atmosphere(&a, &Chaos::default(), &crate::env::Site { lon, lat, alt_m: -3500.0 }, 0.0, t, &Default::default()).unwrap();
+            assert!(at.sky.sun_el > 5.0 * DEG, "{} {}: sun {:.1} deg at {}", lon, lat, at.sky.sun_el / DEG, s.date.text);
+        }
     }
 }

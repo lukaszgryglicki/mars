@@ -6,12 +6,22 @@ use crate::gfx::Canvas;
 use crate::overview::Overview;
 use crate::render::albedo_to_srgb;
 use crate::terrain::{Terrain, LEVELS};
+use crate::ui::Pace;
 use crate::util::*;
 use rayon::prelude::*;
 
-/// Map scales: kilometres across the height of the map; 0 is the whole planet.
+/// Map scales that `--map-zoom` picks from: kilometres across the height of the map; 0 is the whole planet.
 pub const EXTENTS_KM: [f64; 12] = [0.5, 1.0, 2.5, 5.0, 12.0, 30.0, 80.0, 200.0, 500.0, 1500.0, 4000.0, 0.0];
-pub const DEFAULT_ZOOM: usize = 4;
+pub const DEFAULT_EXTENT_KM: f64 = 12.0;
+/// The closest map: 30 m across its height, some 6 cm a pixel, finer than the cells of the terrain.
+pub const MIN_EXTENT_KM: f64 = 0.03;
+/// The widest map that is not the whole planet.
+pub const MAX_EXTENT_KM: f64 = 4000.0;
+/// What a step of the zoom multiplies the scale by: a quarter of a factor of 2.5 at the plain step, the whole 2.5 (about what
+/// the steps of the first maps were) at the coarse one, and a sixteenth of it at the finest.
+pub const ZOOM_PLAIN: f64 = 1.2574;
+pub const ZOOM_COARSE: f64 = 2.5;
+pub const ZOOM_FINE: f64 = 1.0594;
 /// Extra pixels rendered around the visible map so the rover can move a little before a re-render.
 pub const MARGIN: i32 = 32;
 
@@ -66,12 +76,12 @@ impl Geom {
         Geom { lon_c: 0.0, lat_c: 0.0, ppd: (w as f64 / 360.0).min(h as f64 / 180.0), cos_c: 1.0, w, h }
     }
 
-    pub fn for_zoom(zoom: usize, lon_c: f64, lat_c: f64, w: i32, h: i32) -> Geom {
-        let e = EXTENTS_KM[zoom.min(EXTENTS_KM.len() - 1)];
-        if e <= 0.0 {
+    /// The geometry of a map `extent_km` across (0: the whole planet) around a centre.
+    pub fn for_extent(extent_km: f64, lon_c: f64, lat_c: f64, w: i32, h: i32) -> Geom {
+        if extent_km <= 0.0 {
             Geom::global(w, h)
         } else {
-            Geom::local(lon_c, lat_c, e, w, h)
+            Geom::local(lon_c, lat_c, extent_km, w, h)
         }
     }
 
@@ -374,7 +384,8 @@ struct Cached {
 
 pub struct MapState {
     pub layer: Layer,
-    pub zoom: usize,
+    /// Kilometres across the height of the map; 0 is the whole planet.
+    pub extent_km: f64,
     /// Map centre; `None` follows the rover.
     pub centre: Option<(f64, f64)>,
     /// Position under the mouse.
@@ -388,21 +399,37 @@ pub struct MapState {
 
 impl Default for MapState {
     fn default() -> Self {
-        MapState { layer: Layer::Colour, zoom: DEFAULT_ZOOM, centre: None, cursor: None, drag_from: None, drag_moved: false, last: None, cache: None }
+        MapState { layer: Layer::Colour, extent_km: DEFAULT_EXTENT_KM, centre: None, cursor: None, drag_from: None, drag_moved: false, last: None, cache: None }
     }
 }
 
 impl MapState {
-    pub fn zoom_in(&mut self) {
-        self.zoom = self.zoom.saturating_sub(1);
+    /// One step closer (the whole planet goes to the widest map); the closest map stays.
+    pub fn zoom_in(&mut self, pace: Pace) {
+        self.extent_km = if self.is_global() { MAX_EXTENT_KM } else { (self.extent_km / pace.pick(ZOOM_FINE, ZOOM_PLAIN, ZOOM_COARSE)).max(MIN_EXTENT_KM) };
     }
 
-    pub fn zoom_out(&mut self) {
-        self.zoom = (self.zoom + 1).min(EXTENTS_KM.len() - 1);
+    /// One step farther; past the widest map is the whole planet.
+    pub fn zoom_out(&mut self, pace: Pace) {
+        let wider = self.extent_km * pace.pick(ZOOM_FINE, ZOOM_PLAIN, ZOOM_COARSE);
+        self.extent_km = if self.is_global() || wider > MAX_EXTENT_KM { 0.0 } else { wider };
+    }
+
+    /// A scale from the typed value or the table: 0 (or less) is the whole planet, others stay between the closest and the
+    /// widest map.
+    pub fn set_extent(&mut self, km: f64) {
+        if km.is_finite() {
+            self.extent_km = if km <= 0.0 { 0.0 } else { km.clamp(MIN_EXTENT_KM, MAX_EXTENT_KM) };
+        }
+    }
+
+    /// The scale number `n` of `EXTENTS_KM` (the last one if `n` is more).
+    pub fn set_preset(&mut self, n: usize) {
+        self.extent_km = EXTENTS_KM[n.min(EXTENTS_KM.len() - 1)];
     }
 
     pub fn is_global(&self) -> bool {
-        EXTENTS_KM[self.zoom] <= 0.0
+        self.extent_km <= 0.0
     }
 
     /// The raster to show for a view: reuses the cached one while the centre is within the margin.
@@ -606,17 +633,48 @@ mod tests {
     }
 
     #[test]
-    fn zoom_steps_stay_inside_the_table() {
+    fn zoom_steps_stay_between_the_closest_map_and_the_whole_planet() {
         let mut m = MapState::default();
-        for _ in 0..30 {
-            m.zoom_out();
+        assert_eq!(m.extent_km, DEFAULT_EXTENT_KM);
+        for _ in 0..60 {
+            m.zoom_out(Pace::Normal);
         }
         assert!(m.is_global());
-        for _ in 0..30 {
-            m.zoom_in();
+        m.zoom_out(Pace::Coarse);
+        assert!(m.is_global(), "the whole planet is the widest of all");
+        m.zoom_in(Pace::Fine);
+        assert_eq!(m.extent_km, MAX_EXTENT_KM, "from the whole planet to the widest map");
+        for _ in 0..200 {
+            m.zoom_in(Pace::Normal);
         }
-        assert_eq!(m.zoom, 0);
+        assert_eq!(m.extent_km, MIN_EXTENT_KM);
+        assert!(!m.is_global());
+        // a coarse step is as far as four plain ones or sixteen of the finest
+        for (pace, steps) in [(Pace::Normal, 4), (Pace::Fine, 16)] {
+            let mut a = MapState { extent_km: 100.0, ..MapState::default() };
+            let mut b = MapState { extent_km: 100.0, ..MapState::default() };
+            a.zoom_out(Pace::Coarse);
+            for _ in 0..steps {
+                b.zoom_out(pace);
+            }
+            assert!((a.extent_km / b.extent_km - 1.0).abs() < 0.01, "{:?}: {} against {}", pace, a.extent_km, b.extent_km);
+        }
         assert!(EXTENTS_KM.windows(2).take(10).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn a_typed_scale_is_kept_between_the_limits() {
+        let mut m = MapState::default();
+        for (typed, shown) in [(0.5, 0.5), (0.001, MIN_EXTENT_KM), (99_999.0, MAX_EXTENT_KM), (0.0, 0.0), (-3.0, 0.0), (7.25, 7.25)] {
+            m.set_extent(typed);
+            assert_eq!(m.extent_km, shown, "{}", typed);
+        }
+        m.set_extent(f64::NAN);
+        assert_eq!(m.extent_km, 7.25, "not a number: unchanged");
+        m.set_preset(99);
+        assert!(m.is_global(), "the last preset is the whole planet");
+        m.set_preset(1);
+        assert_eq!(m.extent_km, 1.0);
     }
 
     #[test]

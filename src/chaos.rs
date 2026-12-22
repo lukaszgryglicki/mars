@@ -60,6 +60,22 @@ impl Chaos {
         self.level <= 0.0
     }
 
+    /// A word for a randomness level (the settings show it beside the number).
+    pub fn level_name(level: f32) -> &'static str {
+        let level = Chaos::new(level, 0).level;
+        if level <= 0.0 {
+            "deterministic"
+        } else if level < 0.95 {
+            "partly random"
+        } else if level <= 1.05 {
+            "default"
+        } else if level < 1.95 {
+            "more random"
+        } else {
+            "most random"
+        }
+    }
+
     /// Fraction (0..1) of the procedural features that are re-rolled for this world.
     pub fn mix(&self) -> f32 {
         self.level.min(1.0)
@@ -160,6 +176,12 @@ mod tests {
         let c = Chaos::new(1.5, 9);
         assert!(c.mix() == 1.0 && (c.boost() - 1.5).abs() < 1e-6);
         assert_eq!(Chaos::default().level(), 1.0);
+    }
+
+    #[test]
+    fn the_level_has_a_name() {
+        assert_eq!([0.0f32, 0.5, 1.0, 1.5, 2.0].map(Chaos::level_name), ["deterministic", "partly random", "default", "more random", "most random"]);
+        assert_eq!([0.755f32, 0.95, 1.05, 1.06, 1.94, 1.95, 9.0, f32::NAN].map(Chaos::level_name), ["partly random", "default", "default", "more random", "more random", "most random", "most random", "default"]);
     }
 
     #[test]

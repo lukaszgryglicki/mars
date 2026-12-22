@@ -3,9 +3,11 @@
 
 use crate::app::{App, Screen};
 use crate::clock;
-use crate::game::Page;
+use crate::game::{Page, RESOLUTIONS};
 use crate::mapview::Layer;
+use crate::prefs::{QUALITY_NAMES, WINDOW_SIZES};
 use crate::render::CamMode;
+use crate::rover::{SLOPE_MAX_DEG, SLOPE_MIN_DEG};
 use crate::runner::{self, Options};
 use crate::screens::SaveMode;
 use crate::session::{self, Assets, Request};
@@ -30,12 +32,23 @@ USAGE
 
 PLAY OPTIONS
   --random-level X   randomness of new games, 0 (deterministic) to 2, default 1 (any value, e.g. 0.755)
+  --radio-level X    radio level of new games, 0 (an ideal link: no loss of quality, no picture effects) to 2 (a rescue mode),
+                     default 1 (any value, e.g. 0.5); the new game form starts with it and a saved game keeps its own
+  --max-slope DEG    the steepest slope the rover climbs on loose sand, 4 (a hard game) to 60 degrees, default 14; other
+                     ground is better or worse in step with it; chosen once for a game (a saved game keeps it)
+  --allow-params-edit
+                     let the settings (F8) change the random level of the game, the radio level and the max slope while
+                     playing; off by default (all three are locked) and fixed for the run: nothing in the game turns it on
+                     or off
   --seed N           seed of the random choices (a number repeats a game)
   --lon L --lat L    start place: 137.4417 / 137d26m30sE, -4.5895 / 4d35m22sS, or the word random
   --date D           start moment, UTC \"YYYY-MM-DD HH:MI:SS\" (1970-01-01 .. now), or random or best
   --new              skip the menu and start the game with these values
-  --fullscreen       full screen (F11 switches while playing)
+  --fullscreen       full screen (F11 or the settings switch it while playing)
+  --size WxH         window: 400x300, 512x384, 640x480, 800x600 (default) or 1024x768 (the largest); remembered
+  --resolution R     camera picture: auto, low 320x168, medium 480x252 or high 640x336 (the largest); remembered
   --software         no OpenGL: copy the picture to the window
+  --no-sound         silent: never open the sound system (no sound card needed)
   --frames N         leave after N frames        --screenshot FILE   save the last frame as PNG
   --data DIR         data directory (default $MARS_DATA or ./data)
   --saves DIR        saved games and preferences (default $MARS_SAVES or ./saves)
@@ -43,9 +56,10 @@ PLAY OPTIONS
 SCREENSHOT OPTIONS (besides the place options above)
   --screen game|menu|setup|help   default game          --overlay pause|help|saves
   --page 1..8        console page (F1..F8)              --advance SECONDS   let the game run first (0..604800)
-  --mode 1..7        camera: visible night near-IR thermal UV radar lidar
-  --az DEG --el DEG --fov DEG      camera direction and field of view
-  --map-layer 1..5   colour, IR day, IR night, elevation, slope        --map-zoom 0..11
+  --mode 1..11       camera: visible night near-IR thermal UV radar lidar multispectrum thermal-triple 3D-elevation 3D-slope
+  --az DEG --el DEG --fov DEG      camera direction (el up to 90 = the zenith), field of view 0.01..180 (default 70)
+  --labels           name the Sun, moons, planets and the relay orbiters in the picture
+  --map-layer 1..5   colour, IR day, IR night, elevation, slope        --map-zoom 0..11   --map-km KM (0.03 .. 4000, 0 = planet)
   --chart N          selected reading on the charts page               --chart-window 1..7
   (--data DIR also works for ctx-fetch, ctx-import, prepare-overview and prepare-sky)
 ";
@@ -68,6 +82,9 @@ impl Flags {
                 None => (name, None),
             };
             if switches.contains(&name) {
+                if inline.is_some() {
+                    return Err(format!("--{} takes no value", name));
+                }
                 f.switches.push(name.to_string());
             } else if valued.contains(&name) {
                 let v = match inline {
@@ -107,9 +124,23 @@ impl Flags {
             other => Ok(other),
         }
     }
+
+    fn radio_level(&self) -> Result<Option<f32>, String> {
+        match self.num::<f32>("radio-level")? {
+            Some(l) if !(0.0..=crate::radio::MAX_LEVEL).contains(&l) => Err(format!("--radio-level must be between 0 and {}", crate::radio::MAX_LEVEL)),
+            other => Ok(other),
+        }
+    }
+
+    fn max_slope(&self) -> Result<Option<f64>, String> {
+        match self.num::<f64>("max-slope")? {
+            Some(s) if !(SLOPE_MIN_DEG..=SLOPE_MAX_DEG).contains(&s) => Err(format!("--max-slope must be between {} and {} degrees", SLOPE_MIN_DEG, SLOPE_MAX_DEG)),
+            other => Ok(other),
+        }
+    }
 }
 
-const COMMON: [&str; 7] = ["data", "saves", "random-level", "seed", "lon", "lat", "date"];
+const COMMON: [&str; 9] = ["data", "saves", "random-level", "radio-level", "max-slope", "seed", "lon", "lat", "date"];
 
 fn dirs(f: &Flags) -> (PathBuf, PathBuf) {
     let data = f.get("data").map(String::from).or_else(|| std::env::var("MARS_DATA").ok()).unwrap_or_else(|| "data".to_string());
@@ -141,14 +172,21 @@ pub fn main(args: &[String]) -> i32 {
 }
 
 fn play(args: &[String]) -> Result<(), String> {
+    runner::play(play_options(args)?)
+}
+
+fn play_options(args: &[String]) -> Result<Options, String> {
     let mut valued = COMMON.to_vec();
-    valued.extend(["frames", "screenshot"]);
-    let f = Flags::parse(args, &valued, &["new", "fullscreen", "software"])?;
+    valued.extend(["frames", "screenshot", "size", "resolution"]);
+    let f = Flags::parse(args, &valued, &["new", "fullscreen", "software", "no-sound", "allow-params-edit"])?;
     let (data, saves) = dirs(&f);
-    runner::play(Options {
+    Ok(Options {
         data,
         saves,
         level: f.level()?,
+        max_slope: f.max_slope()?,
+        radio: f.radio_level()?,
+        allow_params_edit: f.has("allow-params-edit"),
         seed: f.get("seed").map(String::from),
         lon: f.get("lon").map(String::from),
         lat: f.get("lat").map(String::from),
@@ -158,7 +196,35 @@ fn play(args: &[String]) -> Result<(), String> {
         screenshot: f.get("screenshot").map(PathBuf::from),
         fullscreen: f.has("fullscreen"),
         software: f.has("software"),
+        no_sound: f.has("no-sound"),
+        size: f.get("size").map(parse_size).transpose()?,
+        quality: f.get("resolution").map(parse_resolution).transpose()?,
     })
+}
+
+/// A window size, `WIDTHxHEIGHT` as listed in the settings: its place in `WINDOW_SIZES`.
+fn parse_size(text: &str) -> Result<u8, String> {
+    let wanted = text.trim().to_ascii_lowercase();
+    let name = |&(w, h): &(u32, u32)| format!("{}x{}", w, h);
+    WINDOW_SIZES
+        .iter()
+        .position(|s| name(s) == wanted)
+        .map(|i| i as u8)
+        .ok_or_else(|| format!("--size {}: the window sizes are {}", text, WINDOW_SIZES.iter().map(name).collect::<Vec<_>>().join(", ")))
+}
+
+/// A camera picture size: `auto`, `low`, `medium`, `high`, or the pixels of one of them (640x352): its number in the settings.
+fn parse_resolution(text: &str) -> Result<u8, String> {
+    let wanted = text.trim().to_ascii_lowercase();
+    QUALITY_NAMES
+        .iter()
+        .position(|n| *n == wanted)
+        .or_else(|| RESOLUTIONS.iter().position(|(w, h)| format!("{}x{}", w, h) == wanted).map(|i| i + 1))
+        .map(|i| i as u8)
+        .ok_or_else(|| {
+            let sizes: Vec<String> = RESOLUTIONS.iter().zip(&QUALITY_NAMES[1..]).map(|((w, h), n)| format!("{} {}x{}", n, w, h)).collect();
+            format!("--resolution {}: auto, {}", text, sizes.join(", "))
+        })
 }
 
 /// An app with the form pre-filled from the options.
@@ -167,9 +233,18 @@ fn prepared_app(f: &Flags, assets: Arc<Assets>, saves: PathBuf) -> Result<App, S
     if let Some(l) = f.level()? {
         app.prefs.level = l;
     }
-    let level = app.prefs.level;
+    if let Some(s) = f.max_slope()? {
+        app.prefs.slope = s;
+    }
+    if let Some(r) = f.radio_level()? {
+        app.prefs.radio = r;
+    }
+    app.prefs.params_edit = f.has("allow-params-edit");
+    let (level, slope, radio) = (app.prefs.level, app.prefs.slope, app.prefs.radio);
     let form = app.setup_form();
     form.level.set(&crate::prefs::level_text(level));
+    form.radio.set(&crate::prefs::level_text(radio));
+    form.slope.set(&crate::setup::slope_text(slope));
     for (name, field) in [("lon", &mut form.lon), ("lat", &mut form.lat), ("date", &mut form.date), ("seed", &mut form.seed)] {
         if let Some(v) = f.get(name) {
             field.set(v);
@@ -182,6 +257,7 @@ fn start_blocking(app: &mut App, assets: &Arc<Assets>) -> Result<(), String> {
     let choice = app.setup_form().choice(clock::now_unix(), Some(&*assets.astro))?;
     let loaded = session::load_blocking(assets.clone(), Request::New { spec: choice.spec, chaos: choice.chaos })?;
     app.install_game(loaded);
+    app.prefs.radio = choice.radio;
     Ok(())
 }
 
@@ -197,8 +273,8 @@ fn settle(app: &mut App, frames: usize) {
 
 fn screenshot(args: &[String]) -> Result<(), String> {
     let mut valued = COMMON.to_vec();
-    valued.extend(["out", "screen", "overlay", "page", "advance", "mode", "az", "el", "fov", "map-layer", "map-zoom", "chart", "chart-window"]);
-    let f = Flags::parse(args, &valued, &[])?;
+    valued.extend(["out", "screen", "overlay", "page", "advance", "mode", "az", "el", "fov", "map-layer", "map-zoom", "map-km", "chart", "chart-window"]);
+    let f = Flags::parse(args, &valued, &["labels", "allow-params-edit"])?;
     let out = PathBuf::from(f.get("out").ok_or("screenshot needs --out FILE.png")?);
     let (data, saves) = dirs(&f);
     let assets = Arc::new(Assets::open(&data)?);
@@ -229,14 +305,15 @@ fn screenshot(args: &[String]) -> Result<(), String> {
                 g.page = Page::from_f(n).ok_or("--page is 1 to 8")?;
             }
             if let Some(n) = f.num::<usize>("mode")? {
-                g.cam.mode = *CamMode::ALL.get(n.wrapping_sub(1)).ok_or("--mode is 1 to 7")?;
+                g.cam.mode = *CamMode::ALL.get(n.wrapping_sub(1)).ok_or_else(|| format!("--mode is 1 to {}", CamMode::ALL.len()))?;
             }
             if let Some(v) = f.num::<f64>("az")? {
                 g.cam.az = v.rem_euclid(360.0);
             }
             if let Some(v) = f.num::<f64>("el")? {
-                g.cam.el = v.clamp(-45.0, 85.0);
+                g.cam.el = v.clamp(-45.0, crate::game::CameraView::EL_MAX);
             }
+            g.cam.labels = f.has("labels");
             if let Some(v) = f.num::<f64>("fov")? {
                 g.cam.fov = v.clamp(crate::game::CameraView::FOV_MIN, crate::game::CameraView::FOV_MAX);
             }
@@ -244,7 +321,10 @@ fn screenshot(args: &[String]) -> Result<(), String> {
                 g.map.layer = *Layer::ALL.get(n.wrapping_sub(1)).ok_or("--map-layer is 1 to 5")?;
             }
             if let Some(n) = f.num::<usize>("map-zoom")? {
-                g.map.zoom = n.min(crate::mapview::EXTENTS_KM.len() - 1);
+                g.map.set_preset(n);
+            }
+            if let Some(km) = f.num::<f64>("map-km")? {
+                g.map.set_extent(km);
             }
             if let Some(n) = f.num::<usize>("chart")? {
                 g.chart.sel = n.min(crate::telemetry::NCH - 1);
@@ -253,7 +333,7 @@ fn screenshot(args: &[String]) -> Result<(), String> {
                 if !(1..=crate::game::CHART_WINDOWS_S.len()).contains(&n) {
                     return Err(format!("--chart-window is 1 to {}", crate::game::CHART_WINDOWS_S.len()));
                 }
-                g.chart.window = n - 1;
+                g.chart.set_preset(n - 1);
             }
             g.dirty = true;
             match f.get("overlay") {
@@ -379,7 +459,7 @@ fn selftest(args: &[String]) -> Result<(), String> {
     }
     if let Some(g) = app.game_mut() {
         g.map.layer = Layer::Colour;
-        g.map.zoom = crate::mapview::EXTENTS_KM.len() - 1;
+        g.map.extent_km = 0.0;
         g.map.forget();
         g.page = Page::Map;
     }
@@ -453,4 +533,79 @@ fn blackout_scenario(app: &mut App, assets: &Arc<Assets>, out: &std::path::Path,
     rep.check(g.sim.earth_time() > earth_before + real, &format!("time skipped ahead by {:.0} s while the screen was black", g.sim.earth_time() - earth_before));
     shot(app, out, "51_after_blackout", rep, 25_000)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn no_sound_is_a_switch_of_the_play_command() {
+        assert!(!play_options(&args(&[])).unwrap().no_sound);
+        assert!(play_options(&args(&["--no-sound"])).unwrap().no_sound);
+        let o = play_options(&args(&["--new", "--no-sound", "--lon", "10", "--fullscreen"])).unwrap();
+        assert!(o.no_sound && o.new_game && o.fullscreen);
+        assert_eq!(o.lon.as_deref(), Some("10"));
+        // it takes no value, and the screenshot tool has no sound to switch off
+        assert!(play_options(&args(&["--no-sound=1"])).is_err());
+        assert!(screenshot(&args(&["--out", "x.png", "--no-sound"])).is_err());
+        assert!(USAGE.contains("--no-sound"));
+    }
+
+    #[test]
+    fn the_random_and_radio_levels_are_chosen_on_the_command_line_and_editing_them_is_a_switch() {
+        let o = play_options(&args(&[])).unwrap();
+        assert_eq!((o.level, o.radio, o.allow_params_edit), (None, None, false), "nothing given: a normal game, both levels locked");
+        let o = play_options(&args(&["--random-level", "0.755", "--radio-level", "1.75", "--allow-params-edit"])).unwrap();
+        assert_eq!((o.level, o.radio, o.allow_params_edit), (Some(0.755), Some(1.75), true));
+        for (text, level) in [("0", 0.0), ("2", 2.0), ("0.5", 0.5), (" 1 ", 1.0)] {
+            assert_eq!(play_options(&args(&["--radio-level", text])).unwrap().radio, Some(level), "{}", text);
+        }
+        for bad in ["-0.1", "2.01", "NaN", "inf"] {
+            let e = play_options(&args(&["--radio-level", bad])).err().unwrap_or_default();
+            assert!(e.contains("--radio-level must be between 0 and 2"), "{}: {}", bad, e);
+        }
+        assert!(play_options(&args(&["--radio-level", "loud"])).is_err() && play_options(&args(&["--radio-level"])).is_err());
+        // a switch takes no value, the shorter name of the radio level is gone, and the help tells how it all goes
+        assert!(play_options(&args(&["--allow-params-edit=1"])).is_err() && play_options(&args(&["--radio", "1"])).is_err());
+        assert!(USAGE.contains("--allow-params-edit") && USAGE.contains("--radio-level X"));
+    }
+
+    #[test]
+    fn the_max_slope_is_chosen_on_the_command_line_between_4_and_60_degrees() {
+        assert_eq!(play_options(&args(&[])).unwrap().max_slope, None, "nothing given: the remembered one, 14 at first");
+        for (text, deg) in [("4", 4.0), ("60", 60.0), ("14.5", 14.5), (" 30 ", 30.0)] {
+            assert_eq!(play_options(&args(&["--max-slope", text])).unwrap().max_slope, Some(deg), "{}", text);
+        }
+        for bad in ["3.9", "60.1", "0", "-14", "NaN", "inf"] {
+            let e = play_options(&args(&["--max-slope", bad])).err().unwrap_or_default();
+            assert!(e.contains("--max-slope must be between 4 and 60 degrees"), "{}: {}", bad, e);
+        }
+        assert!(play_options(&args(&["--max-slope", "steep"])).is_err() && play_options(&args(&["--max-slope"])).is_err());
+        // the help tells about it and about its being editable only in the editing mode
+        assert!(USAGE.contains("--max-slope DEG") && USAGE.contains("the max slope"));
+    }
+
+    #[test]
+    fn the_window_and_the_camera_picture_sizes_are_chosen_from_their_lists() {
+        let o = play_options(&args(&[])).unwrap();
+        assert_eq!((o.size, o.quality), (None, None), "nothing given: the remembered settings stay");
+        for (text, index) in [("400x300", 0), ("512x384", 1), ("640x480", 2), ("800x600", 3), ("800X600", 3), ("1024x768", 4)] {
+            assert_eq!(play_options(&args(&["--size", text])).unwrap().size, Some(index), "{}", text);
+        }
+        let e = play_options(&args(&["--size", "1280x1024"])).err().expect("1280x1024 is not a window size");
+        assert!(e.contains("400x300") && e.contains("512x384") && e.contains("640x480") && e.contains("800x600") && e.contains("1024x768"), "{}", e);
+        assert!(play_options(&args(&["--size", "wide"])).is_err() && play_options(&args(&["--size"])).is_err());
+        for (text, quality) in [("auto", 0), ("low", 1), ("medium", 2), ("high", 3), ("HIGH", 3), ("320x168", 1), ("480x252", 2), ("640x336", 3)] {
+            assert_eq!(play_options(&args(&["--resolution", text])).unwrap().quality, Some(quality), "{}", text);
+        }
+        let e = play_options(&args(&["--resolution", "800x600"])).err().expect("no camera picture is that large");
+        assert!(e.contains("high 640x336"), "no camera picture is larger than that: {}", e);
+        assert!(play_options(&args(&["--resolution", "ultra"])).is_err());
+        assert!(USAGE.contains("--size WxH") && USAGE.contains("--resolution R"));
+    }
 }

@@ -35,10 +35,49 @@ impl Mods {
     pub const NONE: Mods = Mods { shift: false, ctrl: false, alt: false };
     pub const SHIFT: Mods = Mods { shift: true, ctrl: false, alt: false };
     pub const CTRL: Mods = Mods { shift: false, ctrl: true, alt: false };
+
+    /// These modifiers and those that are held down as well.
+    pub fn with(self, held: Mods) -> Mods {
+        Mods { shift: self.shift || held.shift, ctrl: self.ctrl || held.ctrl, alt: self.alt || held.alt }
+    }
+
+    /// How far a step of a key or a click goes: Shift is the coarse step, Ctrl the finest, no modifier the fine one.
+    pub fn pace(self) -> Pace {
+        if self.shift {
+            Pace::Coarse
+        } else if self.ctrl {
+            Pace::Fine
+        } else {
+            Pace::Normal
+        }
+    }
+}
+
+/// The size of one step of a value that is adjusted by keys or clicks. The plain step is small, since the game is slow
+/// anyway (the light needs minutes to cross to Earth); Shift makes the coarse step, which is what a plain key made before,
+/// and Ctrl one that is a tenth of the plain one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pace {
+    Fine,
+    Normal,
+    Coarse,
+}
+
+impl Pace {
+    /// One of three values, by the pace: `fine`, `normal` or `coarse`.
+    pub fn pick<T>(self, fine: T, normal: T, coarse: T) -> T {
+        match self {
+            Pace::Fine => fine,
+            Pace::Normal => normal,
+            Pace::Coarse => coarse,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ev {
+    /// The modifier keys that are held down now (a click or the wheel has no modifiers of its own).
+    Mods(Mods),
     Key(Key, Mods),
     /// Typed characters (used while a text field has the focus).
     Text(String),

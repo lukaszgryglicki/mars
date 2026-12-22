@@ -18,6 +18,33 @@ fn help_is_printed_for_every_command_and_is_not_an_error() {
 }
 
 #[test]
+fn the_window_picture_and_sound_switches_are_documented_and_bad_values_are_refused_before_a_window_opens() {
+    let help = String::from_utf8_lossy(&marsrover(&["help"]).stdout).to_string();
+    for switch in ["--no-sound", "--size", "--resolution", "--fullscreen", "--labels", "--random-level", "--radio-level", "--max-slope", "--allow-params-edit"] {
+        assert!(help.contains(switch), "{} is not in the help", switch);
+    }
+    for (args, said) in [
+        (&["play", "--size", "123x45"][..], "the window sizes are 400x300, 512x384, 640x480, 800x600, 1024x768"),
+        (&["play", "--resolution", "huge"], "auto, low 320x168, medium 480x252, high 640x336"),
+        (&["play", "--no-sound=1"], "--no-sound takes no value"),
+        (&["play", "--allow-params-edit=1"], "--allow-params-edit takes no value"),
+        (&["play", "--radio-level", "2.5"], "--radio-level must be between 0 and 2"),
+        (&["play", "--radio-level", "-0.1"], "--radio-level must be between 0 and 2"),
+        (&["play", "--radio-level", "loud"], "--radio-level: \"loud\" is not a valid number"),
+        (&["play", "--radio", "1"], "unknown option --radio"),
+        (&["play", "--random-level", "3"], "--random-level must be between 0 and 2"),
+        (&["play", "--max-slope", "3"], "--max-slope must be between 4 and 60 degrees"),
+        (&["play", "--max-slope", "61"], "--max-slope must be between 4 and 60 degrees"),
+        (&["play", "--max-slope", "steep"], "--max-slope: \"steep\" is not a valid number"),
+    ] {
+        let out = marsrover(args);
+        assert_eq!(out.status.code(), Some(1), "{:?}", args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(said), "{:?}: {}", args, err);
+    }
+}
+
+#[test]
 fn the_download_commands_without_anything_to_do_say_so() {
     for cmd in ["ctx-import", "ctx-fetch"] {
         let out = marsrover(&[cmd]);

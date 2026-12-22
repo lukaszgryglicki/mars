@@ -37,7 +37,7 @@ pub struct World {
 
 impl World {
     pub fn new(lon0: f64, lat0: f64) -> World {
-        let lat0 = lat0.clamp(-89.9, 89.9);
+        let lat0 = lat0.clamp(-90.0, 90.0);
         let (sin0, cos0) = (lat0 * DEG).sin_cos();
         World { lon0: wrap180(lon0), lat0, sin0, cos0 }
     }
@@ -60,6 +60,24 @@ impl World {
         let c = 2.0 * hav.sqrt().min(1.0).asin();
         let k = if c < 1e-9 { 1.0 } else { c / c.sin() };
         (R_MARS * k * cp * dl.sin(), R_MARS * k * (self.cos0 * sp - self.sin0 * cp * dl.cos()))
+    }
+
+    /// The true azimuth (radians clockwise from north) of the grid's north, +y, at (x, y): the convergence of the
+    /// meridians. A direction of the grid plus it is the true direction there. It is zero at the origin and stays
+    /// small in the tropics; round a pole every direction of the grid is another direction on the planet.
+    pub fn convergence(&self, x: f64, y: f64) -> f64 {
+        const H: f64 = 25.0;
+        let unit = |(lon, lat): (f64, f64)| {
+            let ((sl, cl), (sp, cp)) = ((lon * DEG).sin_cos(), (lat * DEG).sin_cos());
+            [cp * cl, cp * sl, sp]
+        };
+        let (a, b) = (unit(self.to_lonlat(x, y - H)), unit(self.to_lonlat(x, y + H)));
+        let (lon, lat) = self.to_lonlat(x, y);
+        let ((sl, cl), (sp, cp)) = ((lon * DEG).sin_cos(), (lat * DEG).sin_cos());
+        let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let east = -sl * d[0] + cl * d[1];
+        let north = -sp * cl * d[0] - sp * sl * d[1] + cp * d[2];
+        east.atan2(north)
     }
 }
 

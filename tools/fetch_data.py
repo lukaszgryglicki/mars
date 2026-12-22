@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Download the core Mars data set (about 63 GB) into ./data (resumable, several connections per file).
+"""Download the Mars data set (about 68 GB) into ./data (resumable, several connections per file).
 
 usage: tools/fetch_data.py [--data DIR] [--conns N] [--list] [name-substring ...]
   --data DIR       where the data goes (default: $MARS_DATA, else ./data in this repository)
   --conns N        connections per big file (default 12)
   --list           show every file, where it comes from and whether it is already in DIR; downloads nothing
-  name-substring   only the files whose path contains one of these words (for example: dem sky spice)
+  name-substring   only the files whose path contains one of these words (for example: dem sky spice bodies)
 Run it again after an interruption: finished files are skipped and partial ones are resumed.
 The USGS host limits every connection to about 1 MB/s, so each big file is split in N ranges
 that are fetched in parallel with curl and written in place (sparse .part file + .state file).
+The pictures of the Sun, the planets and their moons (data/bodies, about 4 GB, with the kernels jup365 and sat441)
+are turned into the maps that the game shows at the highest zoom by tools/make_bodies.py (make bodies).
 """
 import errno
 import hashlib
@@ -47,6 +49,58 @@ AZMTH = "https://azmth.space/data"
 SMALL = [(AZMTH + "/" + n, "objects/" + n) for n in ("mars-sites.csv", "mars-sites.json", "mars-sites.metadata.json", "mars-missions.json")]
 SMALL += [(AZMTH + "/mars-traverses/%s.json" % n, "objects/traverse_%s.json" % n)
           for n in ("curiosity", "ingenuity", "opportunity", "perseverance", "sojourner", "spirit", "zhurong")]
+
+# The sky bodies at the highest zoom of the cameras (a field of 0.01 degree is 36 arcseconds wide, so from Mars Venus, Jupiter
+# and the Earth fill it): real pictures of the Sun, the planets and the larger moons, and the orbits of the moons of Jupiter
+# and Saturn. Public NASA / USGS / ESA-STScI data, see the README for the credits; tools/make_bodies.py makes the maps from them.
+SAT = NAIF + "/spk/satellites"
+OPAL = "https://archive.stsci.edu/hlsps/opal"
+SDO = "https://sdo.gsfc.nasa.gov/assets/img/latest"
+GIBS = ("https://gibs.earthdata.nasa.gov/wms/epsg4326/best/wms.cgi?SERVICE=WMS&REQUEST=GetMap&VERSION=1.1.1&STYLES=&SRS=EPSG:4326"
+        "&BBOX=-180,-90,180,90&WIDTH=4096&HEIGHT=2048&TIME=2021-06-21&LAYERS=%s&FORMAT=%s")
+BMNG = "https://assets.science.nasa.gov/content/dam/science/esd/eo/images/bmng/bmng-topography-bathymetry/march"
+NASA3D = "https://assets.science.nasa.gov/content/dam/science/cds/3d/resources/image"
+WIKI = "https://upload.wikimedia.org/wikipedia/commons"
+
+FILES += [
+    (SAT + "/jup365.bsp", "spice/jup365.bsp"),
+    (SAT + "/sat441.bsp", "spice/sat441.bsp"),
+    (USGS + "/Mercury_MESSENGER_MDIS_Basemap_MD3Color_Mosaic_Global_665m.tif", "bodies/mercury/messenger_md3_color_665m.tif"),
+    (BMNG + "/world.topo.bathy.200403.3x21600x10800.jpg", "bodies/earth/bmng_topo_bathy_200403_21600x10800.jpg"),
+    ("https://assets.science.nasa.gov/content/dam/science/cds/svs/a000000/a004700/a004720/lroc_color_poles_8k.tif", "bodies/moon/lroc_color_poles_8k.tif"),
+    (USGS + "/Lunar_LRO_LOLA_Albedo_Global_10ppd.tif", "bodies/moon/lola_albedo_1064nm_10ppd.tif"),
+    (USGS + "/Phobos_Viking_Mosaic_40ppd_DLRcontrol.tif", "bodies/phobos/viking_mosaic_40ppd.tif"),
+    (USGS + "/Io_GalileoSSI-Voyager_Global_Mosaic_ClrMerge_1km.tif", "bodies/io/galileo_voyager_clrmerge_1km.tif"),
+    (USGS + "/Europa_Voyager_GalileoSSI_global_mosaic_500m.tif", "bodies/europa/voyager_galileo_500m.tif"),
+    (USGS + "/Ganymede_Voyager_GalileoSSI_Global_ClrMosaic_1435m.tif", "bodies/ganymede/voyager_galileo_clr_1435m.tif"),
+    (USGS + "/Callisto_Voyager_GalileoSSI_global_mosaic_1km.tif", "bodies/callisto/voyager_galileo_1km.tif"),
+    (USGS + "/Titan_ISS_P19658_Mosaic_Global_4km.tif", "bodies/titan/cassini_iss_938nm_4km.tif"),
+]
+
+SMALL += [
+    (SDO + "/latest_4096_HMIIF.jpg", "bodies/sun/sdo_hmi_continuum_4096.jpg"),
+    (SDO + "/latest_4096_1700.jpg", "bodies/sun/sdo_aia_1700_4096.jpg"),
+    (NASA3D + "/mars---deimos/Mars%20-%20Deimos.tif", "bodies/deimos/nasa3d_viking_deimos.tif"),
+    (WIKI + "/b/bc/Venuspioneeruv.jpg", "bodies/venus/pioneer_venus_orbiter_uv.jpg"),
+    (GIBS % ("VIIRS_SNPP_CorrectedReflectance_TrueColor", "image/jpeg"), "bodies/earth/gibs_viirs_truecolor_20210621.jpg"),
+    (GIBS % ("VIIRS_SNPP_CorrectedReflectance_BandsM11-I2-I1", "image/jpeg"), "bodies/earth/gibs_viirs_swir_nir_red_20210621.jpg"),
+    (GIBS % ("VIIRS_SNPP_Brightness_Temp_BandI5_Day", "image/png"), "bodies/earth/gibs_viirs_bt_i5_day_20210621.png"),
+    (GIBS % ("VIIRS_SNPP_Brightness_Temp_BandI5_Night", "image/png"), "bodies/earth/gibs_viirs_bt_i5_night_20210621.png"),
+    ("https://gibs.earthdata.nasa.gov/colormaps/v1.3/VIIRS_Brightness_Temp_BandI5.xml", "bodies/earth/gibs_viirs_bt_i5_colormap.xml"),
+]
+# HST WFC3 maps of the giant planets (OPAL, MAST): 360 degrees of longitude, calibrated to I/F by the factors in the README
+for planet, cycle, year, filters in (
+        ("jupiter", 24, "2017a", ("f275w", "f395n", "f467m", "f502n", "f547m", "f631n", "f658n", "fq889n")),
+        ("saturn", 25, "2018a", ("f275w", "f343n", "f467m", "f502n", "f631n", "f658n", "f763m", "fq727n")),
+        ("uranus", 22, "2014a", ("f467m", "f547m", "f658n", "f845m", "fq727n")),
+        ("neptune", 23, "2016a", ("f467m", "f547m", "f657n", "f763m", "f845m"))):
+    SMALL += [("%s/cycle%d/%s/hlsp_opal_hst_wfc3-uvis_%s-%s_%s_v1_globalmap.fits" % (OPAL, cycle, planet, planet, year, f),
+               "bodies/%s/opal_%s_%s.fits" % (planet, year, f)) for f in filters]
+SMALL += [(OPAL + "/cycle24/jupiter/hlsp_opal_hst_wfc3-uvis_jupiter-2017b_f343n_v1_globalmap.fits", "bodies/jupiter/opal_2017b_f343n.fits"),
+          (OPAL + "/cycle24/jupiter/hlsp_opal_hst_wfc3-uvis_jupiter-2017_all_v3_readme.txt", "bodies/jupiter/opal_readme.txt"),
+          (OPAL + "/cycle25/saturn/hlsp_opal_hst_wfc3-uvis_saturn-2018_all_v2_readme.txt", "bodies/saturn/opal_readme.txt"),
+          (OPAL + "/cycle22/uranus/hlsp_opal_hst_wfc3-uvis_uranus-2014_all_v2_readme.txt", "bodies/uranus/opal_readme.txt"),
+          (OPAL + "/cycle23/neptune/hlsp_opal_hst_wfc3-uvis_neptune-2016_all_v3_readme.txt", "bodies/neptune/opal_readme.txt")]
 
 
 def utc():
@@ -230,6 +284,19 @@ def fetch(url, rel, conns):
     log("done %s %d B in %.0fs (%.1f MB/s) sha256=%s" % (rel, size, dt, size / 1e6 / dt, digest[:16]))
 
 
+MAGIC = {".jpg": (b"\xff\xd8",), ".png": (b"\x89PNG",), ".tif": (b"II*\x00", b"MM\x00*", b"II+\x00"), ".fits": (b"SIMPLE",), ".xml": (b"<?xml",)}
+
+
+def check_type(path, rel):
+    """An error page saved under the name of a picture must not pass for it."""
+    want = MAGIC.get(os.path.splitext(rel)[1].lower())
+    if want:
+        with open(path, "rb") as f:
+            if not f.read(8).startswith(want):
+                os.remove(path)
+                raise RuntimeError("%s is not what its name says (an error page?)" % rel)
+
+
 def fetch_small(url, rel):
     dest = os.path.join(DATA, rel)
     os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -240,6 +307,7 @@ def fetch_small(url, rel):
     subprocess.run(["curl", "-fsSL", "--retry", "5", "--connect-timeout", "30", "--max-time", "600", "-o", part, url], check=True)
     if rel.endswith(".json"):
         json.load(open(part))  # an error page or a cut-off answer is not JSON
+    check_type(part, rel)
     os.replace(part, dest)
     size = os.path.getsize(dest)
     with open(os.path.join(DATA, "MANIFEST.tsv"), "a") as m:

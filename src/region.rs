@@ -12,6 +12,8 @@ pub struct Layer {
     lat0: f64,
     dlon: f64,
     dlat: f64,
+    /// The columns go exactly once round the planet (a window around a pole): the first follows the last.
+    full: bool,
     pub nx: usize,
     pub ny: usize,
     pub planes: Vec<Vec<f32>>,
@@ -29,6 +31,10 @@ impl Layer {
         let lat_c = lat.clamp(-87.5, 87.5);
         let (plon, plat) = raster.pixel_deg();
         let (plon, plat) = (plon.abs(), plat.abs());
+        let half_lat = half_m / M_PER_DEG;
+        // a window that holds a pole goes all the way round it
+        let polar = raster.wraps() && lat.abs() + half_lat >= 90.0;
+        let ky = (res_m / (plat * M_PER_DEG)).round().max(1.0);
         // pixels per cell; towards the poles the cells grow in steps (bands of latitude) so that they do not get ever narrower
         let band = match lat_c.abs() {
             a if a < 60.0 => 1.0,
@@ -37,6 +43,13 @@ impl Layer {
             _ => 8.0,
         };
         let mut kx = ((res_m / (plon * M_PER_DEG)).round().max(1.0) * if res_m > 0.0 { band } else { 1.0 }).max(1.0);
+        if polar {
+            // cells about as wide as high on the circle round the pole that is as far from it as the window is wide
+            // or as the place is (further out they are wider)
+            let colat = (90.0 - lat.abs()).max(half_lat).min(90.0);
+            let cells = (std::f64::consts::TAU * R_MARS * (colat * DEG).sin() / (ky * plat * M_PER_DEG)).ceil().max(8.0);
+            kx = (raster.width() as f64 / cells).max(1.0);
+        }
         if raster.wraps() {
             let w = raster.width() as f64;
             let mut cells = (w / kx).round().max(1.0);
@@ -47,11 +60,15 @@ impl Layer {
             }
             kx = w / cells;
         }
-        let ky = (res_m / (plat * M_PER_DEG)).round().max(1.0);
         let (dlon, dlat) = (kx * plon, ky * plat);
-        let cosl = (lat_c * DEG).cos();
-        let half_lat = half_m / M_PER_DEG;
-        let half_lon = (half_m / (M_PER_DEG * cosl)).min(180.0);
+        let half_lon = if polar {
+            180.0
+        } else if lat.abs() <= 87.5 {
+            (half_m / (M_PER_DEG * (lat_c * DEG).cos())).min(180.0)
+        } else {
+            // the circle of the window leans against a meridian that is far from the one it is centred on
+            ((half_lat * DEG).sin() / (lat.abs() * DEG).cos()).min(1.0).asin() / DEG
+        };
         let lat_bottom = (lat - half_lat).max(-90.0);
         let lat_top = (lat + half_lat).min(90.0);
         // the lower left corner moves by less than a cell onto the lattice; the grid is then cut in raster pixels
@@ -61,16 +78,132 @@ impl Layer {
         let py = raster.lat_to_py(lat_bottom);
         let bottom_py = (py / ky).ceil() * ky;
         let bottom = lat_bottom - (bottom_py - py) * plat;
-        let nx = (((lon + half_lon - left) / dlon).ceil() as usize).max(2);
+        let nx = if polar { (raster.width() as f64 / kx).round() as usize } else { (((lon + half_lon - left) / dlon).ceil() as usize).max(2) };
         let ny = (((lat_top - bottom) / dlat).ceil() as usize).max(2);
         let planes = raster.resample_px(left_px, kx, bottom_py - ny as f64 * ky, ky, nx, ny)?;
         let half_lon = nx as f64 * dlon / 2.0;
-        Ok(Layer { lon_c: left + half_lon, half_lon, lat0: bottom, dlon, dlat, nx, ny, planes })
+        let mut layer = Layer { lon_c: left + half_lon, half_lon, lat0: bottom, dlon, dlat, full: polar, nx, ny, planes };
+        if polar {
+            layer.average_round_the_pole();
+        }
+        Ok(layer)
+    }
+
+    /// Near a pole the columns of the grid are a few metres apart or less, and the raster has made up its values there:
+    /// every row is averaged along its circle to about the height of a cell, which leaves no spike at the pole and no
+    /// fan of streaks round it. Holes (NaN) are skipped.
+    fn average_round_the_pole(&mut self) {
+        let (nx, height_m) = (self.nx, self.dlat * M_PER_DEG);
+        // running sums over a row written three times, so that a window can run over the seam
+        let mut sums = vec![0.0f64; 3 * nx + 1];
+        let mut counts = vec![0u32; 3 * nx + 1];
+        for j in 0..self.ny {
+            let lat = (self.lat0 + (j as f64 + 0.5) * self.dlat).clamp(-90.0, 90.0);
+            let width_m = self.dlon * M_PER_DEG * (lat * DEG).cos().abs();
+            let span = (height_m / width_m.max(1e-9)).round();
+            if span < 3.0 {
+                continue;
+            }
+            let whole = span >= nx as f64;
+            let half = if whole { 0 } else { span as usize / 2 };
+            for plane in &mut self.planes {
+                let row = &mut plane[j * nx..(j + 1) * nx];
+                for i in 0..3 * nx {
+                    let v = row[i % nx];
+                    sums[i + 1] = sums[i] + if v.is_nan() { 0.0 } else { v as f64 };
+                    counts[i + 1] = counts[i] + !v.is_nan() as u32;
+                }
+                let mean = |a: usize, b: usize| match counts[b] - counts[a] {
+                    0 => f32::NAN,
+                    n => ((sums[b] - sums[a]) / n as f64) as f32,
+                };
+                if whole {
+                    let all = mean(nx, 2 * nx);
+                    row.iter_mut().for_each(|v| *v = all);
+                } else {
+                    let out: Vec<f32> = (0..nx).map(|x| mean(x + nx - half, x + nx + half + 1)).collect();
+                    row.copy_from_slice(&out);
+                }
+            }
+        }
+    }
+
+    /// The colour mosaic of the north pole has a dark blot about 6 km wide at the pole itself: inside `blot_m` the
+    /// colours are those of the ring just outside it, with a smooth edge.
+    pub fn mend_pole_blot(&mut self, blot_m: f64) {
+        if !self.full {
+            return;
+        }
+        let from_pole = |j: usize| (90.0 - (self.lat0 + (j as f64 + 0.5) * self.dlat).abs()).max(0.0) * M_PER_DEG;
+        let ring: Vec<usize> = (0..self.ny).filter(|&j| (1.3 * blot_m..1.8 * blot_m).contains(&from_pole(j))).collect();
+        let inner: Vec<(usize, f32)> = (0..self.ny)
+            .filter(|&j| from_pole(j) < 1.3 * blot_m)
+            .map(|j| {
+                let keep = ((from_pole(j) / blot_m - 0.5) / 0.8).clamp(0.0, 1.0);
+                (j, (keep * keep * (3.0 - 2.0 * keep)) as f32)
+            })
+            .collect();
+        let nx = self.nx;
+        for plane in &mut self.planes {
+            let (mut s, mut n) = (0.0f64, 0usize);
+            for &j in &ring {
+                for v in plane[j * nx..(j + 1) * nx].iter().filter(|v| !v.is_nan()) {
+                    s += *v as f64;
+                    n += 1;
+                }
+            }
+            if n == 0 {
+                continue;
+            }
+            let reference = (s / n as f64) as f32;
+            for &(j, keep) in &inner {
+                for v in &mut plane[j * nx..(j + 1) * nx] {
+                    *v = lerp(reference, *v, keep);
+                }
+            }
+        }
+    }
+
+    /// The elevation model holds the same pattern round the pole, a function of longitude only, down to its last
+    /// row, which makes a ridge or a pit of tens of metres at the pole itself. Inside `taper_m` the departure of each
+    /// value from the average of its circle is scaled down in proportion to the distance from the pole, and the
+    /// last `flat_m` have the average of the first circle outside them (the last rows of the model can be off).
+    pub fn taper_pole_relief(&mut self, taper_m: f64, flat_m: f64) {
+        if !self.full {
+            return;
+        }
+        let nx = self.nx;
+        let from_pole = |j: usize| (90.0 - (self.lat0 + (j as f64 + 0.5) * self.dlat).abs()).max(0.0) * M_PER_DEG;
+        let rows: Vec<(usize, f64)> = (0..self.ny).map(|j| (j, from_pole(j))).filter(|(_, d)| *d < taper_m).collect();
+        let reference = rows.iter().filter(|(_, d)| *d >= flat_m).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(j, _)| *j);
+        let mean = |row: &[f32]| {
+            let (s, n) = row.iter().filter(|v| !v.is_nan()).fold((0.0f64, 0usize), |(s, n), v| (s + *v as f64, n + 1));
+            (n > 0).then(|| (s / n as f64) as f32)
+        };
+        for plane in &mut self.planes {
+            for &(j, d) in &rows {
+                let row = &mut plane[j * nx..(j + 1) * nx];
+                if let Some(m) = mean(row) {
+                    let k = (d / taper_m) as f32;
+                    row.iter_mut().filter(|v| !v.is_nan()).for_each(|v| *v = m + (*v - m) * k);
+                }
+            }
+            let Some(target) = reference.and_then(|j| mean(&plane[j * nx..(j + 1) * nx])) else { continue };
+            for &(j, _) in rows.iter().filter(|(_, d)| *d < flat_m) {
+                let row = &mut plane[j * nx..(j + 1) * nx];
+                if let Some(m) = mean(row) {
+                    row.iter_mut().filter(|v| !v.is_nan()).for_each(|v| *v += target - m);
+                }
+            }
+        }
     }
 
     pub fn contains(&self, lon: f64, lat: f64) -> bool {
         let rel = wrap180(lon - self.lon_c);
-        rel.abs() < self.half_lon - self.dlon && lat > self.lat0 + self.dlat && lat < self.lat0 + (self.ny as f64 - 1.0) * self.dlat
+        // a window around a pole has every longitude, and goes up to the pole
+        let round = self.full;
+        let (up, down) = (self.lat0 + self.ny as f64 * self.dlat >= 90.0, self.lat0 <= -90.0);
+        (round || rel.abs() < self.half_lon - self.dlon) && (down || lat > self.lat0 + self.dlat) && (up || lat < self.lat0 + (self.ny as f64 - 1.0) * self.dlat)
     }
 
     fn grid(&self, lon: f64, lat: f64) -> (f64, f64) {
@@ -79,7 +212,7 @@ impl Layer {
     }
 
     fn at(&self, plane: usize, x: i64, y: i64) -> f32 {
-        let xx = x.clamp(0, self.nx as i64 - 1) as usize;
+        let xx = if self.full { x.rem_euclid(self.nx as i64) } else { x.clamp(0, self.nx as i64 - 1) } as usize;
         let yy = y.clamp(0, self.ny as i64 - 1) as usize;
         self.planes[plane][yy * self.nx + xx]
     }
@@ -212,6 +345,12 @@ fn spawn_pair<'s, 'e>(s: &'s std::thread::Scope<'s, 'e>, r: Option<&'e GeoRaster
 pub const NEAR_HALF_M: f64 = 60_000.0;
 pub const FAR_HALF_M: f64 = 420_000.0;
 pub const FAR_RES_M: f64 = 800.0;
+/// The dark blot of the colour mosaic at the north pole.
+const POLE_BLOT_M: f64 = 6_000.0;
+/// Within this distance of a pole the relief of the elevation model fades out towards the pole (see `taper_pole_relief`).
+const POLE_TAPER_M: f64 = 10_000.0;
+/// The ground this close to a pole is as high as the ground just outside it.
+const POLE_FLAT_M: f64 = 800.0;
 
 impl Region {
     pub fn load(geo: &Geo, lon: f64, lat: f64) -> io::Result<Region> {
@@ -234,6 +373,8 @@ impl Region {
         };
         dem_near.fill_holes();
         dem_far.fill_holes();
+        dem_near.taper_pole_relief(POLE_TAPER_M, POLE_FLAT_M);
+        dem_far.taper_pole_relief(POLE_TAPER_M, POLE_FLAT_M);
         let (mut rgb_near, mut rgb_far) = rgb;
         let (night_near, night_far) = night;
         let (day_near, day_far) = day;
@@ -241,6 +382,7 @@ impl Region {
         // would depend on the window, and a map or a thermal model must be able to tell that there is no data
         for l in [&mut rgb_near, &mut rgb_far].into_iter().flatten() {
             l.fill_holes();
+            l.mend_pole_blot(POLE_BLOT_M);
         }
         Ok(Region { lon, lat, dem_near, dem_far, rgb_near, rgb_far, night_near, night_far, day_near, day_far })
     }
@@ -486,14 +628,77 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
+    fn print_raw_rings_at_the_pole() {
+        let Some(g) = geo() else { return };
+        for (lon, lat, pole) in [(0.0, 90.0, 90.0), (120.0, -90.0, -90.0)] {
+            let r = Region::load(&g, lon, lat).unwrap();
+            println!("pole {}: near {}x{} far {}x{}", pole, r.dem_near.nx, r.dem_near.ny, r.dem_far.nx, r.dem_far.ny);
+            for d in [0.0, 60.0, 150.0, 400.0, 1000.0, 3000.0, 10_000.0, 30_000.0] {
+                let ring: Vec<f32> = (0..24)
+                    .map(|k| {
+                        let (lo, la) = destination(0.0, pole, k as f64 * 15.0, d);
+                        r.elevation(lo, la)
+                    })
+                    .collect();
+                let mean = ring.iter().sum::<f32>() / 24.0;
+                println!("{:>7} m mean {:8.1}: {}", d, mean, ring.iter().map(|v| format!("{:+.0}", v - mean)).collect::<Vec<_>>().join(" "));
+            }
+        }
+    }
+
+    #[test]
     fn polar_and_antimeridian_regions_load() {
         let Some(g) = geo() else { return };
-        for (lon, lat) in [(179.9, 10.0), (-179.95, -30.0), (10.0, 84.0), (0.0, -86.0)] {
+        for (lon, lat) in [(179.9, 10.0), (-179.95, -30.0), (10.0, 84.0), (0.0, -86.0), (0.0, 90.0), (45.0, -90.0), (-170.0, 89.5), (30.0, -88.7)] {
             let r = Region::load(&g, lon, lat).unwrap();
             let e = r.elevation(lon, lat);
             assert!(e.is_finite() && e.abs() < 25_000.0, "{} {}: {}", lon, lat, e);
             assert!(r.dem_near.contains(lon, lat) && r.dem_far.contains(lon, lat));
-            assert!(r.dem_far.nx < 3000 && r.dem_far.ny < 3000, "far window {}x{}", r.dem_far.nx, r.dem_far.ny);
+            assert!(r.dem_far.nx < 6000 && r.dem_far.ny < 3000, "far window {}x{}", r.dem_far.nx, r.dem_far.ny);
         }
+    }
+
+    /// Around a pole the ground is a function of the distance and the direction from the pole, not of a longitude
+    /// that all the directions share there: no walls where the window ends, no seam, no spike at the pole.
+    #[test]
+    fn the_poles_have_smooth_ground_in_every_direction() {
+        let Some(g) = geo() else { return };
+        for (lon, lat, pole) in [(0.0, 90.0, 90.0), (0.0, 89.2, 90.0), (120.0, -90.0, -90.0), (-60.0, -88.9, -90.0)] {
+            let r = Region::load(&g, lon, lat).unwrap();
+            let sign = if pole > 0.0 { 1.0 } else { -1.0 };
+            let at = |d_m: f64, dir_deg: f64| {
+                // on the circle of d_m metres round the pole, in the direction dir from the meridian 0
+                let (lo, la) = destination(0.0, pole, dir_deg, d_m);
+                let e = r.elevation(lo, la);
+                assert!(r.dem_near.contains(lo, la) || d_m > 55_000.0, "{} m {} deg is outside the near window", d_m, dir_deg);
+                e
+            };
+            let centre = at(0.0, 0.0);
+            for d in [0.0, 80.0, 400.0, 3000.0, 20_000.0, 50_000.0] {
+                let ring: Vec<f32> = (0..72).map(|k| at(d, k as f64 * 5.0)).collect();
+                // neighbours 5 degrees apart (a few km at most on these rings) never differ by a wall of hundreds of metres
+                let steps = (0..72).map(|k| (ring[k] - ring[(k + 1) % 72]).abs()).fold(0.0, f32::max);
+                assert!(steps < 60.0 + d as f32 * 0.02, "pole {} ring {} m: neighbouring directions differ by {} m", sign, d, steps);
+                if d < 1000.0 {
+                    let spread = ring.iter().fold(0.0f32, |m, h| m.max((h - centre).abs()));
+                    assert!(spread < 15.0 + d as f32 * 0.05, "pole {} ring {} m: {} m from the pole's {}", sign, d, spread, centre);
+                }
+            }
+        }
+    }
+
+    /// The colours at the pole are those of the ice around, not a dark blot.
+    #[test]
+    fn the_pole_has_no_dark_blot() {
+        let Some(g) = geo() else { return };
+        let r = Region::load(&g, 0.0, 90.0).unwrap();
+        let rgb = r.rgb_near.as_ref().unwrap();
+        let lum = |d_m: f64, dir: f64| {
+            let (lo, la) = destination(0.0, 90.0, dir, d_m);
+            (rgb.sample(0, lo, la) + rgb.sample(1, lo, la) + rgb.sample(2, lo, la)) / 3.0
+        };
+        let (pole, outside) = ((0..8).map(|k| lum(500.0, k as f64 * 45.0)).sum::<f32>() / 8.0, (0..8).map(|k| lum(12_000.0, k as f64 * 45.0)).sum::<f32>() / 8.0);
+        assert!(pole > outside * 0.85, "the pole is {} against {} around it", pole, outside);
     }
 }

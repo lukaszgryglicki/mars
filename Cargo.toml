@@ -3,6 +3,8 @@ name = "marsrover"
 version = "0.1.0"
 edition = "2021"
 description = "Offline Mars rover operator game: real Mars data, light-time delays, software 3D shown through fixed-function OpenGL"
+license = "AGPL-3.0-only"
+repository = "https://github.com/lukaszgryglicki/mars"
 publish = false
 
 [lib]

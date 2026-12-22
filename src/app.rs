@@ -4,12 +4,14 @@
 use crate::audio::{self, SoundParams};
 use crate::charts::{charts, charts_key};
 use crate::clock;
+use crate::entry::{self, Entry, Outcome, Target};
 use crate::game::*;
 use crate::gfx::*;
 use crate::mappage::{self, map_key, map_move, map_press, map_release, map_wheel};
 use crate::pages::*;
 use crate::panels::*;
 use crate::prefs::Prefs;
+use crate::radio;
 use crate::save::{self, SlotInfo, MAX_SLOT};
 use crate::screens::{self, SaveMode, MenuItem, LIST_FIELD, LIST_PRESET, LIST_SLOT, PAUSE_ITEMS};
 use crate::session::{self, Assets, Job, Loaded, Request};
@@ -36,6 +38,8 @@ enum Modal {
     None,
     Pause,
     Lost,
+    /// A number is being typed (`App::entry`).
+    Entry,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +59,8 @@ pub struct App {
     pub sound: audio::Shared,
     ui: Ui,
     modal: Modal,
+    /// The dialog that types a number while `modal` is `Modal::Entry`.
+    entry: Option<Entry>,
     game: Option<Game>,
     setup: Setup,
     setup_back: Screen,
@@ -80,11 +86,16 @@ pub struct App {
     pub shots_dir: PathBuf,
     notice: Option<(String, f64)>,
     drag: Drag,
+    /// The modifier keys held down at the last click or wheel turn.
+    held: Mods,
     user_pause: bool,
     lost_seen: bool,
     last_slot: Option<u32>,
     /// Slot of the saved game that is being loaded (becomes `last_slot` when it is installed).
     pending_slot: Option<u32>,
+    /// Radio level of the game that is being prepared (becomes `prefs.radio` when it is installed): the one of the new
+    /// game form, or the one a saved game carries. A game that is cancelled or fails changes nothing.
+    pending_radio: Option<f32>,
     autosave: bool,
     autosave_at: f64,
     t: f64,
@@ -100,7 +111,7 @@ impl App {
     pub fn with_assets(assets: Arc<Assets>, root: PathBuf) -> App {
         let prefs = Prefs::load(&root);
         let now = clock::now_unix();
-        let setup = Setup::new(prefs.level, now, Some(&*assets.astro));
+        let setup = Setup::with_params(prefs.level, prefs.radio, prefs.slope, now, Some(&*assets.astro));
         assets.start_overview();
         let slots = save::list_slots(&root);
         App {
@@ -113,6 +124,7 @@ impl App {
             sound: audio::shared(),
             ui: Ui::default(),
             modal: Modal::None,
+            entry: None,
             game: None,
             setup,
             setup_back: Screen::Menu,
@@ -135,10 +147,12 @@ impl App {
             shots_dir: PathBuf::from(std::env::var("MARS_SHOTS").unwrap_or_else(|_| "shots".to_string())),
             notice: None,
             drag: Drag::None,
+            held: Mods::NONE,
             user_pause: false,
             lost_seen: false,
             last_slot: None,
             pending_slot: None,
+            pending_radio: None,
             autosave: true,
             autosave_at: 0.0,
             t: 0.0,
@@ -184,7 +198,7 @@ impl App {
 
     /// Whether typed characters should arrive as text events (a text field has the focus).
     pub fn wants_text(&self) -> bool {
-        self.screen == Screen::Setup
+        self.screen == Screen::Setup || (self.screen == Screen::Game && self.modal == Modal::Entry)
     }
 
     fn say(&mut self, text: &str) {
@@ -205,6 +219,9 @@ impl App {
         self.lost_seen = false;
         self.autosave_at = 0.0;
         self.last_slot = self.pending_slot.take();
+        if let Some(r) = self.pending_radio.take() {
+            self.prefs.radio = radio::clamp_level(r);
+        }
         self.drag = Drag::None;
     }
 
@@ -227,6 +244,10 @@ impl App {
         if self.screen == Screen::Loading {
             self.poll_job();
         }
+        // a dialog that types a number gives way to the blackout screen and to the loss of the rover
+        if self.modal == Modal::Entry && self.game.as_ref().is_none_or(|g| g.sim.blackout().is_some() || g.sim.game_over().is_some()) {
+            self.close_entry();
+        }
         let playing = self.screen == Screen::Game && self.modal != Modal::Pause;
         let sound = match self.game.as_mut() {
             Some(g) => {
@@ -237,7 +258,7 @@ impl App {
                 }
                 if self.autosave && !g.paused && g.sim.blackout().is_none() && g.sim.game_over().is_none() && g.play_t - self.autosave_at >= AUTOSAVE_S {
                     self.autosave_at = g.play_t;
-                    let r = save::save_slot(&g.sim, &self.root, 0, "autosave");
+                    let r = save::save_slot(&g.sim, self.prefs.radio, &self.root, 0, "autosave");
                     if let Err(e) = r {
                         g.say(&format!("autosave failed: {}", e));
                     }
@@ -276,12 +297,13 @@ impl App {
         }
     }
 
-    fn begin(&mut self, req: Request, title: String, back: Screen, slot: Option<u32>) {
+    fn begin(&mut self, req: Request, title: String, back: Screen, slot: Option<u32>, radio: Option<f32>) {
         self.job = Some(session::start(self.assets.clone(), req));
         self.job_title = title;
         self.job_error = None;
         self.job_back = back;
         self.pending_slot = slot;
+        self.pending_radio = radio;
         self.screen = Screen::Loading;
     }
 
@@ -293,7 +315,7 @@ impl App {
     pub fn shutdown(&mut self) {
         if let Some(g) = self.game.as_ref() {
             if g.sim.game_over().is_none() {
-                if let Err(e) = save::save_slot(&g.sim, &self.root, 0, "autosave") {
+                if let Err(e) = save::save_slot(&g.sim, self.prefs.radio, &self.root, 0, "autosave") {
                     eprintln!("autosave failed: {}", e);
                 }
             }
@@ -319,6 +341,9 @@ impl App {
     pub fn handle(&mut self, ev: Ev) {
         match ev {
             Ev::Quit => self.quit = true,
+            Ev::Mods(m) => self.held = m,
+            // full screen on every screen: the window loop follows `prefs.fullscreen`
+            Ev::Key(Key::F(11), _) => self.prefs.fullscreen = !self.prefs.fullscreen,
             Ev::Key(k, m) => self.on_key(k, m),
             Ev::Text(s) => self.on_text(&s),
             Ev::Click { x, y, button } => self.on_click(x, y, button),
@@ -329,6 +354,12 @@ impl App {
     }
 
     fn on_text(&mut self, s: &str) {
+        if self.screen == Screen::Game && self.modal == Modal::Entry {
+            if let Some(e) = self.entry.as_mut() {
+                e.text(s);
+            }
+            return;
+        }
         if self.screen != Screen::Setup {
             return;
         }
@@ -341,6 +372,11 @@ impl App {
     }
 
     fn on_key(&mut self, k: Key, m: Mods) {
+        // the sound keys work on every screen but the new-game form and the dialog that types a number, where the same
+        // characters (a point, a comma) are typed
+        if self.screen != Screen::Setup && self.modal != Modal::Entry && self.sound_key(k, m) {
+            return;
+        }
         match self.screen {
             Screen::Menu => self.menu_key(k),
             Screen::Setup => self.setup_key(k, m),
@@ -355,13 +391,36 @@ impl App {
         }
     }
 
+    /// `,` lowers and `.` raises the volume (a percent; with Shift 5 %, with Ctrl a tenth of a percent), `/` mutes and
+    /// un-mutes. Says what it did.
+    fn sound_key(&mut self, k: Key, m: Mods) -> bool {
+        if !matches!(k, Key::Char(',' | '.' | '/')) {
+            return false;
+        }
+        if self.prefs.no_sound {
+            self.say("there is no sound: the game was started with --no-sound");
+            return true;
+        }
+        let pace = m.pace();
+        match k {
+            Key::Char(',') => self.prefs.step_volume(-1, pace),
+            Key::Char('.') => self.prefs.step_volume(1, pace),
+            _ => self.prefs.muted = !self.prefs.muted,
+        }
+        let _ = self.prefs.save(&self.root);
+        let text = if self.prefs.muted { "sound muted: / switches it on".to_string() } else { format!("volume {}", self.prefs.volume_text()) };
+        self.say(&text);
+        true
+    }
+
     fn on_click(&mut self, x: i32, y: i32, button: u8) {
         self.ui.mouse = (x, y);
         let Some(hit) = self.ui.at(x, y) else { return };
         match hit.act {
             Act::Key(k, m) => {
                 if button == 1 {
-                    self.on_key(k, m);
+                    // Shift or Ctrl held at the click: the coarse or the finest step of what the button adjusts
+                    self.on_key(k, m.with(self.held));
                 }
             }
             Act::Row(list, i) => self.on_row(list, i, button),
@@ -385,12 +444,20 @@ impl App {
                 self.slot_sel = i.min(MAX_SLOT as usize);
                 self.delete_armed = false;
             }
+            LIST_ENTRY => {
+                if let (Modal::Entry, Some(e)) = (self.modal, self.entry.as_mut()) {
+                    e.set_focus(i);
+                }
+            }
             _ => {
+                let pace = self.held.pace();
                 let Some(g) = self.game.as_mut() else { return };
                 if self.modal != Modal::None || g.sim.blackout().is_some() {
                     return;
                 }
                 let before = self.prefs.to_text();
+                let mut saves = None;
+                let mut typed = None;
                 match list {
                     LIST_SENS => {
                         row_click(g, &mut self.prefs, list, i);
@@ -400,7 +467,19 @@ impl App {
                     LIST_OBJ => g.obj_sel = i,
                     LIST_SET => {
                         g.set_sel = i;
-                        change_setting(&mut self.prefs, i, if button == 3 { -1 } else { 1 });
+                        match save_row(i) {
+                            Some(mode) => saves = (button == 1).then_some(mode),
+                            None => edit_setting(g, &mut self.prefs, i, click_step(button), pace),
+                        }
+                    }
+                    // the buttons of a number of the settings: smaller, larger, type it
+                    LIST_SET_BTN if button == 1 => {
+                        let row = i / 3;
+                        g.set_sel = row;
+                        match i % 3 {
+                            2 => typed = Target::of_row(row),
+                            kind => edit_setting(g, &mut self.prefs, row, if kind == 0 { -1 } else { 1 }, pace),
+                        }
                     }
                     LIST_PLAN if i < g.plan.len() => {
                         g.plan.remove(i);
@@ -409,6 +488,12 @@ impl App {
                 }
                 if self.prefs.to_text() != before {
                     let _ = self.prefs.save(&self.root);
+                }
+                if let Some(mode) = saves {
+                    self.open_saves(mode, Screen::Game);
+                }
+                if let Some(target) = typed {
+                    self.open_entry(target);
                 }
             }
         }
@@ -478,17 +563,21 @@ impl App {
                 }
                 match area {
                     Some(Act::Area(AREA_CAMERA)) => {
-                        g.cam.zoom(if dy > 0 { 0.85 } else { 1.0 / 0.85 });
+                        let f = CameraView::zoom_factor(self.held.pace(), true);
+                        g.cam.zoom(if dy > 0 { f } else { 1.0 / f });
                         g.dirty = true;
                     }
-                    Some(Act::Area(AREA_MAP)) => map_wheel(g, dy),
+                    Some(Act::Area(AREA_MAP)) => map_wheel(g, dy, self.held.pace()),
                     Some(Act::Area(AREA_CHART)) => {
-                        g.chart.window = if dy > 0 { g.chart.window.saturating_sub(1) } else { (g.chart.window + 1).min(CHART_WINDOWS_S.len() - 1) };
+                        let all = crate::charts::history_s(g);
+                        g.chart.zoom_window(dy < 0, self.held.pace(), all);
                     }
                     _ => {
                         let up = if dy > 0 { Key::Up } else { Key::Down };
                         match g.page {
-                            Page::Sensors | Page::Charts | Page::Commands | Page::Objects | Page::Settings => self.page_key(up, Mods::NONE),
+                            Page::Sensors | Page::Charts | Page::Commands | Page::Objects | Page::Settings => {
+                                self.page_key(up, Mods::NONE);
+                            }
                             _ => {}
                         }
                     }
@@ -608,8 +697,12 @@ impl App {
                 self.setup.best_date(now, Some(&*astro));
                 self.date_auto = true;
             }
-            Key::F(5) => self.setup.adjust_level(-0.1),
-            Key::F(6) => self.setup.adjust_level(0.1),
+            Key::F(5) => self.setup.adjust_level(-m.pace().pick(0.001, 0.01, 0.1)),
+            Key::F(6) => self.setup.adjust_level(m.pace().pick(0.001, 0.01, 0.1)),
+            Key::F(1) => self.setup.adjust_radio(-m.pace().pick(0.001, 0.01, 0.1)),
+            Key::F(12) => self.setup.adjust_radio(m.pace().pick(0.001, 0.01, 0.1)),
+            Key::F(9) => self.setup.adjust_slope(-m.pace().pick(0.01, 0.1, 1.0)),
+            Key::F(10) => self.setup.adjust_slope(m.pace().pick(0.01, 0.1, 1.0)),
             Key::F(7) | Key::PageUp => {
                 self.setup.next_preset(-1);
                 self.after_place_change();
@@ -636,9 +729,18 @@ impl App {
         match self.setup.choice(now, Some(&*self.assets.astro)) {
             Ok(choice) => {
                 self.prefs.level = choice.chaos.level();
+                self.prefs.slope = choice.spec.max_slope_deg;
                 let _ = self.prefs.save(&self.root);
-                let title = format!("{} {}   {}   randomness {:.3}", setup::lat_text(choice.spec.lat), setup::lon_text(choice.spec.lon), clock::format_utc(choice.spec.unix), choice.chaos.level());
-                self.begin(Request::New { spec: choice.spec, chaos: choice.chaos }, title, Screen::Setup, None);
+                let title = format!(
+                    "{} {}   {}\nrandomness {:.3}   radio level {:.3}   max slope {}°",
+                    setup::lat_text(choice.spec.lat),
+                    setup::lon_text(choice.spec.lon),
+                    clock::format_utc(choice.spec.unix),
+                    choice.chaos.level(),
+                    choice.radio,
+                    setup::slope_text(choice.spec.max_slope_deg)
+                );
+                self.begin(Request::New { spec: choice.spec, chaos: choice.chaos }, title, Screen::Setup, None, Some(choice.radio));
             }
             Err(e) => self.setup.message = e,
         }
@@ -761,7 +863,7 @@ impl App {
             self.save_msg = "there is no game to save".to_string();
             return;
         };
-        match save::save_slot(&g.sim, &self.root, slot, &label) {
+        match save::save_slot(&g.sim, self.prefs.radio, &self.root, slot, &label) {
             Ok(()) => {
                 self.last_slot = Some(slot);
                 self.refresh_slots();
@@ -776,8 +878,18 @@ impl App {
     fn load_slot(&mut self, slot: u32, back: Screen) {
         match save::load_slot(&self.root, slot) {
             Ok(state) => {
-                let title = format!("saved game {}: {} {}   {}", if slot == 0 { "autosave".to_string() } else { format!("slot {}", slot) }, setup::lat_text(state.lat), setup::lon_text(state.lon), clock::format_utc(state.earth));
-                self.begin(Request::Resume(Box::new(state)), title, back, (slot > 0).then_some(slot));
+                let radio = state.radio;
+                let title = format!(
+                    "saved game {}: {} {}   {}\nrandomness {:.3}   radio level {:.3}   max slope {}°",
+                    if slot == 0 { "autosave".to_string() } else { format!("slot {}", slot) },
+                    setup::lat_text(state.lat),
+                    setup::lon_text(state.lon),
+                    clock::format_utc(state.earth),
+                    state.level,
+                    radio.unwrap_or(self.prefs.radio),
+                    setup::slope_text(state.max_slope)
+                );
+                self.begin(Request::Resume(Box::new(state)), title, back, (slot > 0).then_some(slot), radio);
             }
             Err(e) => {
                 self.save_msg = format!("cannot load slot {}: {}", slot, e);
@@ -821,7 +933,7 @@ impl App {
     /// "Save and quit": the program ends only once the game is on disk; when it cannot be saved the menu says why.
     fn save_and_quit(&mut self) {
         if let Some(g) = self.game.as_ref().filter(|g| g.sim.game_over().is_none()) {
-            if let Err(e) = save::save_slot(&g.sim, &self.root, 0, "autosave") {
+            if let Err(e) = save::save_slot(&g.sim, self.prefs.radio, &self.root, 0, "autosave") {
                 self.pause_msg = format!("NOT SAVED, SO NOT QUITTING: {}", e);
                 return;
             }
@@ -849,6 +961,7 @@ impl App {
         match self.modal {
             Modal::Pause => return self.pause_key(k),
             Modal::Lost => return self.lost_key(k),
+            Modal::Entry => return self.entry_key(k, m),
             Modal::None => {}
         }
         let blackout = self.game.as_ref().is_some_and(|g| g.sim.blackout().is_some());
@@ -884,6 +997,21 @@ impl App {
             self.user_pause = !self.user_pause;
             return;
         }
+        // E types a value on the page that has one (the aim of the camera, the scale of the map, ...)
+        if k == Key::Char('e') {
+            match self.game.as_ref().and_then(|g| Target::of_page(g.page, g.set_sel)) {
+                Some(target) => self.open_entry(target),
+                None => self.say(entry::NOTHING_TO_TYPE),
+            }
+            return;
+        }
+        // the panic key works on every page of the console
+        if k == Key::Char('r') {
+            if let Some(g) = self.game.as_mut() {
+                g.press_recover();
+            }
+            return;
+        }
         let before = self.prefs.to_text();
         self.page_key(k, m);
         if self.prefs.to_text() != before {
@@ -891,36 +1019,75 @@ impl App {
         }
     }
 
-    fn page_key(&mut self, k: Key, m: Mods) {
-        let Some(g) = self.game.as_mut() else { return };
+    /// Gives a key to the page on show; false when the page has no use for it.
+    fn page_key(&mut self, k: Key, m: Mods) -> bool {
+        let Some(g) = self.game.as_mut() else { return false };
         match g.page {
-            Page::Camera => {
-                if !camera_key(g, k, m) && k != Key::Char('x') {
-                    command_key(g, k);
+            Page::Camera => camera_key(g, k, m) || (k != Key::Char('x') && command_key(g, k, m)),
+            Page::Sensors => sensors_key(g, &mut self.prefs, k),
+            Page::Map => map_key(g, k, m) || command_key(g, k, m),
+            Page::Charts => charts_key(g, &mut self.prefs, k, m),
+            Page::Commands => commands_key(g, k) || command_key(g, k, m),
+            Page::System => false,
+            Page::Objects => objects_key(g, k),
+            Page::Settings => match save_row(g.set_sel).filter(|_| matches!(k, Key::Enter | Key::Space)) {
+                Some(mode) => {
+                    self.open_saves(mode, Screen::Game);
+                    true
                 }
+                // Enter on a number types it (Space still goes to the next of its usual values)
+                None => match Target::of_row(g.set_sel).filter(|_| k == Key::Enter) {
+                    Some(target) => {
+                        self.open_entry(target);
+                        true
+                    }
+                    None => settings_key(g, &mut self.prefs, k, m),
+                },
+            },
+        }
+    }
+
+    /// Opens the dialog that types a number (or says why it cannot be typed).
+    fn open_entry(&mut self, target: Target) {
+        let Some(g) = self.game.as_mut() else { return };
+        match entry::open(target, g, &self.prefs) {
+            Ok(e) => {
+                self.entry = Some(e);
+                self.modal = Modal::Entry;
+                self.drag = Drag::None;
             }
-            Page::Sensors => {
-                sensors_key(g, &mut self.prefs, k);
-            }
-            Page::Map => {
-                if !map_key(g, k, m) {
-                    command_key(g, k);
+            Err(why) => g.say(&why),
+        }
+    }
+
+    fn close_entry(&mut self) {
+        self.entry = None;
+        if self.modal == Modal::Entry {
+            self.modal = Modal::None;
+        }
+    }
+
+    fn entry_key(&mut self, k: Key, m: Mods) {
+        let Some(e) = self.entry.as_mut() else {
+            self.modal = Modal::None;
+            return;
+        };
+        match e.key(k, m) {
+            Outcome::Open => {}
+            Outcome::Cancel => self.close_entry(),
+            Outcome::Apply => {
+                let Some(g) = self.game.as_mut() else { return self.close_entry() };
+                let before = self.prefs.to_text();
+                match entry::apply(e, g, &mut self.prefs) {
+                    Ok(done) => {
+                        g.say(&done);
+                        self.close_entry();
+                    }
+                    Err(why) => e.error = Some(why),
                 }
-            }
-            Page::Charts => {
-                charts_key(g, &mut self.prefs, k, m);
-            }
-            Page::Commands => {
-                if !commands_key(g, k) {
-                    command_key(g, k);
+                if self.prefs.to_text() != before {
+                    let _ = self.prefs.save(&self.root);
                 }
-            }
-            Page::System => {}
-            Page::Objects => {
-                objects_key(g, k);
-            }
-            Page::Settings => {
-                settings_key(g, &mut self.prefs, k);
             }
         }
     }
@@ -933,7 +1100,7 @@ impl App {
             g.say("all slots are used: choose one to overwrite in the save screen (Esc, S)");
             return;
         };
-        match save::save_slot(&g.sim, &self.root, slot, &label) {
+        match save::save_slot(&g.sim, self.prefs.radio, &self.root, slot, &label) {
             Ok(()) => {
                 g.say(&format!("quick saved to slot {}", slot));
                 self.last_slot = Some(slot);
@@ -966,7 +1133,13 @@ impl App {
                 let ov = self.assets.overview_status().map_or("global map ready".to_string(), |s| format!("global map: {}", s));
                 let info = vec![
                     format!("data folder {}   saves folder {} ({} saved games)", self.assets.data.display(), self.root.display(), self.slots.len()),
-                    format!("{}   new games: randomness {:.3}   units {} / {}   sound {}", ov, self.prefs.level, self.prefs.units.system().name(), self.prefs.units.coord_style().name(), if self.prefs.muted { "muted" } else { "on" }),
+                    format!("{}   units {} / {}   sound {}", ov, self.prefs.units.system().name(), self.prefs.units.coord_style().name(), self.prefs.sound_text()),
+                    format!(
+                        "new games: randomness {:.3}   radio level {:.3}   max slope {}\u{b0}   (the New game form sets all three)",
+                        self.setup.level_value().unwrap_or(self.prefs.level),
+                        self.setup.radio_value().unwrap_or(self.prefs.radio),
+                        setup::slope_text(self.setup.slope_value().unwrap_or(self.prefs.slope))
+                    ),
                     "Real Mars: NASA/USGS/ESA/DLR/Caltech maps, NAIF ephemerides, human objects. See the README for sources and licences.".to_string(),
                 ];
                 let notice = self.notice.as_ref().map(|(s, _)| s.clone());
@@ -1000,6 +1173,7 @@ impl App {
         };
         if let Some(b) = g.sim.blackout().cloned() {
             screens::blackout(&mut self.canvas, &b, g.sim.earth_time(), g.sim.view_time(), self.frame);
+            system_pad(&mut self.canvas, &mut self.ui, &self.prefs, None);
             if self.modal == Modal::Pause {
                 self.ui.clear();
                 screens::pause_menu(&mut self.canvas, &mut self.ui, self.pause_sel, &self.pause_msg);
@@ -1030,6 +1204,12 @@ impl App {
                 self.ui.clear();
                 screens::game_over(&mut self.canvas, &mut self.ui, &reason, self.frame);
             }
+            Modal::Entry => {
+                self.ui.clear();
+                if let Some(e) = self.entry.as_ref() {
+                    entry::draw(&mut self.canvas, &mut self.ui, e);
+                }
+            }
             Modal::None => {}
         }
     }
@@ -1038,7 +1218,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::setup::F_LEVEL;
+    use crate::setup::{F_LEVEL, F_RADIO};
     use crate::ui::Key::*;
 
     /// An app on the real data, or `None` when the data set is not downloaded.
@@ -1124,10 +1304,9 @@ mod tests {
         assert!(a.wants_text());
         a.draw();
         // type a place and a date into the fields
-        a.handle(Ev::Key(Tab, Mods::SHIFT));
-        a.handle(Ev::Key(Tab, Mods::SHIFT));
-        a.handle(Ev::Key(Tab, Mods::SHIFT));
-        a.handle(Ev::Key(Tab, Mods::SHIFT));
+        for _ in 0..FIELDS - 1 {
+            a.handle(Ev::Key(Tab, Mods::SHIFT));
+        }
         assert_eq!(a.setup.focus, 1);
         for _ in 0..20 {
             press(&mut a, Backspace);
@@ -1149,6 +1328,81 @@ mod tests {
     }
 
     #[test]
+    fn the_new_game_form_sets_the_radio_level_by_keys_buttons_and_typing_and_refuses_nonsense() {
+        let Some((mut a, _dir)) = app() else { return };
+        let tv = a.prefs.tv;
+        press(&mut a, Char('n'));
+        assert_eq!((a.screen, a.setup.radio.text.as_str()), (Screen::Setup, "1.000"), "the form starts with the radio level of the run");
+        // F12 raises and F1 lowers it: a hundredth a press, a tenth with Shift, a thousandth with Ctrl
+        press(&mut a, F(12));
+        assert_eq!(a.setup.radio.text, "1.010");
+        a.handle(Ev::Key(F(12), Mods::SHIFT));
+        assert_eq!(a.setup.radio.text, "1.110");
+        a.handle(Ev::Key(F(1), Mods::CTRL));
+        assert_eq!(a.setup.radio.text, "1.109");
+        press(&mut a, F(1));
+        assert_eq!(a.setup.radio.text, "1.099");
+        // the buttons on the form do the same, and the other parameters stay as they were
+        assert!(click_key(&mut a, F(12)) && click_key(&mut a, F(12)));
+        assert_eq!(a.setup.radio.text, "1.119");
+        assert!(click_key(&mut a, F(1)));
+        assert_eq!(a.setup.radio.text, "1.109");
+        assert_eq!((a.setup.level.text.as_str(), a.setup.slope.text.as_str()), ("1.000", "14"));
+        // both ends are reached and stopped at
+        for _ in 0..30 {
+            a.handle(Ev::Key(F(1), Mods::SHIFT));
+        }
+        assert_eq!(a.setup.radio.text, "0.000");
+        for _ in 0..30 {
+            a.handle(Ev::Key(F(12), Mods::SHIFT));
+        }
+        assert_eq!(a.setup.radio.text, "2.000");
+        // a click on its row focuses the field and the digits typed go into it
+        click_row(&mut a, LIST_FIELD, F_RADIO, 1);
+        assert_eq!(a.setup.focus, F_RADIO);
+        for _ in 0..20 {
+            press(&mut a, Backspace);
+        }
+        a.handle(Ev::Text("0.002".into()));
+        assert_eq!(a.setup.radio.text, "0.002");
+        a.draw();
+        assert!(a.setup.valid(F_RADIO));
+        // Tab and the arrows go through all fields, the radio level being one of them
+        a.setup.focus = F_LEVEL;
+        press(&mut a, Tab);
+        assert_eq!(a.setup.focus, F_RADIO);
+        press(&mut a, Down);
+        assert_eq!(a.setup.focus, setup::F_SLOPE);
+        press(&mut a, Up);
+        press(&mut a, Up);
+        assert_eq!(a.setup.focus, F_LEVEL);
+        // nonsense is refused with the reason, and no game is started
+        for bad in ["abc", "2.5", "-1", ""] {
+            a.setup.radio.set(bad);
+            press(&mut a, Enter);
+            assert_eq!(a.screen, Screen::Setup, "{:?} starts no game", bad);
+            assert!(a.job.is_none() && a.setup.message.contains("radio level"), "{:?}: {}", bad, a.setup.message);
+        }
+        assert_eq!(a.prefs.tv, tv, "the Old-TV effect is another setting");
+    }
+
+    #[test]
+    fn f11_switches_full_screen_on_every_screen_and_it_is_not_remembered() {
+        let Some((mut a, dir)) = app() else { return };
+        assert!(!a.prefs.fullscreen);
+        press(&mut a, Key::F(11));
+        assert!(a.prefs.fullscreen, "on the menu");
+        press(&mut a, Char('n'));
+        assert_eq!(a.screen, Screen::Setup);
+        press(&mut a, Key::F(11));
+        assert!(!a.prefs.fullscreen, "on the start screen, where the keys are typed into fields");
+        assert!(a.setup.field(a.setup.focus).text.chars().all(|c| !c.is_control()));
+        press(&mut a, Key::F(11));
+        a.prefs.save(dir.path()).unwrap();
+        assert!(!Prefs::load(dir.path()).fullscreen, "a game opens in a window unless --fullscreen says otherwise");
+    }
+
+    #[test]
     fn random_keys_clicks_and_waiting_never_break_the_program() {
         let Some((mut a, _dir)) = app() else { return };
         let tile = crate::ctx::TileId::containing(setup::PRESETS[0].lon, setup::PRESETS[0].lat).unwrap();
@@ -1167,7 +1421,7 @@ mod tests {
         assert_eq!(a.screen, Screen::Game, "{:?}", a.job_error);
         let mut keys = vec![Up, Down, Left, Right, PageUp, PageDown, Home, End, Enter, Escape, Tab, Backspace, Delete, Space];
         keys.extend((1..=12).map(F));
-        keys.extend("abcdefghijklmnopqrstuvwxyz0123456789+-=[]".chars().map(Char));
+        keys.extend("abcdefghijklmnopqrstuvwxyz0123456789+-=[],./".chars().map(Char));
         let seed: u64 = std::env::var("MARS_FUZZ_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(0x5EED_1221);
         let steps: usize = std::env::var("MARS_FUZZ_STEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(1500);
         let mut rng = crate::util::Rng::new(seed);
@@ -1467,5 +1721,693 @@ mod tests {
         assert!(saved(2).is_some(), "the second D was for another slot: it only arms that one");
         press(&mut a, Char('d'));
         assert!(saved(2).is_none() && saved(1).is_some());
+    }
+
+    #[test]
+    fn the_radio_level_of_the_form_is_the_level_of_the_game_and_a_saved_game_brings_its_own_back() {
+        let Some((mut a, dir)) = app() else { return };
+        let tile = crate::ctx::TileId::containing(setup::PRESETS[0].lon, setup::PRESETS[0].lat).unwrap();
+        if !a.assets.geo.ctx.is_ready(tile) {
+            eprintln!("SKIP: the Gale CTX tile is not on this computer");
+            return;
+        }
+        a.assets.geo.ctx.set_offline(true);
+        let start = |a: &mut App, radio: &str| {
+            a.open_setup(Screen::Menu);
+            a.setup.apply_preset(0);
+            a.setup.date.set("2021-03-10 20:42:00");
+            a.setup.level.set("0");
+            a.setup.radio.set(radio);
+            press(a, Enter);
+            assert_eq!(a.screen, Screen::Loading);
+            wait_for_game(a, 240.0);
+            assert_eq!(a.screen, Screen::Game, "{:?}", a.job_error);
+        };
+        let saved = |slot: u32| save::load_slot(dir.path(), slot).ok().map(|s| s.radio);
+        assert_eq!(a.prefs.radio, 1.0);
+
+        // a game starts at the level of the form, the loading screen said so, and a quick save keeps it
+        start(&mut a, "0.25");
+        assert!(a.job_title.contains("randomness 0.000") && a.job_title.contains("radio level 0.250") && a.job_title.contains("max slope 14"), "{}", a.job_title);
+        assert_eq!(a.prefs.radio, 0.25);
+        press(&mut a, F(9));
+        assert_eq!(saved(1), Some(Some(0.25)));
+
+        // another game at another level is saved in another slot, and the level of a game is what its saves say
+        start(&mut a, "1.75");
+        assert_eq!(a.prefs.radio, 1.75);
+        press(&mut a, F(9));
+        assert_eq!((a.last_slot, saved(2)), (Some(2), Some(Some(1.75))));
+        assert_eq!(saved(1), Some(Some(0.25)), "the first game keeps its own");
+
+        // a load that is cancelled changes nothing; one that is finished brings the level of that game back
+        press(&mut a, Escape);
+        press(&mut a, Char('l'));
+        a.slot_sel = 1;
+        press(&mut a, Enter);
+        assert_eq!(a.screen, Screen::Loading);
+        assert!(a.job_title.contains("radio level 0.250"), "{}", a.job_title);
+        press(&mut a, Escape);
+        assert_eq!((a.screen, a.prefs.radio), (Screen::Saves, 1.75));
+        press(&mut a, Enter);
+        wait_for_game(&mut a, 240.0);
+        assert_eq!((a.screen, a.prefs.radio, a.last_slot), (Screen::Game, 0.25, Some(1)));
+        assert_eq!(a.setup.radio.text, "1.75", "the form keeps what was typed into it");
+
+        // a save from before the radio level was kept leaves the level of the run as it is
+        let mut old = save::load_slot(dir.path(), 2).unwrap();
+        old.radio = None;
+        a.prefs.radio = 0.5;
+        a.begin(Request::Resume(Box::new(old)), "an old save".to_string(), Screen::Saves, None, None);
+        wait_for_game(&mut a, 240.0);
+        assert_eq!((a.screen, a.prefs.radio), (Screen::Game, 0.5), "{:?}", a.job_error);
+
+        // the autosave of the program's end and the saves screen write the level of the game that runs
+        a.shutdown();
+        assert_eq!(saved(0), Some(Some(0.5)));
+        press(&mut a, Escape);
+        press(&mut a, Char('s'));
+        a.slot_sel = 3;
+        press(&mut a, Enter);
+        assert_eq!(saved(3), Some(Some(0.5)), "{}", a.save_msg);
+        // and the next run's form starts with the last level used
+        a.prefs.save(dir.path()).unwrap();
+        assert_eq!(Prefs::load(dir.path()).radio, 0.5);
+    }
+
+    /// An app with a game running at Gale, or `None` when the data or the Gale tile is not on this computer.
+    fn gale_app(level: &str) -> Option<(App, tempdir::Dir)> {
+        let (mut a, dir) = app()?;
+        let tile = crate::ctx::TileId::containing(setup::PRESETS[0].lon, setup::PRESETS[0].lat).unwrap();
+        if !a.assets.geo.ctx.is_ready(tile) {
+            eprintln!("SKIP: the Gale CTX tile is not on this computer");
+            return None;
+        }
+        a.assets.geo.ctx.set_offline(true);
+        a.open_setup(Screen::Menu);
+        a.setup.apply_preset(0);
+        a.setup.date.set("2021-03-10 20:42:00");
+        a.setup.level.set(level);
+        press(&mut a, Enter);
+        wait_for_game(&mut a, 240.0);
+        assert_eq!(a.screen, Screen::Game, "{:?}", a.job_error);
+        Some((a, dir))
+    }
+
+    fn click_row(a: &mut App, list: u16, row: usize, button: u8) {
+        a.draw();
+        let hit = a.ui.hits.iter().find(|h| h.act == Act::Row(list, row)).copied().expect("the row is on the page");
+        a.handle(Ev::Click { x: hit.rect.x + hit.rect.w / 2, y: hit.rect.y + hit.rect.h / 2, button });
+    }
+
+    #[test]
+    fn the_sound_keys_work_on_every_screen_but_the_new_game_form() {
+        let Some((mut a, dir)) = app() else { return };
+        a.prefs.volume = 0.7;
+        press(&mut a, Char(','));
+        assert_eq!(a.prefs.volume, 0.69, "a comma is a percent quieter");
+        assert_eq!(a.notice.as_ref().map(|n| n.0.as_str()), Some("volume 69 %"), "and the menu says so");
+        press(&mut a, Char('.'));
+        press(&mut a, Char('.'));
+        assert_eq!(a.prefs.volume, 0.71, "a full stop is a percent louder");
+        a.handle(Ev::Key(Char('.'), Mods::SHIFT));
+        assert_eq!(a.prefs.volume, 0.76, "with Shift five percents at a time");
+        a.handle(Ev::Key(Char(','), Mods::SHIFT));
+        assert_eq!(a.prefs.volume, 0.71);
+        a.handle(Ev::Key(Char(','), Mods::CTRL));
+        assert_eq!(a.prefs.volume, 0.709, "with Ctrl a tenth of a percent");
+        assert_eq!(a.notice.as_ref().map(|n| n.0.as_str()), Some("volume 70.9 %"));
+        assert_eq!(Prefs::load(dir.path()).volume, 0.709, "the volume is remembered");
+        // the slash mutes, and a louder volume ends the mute
+        press(&mut a, Char('/'));
+        assert!(a.prefs.muted);
+        assert_eq!(a.notice.as_ref().map(|n| n.0.as_str()), Some("sound muted: / switches it on"));
+        press(&mut a, Char('.'));
+        assert!(!a.prefs.muted && a.prefs.volume == 0.719);
+        press(&mut a, Char('/'));
+        press(&mut a, Char('/'));
+        assert!(!a.prefs.muted, "the slash is a switch");
+
+        // the same keys on the other screens
+        press(&mut a, Char('h'));
+        assert_eq!(a.screen, Screen::Help);
+        press(&mut a, Char(','));
+        assert_eq!((a.screen, a.prefs.volume), (Screen::Help, 0.709), "on the help");
+        press(&mut a, Escape);
+        a.open_saves_screen(SaveMode::Load, Screen::Menu);
+        press(&mut a, Char('.'));
+        assert_eq!((a.screen, a.prefs.volume), (Screen::Saves, 0.719), "on the saved games");
+        press(&mut a, Escape);
+
+        // on the form of a new game they are text for the fields
+        press(&mut a, Char('n'));
+        assert_eq!(a.screen, Screen::Setup);
+        for k in [',', '.', '/'] {
+            press(&mut a, Char(k));
+        }
+        assert_eq!((a.prefs.volume, a.prefs.muted), (0.719, false), "a form is typed into");
+        press(&mut a, Escape);
+
+        // with --no-sound there is no sound to change: it is said, and nothing is written
+        a.prefs.no_sound = true;
+        std::fs::remove_file(dir.path().join("prefs.txt")).unwrap();
+        press(&mut a, Char('.'));
+        press(&mut a, Char('/'));
+        assert_eq!((a.prefs.volume, a.prefs.muted), (0.719, false));
+        assert!(a.notice.as_ref().is_some_and(|n| n.0.contains("--no-sound")), "{:?}", a.notice);
+        assert!(!dir.path().join("prefs.txt").exists());
+    }
+
+    #[test]
+    fn the_console_can_be_run_with_the_mouse_and_every_button_of_a_page_is_a_key_that_page_handles() {
+        let Some((mut a, dir)) = gale_app("0") else { return };
+        a.update(0.2);
+        // the top bar stands for the keys that have no page: volume, pause, screenshot, menu
+        a.prefs.volume = 0.7;
+        assert!(click_key(&mut a, Char(',')) && a.prefs.volume == 0.69);
+        assert!(click_key(&mut a, Char('.')) && a.prefs.volume == 0.7);
+        assert!(click_key(&mut a, Char('/')) && a.prefs.muted, "the volume readout mutes");
+        assert!(click_key(&mut a, Char('.')) && !a.prefs.muted && a.prefs.volume == 0.71, "a louder volume ends the mute");
+        assert!(click_key(&mut a, Char('p')) && a.user_pause);
+        let t = a.game().unwrap().sim.earth_time();
+        a.update(1.0);
+        assert_eq!(a.game().unwrap().sim.earth_time(), t, "paused with the button");
+        assert!(click_key(&mut a, Char('p')) && !a.user_pause);
+        assert!(click_key(&mut a, F(12)));
+        assert!(std::fs::read_dir(dir.path().join("shots")).is_ok_and(|rd| rd.count() == 1), "the screenshot button writes a picture");
+        assert!(click_key(&mut a, Escape) && a.modal == Modal::Pause, "the menu button opens the pause menu");
+        press(&mut a, Escape);
+
+        // every button of every page is a key the page handles (the tabs and the top bar belong to the app)
+        for n in 1..=8u8 {
+            press(&mut a, F(n));
+            a.update(0.05);
+            a.draw();
+            let page = a.game().unwrap().page;
+            let buttons: Vec<(Key, Mods)> = a.ui.hits.iter().filter_map(|h| if let Act::Key(k, m) = h.act { Some((k, m)) } else { None }).collect();
+            for (k, m) in buttons {
+                if matches!(k, F(_) | Escape | Char('p' | ',' | '.' | '/' | 'r' | 'e')) {
+                    continue;
+                }
+                a.game_mut().unwrap().page = page;
+                assert!(a.page_key(k, m), "{:?}: the button for {:?} {:?} does nothing", page, k, m);
+            }
+        }
+        // the reductor button was one of them: normal driving again, with the waypoints of a normal plan
+        if a.game().unwrap().sim.gear_commanded() {
+            a.game_mut().unwrap().sim.send_gear(false).unwrap();
+        }
+        // the keys that were once for the keyboard only have their buttons
+        for (page, key, mods) in [(Page::Camera, Char('b'), Mods::NONE), (Page::Camera, Char('k'), Mods::SHIFT), (Page::Charts, Char('u'), Mods::NONE), (Page::Charts, Home, Mods::NONE), (Page::Map, Char('w'), Mods::NONE)] {
+            press(&mut a, F(page.number()));
+            a.update(0.05);
+            a.draw();
+            assert!(a.ui.hits.iter().any(|h| h.act == Act::Key(key, mods)), "{:?} has a button for {:?} {:?}", page, key, mods);
+        }
+
+        // the keyboard's way to what a click does on the map: the arrow keys move it, W puts a waypoint at its middle
+        press(&mut a, F(3));
+        a.update(0.05);
+        a.draw();
+        let g = a.game_mut().unwrap();
+        g.plan.clear();
+        g.map.centre = None;
+        g.map.set_preset(4);
+        press(&mut a, Char('w'));
+        assert!(a.game().unwrap().plan.is_empty(), "a map that follows the rover has no middle to point at");
+        assert!(a.game().unwrap().toast_text().is_some_and(|t| t.contains("move the map first")), "{:?}", a.game().unwrap().toast_text());
+        press(&mut a, Right);
+        a.draw();
+        let centre = a.game().unwrap().map.centre.expect("an arrow key moves the map");
+        press(&mut a, Char('w'));
+        let plan = a.game().unwrap().plan.clone();
+        assert_eq!(plan.len(), 1, "{:?}", a.game().unwrap().toast_text());
+        assert!((plan[0].0 - centre.0).abs() < 1e-9 && (plan[0].1 - centre.1).abs() < 1e-9, "{:?} {:?}", plan, centre);
+        assert!(click_key(&mut a, Char('w')), "the button");
+        assert_eq!(a.game().unwrap().plan.len(), 2);
+
+        // the cross and W agree where the map has no middle to move or keeps its middle short of the one that was asked for
+        let g = a.game_mut().unwrap();
+        g.plan.clear();
+        g.map.set_extent(0.0);
+        g.map.centre = None;
+        press(&mut a, Right);
+        assert!(a.game().unwrap().map.centre.is_none(), "a global map has nothing to move");
+        a.game_mut().unwrap().map.centre = Some((90.0, 0.0));
+        press(&mut a, Char('w'));
+        assert!(a.game().unwrap().plan.is_empty(), "no cross on a global map, so no waypoint at it");
+        assert!(a.game().unwrap().toast_text().is_some_and(|t| t.contains("zoom in first")), "{:?}", a.game().unwrap().toast_text());
+        let g = a.game_mut().unwrap();
+        g.map.set_preset(4);
+        g.map.centre = Some((137.0, 90.0));
+        g.plan = vec![(137.0, 80.0)];
+        press(&mut a, Char('w'));
+        assert_eq!(a.game().unwrap().plan.last(), Some(&(137.0, 88.0)), "the cross of a map at a pole is drawn 2 degrees short of it");
+    }
+
+    #[test]
+    fn the_panic_key_and_button_work_on_every_page_and_a_slope_stop_puts_the_button_on_every_page() {
+        use crate::sim::{CmdEvent, CmdKind, CmdState, Stamped};
+        let Some((mut a, _dir)) = gale_app("0") else { return };
+        a.update(0.2);
+        assert!(a.game().unwrap().sim.blackout().is_none(), "the test needs an uplink");
+        let panic_buttons = |a: &mut App, n: u8| {
+            press(a, F(n));
+            a.update(0.05);
+            a.draw();
+            a.ui.hits.iter().filter(|h| h.act == Act::Key(Char('r'), Mods::NONE)).count()
+        };
+        let last = |a: &App| a.game().unwrap().sim.cmds.last().map(|c| c.kind.clone());
+
+        // nothing has stopped the rover: no banner, only the Commands page (F5) has its own button
+        for n in 1..=8u8 {
+            assert_eq!(panic_buttons(&mut a, n), usize::from(n == 5), "F{}", n);
+        }
+        // R is the panic key of every page, and a recovery can be sent whenever the operator wants
+        for n in 1..=8u8 {
+            press(&mut a, F(n));
+            let before = a.game().unwrap().sim.cmds.len();
+            press(&mut a, Char('r'));
+            assert_eq!(a.game().unwrap().sim.cmds.len(), before + 1, "F{}", n);
+            assert!(matches!(last(&a), Some(CmdKind::Recover { plan: None })), "F{}", n);
+            let toast = a.game().unwrap().toast_text().map(String::from);
+            assert!(toast.as_deref().is_some_and(|t| t.starts_with("RECOVER #")), "F{}: {:?}", n, toast);
+        }
+
+        // a slope stopped the rover and Earth has heard of it: the red banner with the button is on every page, and it does what R does
+        let g = a.game_mut().unwrap();
+        let id = g.sim.send_drive(vec![(137.45, -4.59)], 1.0).unwrap();
+        let (e, i) = (g.sim.earth_time(), g.sim.cmds.iter().position(|c| c.id == id).unwrap());
+        g.sim.cmds[i].events.push(Stamped { t: e, known: e, v: CmdEvent::State(CmdState::Aborted("WHEELS SLIPPING ON 20\u{b0} SLOPE (LIMIT 14\u{b0})".into())) });
+        assert!(g.sim.slope_fault_known());
+        for n in 1..=8u8 {
+            assert_eq!(panic_buttons(&mut a, n), 1 + usize::from(n == 5), "F{}: the banner (and the page's own button)", n);
+        }
+        press(&mut a, F(1));
+        let before = a.game().unwrap().sim.cmds.len();
+        assert!(click_key(&mut a, Char('r')));
+        assert_eq!(a.game().unwrap().sim.cmds.len(), before + 1);
+        assert!(matches!(last(&a), Some(CmdKind::Recover { plan: None })));
+        assert!(!a.game().unwrap().sim.slope_fault_known(), "the recovery is the newest command now");
+        assert_eq!(panic_buttons(&mut a, 1), 0, "so the banner is gone");
+
+        // T is the reductor on the pages that take commands, and the button of the Commands page is the same key
+        for (n, low) in [(1u8, true), (3, false), (5, true)] {
+            press(&mut a, F(n));
+            press(&mut a, Char('t'));
+            assert_eq!(a.game().unwrap().sim.gear_commanded(), low, "F{}", n);
+            assert!(matches!(last(&a), Some(CmdKind::Gear { low: l }) if l == low), "F{}", n);
+        }
+        assert!(click_key(&mut a, Char('t')) && !a.game().unwrap().sim.gear_commanded(), "the button leaves it");
+    }
+
+    #[test]
+    fn every_page_repaints_every_pixel_so_that_nothing_stale_shows_between_its_parts() {
+        const STALE: crate::gfx::Color = crate::gfx::rgb(250, 3, 251);
+        let Some((mut a, _dir)) = gale_app("0") else { return };
+        for n in 1..=8u8 {
+            press(&mut a, F(n));
+            a.update(0.05);
+            a.canvas.clear(STALE);
+            a.draw();
+            let rows: Vec<i32> = (0..H as i32).filter(|&y| (0..W as i32).any(|x| a.canvas.get(x, y) == STALE)).collect();
+            assert!(rows.is_empty(), "F{}: the rows {:?} keep what an earlier screen left there", n, rows);
+        }
+    }
+
+    #[test]
+    fn the_rows_of_the_system_page_stay_inside_their_panels() {
+        use crate::pages::CONTENT_Y;
+        use crate::sim::{CmdEvent, CmdState, Stamped};
+        let Some((mut a, _dir)) = gale_app("0") else { return };
+        press(&mut a, F(6));
+        a.update(0.05);
+        a.draw();
+        // the five panels of the page: nothing may be written over the line along the bottom of any of them
+        for (x, y, w, h) in [(4, 4, 392, 168), (400, 4, 396, 168), (4, 178, 392, 166), (400, 178, 396, 166), (4, 350, 792, 164)] {
+            let line = CONTENT_Y + y + h - 1;
+            for px in x..x + w {
+                assert_eq!(a.canvas.get(px, line), pal::BORDER, "the panel at ({}, {}) has something over its bottom line at x = {}", x, y, px);
+            }
+        }
+        // and it also holds in the low range, whose row is the longest one
+        let g = a.game_mut().unwrap();
+        let id = g.sim.send_gear(true).unwrap();
+        let (e, i) = (g.sim.earth_time(), g.sim.cmds.iter().position(|c| c.id == id).unwrap());
+        g.sim.cmds[i].events.push(Stamped { t: e, known: e, v: CmdEvent::State(CmdState::Completed) });
+        assert!(g.sim.gear_known(e), "Earth knows the rover is in the low range");
+        a.draw();
+        for px in 4..396 {
+            assert_eq!(a.canvas.get(px, CONTENT_Y + 178 + 166 - 1), pal::BORDER, "x = {}", px);
+        }
+    }
+
+    #[test]
+    fn the_log_scale_of_a_chart_is_a_key_and_a_button_kept_for_the_next_run_and_refused_for_signed_readings() {
+        use crate::charts::{log_on, log_scale_ok, PLOT};
+        use crate::telemetry::{ch, NCH};
+        let Some((mut a, dir)) = gale_app("0") else { return };
+        press(&mut a, F(4));
+        a.update(0.05);
+        a.draw();
+        // what a log scale is for: the readings of those charts are never below zero, in the two hours the game starts with
+        let history = a.game().unwrap().sim.history_visible().to_vec();
+        assert!(history.len() > 100);
+        for s in &history {
+            for c in (0..NCH).filter(|c| log_scale_ok(*c)) {
+                assert!(s.v[c] >= 0.0 && s.v[c].is_finite(), "channel {} is {} at {}", c, s.v[c], s.t);
+            }
+        }
+        assert!(history.iter().all(|s| s.v[ch::LIGHT] > 0.0), "there is always starlight: the light level never reaches zero");
+        assert!((0..NCH).any(|c| !log_scale_ok(c) && history.iter().any(|s| s.v[c] < 0.0)), "and some of the charts that have no log scale are below zero");
+
+        let toast = |a: &App| a.game().unwrap().toast_text().map(String::from).unwrap_or_default();
+        let on_disk = |bit: usize| Prefs::load(dir.path()).chart_log >> bit & 1;
+        let l_buttons = |a: &mut App| {
+            a.draw();
+            a.ui.hits.iter().filter(|h| h.act == Act::Key(Char('l'), Mods::NONE)).count()
+        };
+        let plot = |a: &mut App| {
+            a.draw();
+            let c = &a.canvas;
+            (PLOT.y - 4..PLOT.bottom() + 4).flat_map(|y| (PLOT.x - 56..PLOT.right()).map(move |x| (x, y))).map(|(x, y)| c.get(x, y)).collect::<Vec<_>>()
+        };
+        // the note beside the name of the chart
+        let note_pixels = |a: &mut App| {
+            a.draw();
+            (48..62).flat_map(|y| (300..600).map(move |x| (x, y))).filter(|&(x, y)| a.canvas.get(x, y) != pal::BG).count()
+        };
+
+        // a chart is linear until L; the key turns the log scale on and off, says so, and writes it to the preferences
+        a.game_mut().unwrap().chart.sel = ch::LIGHT;
+        let (linear, plain_note) = (plot(&mut a), note_pixels(&mut a));
+        assert_eq!((a.prefs.chart_log, on_disk(ch::LIGHT)), (0, 0));
+        assert_eq!(l_buttons(&mut a), 1, "the button is there");
+        press(&mut a, Char('l'));
+        assert!(log_on(&a.prefs, ch::LIGHT) && !log_on(&a.prefs, ch::PRESSURE), "only this chart");
+        assert_eq!(toast(&a), "Light level: log scale");
+        assert_eq!(on_disk(ch::LIGHT), 1, "the next run remembers it");
+        let log = plot(&mut a);
+        assert_ne!(linear, log, "the picture of the chart changes");
+        assert!(note_pixels(&mut a) > plain_note, "and a note says LOG SCALE");
+        press(&mut a, Char('l'));
+        assert!(!log_on(&a.prefs, ch::LIGHT) && toast(&a) == "Light level: linear scale" && on_disk(ch::LIGHT) == 0);
+        assert_eq!(plot(&mut a), linear, "linear again, as it was");
+
+        // the mouse does the same through the button
+        assert!(click_key(&mut a, Char('l')) && log_on(&a.prefs, ch::LIGHT));
+        assert_eq!(plot(&mut a), log);
+
+        // each chart has its own scale, the choice stays with the chart when another is shown and when the page is left
+        press(&mut a, Down);
+        assert_eq!(a.game().unwrap().chart.sel, ch::LIGHT + 1);
+        assert!(!log_on(&a.prefs, a.game().unwrap().chart.sel));
+        press(&mut a, F(2));
+        press(&mut a, F(4));
+        press(&mut a, Up);
+        assert!(log_on(&a.prefs, ch::LIGHT));
+
+        // the charts with readings below zero refuse it, with the reason; the button is there and does the same
+        for c in [ch::AIR_TEMP, ch::LV, ch::ALTITUDE, ch::PITCH, ch::LON] {
+            a.game_mut().unwrap().chart.sel = c;
+            let before = a.prefs.chart_log;
+            assert_eq!(l_buttons(&mut a), 1, "the button of channel {} is there, and says n/a", c);
+            press(&mut a, Char('l'));
+            assert!(toast(&a).contains("never negative"), "{}", toast(&a));
+            assert!(click_key(&mut a, Char('l')));
+            assert_eq!((a.prefs.chart_log, log_on(&a.prefs, c)), (before, false), "channel {}", c);
+        }
+        // a preference file written by hand cannot put a log scale on a chart that cannot have one
+        a.prefs = Prefs::from_text(&format!("chartlog={:x}\n", 1u64 << ch::AIR_TEMP | 1 << ch::LIGHT));
+        assert!(!log_on(&a.prefs, ch::AIR_TEMP) && log_on(&a.prefs, ch::LIGHT));
+        a.game_mut().unwrap().chart.sel = ch::AIR_TEMP;
+        a.draw();
+    }
+
+    #[test]
+    fn the_random_and_radio_levels_and_the_max_slope_change_in_the_settings_only_with_allow_params_edit() {
+        let Some((mut a, _dir)) = gale_app("1") else { return };
+        press(&mut a, F(8));
+        a.update(0.05);
+        a.draw();
+        let level = |a: &App| a.game().unwrap().sim.chaos.level();
+        let slope = |a: &App| a.game().unwrap().sim.max_slope();
+        assert_eq!((level(&a), a.prefs.radio, slope(&a)), (1.0, 1.0, 14.0));
+        // without the switch all three rows are locked, for the keyboard and for the mouse, and they say why
+        for row in [ROW_RANDOM, ROW_RADIO, ROW_SLOPE] {
+            a.game_mut().unwrap().set_sel = row;
+            a.game_mut().unwrap().say("");
+            press(&mut a, Right);
+            assert!(a.game().unwrap().toast_text().is_some_and(|t| t.contains("--allow-params-edit")), "{:?}", a.game().unwrap().toast_text());
+            press(&mut a, Enter);
+            click_row(&mut a, LIST_SET, row, 1);
+            click_row(&mut a, LIST_SET, row, 3);
+        }
+        assert_eq!((level(&a), a.prefs.radio, slope(&a)), (1.0, 1.0, 14.0), "locked");
+        assert_eq!(a.game().unwrap().sim.rover.max_slope, 14.0, "the rover keeps its climb ability");
+        // a row that is not a parameter works as before
+        a.game_mut().unwrap().set_sel = ROW_SCANLINES;
+        let lines = a.prefs.scanlines;
+        press(&mut a, Enter);
+        assert_ne!(a.prefs.scanlines, lines);
+
+        a.prefs.params_edit = true;
+        a.game_mut().unwrap().set_sel = ROW_RANDOM;
+        press(&mut a, Right);
+        assert!((level(&a) - 1.01).abs() < 1e-6, "a key is a hundredth: {}", level(&a));
+        press(&mut a, Left);
+        press(&mut a, Left);
+        assert!((level(&a) - 0.99).abs() < 1e-6, "{}", level(&a));
+        a.handle(Ev::Key(Left, Mods::SHIFT));
+        assert!((level(&a) - 0.89).abs() < 1e-6, "Shift is a tenth: {}", level(&a));
+        a.handle(Ev::Key(Right, Mods::CTRL));
+        assert!((level(&a) - 0.891).abs() < 1e-6, "Ctrl is a thousandth: {}", level(&a));
+        press(&mut a, Space);
+        assert_eq!(level(&a), 1.0, "Space goes to the next of the round levels");
+        click_row(&mut a, LIST_SET, ROW_RANDOM, 1);
+        assert_eq!(level(&a), 1.5, "a left click too");
+        click_row(&mut a, LIST_SET, ROW_RANDOM, 3);
+        assert!((level(&a) - 1.49).abs() < 1e-6, "and a right click goes back by a step");
+        let state = a.game().unwrap().sim.state();
+        assert!((state.level - 1.49).abs() < 1e-6, "a saved game keeps the level");
+
+        a.game_mut().unwrap().set_sel = ROW_RADIO;
+        press(&mut a, Right);
+        assert!((a.prefs.radio - 1.01).abs() < 1e-6);
+        press(&mut a, Space);
+        assert_eq!(a.prefs.radio, 1.5);
+        click_row(&mut a, LIST_SET, ROW_RADIO, 3);
+        assert!((a.prefs.radio - 1.49).abs() < 1e-6);
+        assert!((level(&a) - 1.49).abs() < 1e-6, "the radio level is not the random level");
+
+        a.game_mut().unwrap().set_sel = ROW_SLOPE;
+        press(&mut a, Right);
+        assert!((slope(&a) - 14.1).abs() < 1e-9, "a key is a tenth of a degree: {}", slope(&a));
+        a.handle(Ev::Key(Right, Mods::SHIFT));
+        assert!((slope(&a) - 15.1).abs() < 1e-9, "Shift is a degree: {}", slope(&a));
+        a.handle(Ev::Key(Left, Mods::CTRL));
+        assert!((slope(&a) - 15.09).abs() < 1e-9, "Ctrl is a hundredth: {}", slope(&a));
+        press(&mut a, Space);
+        assert_eq!(slope(&a), 20.0, "Space goes to the next of the usual climb abilities");
+        click_row(&mut a, LIST_SET, ROW_SLOPE, 3);
+        assert!((slope(&a) - 19.9).abs() < 1e-9, "a right click steps back");
+        click_row(&mut a, LIST_SET, ROW_SLOPE, 1);
+        assert_eq!(slope(&a), 20.0, "a left click goes to the next usual one");
+        assert_eq!(a.game().unwrap().sim.rover.max_slope, 20.0, "the rover climbs by it at once");
+        assert_eq!(a.game().unwrap().sim.state().max_slope, 20.0, "a saved game keeps it");
+        for _ in 0..170 {
+            press(&mut a, Left);
+        }
+        assert_eq!(slope(&a), 4.0, "Left stops at the hardest game");
+        for _ in 0..60 {
+            a.handle(Ev::Key(Right, Mods::SHIFT));
+        }
+        assert_eq!(slope(&a), 60.0, "Right stops at the most extreme climber");
+        press(&mut a, Space);
+        assert_eq!(slope(&a), 4.0, "Space after the last goes round to the first");
+        assert!((level(&a) - 1.49).abs() < 1e-6 && (a.prefs.radio - 1.49).abs() < 1e-6, "the other two parameters are not touched");
+    }
+
+    /// Types text into the dialog that is open, as the keyboard does.
+    fn type_text(a: &mut App, s: &str) {
+        assert!(a.wants_text(), "a dialog that takes text is open");
+        a.handle(Ev::Text(s.to_string()));
+    }
+
+    fn open_page(a: &mut App, n: u8) {
+        press(a, F(n));
+        a.update(0.05);
+        a.draw();
+    }
+
+    #[test]
+    fn e_types_a_number_on_each_page_enter_applies_it_and_escape_leaves_everything_as_it_was() {
+        let Some((mut a, _dir)) = gale_app("1") else { return };
+        a.update(0.2);
+
+        // the camera: the aim and the field of view, field by field
+        open_page(&mut a, 1);
+        assert!(!a.wants_text());
+        press(&mut a, Char('e'));
+        assert_eq!(a.modal, Modal::Entry);
+        type_text(&mut a, "123.5");
+        press(&mut a, Tab);
+        type_text(&mut a, "12");
+        press(&mut a, Tab);
+        type_text(&mut a, "0.01");
+        press(&mut a, Enter);
+        assert_eq!((a.modal, a.wants_text()), (Modal::None, false));
+        let cam = &a.game().unwrap().cam;
+        assert_eq!((cam.az, cam.el, cam.fov), (123.5, 12.0, 0.01));
+        // Escape changes nothing, and a wrong value stays in the dialog with its reason
+        press(&mut a, Char('e'));
+        type_text(&mut a, "300");
+        press(&mut a, Escape);
+        assert_eq!((a.modal, a.game().unwrap().cam.az), (Modal::None, 123.5));
+        press(&mut a, Char('e'));
+        type_text(&mut a, "9999");
+        press(&mut a, Enter);
+        assert_eq!(a.modal, Modal::Entry, "9999 degrees of azimuth is not a number to take");
+        assert!(a.entry.as_ref().is_some_and(|e| e.error.is_some()));
+        assert_eq!(a.game().unwrap().cam.az, 123.5);
+        // the keys of the console are not for the console while a number is typed
+        let volume = a.prefs.volume;
+        for k in [',', '.', '/', 'p'] {
+            press(&mut a, Char(k));
+        }
+        assert_eq!((a.prefs.volume, a.prefs.muted, a.user_pause, a.modal), (volume, false, false, Modal::Entry));
+        press(&mut a, Escape);
+        assert_eq!(a.modal, Modal::None);
+
+        // the map: the scale, and a centre that was not typed is left alone
+        open_page(&mut a, 3);
+        press(&mut a, Char('e'));
+        type_text(&mut a, "2.5");
+        press(&mut a, Enter);
+        let map = &a.game().unwrap().map;
+        assert!((map.extent_km - 2.5).abs() < 1e-9 && map.centre.is_none(), "{:?} {:?}", map.extent_km, map.centre);
+        assert!(click_key(&mut a, Char('e')), "the map has a button for it");
+        assert_eq!(a.modal, Modal::Entry);
+        press(&mut a, Escape);
+
+        // the commands: the speed limit; the charts: the length of the window
+        open_page(&mut a, 5);
+        press(&mut a, Char('e'));
+        type_text(&mut a, "3.25");
+        press(&mut a, Enter);
+        assert_eq!(a.game().unwrap().speed_kmh, 3.25);
+        assert!(click_key(&mut a, Char('e')), "the commands have a button for it");
+        press(&mut a, Escape);
+        open_page(&mut a, 4);
+        press(&mut a, Char('e'));
+        type_text(&mut a, "37");
+        press(&mut a, Enter);
+        assert_eq!(a.game().unwrap().chart.window_s(0.0), 37.0 * 60.0);
+        assert!(click_key(&mut a, Char('e')), "and so do the charts");
+        press(&mut a, Escape);
+
+        // the pages that have nothing to type say so
+        open_page(&mut a, 6);
+        press(&mut a, Char('e'));
+        assert_eq!(a.modal, Modal::None);
+        assert!(a.game().unwrap().toast_text().is_some_and(|t| t.contains("E types a value")), "{:?}", a.game().unwrap().toast_text());
+    }
+
+    #[test]
+    fn the_settings_type_their_numbers_with_e_enter_and_a_button_and_the_locked_ones_say_why_not() {
+        let Some((mut a, _dir)) = gale_app("1") else { return };
+        a.update(0.2);
+        open_page(&mut a, 8);
+        let buttons = |a: &mut App, row: usize| -> usize {
+            a.draw();
+            a.ui.hits.iter().filter(|h| matches!(h.act, Act::Row(LIST_SET_BTN, i) if i / 3 == row)).count()
+        };
+        // a row that is not a number has no buttons for one, a locked parameter has none either
+        for row in [ROW_SCANLINES, ROW_RANDOM, ROW_RADIO, ROW_SLOPE, ROW_SAVE] {
+            assert_eq!(buttons(&mut a, row), 0, "row {}", row);
+        }
+        assert_eq!(buttons(&mut a, ROW_VOLUME), 3, "[-] [+] [TYPE]");
+        a.game_mut().unwrap().set_sel = ROW_SCANLINES;
+        press(&mut a, Char('e'));
+        assert_eq!(a.modal, Modal::None);
+        assert!(a.game().unwrap().toast_text().is_some_and(|t| t.contains("E types a value")));
+        for row in [ROW_RANDOM, ROW_RADIO, ROW_SLOPE] {
+            a.game_mut().unwrap().set_sel = row;
+            a.game_mut().unwrap().say("");
+            for k in [Char('e'), Enter] {
+                press(&mut a, k);
+                assert_eq!(a.modal, Modal::None, "row {} is locked", row);
+                assert!(a.game().unwrap().toast_text().is_some_and(|t| t.contains("--allow-params-edit")), "{:?}", a.game().unwrap().toast_text());
+            }
+        }
+
+        // the volume: E, Enter and the buttons
+        a.game_mut().unwrap().set_sel = ROW_VOLUME;
+        a.prefs.volume = 0.7;
+        press(&mut a, Char('e'));
+        type_text(&mut a, "35.5");
+        press(&mut a, Enter);
+        assert_eq!(a.prefs.volume, 0.355);
+        press(&mut a, Enter);
+        assert_eq!(a.modal, Modal::Entry, "Enter on a number types it");
+        type_text(&mut a, "0");
+        press(&mut a, Enter);
+        assert_eq!((a.prefs.volume, a.modal), (0.0, Modal::None), "0 is a volume");
+        let button = |a: &mut App, row: usize, kind: usize, mods: Mods| {
+            a.draw();
+            let h = a.ui.hits.iter().find(|h| h.act == Act::Row(LIST_SET_BTN, row * 3 + kind)).copied().expect("the button is there");
+            a.handle(Ev::Mods(mods));
+            a.handle(Ev::Click { x: h.rect.x + h.rect.w / 2, y: h.rect.y + h.rect.h / 2, button: 1 });
+            a.handle(Ev::Mods(Mods::NONE));
+        };
+        button(&mut a, ROW_VOLUME, 1, Mods::NONE);
+        assert_eq!(a.prefs.volume, 0.01, "[+] is a percent");
+        button(&mut a, ROW_VOLUME, 1, Mods::SHIFT);
+        assert!((a.prefs.volume - 0.06).abs() < 1e-6, "Shift is five percent: {}", a.prefs.volume);
+        button(&mut a, ROW_VOLUME, 0, Mods::CTRL);
+        assert!((a.prefs.volume - 0.059).abs() < 1e-6, "Ctrl is a tenth of a percent: {}", a.prefs.volume);
+        button(&mut a, ROW_VOLUME, 2, Mods::NONE);
+        assert_eq!(a.modal, Modal::Entry, "[TYPE]");
+        press(&mut a, Escape);
+        assert!((a.prefs.volume - 0.059).abs() < 1e-6, "Escape leaves it");
+
+        // with --allow-params-edit the parameters of the world have the buttons and the dialog too
+        a.prefs.params_edit = true;
+        for row in [ROW_RANDOM, ROW_RADIO, ROW_SLOPE] {
+            assert_eq!(buttons(&mut a, row), 3, "row {}", row);
+        }
+        a.game_mut().unwrap().set_sel = ROW_RADIO;
+        press(&mut a, Char('e'));
+        type_text(&mut a, "0,002");
+        press(&mut a, Enter);
+        assert_eq!(a.prefs.radio, 0.002, "a comma is a decimal point");
+        button(&mut a, ROW_RADIO, 1, Mods::SHIFT);
+        assert!((a.prefs.radio - 0.102).abs() < 1e-6, "{}", a.prefs.radio);
+        a.game_mut().unwrap().set_sel = ROW_RANDOM;
+        press(&mut a, Enter);
+        type_text(&mut a, "1.25");
+        press(&mut a, Enter);
+        assert_eq!(a.game().unwrap().sim.chaos.level(), 1.25);
+        a.game_mut().unwrap().set_sel = ROW_SLOPE;
+        press(&mut a, Char('e'));
+        type_text(&mut a, "37.25");
+        press(&mut a, Enter);
+        assert_eq!(a.game().unwrap().sim.max_slope(), 37.25);
+        button(&mut a, ROW_SLOPE, 0, Mods::NONE);
+        assert!((a.game().unwrap().sim.max_slope() - 37.15).abs() < 1e-9);
+        press(&mut a, Char('e'));
+        type_text(&mut a, "61");
+        press(&mut a, Enter);
+        assert_eq!(a.modal, Modal::Entry, "61 degrees is too much of a climb");
+        press(&mut a, Escape);
+        assert!((a.game().unwrap().sim.max_slope() - 37.15).abs() < 1e-9);
+
+        // without sound there is no volume to type
+        a.prefs.no_sound = true;
+        assert_eq!(buttons(&mut a, ROW_VOLUME), 0);
+        a.game_mut().unwrap().set_sel = ROW_VOLUME;
+        press(&mut a, Char('e'));
+        assert_eq!(a.modal, Modal::None);
+        assert!(a.game().unwrap().toast_text().is_some_and(|t| t.contains("--no-sound")), "{:?}", a.game().unwrap().toast_text());
     }
 }

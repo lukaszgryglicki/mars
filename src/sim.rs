@@ -17,7 +17,8 @@ use crate::comms::{link_state, LinkKind, LinkState};
 use crate::env::Site;
 use crate::ground::{Ground, HorizonMask};
 use crate::objects::Catalog;
-use crate::rover::{DriveCtx, DriveOutcome, Rover};
+use crate::recover::{way_out, RecoverPlan};
+use crate::rover::{is_slope_fault, DriveCtx, DriveOutcome, Limits, Rover, LOW_RANGE_MAX_LEG_M, LOW_RANGE_SPEED_MS};
 use crate::telemetry::*;
 use crate::util::*;
 use crate::world;
@@ -67,6 +68,10 @@ pub enum CmdKind {
     Stop,
     Speed(f64),
     Cancel(u32),
+    /// Engage (`low`) or leave the low range, the reductor; the command waits in the queue like a drive.
+    Gear { low: bool },
+    /// Find a way out of a trap and drive it. The rover makes the plan when the command reaches it.
+    Recover { plan: Option<RecoverPlan> },
 }
 
 impl CmdKind {
@@ -76,6 +81,18 @@ impl CmdKind {
             CmdKind::Stop => "STOP AND CLEAR QUEUE".to_string(),
             CmdKind::Speed(v) => format!("SPEED LIMIT {:.1} KM/H", v * 3.6),
             CmdKind::Cancel(id) => format!("CANCEL COMMAND #{}", id),
+            CmdKind::Gear { low: true } => "REDUCTOR ON: CLIMBS MORE, AT MOST 5 KM/H, ONE WP UP TO 1 KM".to_string(),
+            CmdKind::Gear { low: false } => "REDUCTOR OFF: NORMAL DRIVING".to_string(),
+            CmdKind::Recover { .. } => "RECOVER: WAY OUT, ONE WP UP TO 1 KM".to_string(),
+        }
+    }
+
+    /// The waypoints the rover drives for it: those of a drive, or the way out of a recovery once the rover has made its plan.
+    pub fn route(&self) -> Vec<(f64, f64)> {
+        match self {
+            CmdKind::Drive { wps, .. } => wps.clone(),
+            CmdKind::Recover { plan: Some(p) } => vec![(p.lon, p.lat)],
+            _ => Vec::new(),
         }
     }
 }
@@ -141,13 +158,19 @@ impl Command {
     pub fn received_at(&self, e: f64) -> Option<f64> {
         self.events.iter().find(|ev| ev.known <= e && ev.v == CmdEvent::State(CmdState::Received)).map(|ev| ev.t)
     }
+    /// The Earth time at which the first news of the command reached the operator (that the rover has it), if it has by `e`.
+    pub fn news_at(&self, e: f64) -> Option<f64> {
+        self.events.iter().find(|ev| ev.known <= e && ev.v == CmdEvent::State(CmdState::Received)).map(|ev| ev.known)
+    }
     pub fn reached_at(&self, e: f64) -> usize {
         self.events.iter().filter(|ev| ev.known <= e).filter_map(|ev| if let CmdEvent::Reached(n) = ev.v { Some(n) } else { None }).max().unwrap_or(0)
     }
-    pub fn waypoints(&self) -> usize {
+    /// The waypoints the operator can know the command to drive at Earth time `e`: those of a drive, and for a recovery the
+    /// one waypoint of the rover's plan once Earth has heard that the rover is under way.
+    pub fn route_at(&self, e: f64) -> Vec<(f64, f64)> {
         match &self.kind {
-            CmdKind::Drive { wps, .. } => wps.len(),
-            _ => 0,
+            CmdKind::Recover { .. } if !self.events.iter().any(|ev| ev.known <= e && ev.v == CmdEvent::State(CmdState::Executing)) => Vec::new(),
+            k => k.route(),
         }
     }
 }
@@ -218,6 +241,8 @@ pub struct StartSpec {
     /// Earth date and time of the start, seconds since 1970 (UTC).
     pub unix: f64,
     pub heading_deg: f64,
+    /// The steepest slope the rover climbs on loose sand, degrees (`rover::Limits`).
+    pub max_slope_deg: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -227,8 +252,9 @@ pub(crate) struct Exec {
 }
 
 /// Builds a ground whose map data is centred on a longitude and latitude (used when the rover has left the area the
-/// current one covers); the third argument is the anchor of the current local frame.
-pub type GroundFactory = Box<dyn Fn(f64, f64, (f64, f64)) -> Option<Arc<dyn Ground>> + Send + Sync>;
+/// current one covers); the third argument is the anchor of the current local frame, the fourth the randomness of the game
+/// as it is then (it can change while the game runs).
+pub type GroundFactory = Box<dyn Fn(f64, f64, (f64, f64), Chaos) -> Option<Arc<dyn Ground>> + Send + Sync>;
 
 pub struct Sim {
     pub astro: Arc<Astro>,
@@ -245,6 +271,8 @@ pub struct Sim {
     pub(crate) queue: VecDeque<usize>,
     pub(crate) exec: Option<Exec>,
     pub(crate) speed_limit: f64,
+    /// The low range (the reductor) is engaged.
+    pub(crate) gear_low: bool,
     pub history: Vec<Stamped<[f32; NCH]>>,
     pub(crate) hist_unsent: usize,
     pub(crate) next_sample_t: f64,
@@ -257,6 +285,8 @@ pub struct Sim {
     pub(crate) pending_cmd: Vec<(usize, usize)>,
     pub(crate) link: LinkState,
     pub(crate) link_t: f64,
+    /// The relay delay the link is heading for; `link.delay_s` follows it slowly (see `comms::lag_step`).
+    pub(crate) lag_goal: f64,
     pub(crate) down_since: Option<f64>,
     pub(crate) mask: HorizonMask,
     pub(crate) mask_ground: u64,
@@ -287,10 +317,12 @@ pub struct Sim {
 impl Sim {
     pub fn new(astro: Arc<Astro>, catalog: Arc<Catalog>, ground: Arc<dyn Ground>, chaos: Chaos, spec: &StartSpec) -> Result<Sim, String> {
         let (x, y) = ground.to_xy(spec.lon, spec.lat);
-        let rover = Rover::new(&*ground, x, y, spec.heading_deg);
+        let mut rover = Rover::new(&*ground, x, y, spec.heading_deg);
+        rover.max_slope = Limits::new(spec.max_slope_deg, false).max_slope;
         let mask = HorizonMask::build(&*ground, x, y);
         let (lon, lat) = ground.to_lonlat(x, y);
-        let link = link_state(&astro, et_from_unix(spec.unix), lon, lat, rover.z, 0.5, &|az| mask.at(az)).ok_or("the planetary ephemeris does not cover this date")?;
+        let grid_deg = ground.convergence(x, y) / DEG;
+        let link = link_state(&astro, et_from_unix(spec.unix), lon, lat, rover.z, 0.5, &|az| mask.at(az - grid_deg)).ok_or("the planetary ephemeris does not cover this date")?;
         let mask_ground = ground.id();
         let mut sim = Sim {
             astro,
@@ -306,6 +338,7 @@ impl Sim {
             queue: VecDeque::new(),
             exec: None,
             speed_limit: MAX_SPEED_MS,
+            gear_low: false,
             history: Vec::new(),
             hist_unsent: 0,
             next_sample_t: 0.0,
@@ -316,6 +349,7 @@ impl Sim {
             log: Vec::new(),
             log_unsent: 0,
             pending_cmd: Vec::new(),
+            lag_goal: link.delay_s,
             link,
             link_t: spec.unix,
             down_since: None,
@@ -533,14 +567,17 @@ impl Sim {
     }
 
     fn link_at(&self, t: f64, pose: &Pose) -> Option<LinkState> {
-        link_state(&self.astro, et_from_unix(t), pose.lon, pose.lat, pose.alt as f64, self.tau, &|az| self.mask.at(az))
+        // the mask is in the azimuths of the grid of the ground, the link in true ones
+        let (x, y) = self.ground.to_xy(pose.lon, pose.lat);
+        let grid_deg = self.ground.convergence(x, y) / DEG;
+        link_state(&self.astro, et_from_unix(t), pose.lon, pose.lat, pose.alt as f64, self.tau, &|az| self.mask.at(az - grid_deg))
     }
 
     fn reading_for(&self, t: f64, rp: &RingPt, link: LinkState) -> Option<Reading> {
         let (x, y) = self.ground.to_xy(rp.pose.lon, rp.pose.lat);
         let surf = self.ground.surface(x, y);
         let site = Site { lon: rp.pose.lon, lat: rp.pose.lat, alt_m: rp.pose.alt as f64 };
-        let a = world::atmosphere(&self.astro, &self.chaos, &site, t, &surf)?;
+        let a = world::atmosphere(&self.astro, &self.chaos, &site, self.ground.convergence(x, y), t, &surf)?;
         let rtg_frac = rtg_fraction(t - self.start_e);
         let slope = (rp.pose.pitch as f64).to_radians().tan().hypot((rp.pose.roll as f64).to_radians().tan()).atan().to_degrees();
         Some(Reading {
@@ -697,16 +734,23 @@ impl Sim {
     fn refresh_link(&mut self, t: f64, announce: bool) {
         self.ensure_mask();
         let (lon, lat) = self.ground.to_lonlat(self.rover.x, self.rover.y);
+        let grid_deg = self.ground.convergence(self.rover.x, self.rover.y) / DEG;
         let mask = &self.mask;
-        let Some(ls) = link_state(&self.astro, et_from_unix(t), lon, lat, self.rover.z, self.tau, &|az| mask.at(az)) else { return };
+        let Some(ls) = link_state(&self.astro, et_from_unix(t), lon, lat, self.rover.z, self.tau, &|az| mask.at(az - grid_deg)) else { return };
         let was_up = self.link.up();
-        self.link = ls;
+        // the delay of the polar relay builds up (and dies away) slowly, in `step`: the operator's view keeps moving forward
+        self.lag_goal = ls.delay_s;
+        self.link = LinkState { owlt_s: ls.owlt_s - ls.delay_s + self.link.delay_s, delay_s: self.link.delay_s, ..ls };
         self.link_t = t;
         if ls.up() && !was_up {
             self.flush_downlink(t);
             if announce && self.rover.dead.is_none() {
                 let gap = self.down_since.map_or(0.0, |d| t - d);
-                let via = if ls.kind == LinkKind::Relay { "VIA RELAY ORBITER" } else { "DIRECT" };
+                let via = match ls.kind {
+                    LinkKind::Relay => "VIA RELAY ORBITER",
+                    LinkKind::Relay2 => "VIA POLAR RELAY ORBITER",
+                    _ => "DIRECT",
+                };
                 self.say(t, Level::Info, format!("LINK RESTORED {} AFTER {} - STORED SENSOR DATA RECEIVED, CAMERA PICTURES LOST", via, crate::units::fmt_duration(gap)));
             }
             self.down_since = None;
@@ -741,7 +785,69 @@ impl Sim {
             (plon, plat) = *w;
         }
         let speed = if speed_ms.is_finite() { speed_ms.clamp(0.2, MAX_SPEED_MS) } else { MAX_SPEED_MS };
+        let low = self.gear_commanded();
+        if low {
+            // the reductor drives one waypoint at a time, and that one is near
+            let p = self.view_pose();
+            if wps.len() > 1 {
+                return Err("REDUCTOR MODE: ONE WAYPOINT AT A TIME".to_string());
+            }
+            if dist_bearing(p.lon, p.lat, wps[0].0, wps[0].1).0 > LOW_RANGE_MAX_LEG_M {
+                return Err(format!("REDUCTOR MODE: THE WAYPOINT IS AT MOST {:.0} KM FROM THE ROVER", LOW_RANGE_MAX_LEG_M / 1000.0));
+            }
+        }
+        let speed = if low { speed.min(LOW_RANGE_SPEED_MS) } else { speed };
         self.send(CmdKind::Drive { wps: wps.into_iter().map(|(lo, la)| (wrap180(lo), la)).collect(), speed })
+    }
+
+    /// Engages the low range (the reductor) or leaves it. Like a drive, the command waits for the one before it to end.
+    pub fn send_gear(&mut self, low: bool) -> Result<u32, String> {
+        self.send(CmdKind::Gear { low })
+    }
+
+    /// The panic button: the rover stops what it does, looks round for a way out of a trap and drives it (one waypoint,
+    /// at most a kilometre away).
+    pub fn send_recover(&mut self) -> Result<u32, String> {
+        self.send(CmdKind::Recover { plan: None })
+    }
+
+    /// The gear the rover will be in when everything that was sent is done: the last reductor command that is not cancelled.
+    pub fn gear_commanded(&self) -> bool {
+        self.cmds
+            .iter()
+            .rev()
+            .find_map(|c| match c.kind {
+                CmdKind::Gear { low } if !matches!(c.truth_state(), CmdState::Cancelled | CmdState::Aborted(_)) => Some(low),
+                _ => None,
+            })
+            .unwrap_or(false)
+    }
+
+    /// The gear of the rover as Earth knows it at Earth time `e` (true for the low range).
+    pub fn gear_known(&self, e: f64) -> bool {
+        self.cmds
+            .iter()
+            .rev()
+            .find_map(|c| match c.kind {
+                CmdKind::Gear { low } if matches!(c.state_at(e), CmdState::Completed) => Some(low),
+                _ => None,
+            })
+            .unwrap_or(false)
+    }
+
+    /// The rover waits for the operator after a drive that a slope ended, and Earth knows it: time for the recovery.
+    pub fn slope_fault_known(&self) -> bool {
+        self.game_over().is_none()
+            && self.cmds.last().is_some_and(|c| matches!(c.kind, CmdKind::Drive { .. } | CmdKind::Recover { .. }) && matches!(c.state_at(self.earth), CmdState::Aborted(m) if is_slope_fault(m)))
+    }
+
+    /// The climb ability of the rover: the steepest slope it climbs on loose sand, degrees.
+    pub fn max_slope(&self) -> f64 {
+        self.rover.max_slope
+    }
+
+    pub fn set_max_slope(&mut self, deg: f64) {
+        self.rover.max_slope = Limits::new(deg, false).max_slope;
     }
 
     pub fn send_stop(&mut self) -> Result<u32, String> {
@@ -797,6 +903,39 @@ impl Sim {
                 self.event(i, t, CmdEvent::State(CmdState::Completed));
             }
             CmdKind::Cancel(target) => self.cancel_target(i, target, t),
+            CmdKind::Gear { low } => {
+                self.say(t, Level::Info, format!("CMD #{} RECEIVED: REDUCTOR {}", id, if low { "ON" } else { "OFF" }));
+                self.queue.push_back(i);
+            }
+            CmdKind::Recover { .. } => {
+                self.say(t, Level::Warn, format!("CMD #{} RECEIVED: RECOVER", id));
+                self.recover(i, t);
+            }
+        }
+    }
+
+    /// The panic button reaches the rover: it stops and plans its way out on the ground it really stands on.
+    fn recover(&mut self, i: usize, t: f64) {
+        let id = self.cmds[i].id;
+        self.halt_all(t, "RECOVER");
+        let rtg_w = RTG_ELECTRIC_W * rtg_fraction(t - self.start_e);
+        let ctx = DriveCtx { ground: &*self.ground, chaos: &self.chaos, rtg_w, sensing_m: self.sensing_m(), low_range: self.gear_low };
+        match way_out(&self.rover, &ctx) {
+            Ok(w) => {
+                let (lon, lat) = self.ground.to_lonlat(w.x, w.y);
+                let bearing = wrap360((w.x - self.rover.x).atan2(w.y - self.rover.y) / DEG);
+                self.say(
+                    t,
+                    Level::Warn,
+                    format!("CMD #{} PLAN: {:.0} M AT BEARING {:03.0}° AT MOST {:.1} KM/H{}", id, w.dist, bearing, w.speed * 3.6, if w.low_range { " IN THE LOW RANGE" } else { "" }),
+                );
+                self.cmds[i].kind = CmdKind::Recover { plan: Some(RecoverPlan { lon, lat, speed: w.speed, low_range: w.low_range }) };
+                self.queue.push_back(i);
+            }
+            Err(msg) => {
+                self.say(t, Level::Alert, format!("CMD #{} ABORTED: {}", id, msg));
+                self.event(i, t, CmdEvent::State(CmdState::Aborted(msg)));
+            }
         }
     }
 
@@ -864,35 +1003,52 @@ impl Sim {
     }
 
     fn drive(&mut self, dt: f64, t: f64) {
-        if self.exec.is_none() {
-            if let Some(i) = self.queue.pop_front() {
-                if let CmdKind::Drive { speed, .. } = &self.cmds[i].kind {
+        // the queue is worked through in order: a gear change takes no time, a drive or a way out keeps the rover busy
+        while self.exec.is_none() {
+            let Some(i) = self.queue.pop_front() else { break };
+            let id = self.cmds[i].id;
+            match self.cmds[i].kind.clone() {
+                CmdKind::Gear { low } => {
+                    self.gear_low = low;
+                    self.event(i, t, CmdEvent::State(CmdState::Completed));
+                    let text = if low { "REDUCTOR ON: LOW RANGE, MORE CLIMB, AT MOST 5 KM/H, ONE WAYPOINT UP TO 1 KM AT A TIME" } else { "REDUCTOR OFF: NORMAL DRIVING" };
+                    self.say(t, Level::Info, format!("CMD #{} {}", id, text));
+                }
+                CmdKind::Drive { wps, speed } => {
+                    // the rover has crept a little since the operator picked the waypoint: a hundredth over is still the same leg
+                    let (lon, lat) = self.ground.to_lonlat(self.rover.x, self.rover.y);
+                    if self.gear_low && (wps.len() != 1 || dist_bearing(lon, lat, wps[0].0, wps[0].1).0 > LOW_RANGE_MAX_LEG_M * 1.01) {
+                        let msg = "REDUCTOR MODE: ONE WAYPOINT UP TO 1 KM FROM THE ROVER".to_string();
+                        self.say(t, Level::Alert, format!("CMD #{} ABORTED: {}", id, msg));
+                        self.event(i, t, CmdEvent::State(CmdState::Aborted(msg)));
+                        continue;
+                    }
                     // a speed limit the operator sent after this drive (ids count in sending order) is newer than the drive's own
-                    let id = self.cmds[i].id;
                     let overridden = self.cmds.iter().any(|c| matches!(c.kind, CmdKind::Speed(_)) && c.id > id && matches!(c.truth_state(), CmdState::Completed));
                     if !overridden {
-                        self.speed_limit = *speed;
+                        self.speed_limit = speed;
                     }
+                    self.start_exec(i, t);
                 }
-                self.exec = Some(Exec { cmd: i, wp: 0 });
-                self.event(i, t, CmdEvent::State(CmdState::Executing));
-                let id = self.cmds[i].id;
-                self.say(t, Level::Info, format!("CMD #{} EXECUTING", id));
+                CmdKind::Recover { plan: Some(_) } => self.start_exec(i, t),
+                _ => {}
             }
         }
         let Some(ex) = self.exec else {
             self.rover.coast(dt);
             return;
         };
-        let (n, wp) = match &self.cmds[ex.cmd].kind {
-            CmdKind::Drive { wps, .. } => (wps.len(), wps[ex.wp.min(wps.len() - 1)]),
+        let (n, wp, speed, low_range) = match &self.cmds[ex.cmd].kind {
+            CmdKind::Drive { wps, .. } => (wps.len(), wps[ex.wp.min(wps.len() - 1)], self.speed_limit, self.gear_low),
+            // a way out is driven at its own speed, and in the low range when it needs it, for this drive only
+            CmdKind::Recover { plan: Some(p) } => (1, (p.lon, p.lat), p.speed, self.gear_low || p.low_range),
             _ => return,
         };
         let target = self.ground.to_xy(wp.0, wp.1);
         let sensing_m = self.sensing_m();
         let rtg_w = RTG_ELECTRIC_W * rtg_fraction(t - self.start_e);
-        let ctx = DriveCtx { ground: &*self.ground, chaos: &self.chaos, rtg_w, sensing_m };
-        let out = self.rover.drive_step(dt, target, self.speed_limit, &ctx);
+        let ctx = DriveCtx { ground: &*self.ground, chaos: &self.chaos, rtg_w, sensing_m, low_range };
+        let out = self.rover.drive_step(dt, target, speed, &ctx);
         match out {
             DriveOutcome::Driving => {}
             DriveOutcome::Arrived => {
@@ -913,6 +1069,13 @@ impl Sim {
         if self.rover.dead.is_none() {
             self.after_move(t);
         }
+    }
+
+    fn start_exec(&mut self, i: usize, t: f64) {
+        self.exec = Some(Exec { cmd: i, wp: 0 });
+        self.event(i, t, CmdEvent::State(CmdState::Executing));
+        let id = self.cmds[i].id;
+        self.say(t, Level::Info, format!("CMD #{} EXECUTING", id));
     }
 
     fn abort_exec(&mut self, t: f64, msg: String) {
@@ -950,7 +1113,7 @@ impl Sim {
             if self.async_rebase && !self.fast_forward {
                 self.rebase_req = Some((lon, lat));
             } else {
-                match self.factory.as_ref().and_then(|f| f(lon, lat, self.ground.origin())) {
+                match self.factory.as_ref().and_then(|f| f(lon, lat, self.ground.origin(), self.chaos)) {
                     Some(g) => self.install_ground(g),
                     None => self.rebase_retry_t = t + 600.0,
                 }
@@ -965,14 +1128,16 @@ impl Sim {
     fn scan_objects(&mut self, t: f64) {
         let (lon, lat) = self.ground.to_lonlat(self.rover.x, self.rover.y);
         let cat = self.catalog.clone();
-        let heading = wrap360(self.rover.heading / DEG);
+        // the bearings of the machines are true ones, the heading of the rover is one of the grid
+        let grid_deg = self.ground.convergence(self.rover.x, self.rover.y) / DEG;
+        let heading = wrap360(self.rover.heading / DEG + grid_deg);
         let near = cat.near(t, lon, lat, SIGHT_RANGE_M);
         // a machine the game started beside is exempt from the proximity stop only until the rover has driven away from it
         self.ignored.retain(|i| near.iter().any(|p| p.idx == *i && p.dist_m < START_EXEMPT_M));
         for p in near {
             let o = &cat.items[p.idx];
             if self.seen.insert(p.idx) {
-                self.say(t, Level::Info, format!("VISUAL CONTACT: {} {} ({}) {:.0} M, BEARING {:03.0}°", o.kind.label(), o.name, o.agency, p.dist_m, p.bearing));
+                self.say(t, Level::Info, format!("VISUAL CONTACT: {} {} ({}) {:.0} M, BEARING {:03.0}°", o.kind.label(), o.name, o.agency, p.dist_m, wrap360(p.bearing - grid_deg)));
             }
             let close = p.dist_m < o.radius as f64 + 4.0 + 1.5 * self.rover.speed;
             let ahead = wrap180(p.bearing - heading).abs() < 100.0;
@@ -992,6 +1157,9 @@ impl Sim {
         if t - self.link_t >= LINK_PERIOD_S {
             self.refresh_link(t, true);
         }
+        let lag = crate::comms::lag_step(self.link.delay_s, self.lag_goal, dt);
+        self.link.owlt_s += lag - self.link.delay_s;
+        self.link.delay_s = lag;
         self.deliver(t);
         if !self.silent {
             self.drive(dt, t);
@@ -1102,6 +1270,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::clock::*;
     use crate::ground::FnGround;
+    use crate::rover::SLOPE_DEFAULT_DEG;
     use std::path::PathBuf;
 
     pub fn astro() -> Option<Arc<Astro>> {
@@ -1115,7 +1284,7 @@ pub(crate) mod tests {
 
     pub fn flat_sim(a: &Arc<Astro>, lon: f64, lat: f64, unix: f64, chaos: Chaos) -> Sim {
         let ground: Arc<dyn Ground> = Arc::new(FnGround::flat(lon, lat, 0.0));
-        let spec = StartSpec { lon, lat, unix, heading_deg: 0.0 };
+        let spec = StartSpec { lon, lat, unix, heading_deg: 0.0, max_slope_deg: SLOPE_DEFAULT_DEG };
         Sim::new(a.clone(), Arc::new(Catalog::builtin()), ground, chaos, &spec).expect("sim")
     }
 
@@ -1345,6 +1514,42 @@ pub(crate) mod tests {
         assert!(sim.pose_at(sim.view_time()).link_up, "live again");
     }
 
+    /// The first moment (UTC, in 30 s steps over three sols from 2021-03-10) at which the link of a place passes from one way to another.
+    fn link_passes(a: &Astro, lon: f64, lat: f64, from: LinkKind, to: LinkKind) -> Option<f64> {
+        let flat = |_az: f64| 0.0;
+        let kind = |t: f64| link_state(a, et_from_unix(t), lon, lat, 0.0, 0.5, &flat).unwrap().kind;
+        let t0 = unix_from_ymdhms(2021, 3, 10, 0, 0, 0.0);
+        (1..3 * 88_775 / 30).map(|k| t0 + k as f64 * 30.0).find(|t| kind(t - 30.0) == from && kind(*t) == to)
+    }
+
+    #[test]
+    fn the_delay_of_the_polar_relay_comes_and_goes_slowly_so_that_the_view_of_the_rover_does_not_jump() {
+        let Some(a) = astro() else { return };
+        let (lon, lat) = (77.0, 45.0);
+        let goal = |k: LinkKind| if k == LinkKind::Relay2 { crate::comms::RELAY2_DELAY_S } else { 0.0 };
+        for (from, to) in [(LinkKind::Direct, LinkKind::Relay2), (LinkKind::Relay2, LinkKind::Direct)] {
+            let change = link_passes(&a, lon, lat, from, to).unwrap_or_else(|| panic!("no change from {:?} to {:?} in three sols", from, to));
+            let mut sim = flat_sim(&a, lon, lat, change - 30.0, Chaos::deterministic());
+            assert_eq!((sim.link.kind, sim.link.delay_s), (from, goal(from)), "the game begins with the full delay of the way it begins on");
+            let light = sim.owlt() - goal(from);
+            let (mut view, mut lag, mut steps_of_lag) = (sim.view_time(), sim.link.delay_s, 0);
+            while sim.earth_time() < change + 40.0 {
+                let e = sim.earth_time();
+                sim.update(0.5);
+                assert!(sim.blackout().is_none(), "the link stays up all along");
+                let dt = sim.earth_time() - e;
+                assert!((sim.link.delay_s - lag).abs() <= 0.25 * dt + 1e-4, "{:?} -> {:?}: the delay went from {} to {} in {} s", from, to, lag, sim.link.delay_s, dt);
+                // the way through the satellite is longer than the straight one (up to 0.2 s of light), which is no ramp
+                assert!(sim.view_time() > view + 0.7 * dt - 0.2, "the view went from {} to {}", view, sim.view_time());
+                steps_of_lag += (sim.link.delay_s != lag) as u32;
+                (view, lag) = (sim.view_time(), sim.link.delay_s);
+            }
+            assert!(steps_of_lag > 20, "{:?} -> {:?}: the delay took {} steps to change", from, to, steps_of_lag);
+            assert_eq!((sim.link.kind, sim.link.delay_s), (to, goal(to)), "it has come all the way after 40 s");
+            assert!((sim.owlt() - goal(to) - light).abs() < 0.3, "the light time and the delay: {} - {} against {}", sim.owlt(), goal(to), light);
+        }
+    }
+
     #[test]
     fn stop_cancel_and_speed_commands_work_after_their_light_time() {
         let Some(a) = astro() else { return };
@@ -1432,7 +1637,7 @@ pub(crate) mod tests {
         let mut lost = None;
         for seed in 0..60u64 {
             let ground: Arc<dyn Ground> = Arc::new(FnGround::new(lon, lat, |_, y| if y > 60.0 { -40.0 } else { 0.0 }));
-            let spec = StartSpec { lon, lat, unix: start, heading_deg: 0.0 };
+            let spec = StartSpec { lon, lat, unix: start, heading_deg: 0.0, max_slope_deg: SLOPE_DEFAULT_DEG };
             let mut sim = Sim::new(a.clone(), Arc::new(Catalog::builtin()), ground, Chaos::new(2.0, seed), &spec).unwrap();
             let far = sim.ground().to_lonlat(0.0, 200.0);
             sim.send_drive(vec![far], 4.0).unwrap();
@@ -1490,6 +1695,272 @@ pub(crate) mod tests {
         assert_eq!(sim.cmds[1].truth_state(), &CmdState::Executing);
         assert!((sim.speed_limit - 1.0).abs() < 1e-9, "the older drive's 4 m/s came back: {}", sim.speed_limit);
         assert!(sim.rover().speed < 1.05);
+    }
+
+    /// A sim on a ground of the test's own, whose rover climbs `max_slope` degrees on loose sand.
+    pub fn sim_on(a: &Arc<Astro>, ground: FnGround, lon: f64, lat: f64, unix: f64, max_slope: f64) -> Sim {
+        let spec = StartSpec { lon, lat, unix, heading_deg: 0.0, max_slope_deg: max_slope };
+        Sim::new(a.clone(), Arc::new(Catalog::builtin()), Arc::new(ground), Chaos::deterministic(), &spec).expect("sim")
+    }
+
+    pub fn run_for(sim: &mut Sim, seconds: f64) {
+        let end = sim.earth_time() + seconds;
+        while sim.earth_time() < end {
+            sim.update(0.5);
+        }
+    }
+
+    pub fn logged(sim: &Sim, what: &str) -> bool {
+        sim.log.iter().any(|l| l.v.text.contains(what))
+    }
+
+    /// Like `linked_start`, for a ground whose own horizon hides the sky: the link has to clear it.
+    pub fn linked_start_on(a: &Astro, g: &FnGround, lon: f64, lat: f64, from: f64, minutes: usize) -> f64 {
+        let (x, y) = g.to_xy(lon, lat);
+        let mask = HorizonMask::build(g, x, y);
+        let mut start = from;
+        while !(0..minutes).all(|k| link_state(a, et_from_unix(start + k as f64 * 60.0), lon, lat, 0.0, 0.5, &|az| mask.at(az)).unwrap().up()) {
+            start += 600.0;
+            assert!(start < from + 4.0 * 86_400.0, "no window with a link");
+        }
+        start
+    }
+
+    #[test]
+    fn the_console_lets_the_reductor_drive_one_waypoint_up_to_a_kilometre_at_five_km_h() {
+        let Some(a) = astro() else { return };
+        let (lon, lat) = (77.0, 0.0);
+        let start = linked_start(&a, lon, lat, unix_from_ymdhms(2021, 3, 10, 0, 0, 0.0), 120);
+        let mut sim = flat_sim(&a, lon, lat, start, Chaos::deterministic());
+        let (near, near2, far) = (destination(lon, lat, 90.0, 800.0), destination(lon, lat, 90.0, 900.0), destination(lon, lat, 90.0, 1500.0));
+        assert!(!sim.gear_commanded() && !sim.gear_known(sim.earth_time()), "the normal gear to begin with");
+        let first = sim.send_drive(vec![near, far], 6.0).unwrap();
+        assert_eq!(first, 1, "in the normal gear any route goes");
+        let g = sim.send_gear(true).unwrap();
+        assert!(sim.gear_commanded(), "from the moment it is sent the console plans for the reductor");
+        assert!(!sim.gear_known(sim.earth_time()), "but Earth does not know that the rover is in it");
+        assert!(sim.send_drive(vec![near, near2], 3.0).unwrap_err().contains("ONE WAYPOINT"));
+        assert!(sim.send_drive(vec![far], 3.0).unwrap_err().contains("AT MOST 1 KM"));
+        let d = sim.send_drive(vec![near], 6.0).unwrap();
+        let sped = sim.cmds.iter().find(|c| c.id == d).map(|c| c.kind.clone());
+        assert!(matches!(sped, Some(CmdKind::Drive { speed, .. }) if (speed - LOW_RANGE_SPEED_MS).abs() < 1e-9), "{:?}: 6 m/s asked, 5 km/h is the most", sped);
+        // leaving the reductor restores the rules
+        let off = sim.send_gear(false).unwrap();
+        assert!(!sim.gear_commanded());
+        assert!(sim.send_drive(vec![near, far], 6.0).is_ok());
+        assert_eq!((g, d, off), (2, 3, 4), "refused commands take no number");
+    }
+
+    #[test]
+    fn the_reductor_command_is_queued_like_a_drive_and_slows_the_rover_down() {
+        let Some(a) = astro() else { return };
+        let (lon, lat) = (77.0, 0.0);
+        let start = linked_start(&a, lon, lat, unix_from_ymdhms(2021, 3, 10, 0, 0, 0.0), 120);
+        let mut sim = flat_sim(&a, lon, lat, start, Chaos::deterministic());
+        let owlt = sim.owlt();
+        // behind a long drive it waits for the rover to be idle
+        sim.send_drive(vec![destination(lon, lat, 0.0, 15_000.0)], 4.0).unwrap();
+        let g = sim.send_gear(true).unwrap();
+        run_for(&mut sim, owlt + 40.0);
+        assert_eq!(sim.cmds[0].truth_state(), &CmdState::Executing);
+        assert_eq!(sim.cmds[1].truth_state(), &CmdState::Received, "queued");
+        assert!(!sim.gear_low && sim.gear_commanded());
+        sim.send_cancel(1).unwrap();
+        run_for(&mut sim, owlt + 10.0);
+        assert_eq!(sim.cmds[0].truth_state(), &CmdState::Cancelled);
+        assert_eq!(sim.cmds[1].truth_state(), &CmdState::Completed);
+        assert!(sim.gear_low, "the drive is cancelled: the reductor goes on");
+        assert!(logged(&sim, &format!("CMD #{} REDUCTOR ON", g)));
+        // the rover is in the low range, and Earth learns of it one light time later
+        assert!(!sim.gear_known(sim.earth_time()));
+        run_for(&mut sim, owlt + 10.0);
+        assert!(sim.gear_known(sim.earth_time()));
+        // a drive in the low range: five times slower at the most
+        let t0 = sim.rover().odometer;
+        let p = sim.view_pose();
+        let near = destination(p.lon, p.lat, 90.0, 300.0);
+        sim.send_drive(vec![near], 6.0).unwrap();
+        let (mut vmax, end) = (0.0f64, sim.earth_time() + owlt + 330.0);
+        while sim.earth_time() < end {
+            sim.update(0.5);
+            vmax = vmax.max(sim.rover().speed);
+        }
+        assert!(vmax > 0.5 && vmax <= LOW_RANGE_SPEED_MS + 1e-6, "{}", vmax);
+        assert_eq!(sim.cmds.last().unwrap().truth_state(), &CmdState::Completed, "{} m driven", sim.rover().odometer - t0);
+        // and back to normal driving
+        sim.send_gear(false).unwrap();
+        run_for(&mut sim, owlt + 10.0);
+        assert!(!sim.gear_low && !sim.gear_commanded());
+        assert!(logged(&sim, "REDUCTOR OFF: NORMAL DRIVING"));
+        sim.send_drive(vec![destination(lon, lat, 90.0, 3000.0), destination(lon, lat, 90.0, 6000.0)], 6.0).unwrap();
+        let end = sim.earth_time() + owlt + 60.0;
+        let mut vmax = 0.0f64;
+        while sim.earth_time() < end {
+            sim.update(0.5);
+            vmax = vmax.max(sim.rover().speed);
+        }
+        assert!(vmax > 3.0, "the normal gear is the full speed again: {}", vmax);
+    }
+
+    #[test]
+    fn a_drive_that_starts_in_the_low_range_with_more_than_the_rule_allows_is_refused_by_the_rover_alone() {
+        let Some(a) = astro() else { return };
+        let (lon, lat) = (77.0, 0.0);
+        let start = linked_start(&a, lon, lat, unix_from_ymdhms(2021, 3, 10, 0, 0, 0.0), 120);
+        let mut sim = flat_sim(&a, lon, lat, start, Chaos::deterministic());
+        sim.gear_low = true;
+        let (near, near2) = (destination(lon, lat, 90.0, 400.0), destination(lon, lat, 90.0, 500.0));
+        // the console would not send these: the rover does not trust it
+        sim.send(CmdKind::Drive { wps: vec![near, near2], speed: 3.0 }).unwrap();
+        sim.send(CmdKind::Drive { wps: vec![destination(lon, lat, 90.0, 1500.0)], speed: 3.0 }).unwrap();
+        sim.send(CmdKind::Drive { wps: vec![destination(lon, lat, 90.0, 1005.0)], speed: 3.0 }).unwrap();
+        let owlt = sim.owlt();
+        run_for(&mut sim, owlt + 20.0);
+        assert!(matches!(sim.cmds[0].truth_state(), CmdState::Aborted(m) if m.contains("REDUCTOR MODE")), "{:?}", sim.cmds[0].truth_state());
+        assert!(matches!(sim.cmds[1].truth_state(), CmdState::Aborted(m) if m.contains("ONE WAYPOINT UP TO 1 KM")), "{:?}", sim.cmds[1].truth_state());
+        assert_eq!(sim.cmds[2].truth_state(), &CmdState::Executing, "a leg a hundredth over the kilometre is the same leg: the rover moved a little");
+        assert!(logged(&sim, "ABORTED: REDUCTOR MODE"));
+        assert!(sim.rover().speed <= LOW_RANGE_SPEED_MS + 1e-6);
+    }
+
+    #[test]
+    fn a_recovery_gets_a_trapped_rover_out_and_earth_learns_of_the_plan_a_light_time_later() {
+        let Some(a) = astro() else { return };
+        let (lon, lat) = (77.0, 0.0);
+        // a pit with steep walls, 8 m deep: the rover climbs 4 degrees on sand, 14 on this regolith, 24 in the low range
+        let pit = || FnGround::new(lon, lat, |x, y| ((x.hypot(y) - 10.0).max(0.0) * 0.364).min(8.0) as f32);
+        let start = linked_start_on(&a, &pit(), lon, lat, unix_from_ymdhms(2021, 3, 10, 0, 0, 0.0), 150);
+        let mut sim = sim_on(&a, pit(), lon, lat, start, 4.0);
+        let owlt = sim.owlt();
+        sim.send_drive(vec![destination(lon, lat, 0.0, 2000.0)], 4.0).unwrap();
+        run_for(&mut sim, 2.0 * owlt + 150.0);
+        assert!(sim.slope_fault_known(), "the wall stopped the rover and Earth knows: {:?}", sim.cmds[0].state_at(sim.earth_time()));
+        let before = sim.speed_limit;
+        let r = sim.send_recover().unwrap();
+        assert!(!sim.slope_fault_known(), "sent: the question is answered");
+        assert!(matches!(sim.cmds.last().unwrap().kind, CmdKind::Recover { plan: None }));
+        assert!(sim.cmds.last().unwrap().route_at(sim.earth_time()).is_empty(), "no plan yet");
+        run_for(&mut sim, owlt + 5.0);
+        let c = sim.cmds.iter().find(|c| c.id == r).unwrap().clone();
+        let CmdKind::Recover { plan: Some(plan) } = c.kind else { panic!("the rover has made its plan: {:?}", c.kind) };
+        assert!(plan.low_range && plan.speed <= LOW_RANGE_SPEED_MS, "{:?}", plan);
+        assert!(!sim.gear_low, "the low range of a way out is for that drive only");
+        assert_eq!(c.truth_state(), &CmdState::Executing);
+        assert_eq!(c.state_at(sim.earth_time()), &CmdState::InFlight, "Earth has not heard yet");
+        assert!(c.route_at(sim.earth_time()).is_empty(), "so the plan is not on the map yet");
+        assert!(logged(&sim, "PLAN:") && logged(&sim, "IN THE LOW RANGE"));
+        run_for(&mut sim, owlt + 5.0);
+        let c = sim.cmds.iter().find(|c| c.id == r).unwrap().clone();
+        assert_eq!(c.route_at(sim.earth_time()), vec![(plan.lon, plan.lat)], "now Earth knows that the rover is under way");
+        run_for(&mut sim, 240.0);
+        let c = sim.cmds.iter().find(|c| c.id == r).unwrap();
+        assert_eq!(c.truth_state(), &CmdState::Completed, "{:?} at ({:.1}, {:.1})", c.truth_state(), sim.rover().x, sim.rover().y);
+        let out = sim.rover().x.hypot(sim.rover().y);
+        assert!(out > 20.0 && out < 1000.0, "the rover left the pit: {} m from where it was", out);
+        assert!(sim.rover().dead.is_none() && !sim.gear_low);
+        assert_eq!(sim.speed_limit, before, "the speed limit of the operator is not touched by the way out");
+        assert!(logged(&sim, "COMPLETED"));
+    }
+
+    #[test]
+    fn a_recovery_cancels_what_the_rover_does_and_what_waits_for_it() {
+        let Some(a) = astro() else { return };
+        let (lon, lat) = (77.0, 0.0);
+        let start = linked_start(&a, lon, lat, unix_from_ymdhms(2021, 3, 10, 0, 0, 0.0), 120);
+        let mut sim = flat_sim(&a, lon, lat, start, Chaos::deterministic());
+        let owlt = sim.owlt();
+        sim.send_drive(vec![destination(lon, lat, 0.0, 15_000.0)], 4.0).unwrap();
+        run_for(&mut sim, owlt + 20.0);
+        assert_eq!(sim.cmds[0].truth_state(), &CmdState::Executing);
+        sim.send_drive(vec![destination(lon, lat, 90.0, 3000.0)], 4.0).unwrap();
+        let r = sim.send_recover().unwrap();
+        run_for(&mut sim, owlt + 3.0);
+        assert_eq!(sim.cmds[0].truth_state(), &CmdState::Cancelled, "the drive that was running");
+        assert_eq!(sim.cmds[1].truth_state(), &CmdState::Cancelled, "the drive that waited");
+        assert!(logged(&sim, "CANCELLED: RECOVER"));
+        let c = sim.cmds.iter().find(|c| c.id == r).unwrap();
+        let CmdKind::Recover { plan: Some(plan) } = c.kind else { panic!("{:?}", c.kind) };
+        assert!(!plan.low_range && plan.speed > 1.0, "level ground is no trouble: {:?}", plan);
+        let (x, y) = (sim.rover().x, sim.rover().y);
+        run_for(&mut sim, 90.0);
+        assert_eq!(sim.cmds.iter().find(|c| c.id == r).unwrap().truth_state(), &CmdState::Completed);
+        assert!((sim.rover().x - x).hypot(sim.rover().y - y) > 15.0, "and it went to the planned place");
+    }
+
+    #[test]
+    fn a_recovery_where_there_is_no_way_out_says_so_and_asks_for_no_more_recovery() {
+        let Some(a) = astro() else { return };
+        let (lon, lat) = (77.0, 0.0);
+        // a ring of ledges 1.2 m high round the rover: no gear climbs them
+        let ledge = || FnGround::new(lon, lat, |x, y| if x.hypot(y) > 8.0 { 1.2 } else { 0.0 });
+        let start = linked_start_on(&a, &ledge(), lon, lat, unix_from_ymdhms(2021, 3, 10, 0, 0, 0.0), 60);
+        let mut sim = sim_on(&a, ledge(), lon, lat, start, 14.0);
+        let owlt = sim.owlt();
+        let r = sim.send_recover().unwrap();
+        run_for(&mut sim, owlt + 5.0);
+        let c = sim.cmds.iter().find(|c| c.id == r).unwrap();
+        assert!(matches!(c.truth_state(), CmdState::Aborted(m) if m.contains("NO WAY OUT")), "{:?}", c.truth_state());
+        assert!(sim.exec.is_none() && sim.queue.is_empty());
+        assert!(logged(&sim, "ABORTED: NO WAY OUT"));
+        run_for(&mut sim, owlt + 5.0);
+        assert!(!sim.slope_fault_known(), "it was not a slope that stopped the rover: the button does not come back");
+    }
+
+    #[test]
+    fn the_recover_button_comes_when_earth_knows_that_a_slope_stopped_the_rover_and_goes_when_something_is_sent() {
+        let Some(a) = astro() else { return };
+        let (lon, lat) = (77.0, 0.0);
+        let t = 30.0f64.to_radians().tan();
+        let slope = move || FnGround::new(lon, lat, move |_, y| ((y - 30.0).max(0.0) * t) as f32).with_sand(|_, _| true);
+        let start = linked_start_on(&a, &slope(), lon, lat, unix_from_ymdhms(2021, 3, 10, 0, 0, 0.0), 120);
+        let mut sim = sim_on(&a, slope(), lon, lat, start, 14.0);
+        let owlt = sim.owlt();
+        assert!(!sim.slope_fault_known());
+        sim.send_drive(vec![destination(lon, lat, 0.0, 200.0)], 4.0).unwrap();
+        assert!(!sim.slope_fault_known(), "a drive that is on its way");
+        let mut truth_before_news = false;
+        let end = sim.earth_time() + 2.0 * owlt + 150.0;
+        while sim.earth_time() < end {
+            sim.update(0.5);
+            if matches!(sim.cmds[0].truth_state(), CmdState::Aborted(_)) && matches!(sim.cmds[0].state_at(sim.earth_time()), CmdState::InFlight | CmdState::Executing) {
+                truth_before_news = true;
+                assert!(!sim.slope_fault_known(), "the rover knows, Earth does not yet");
+            }
+        }
+        assert!(truth_before_news);
+        assert!(matches!(sim.cmds[0].state_at(sim.earth_time()), CmdState::Aborted(m) if m.contains("WHEELS SLIPPING")));
+        assert!(sim.slope_fault_known());
+        // whatever the operator sends next, the question is answered
+        sim.send_speed(2.0).unwrap();
+        assert!(!sim.slope_fault_known());
+        // other ways for a drive to end are no slope faults
+        let trench = || FnGround::new(lon, lat, |_, y| if y > 100.0 && y < 140.0 { -30.0 } else { 0.0 });
+        let start = linked_start_on(&a, &trench(), lon, lat, unix_from_ymdhms(2021, 3, 10, 0, 0, 0.0), 120);
+        let mut other = sim_on(&a, trench(), lon, lat, start, 14.0);
+        other.send_drive(vec![destination(lon, lat, 0.0, 300.0)], 4.0).unwrap();
+        run_for(&mut other, 2.0 * owlt + 200.0);
+        assert!(matches!(other.cmds[0].state_at(other.earth_time()), CmdState::Aborted(_)), "{:?}", other.cmds[0].state_at(other.earth_time()));
+        assert!(!other.slope_fault_known());
+    }
+
+    #[test]
+    fn the_climb_ability_is_set_at_the_start_and_may_be_changed_within_its_range() {
+        let Some(a) = astro() else { return };
+        let (lon, lat) = (77.0, 0.0);
+        let start = unix_from_ymdhms(2021, 3, 10, 0, 0, 0.0);
+        let mut sim = flat_sim(&a, lon, lat, start, Chaos::deterministic());
+        assert_eq!((sim.max_slope(), sim.rover().max_slope), (SLOPE_DEFAULT_DEG, SLOPE_DEFAULT_DEG));
+        sim.set_max_slope(33.5);
+        assert_eq!((sim.max_slope(), sim.rover().max_slope), (33.5, 33.5));
+        sim.set_max_slope(1.0);
+        assert_eq!(sim.max_slope(), 4.0);
+        sim.set_max_slope(99.0);
+        assert_eq!(sim.max_slope(), 60.0);
+        sim.set_max_slope(f64::NAN);
+        assert_eq!(sim.max_slope(), SLOPE_DEFAULT_DEG);
+        let s = sim_on(&a, FnGround::flat(lon, lat, 0.0), lon, lat, start, 45.0);
+        assert_eq!(s.max_slope(), 45.0);
+        assert_eq!(sim_on(&a, FnGround::flat(lon, lat, 0.0), lon, lat, start, 99.0).max_slope(), 60.0);
     }
 
     #[test]

@@ -18,6 +18,8 @@ pub const BODY_DEIMOS: i32 = 402;
 pub const MARS_A: f64 = 3_396_190.0;
 pub const MARS_B: f64 = 3_376_200.0;
 pub const MARS_MU_KM3: f64 = 42_828.375_816;
+/// How far Mars turns in a day of 86400 s (the rotation rate of the body-fixed frame).
+pub const MARS_ROT_DEG_PER_DAY: f64 = 350.891_982_26;
 
 pub struct Astro {
     pub eph: Ephemeris,
@@ -61,6 +63,19 @@ impl Enu {
     pub fn local(&self, v: V3) -> V3 {
         V3::new(v.dot(self.e), v.dot(self.n), v.dot(self.u))
     }
+
+    /// The same point with its horizontal axes turned to those of a map grid whose north lies at true azimuth `grid`
+    /// (radians clockwise from north): the components of a vector then are east, north and up of the grid.
+    pub fn rotated(&self, grid: f64) -> Enu {
+        let (s, c) = grid.sin_cos();
+        Enu { e: self.e * c - self.n * s, n: self.n * c + self.e * s, u: self.u }
+    }
+}
+
+/// (east, north, up) components of a true local vector turned to the axes of a grid (see `Enu::rotated`).
+pub fn to_grid(v: V3, grid: f64) -> V3 {
+    let (s, c) = grid.sin_cos();
+    V3::new(v.x * c - v.y * s, v.y * c + v.x * s, v.z)
 }
 
 /// Azimuth (radians from north through east, 0..2pi) and elevation (radians) of a local vector.
@@ -118,7 +133,7 @@ impl Astro {
         let t = d / 36_525.0;
         let ra = (317.681_43 - 0.1061 * t) * DEG;
         let dec = (52.886_50 - 0.0609 * t) * DEG;
-        let w = ((176.630 + 350.891_982_26 * d) % 360.0) * DEG;
+        let w = ((176.630 + MARS_ROT_DEG_PER_DAY * d) % 360.0) * DEG;
         let eq = M3::rx(std::f64::consts::FRAC_PI_2 - dec).mul(&M3::rz(ra + std::f64::consts::FRAC_PI_2));
         MarsFrame {
             et,
@@ -258,7 +273,7 @@ impl Astro {
         let i = phase;
         let mag = match id {
             299 => -4.384 - 1.044e-3 * i + 3.687e-4 * i * i - 2.814e-6 * i.powi(3) + 8.938e-9 * i.powi(4) + lg,
-            199 => -0.613 + 6.328e-2 * i - 1.6336e-3 * i * i + 3.3644e-5 * i.powi(3) - 3.4265e-7 * i.powi(4) + lg,
+            199 => -0.613 + 6.328e-2 * i - 1.6336e-3 * i * i + 3.3644e-5 * i.powi(3) - 3.4265e-7 * i.powi(4) + 1.6893e-9 * i.powi(5) - 3.0334e-12 * i.powi(6) + lg,
             BODY_EARTH => -3.99 - 1.060e-3 * i + 2.054e-4 * i * i + lg,
             BODY_MOON => 0.28 + 0.0215 * i + lg,
             5 => -9.395 - 3.7e-4 * i + 6.16e-4 * i * i + lg,
@@ -279,7 +294,7 @@ impl Astro {
 }
 
 /// Apparent magnitude of a Lambertian sphere lit by the Sun.
-fn diffuse_mag(sun_au: f64, albedo: f64, radius_km: f64, dist_km: f64, phase_deg: f64) -> f64 {
+pub fn diffuse_mag(sun_au: f64, albedo: f64, radius_km: f64, dist_km: f64, phase_deg: f64) -> f64 {
     let i = phase_deg * DEG;
     let phi = (i.sin() + (std::f64::consts::PI - i) * i.cos()) / std::f64::consts::PI;
     -26.74 + 5.0 * sun_au.log10() - 2.5 * (albedo * (radius_km / dist_km).powi(2) * phi.max(1e-6)).log10()
@@ -532,6 +547,20 @@ mod tests {
         assert!(s.planets.iter().any(|p| p.name == "Earth" && p.mag < 0.0));
         let up = s.sun.unit();
         assert!((up.norm() - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn the_planets_keep_a_sensible_magnitude_at_every_phase() {
+        let Some(a) = astro() else { return };
+        let mut wide = 0;
+        for k in 0..800 {
+            let s = a.snapshot(et(2020, 1, 1, 0, 0) + k as f64 * 5.0 * 86_400.0).unwrap();
+            for p in &s.planets {
+                assert!((-6.0..9.0).contains(&p.mag), "{} {:+.1} at phase {:.0} degrees", p.name, p.mag, p.phase_deg);
+                wide += (p.name == "Mercury" && p.phase_deg > 90.0) as i32;
+            }
+        }
+        assert!(wide > 50, "Mercury is more than half lit as seen from Mars on {} of 800 samples", wide);
     }
 
     #[test]

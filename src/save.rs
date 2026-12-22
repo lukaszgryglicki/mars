@@ -7,7 +7,8 @@ use crate::chaos::Chaos;
 use crate::comms::LinkKind;
 use crate::ground::{Ground, HorizonMask};
 use crate::objects::Catalog;
-use crate::rover::{Plan, Rover};
+use crate::recover::RecoverPlan;
+use crate::rover::{Plan, Rover, SLOPE_DEFAULT_DEG, SLOPE_MAX_DEG, SLOPE_MIN_DEG};
 use crate::sim::*;
 use crate::telemetry::*;
 use crate::util::*;
@@ -16,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"MARSSAVE";
-const VERSION: u32 = 3;
+const VERSION: u32 = 5;
 /// Slot 0 is the autosave; the manual slots are 1..=MAX_SLOT.
 pub const MAX_SLOT: u32 = 20;
 const REASONS: [&str; 5] = ["SOLAR CONJUNCTION", "EARTH BELOW HORIZON, NO RELAY IN VIEW", "TERRAIN MASKS EARTH, NO RELAY IN VIEW", "NO SIGNAL", "EARTH TOO LOW, NO RELAY IN VIEW"];
@@ -65,6 +66,13 @@ pub struct SimState {
     pub mask: Option<(f64, f64, [f32; 36])>,
     /// Real time that was given to the simulation and not yet stepped (less than one step).
     pub step_acc: f64,
+    /// The climb ability of the rover, degrees (`rover::Limits`). Saves before version 4 have the default.
+    pub max_slope: f64,
+    /// The low range (the reductor) is engaged. Saves before version 4 are in the normal range.
+    pub gear_low: bool,
+    /// The radio level of the game (`radio`). No simulation uses it, so `Sim::state` leaves it out and the saver puts it in
+    /// (`save_slot`). None in saves before version 5: the game keeps the level of the run that loads it.
+    pub radio: Option<f32>,
 }
 
 impl Sim {
@@ -112,6 +120,9 @@ impl Sim {
                 Some((lon, lat, self.mask.el_deg))
             },
             step_acc: self.step_acc,
+            max_slope: self.rover.max_slope,
+            gear_low: self.gear_low,
+            radio: None,
         }
     }
 
@@ -129,6 +140,7 @@ impl Sim {
         rover.struggle = st.struggle;
         rover.power_use_w = st.power_use_w;
         rover.plan = Plan { offset: st.plan.0, since_check: st.plan.1, missed: st.plan.2, fresh: st.plan.3 };
+        rover.max_slope = st.max_slope;
         let n = st.cmds.len();
         if st.inflight.iter().chain(st.queue.iter()).any(|&i| i >= n) || st.exec.is_some_and(|(c, _)| c >= n) {
             return Err("damaged save: command index out of range".to_string());
@@ -142,7 +154,7 @@ impl Sim {
             }
         }
         if let Some((c, w)) = st.exec {
-            if !matches!(&st.cmds[c].kind, CmdKind::Drive { wps, .. } if w < wps.len()) {
+            if w >= st.cmds[c].kind.route().len() {
                 return Err("damaged save: the running command is not a route".to_string());
             }
         }
@@ -154,7 +166,8 @@ impl Sim {
             None => HorizonMask::build(&*ground, x, y),
         };
         let mask_ground = ground.id();
-        let link = crate::comms::link_state(&astro, crate::clock::et_from_unix(st.link_t), st.lon, st.lat, rover.z, st.tau, &|az| mask.at(az)).ok_or("the planetary ephemeris does not cover the saved date")?;
+        let grid_deg = ground.convergence(x, y) / DEG;
+        let link = crate::comms::link_state(&astro, crate::clock::et_from_unix(st.link_t), st.lon, st.lat, rover.z, st.tau, &|az| mask.at(az - grid_deg)).ok_or("the planetary ephemeris does not cover the saved date")?;
         let first_pending = |v: &[f64]| v.iter().position(|k| !k.is_finite()).unwrap_or(v.len());
         let hist_unsent = first_pending(&st.history.iter().map(|s| s.known).collect::<Vec<_>>());
         let track_unsent = first_pending(&st.track.iter().map(|s| s.known).collect::<Vec<_>>());
@@ -181,6 +194,7 @@ impl Sim {
             queue: st.queue.into_iter().collect(),
             exec: st.exec.map(|(cmd, wp)| Exec { cmd, wp }),
             speed_limit: st.speed_limit,
+            gear_low: st.gear_low,
             history: st.history,
             hist_unsent,
             next_sample_t: st.next_sample_t,
@@ -191,6 +205,7 @@ impl Sim {
             log: st.log,
             log_unsent,
             pending_cmd,
+            lag_goal: link.delay_s,
             link,
             link_t: st.link_t,
             down_since: st.down_since,
@@ -231,13 +246,19 @@ fn validate(st: &SimState) -> Result<(), String> {
     let day = 86_400.0;
     let scalars = [
         st.level as f64, st.start_e, st.earth, st.lon, st.lat, st.heading, st.speed, st.odometer, st.health, st.struggle, st.power_use_w, st.plan.0, st.plan.1, st.speed_limit, st.next_sample_t, st.last_pose_t,
-        st.link_t, st.tau as f64, st.anchor.0, st.anchor.1, st.step_acc,
+        st.link_t, st.tau as f64, st.anchor.0, st.anchor.1, st.step_acc, st.max_slope,
     ];
     if scalars.iter().any(|v| !v.is_finite()) || st.scan_t.is_nan() || st.down_since.is_some_and(|d| !d.is_finite()) {
         return bad("a number is not a number");
     }
     if st.lat.abs() > 90.0 || st.anchor.1.abs() > 90.0 || st.lon.abs() > 360.0 || st.speed < 0.0 || st.odometer < 0.0 || !(0.0..=100.0).contains(&st.health) || st.speed_limit <= 0.0 || !(0.0..=1.0).contains(&st.step_acc) {
         return bad("a value is out of range");
+    }
+    if !(SLOPE_MIN_DEG..=SLOPE_MAX_DEG).contains(&st.max_slope) {
+        return bad("the climb ability is out of range");
+    }
+    if st.radio.is_some_and(|r| !(0.0..=crate::radio::MAX_LEVEL).contains(&r)) {
+        return bad("the radio level is out of range");
     }
     // the clocks of the simulation never run ahead of the game, and the sampling of sensors keeps up with it
     if st.last_pose_t > st.earth + 1.0 || st.link_t > st.earth + 1.0 || st.scan_t > st.earth + 1.0 {
@@ -266,7 +287,8 @@ fn validate(st: &SimState) -> Result<(), String> {
         let kind_ok = match &c.kind {
             CmdKind::Drive { wps, speed } => speed.is_finite() && wps.iter().all(|w| w.0.is_finite() && w.1.is_finite() && w.1.abs() <= 90.0),
             CmdKind::Speed(v) => v.is_finite(),
-            CmdKind::Stop | CmdKind::Cancel(_) => true,
+            CmdKind::Stop | CmdKind::Cancel(_) | CmdKind::Gear { .. } | CmdKind::Recover { plan: None } => true,
+            CmdKind::Recover { plan: Some(p) } => p.lon.is_finite() && p.lat.is_finite() && p.lat.abs() <= 90.0 && p.speed.is_finite() && p.speed > 0.0,
         };
         if !kind_ok || !c.sent.is_finite() || !c.arrive.is_finite() || c.events.iter().any(|e| !times_ok(e.t, e.known)) {
             return bad("a command is not a command");
@@ -478,6 +500,20 @@ pub fn encode(s: &SimState) -> Vec<u8> {
                 w.u8(3);
                 w.u32(*id);
             }
+            CmdKind::Gear { low } => {
+                w.u8(4);
+                w.bool(*low);
+            }
+            CmdKind::Recover { plan } => {
+                w.u8(5);
+                w.bool(plan.is_some());
+                if let Some(p) = plan {
+                    w.f64(p.lon);
+                    w.f64(p.lat);
+                    w.f64(p.speed);
+                    w.bool(p.low_range);
+                }
+            }
         }
         w.f64(c.sent);
         w.f64(c.arrive);
@@ -572,6 +608,9 @@ pub fn encode(s: &SimState) -> Vec<u8> {
         None => w.bool(false),
     }
     w.f64(s.step_acc);
+    w.f64(s.max_slope);
+    w.bool(s.gear_low);
+    w.f32(s.radio.unwrap_or(crate::radio::DEFAULT_LEVEL));
     let sum = fnv64(&w.0);
     w.u64(sum);
     w.0
@@ -619,6 +658,16 @@ pub fn decode(bytes: &[u8]) -> Res<SimState> {
             1 => CmdKind::Stop,
             2 => CmdKind::Speed(r.f64()?),
             3 => CmdKind::Cancel(r.u32()?),
+            4 if version >= 4 => CmdKind::Gear { low: r.bool()? },
+            5 if version >= 4 => {
+                let plan = if r.bool()? {
+                    let (lon, lat, speed) = (r.f64()?, r.f64()?, r.f64()?);
+                    Some(RecoverPlan { lon, lat, speed, low_range: r.bool()? })
+                } else {
+                    None
+                };
+                CmdKind::Recover { plan }
+            }
             _ => return Err("damaged save: command kind".to_string()),
         };
         let (sent, arrive) = (r.f64()?, r.f64()?);
@@ -710,6 +759,10 @@ pub fn decode(bytes: &[u8]) -> Res<SimState> {
     };
     // saves before version 3 do not know the remainder of a step
     let step_acc = if version >= 3 { r.f64()? } else { 0.0 };
+    // saves before version 4 know neither the climb ability nor the low range: the rover is as it always was
+    let (max_slope, gear_low) = if version >= 4 { (r.f64()?, r.bool()?) } else { (SLOPE_DEFAULT_DEG, false) };
+    // saves before version 5 do not know the radio level: it stays what it is in the run that loads them
+    let radio = if version >= 5 { Some(r.f32()?) } else { None };
     Ok(SimState {
         level,
         seed,
@@ -749,6 +802,9 @@ pub fn decode(bytes: &[u8]) -> Res<SimState> {
         anchor,
         mask,
         step_acc,
+        max_slope,
+        gear_low,
+        radio,
     })
 }
 
@@ -792,8 +848,11 @@ fn meta_text(s: &SimState, label: &str) -> String {
     )
 }
 
-pub fn save_slot(sim: &Sim, root: &Path, slot: u32, label: &str) -> Result<(), String> {
-    save_state(&sim.state(), root, slot, label)
+/// Saves a game into a slot. `radio` is the radio level that goes with it.
+pub fn save_slot(sim: &Sim, radio: f32, root: &Path, slot: u32, label: &str) -> Result<(), String> {
+    let mut state = sim.state();
+    state.radio = Some(crate::radio::clamp_level(radio));
+    save_state(&state, root, slot, label)
 }
 
 static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -965,6 +1024,7 @@ impl LinkKind {
             LinkKind::None => "NO LINK",
             LinkKind::Direct => "DIRECT",
             LinkKind::Relay => "RELAY",
+            LinkKind::Relay2 => "POLAR RELAY",
         }
     }
 }
@@ -1007,7 +1067,7 @@ mod tests {
         sim.send_cancel(2).unwrap();
 
         let dir = temp_dir("save_test");
-        save_slot(&sim, &dir, 3, "test game").unwrap();
+        save_slot(&sim, 1.0, &dir, 3, "test game").unwrap();
         let slots = list_slots(&dir);
         assert_eq!(slots.len(), 1);
         assert_eq!((slots[0].slot, slots[0].label.as_str()), (3, "test game"));
@@ -1397,6 +1457,12 @@ mod tests {
             ("a step remainder of seven seconds", |s| s.step_acc = 7.0),
             ("a latitude of 123 degrees", |s| s.lat = 123.0),
             ("a negative speed limit", |s| s.speed_limit = -1.0),
+            ("a climb ability of 3 degrees", |s| s.max_slope = 3.0),
+            ("a climb ability of 61 degrees", |s| s.max_slope = 61.0),
+            ("a climb ability that is not a number", |s| s.max_slope = f64::NAN),
+            ("a way out that stands still", |s| s.cmds[0].kind = CmdKind::Recover { plan: Some(crate::recover::RecoverPlan { lon: 1.0, lat: 2.0, speed: 0.0, low_range: false }) }),
+            ("a way out at the 100th parallel", |s| s.cmds[0].kind = CmdKind::Recover { plan: Some(crate::recover::RecoverPlan { lon: 1.0, lat: 100.0, speed: 1.0, low_range: false }) }),
+            ("a way out that is not a number", |s| s.cmds[0].kind = CmdKind::Recover { plan: Some(crate::recover::RecoverPlan { lon: f64::NAN, lat: 2.0, speed: 1.0, low_range: false }) }),
             ("the same command twice on its way", |s| s.inflight = vec![0, 0]),
             ("a command on its way and in the queue", |s| {
                 s.inflight = vec![0];
@@ -1478,19 +1544,118 @@ mod tests {
         assert_eq!(sim.earth_time(), b.earth_time());
     }
 
+    /// The bytes of a save as an older version wrote it: what the newer versions append to the body is cut off, and the
+    /// version and the checksum are put right.
+    fn as_version(current: &[u8], version: u32, cut: usize) -> Vec<u8> {
+        let mut v = current[..current.len() - 8 - cut].to_vec();
+        v[8..12].copy_from_slice(&version.to_le_bytes());
+        let sum = fnv64(&v);
+        v.extend_from_slice(&sum.to_le_bytes());
+        v
+    }
+
     #[test]
-    fn a_save_of_the_version_before_knows_no_step_remainder() {
+    fn saves_of_the_older_versions_load_with_the_default_climb_ability_the_normal_gear_and_no_radio_level() {
         let Some(a) = astro() else { return };
-        let st = busy_sim(&a).state();
-        let v3 = encode(&st);
-        // version 2 is version 3 without the remainder at the end
-        let mut v2 = v3[..v3.len() - 16].to_vec();
-        v2[8..12].copy_from_slice(&2u32.to_le_bytes());
-        let sum = fnv64(&v2);
-        v2.extend_from_slice(&sum.to_le_bytes());
-        let back = decode(&v2).unwrap();
-        assert_eq!((back.step_acc, back.earth, back.cmds.len()), (0.0, st.earth, st.cmds.len()));
+        let mut sim = busy_sim(&a);
+        sim.set_max_slope(40.0);
+        sim.gear_low = true;
+        let mut st = sim.state();
+        assert_eq!((st.max_slope, st.gear_low, st.radio), (40.0, true, None), "the simulation does not know the radio level");
+        st.radio = Some(1.75);
+        let now = encode(&st);
+        // the current version keeps all three
+        let same = decode(&now).unwrap();
+        assert_eq!((same.max_slope, same.gear_low, same.radio), (40.0, true, Some(1.75)));
+        // version 4 is the current one without the radio level (4 bytes) at the end: the run keeps its own level
+        let back = decode(&as_version(&now, 4, 4)).unwrap();
+        assert_eq!((back.max_slope, back.gear_low, back.radio), (40.0, true, None));
         assert!(restore_state(&a, back).is_ok());
+        // version 3 knows neither the climb ability (8 bytes) nor the gear (1 byte)
+        let back = decode(&as_version(&now, 3, 13)).unwrap();
+        assert_eq!((back.max_slope, back.gear_low, back.radio, back.step_acc, back.earth, back.cmds.len()), (SLOPE_DEFAULT_DEG, false, None, st.step_acc, st.earth, st.cmds.len()));
+        assert!(restore_state(&a, back).is_ok());
+        // version 2 knows no step remainder either
+        let back = decode(&as_version(&now, 2, 21)).unwrap();
+        assert_eq!((back.max_slope, back.gear_low, back.radio, back.step_acc, back.earth, back.cmds.len()), (SLOPE_DEFAULT_DEG, false, None, 0.0, st.earth, st.cmds.len()));
+        assert!(restore_state(&a, back).is_ok());
+        // a version that is cut at the wrong place is damaged, not guessed
+        assert!(decode(&as_version(&now, 4, 9)).is_err());
+        assert!(decode(&as_version(&now, 5, 4)).is_err());
+    }
+
+    #[test]
+    fn the_radio_level_goes_into_a_saved_game_and_comes_back_and_a_level_that_is_no_level_is_refused() {
+        let Some(a) = astro() else { return };
+        let dir = temp_dir("save_radio_level");
+        let sim = busy_sim(&a);
+        for (given, kept) in [(0.0f32, 0.0f32), (0.755, 0.755), (2.0, 2.0), (1.0, 1.0), (3.5, 2.0), (-1.0, 0.0), (f32::NAN, 1.0)] {
+            save_slot(&sim, given, &dir, 2, "radio").unwrap();
+            assert_eq!(load_slot(&dir, 2).unwrap().radio, Some(kept), "{}", given);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        // a hand-made file with a level outside 0..2 does not load
+        let mut st = sim.state();
+        for bad in [2.5f32, -0.5, f32::NAN, f32::INFINITY] {
+            st.radio = Some(bad);
+            let e = restore_state(&a, decode(&encode(&st)).unwrap()).err().unwrap_or_default();
+            assert!(e.contains("radio level"), "{}: {:?}", bad, e);
+        }
+        st.radio = Some(2.0);
+        assert!(restore_state(&a, decode(&encode(&st)).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn the_climb_ability_the_gear_and_the_commands_for_them_survive_a_save() {
+        let Some(a) = astro() else { return };
+        let mut sim = busy_sim(&a);
+        sim.set_max_slope(33.5);
+        sim.gear_low = true;
+        let (on, off, rec) = (sim.send_gear(true).unwrap(), sim.send_gear(false).unwrap(), sim.send_recover().unwrap());
+        let mut st = sim.state();
+        let plan = crate::recover::RecoverPlan { lon: 77.001, lat: 0.002, speed: 1.2, low_range: true };
+        st.cmds.last_mut().unwrap().kind = CmdKind::Recover { plan: Some(plan) };
+        let back = decode(&encode(&st)).unwrap();
+        assert_eq!((back.max_slope, back.gear_low), (33.5, true));
+        assert_eq!(back.cmds.len(), st.cmds.len());
+        for (x, y) in back.cmds.iter().zip(&st.cmds) {
+            assert_eq!((x.id, &x.kind), (y.id, &y.kind));
+        }
+        assert_eq!(back.cmds.iter().find(|c| c.id == on).unwrap().kind, CmdKind::Gear { low: true });
+        assert_eq!(back.cmds.iter().find(|c| c.id == off).unwrap().kind, CmdKind::Gear { low: false });
+        assert_eq!(back.cmds.iter().find(|c| c.id == rec).unwrap().kind, CmdKind::Recover { plan: Some(plan) });
+        // a recovery that has no plan yet comes back without one, in a game that goes on from there
+        let mut b = restore_state(&a, decode(&encode(&sim.state())).unwrap()).unwrap();
+        assert_eq!((b.max_slope(), b.gear_low), (33.5, true));
+        assert!(matches!(b.cmds.iter().find(|c| c.id == rec).unwrap().kind, CmdKind::Recover { plan: None }));
+        assert_eq!(b.gear_commanded(), sim.gear_commanded());
+        let owlt = b.owlt();
+        run_for(&mut b, owlt + 30.0);
+        assert!(b.gear_low, "the recovery sent after the gear commands cancelled them: the reductor stays on");
+        assert!(matches!(b.cmds.iter().find(|c| c.id == on).unwrap().truth_state(), CmdState::Cancelled));
+        assert!(matches!(b.cmds.iter().find(|c| c.id == off).unwrap().truth_state(), CmdState::Cancelled));
+        assert!(matches!(&b.cmds.iter().find(|c| c.id == rec).unwrap().kind, CmdKind::Recover { plan: Some(p) } if p.low_range), "and its way out is planned in the low range");
+    }
+
+    #[test]
+    fn a_recovery_in_progress_survives_a_save() {
+        let Some(a) = astro() else { return };
+        let (lon, lat) = (77.0, 0.0);
+        let pit = || FnGround::new(lon, lat, |x, y| ((x.hypot(y) - 10.0).max(0.0) * 0.364).min(8.0) as f32);
+        let start = linked_start_on(&a, &pit(), lon, lat, unix_from_ymdhms(2021, 3, 10, 0, 0, 0.0), 60);
+        let mut sim = sim_on(&a, pit(), lon, lat, start, 4.0);
+        let owlt = sim.owlt();
+        let id = sim.send_recover().unwrap();
+        run_for(&mut sim, owlt + 10.0);
+        assert_eq!(sim.cmds[0].truth_state(), &CmdState::Executing);
+        let st = sim.state();
+        assert!(st.exec.is_some());
+        let mut b = Sim::restore(a.clone(), Arc::new(Catalog::builtin()), Arc::new(pit()), decode(&encode(&st)).unwrap()).unwrap();
+        assert!(matches!(&b.cmds[0].kind, CmdKind::Recover { plan: Some(p) } if p.low_range));
+        run_for(&mut b, 240.0);
+        let c = b.cmds.iter().find(|c| c.id == id).unwrap();
+        assert_eq!(c.truth_state(), &CmdState::Completed, "the loaded game finishes the way out");
+        assert!(b.rover().x.hypot(b.rover().y) > 20.0);
     }
 
     #[test]
@@ -1547,6 +1712,11 @@ mod tests {
         bad.inflight.clear();
         bad.exec = Some((0, 0));
         assert!(restore(bad).err().unwrap().contains("not a route"));
+        let mut bad = st.clone();
+        bad.inflight.clear();
+        bad.exec = Some((0, 0));
+        bad.cmds[0].kind = CmdKind::Recover { plan: None };
+        assert!(restore(bad).err().unwrap().contains("not a route"), "a recovery that has no plan has no route to drive");
         let mut bad = st;
         bad.cmds[0].kind = CmdKind::Drive { wps: vec![], speed: 1.0 };
         assert!(restore(bad).err().unwrap().contains("without waypoints"));

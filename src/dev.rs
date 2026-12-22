@@ -71,7 +71,7 @@ pub fn render_test(args: &[String], data: &Path) {
     let ground = terrain.sample(0.0, 0.0);
     let surf = world::surface_of(ground.albedo, ground.ti);
     let site = Site { lon, lat, alt_m: ground.h as f64 };
-    let cond = world::conditions(&astro, &chaos, site, unix, &surf).expect("conditions");
+    let cond = world::conditions(&astro, &chaos, site, 0.0, unix, &surf).expect("conditions");
     println!(
         "{} sun el {:.1} az {:.1} ltst {:.2} lux {:.3} tau {:.2} clouds {} cover {:.2} T {:.1} C ground {:.1} C",
         crate::clock::format_utc(unix),
@@ -93,7 +93,7 @@ pub fn render_test(args: &[String], data: &Path) {
         cond.env.pressure_pa as f64,
         (cond.sky.ltst_h - 12.0) * TAU / 24.0,
         cond.env.air_temp_c + 273.15,
-        Some((surf.albedo, surf.ti, cond.env.ground_temp_c + 273.15)),
+        if cond.env.ice_cover > 0.05 { None } else { Some((surf.albedo, surf.ti, cond.env.ground_temp_c + 273.15)) },
     );
     let sky = Sky::open(data).ok();
     let cat = Catalog::load(data);
@@ -107,6 +107,11 @@ pub fn render_test(args: &[String], data: &Path) {
             ObjInst { parts: &cat.items[p.idx].parts, x, y, z: terrain.height(x, y) as f64, heading: p.heading * DEG, dust: ((p.age_s / (SOL_S * 500.0)).min(1.0) * 0.8) as f32, warm: p.active }
         })
         .collect();
+    let relay: Vec<_> = crate::comms::relay_sights(&astro, crate::clock::et_from_unix(unix), lon, lat, ground.h as f64).iter().filter_map(|s| cond.model.relay_point(s)).collect();
+    for b in cond.model.bodies(&relay) {
+        let (az, el) = crate::astro::az_el(b.dir);
+        println!("  sky {} az {:.1} el {:.1} mag {:.1}", b.name, az / DEG, el / DEG, b.mag);
+    }
     let scene = Scene {
         terrain: &terrain,
         sky: &cond.model,
@@ -116,6 +121,7 @@ pub fn render_test(args: &[String], data: &Path) {
         env: &cond.env,
         thermal: &lut,
         cloud_shift: (0.0, 0.0),
+        relay,
     };
     let cam = Camera { x: 0.0, y: 0.0, z: ground.h as f64 + 2.0, yaw, pitch, fov };
     let modes: Vec<CamMode> = if which == "all" { CamMode::ALL.to_vec() } else { CamMode::ALL.iter().copied().filter(|m| m.label().to_lowercase().replace(' ', "").starts_with(&which.to_lowercase().replace(' ', ""))).collect() };

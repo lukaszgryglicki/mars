@@ -1,0 +1,591 @@
+#!/usr/bin/env python3
+"""Make the maps of the Sun, the planets and their larger moons that the game draws at the highest zoom of its cameras.
+
+usage: tools/make_bodies.py [--data DIR] [body ...]     (bodies: sun mercury venus earth moon phobos deimos jupiter io europa
+                                                          ganymede callisto saturn titan uranus neptune; default all)
+
+It reads what `tools/fetch_data.py bodies` put in DIR/bodies and writes DIR/bodies/maps/<body>_<band>.png and
+DIR/bodies/maps/bodies.json, which src/bodies.rs reads. Every map is 8 bit, the longitude grows to the right from -180 to
+180 degrees east and the north is up. The bands are the ones the cameras have: vis (RGB), nir, uv, and for the Earth the
+brightness temperature by day and by night (tday, tnight). A reflectance map holds `rmax * (v / 255) ** 2.2` where v is the pixel
+(gamma 2.2 keeps the dark part fine); the Sun's maps are a pattern with a mean of 1.
+
+What is measured and what is derived (the README says it too):
+  Sun      vis SDO/HMI continuum, uv SDO/AIA 1700 A                                  nir from the HMI continuum
+  Mercury  vis / nir / uv from the bands (433, 749, 996 nm) of the MESSENGER MDIS colour mosaic (desaturated: the mosaic is enhanced)
+  Venus    uv Pioneer Venus Orbiter (one face, mirrored about the limb; the zonal mean where it is seen too obliquely); vis, nir: the same pattern, faint
+  Earth    vis Suomi NPP VIIRS true colour of 2021-06-21 (NASA GIBS) and the Blue Marble where it is dark; nir VIIRS 0.865 um;
+           uv derived (clouds and ice are bright, the rest is dark air); thermal VIIRS band I5 (11.45 um) by day and by night
+  Moon     vis LROC WAC colour; nir the 643 nm band of it times the smooth LOLA 1064 nm albedo (sparse: ground tracks only); uv derived from the blue
+  Phobos, Deimos  vis the Viking mosaic (Phobos) and the Viking based map of NASA 3D resources (Deimos); nir, uv derived
+  Jupiter, Saturn, Uranus, Neptune  HST WFC3/UVIS (OPAL, Simon et al.) in I/F: vis from three filters, nir from the red and the
+           methane filters, uv from the 343 nm filter (Uranus and Neptune: derived from the blue filter)
+  Io, Europa, Ganymede, Callisto  vis Voyager / Galileo mosaics (USGS); nir, uv derived from them
+  Titan    nir the Cassini ISS 938 nm map (the surface that shows through the haze); vis, uv the haze
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+
+import cv2
+import numpy as np
+from PIL import Image
+from scipy import ndimage
+from scipy.spatial import cKDTree
+
+Image.MAX_IMAGE_PIXELS = None
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DATA = os.path.abspath(os.environ.get("MARS_DATA") or os.path.join(ROOT, "data"))
+GAMMA = 2.2
+LUM = np.array([0.2126, 0.7152, 0.0722], np.float32)
+BODIES = ["sun", "mercury", "venus", "earth", "moon", "phobos", "deimos", "jupiter", "io", "europa", "ganymede", "callisto",
+          "saturn", "titan", "uranus", "neptune"]
+
+
+# ---------------------------------------------------------------------------------------------
+# reading and resampling
+
+
+def lin(v8):
+    """A display (gamma 2.2) picture of bytes as linear 0..1."""
+    return (np.asarray(v8, np.float32) / 255.0) ** GAMMA
+
+
+def lum(rgb):
+    return rgb @ LUM
+
+
+def resize(a, w, h):
+    a = np.ascontiguousarray(a, np.float32)
+    shrink = a.shape[1] > w
+    r = cv2.resize(a, (w, h), interpolation=cv2.INTER_AREA if shrink else cv2.INTER_LINEAR)
+    return r if r.ndim == a.ndim else r[..., None]
+
+
+def load_picture(path, w=None, h=None):
+    """A JPEG or PNG as float RGB 0..255; a JPEG is decoded at a reduced size when it is much larger than needed."""
+    im = Image.open(path)
+    if w and im.format == "JPEG":
+        im.draft("RGB", (w, h))
+    a = np.asarray(im.convert("RGB"), np.float32)
+    return resize(a, w, h) if w and a.shape[1] != w else a
+
+
+def gdal_small(path, w, h, bands=(1,), float_data=False):
+    """A raster of any size as float arrays (bands, h, w), area averaged by GDAL (NoData of the file left out), and the
+    mask of the pixels that have data in all bands."""
+    out = []
+    mask = None
+    for b in bands:
+        tmp = tempfile.NamedTemporaryFile(suffix=".tif", delete=False)
+        tmp.close()
+        cmd = ["gdal_translate", "-q", "-r", "average", "-outsize", str(w), str(h), "-b", str(b), "-ot", "Float32", "-of", "GTiff", path, tmp.name]
+        subprocess.run(cmd, check=True)
+        a = np.asarray(Image.open(tmp.name), np.float32)
+        os.unlink(tmp.name)
+        info = subprocess.run(["gdalinfo", path], capture_output=True, text=True).stdout
+        nodata = None
+        for line in info.splitlines():
+            if "NoData Value" in line:
+                nodata = float(line.split("=")[1])
+                break
+        ok = np.isfinite(a) if nodata is None else (np.isfinite(a) & (a != nodata))
+        mask = ok if mask is None else (mask & ok)
+        out.append(a)
+    return np.stack(out), mask
+
+
+def read_fits(path):
+    """The image of a FITS file written by IDL (BITPIX -32), and its header."""
+    hdr = {}
+    with open(path, "rb") as f:
+        done = False
+        while not done:
+            block = f.read(2880)
+            for i in range(0, 2880, 80):
+                card = block[i:i + 80].decode("ascii", "replace")
+                if card.startswith("END"):
+                    done = True
+                    break
+                if "=" in card[:10]:
+                    k, v = card.split("=", 1)
+                    hdr[k.strip()] = v.split("/")[0].strip().strip("'").strip()
+        n1, n2 = int(hdr["NAXIS1"]), int(hdr["NAXIS2"])
+        a = np.frombuffer(f.read(n1 * n2 * 4), dtype=">f4").reshape(n2, n1).astype(np.float32)
+    return a, hdr
+
+
+def fill_nearest(a, ok, blur=6.0):
+    """Fills what has no data with the nearest data, smoothed so that no streaks are left."""
+    if ok.all():
+        return a
+    idx = ndimage.distance_transform_edt(~ok, return_distances=False, return_indices=True)
+    filled = a[tuple(idx)] if a.ndim == 2 else a[idx[0], idx[1]]
+    modes = ["nearest", "wrap"] + ["nearest"] * (a.ndim - 2)
+    sm = ndimage.gaussian_filter(filled, sigma=(blur, blur) + (0,) * (a.ndim - 2), mode=modes)
+    out = a.copy()
+    m = ~ok
+    out[m] = sm[m]
+    return out
+
+
+def roll_to_signed(a):
+    """A map of 0..360 east (left to right) as -180..180."""
+    return np.roll(a, -(a.shape[1] // 2), axis=1)
+
+
+# ---------------------------------------------------------------------------------------------
+# writing
+
+
+class Writer:
+    def __init__(self, out_dir):
+        self.out = out_dir
+        os.makedirs(out_dir, exist_ok=True)
+        self.meta = {}
+
+    def reflectance(self, body, band, refl, note, real, k=None):
+        """Stores a reflectance map (gray or RGB, float, linear) as an 8 bit gamma picture."""
+        refl = np.maximum(np.asarray(refl, np.float32), 0.0)
+        peak = float(np.percentile(refl.max(axis=-1) if refl.ndim == 3 else refl, 99.9))
+        rmax = float(max(peak, 1e-3))
+        rmax = float("%.3g" % (rmax * 1.02))
+        v = np.clip(refl / rmax, 0, 1) ** (1.0 / GAMMA)
+        v8 = (v * 255.0 + 0.5).astype(np.uint8)
+        name = "%s_%s.png" % (body, band)
+        Image.fromarray(v8, "RGB" if refl.ndim == 3 else "L").save(os.path.join(self.out, name), optimize=True)
+        mean = [float(x) for x in (refl.reshape(-1, 3).mean(axis=0) if refl.ndim == 3 else [refl.mean()])]
+        entry = {"file": name, "rmax": rmax, "mean": mean if refl.ndim == 3 else mean[0], "real": real, "note": note}
+        if k is not None:
+            entry["k"] = k
+        self.meta.setdefault(body, {})[band] = entry
+        print("  %-8s %-3s %5dx%-5d rmax %-6.3g mean %s %s" % (body, band, refl.shape[1], refl.shape[0], rmax, np.round(mean, 3).tolist(), "real" if real else "derived"))
+
+    def kelvin(self, body, band, k, kmin, kmax, note):
+        v = np.clip((k - kmin) / (kmax - kmin), 0, 1)
+        name = "%s_%s.png" % (body, band)
+        Image.fromarray((v * 255.0 + 0.5).astype(np.uint8), "L").save(os.path.join(self.out, name), optimize=True)
+        self.meta.setdefault(body, {})[band] = {"file": name, "kmin": kmin, "kmax": kmax, "mean": float(k.mean()), "real": True, "note": note}
+        print("  %-8s %-3s %5dx%-5d %g..%g K, mean %.1f K" % (body, band, k.shape[1], k.shape[0], kmin, kmax, k.mean()))
+
+    def pattern(self, body, band, pat, note, real):
+        """A map of a pattern with a mean of 1 (the Sun)."""
+        pat = np.maximum(np.asarray(pat, np.float32), 0.0)
+        rmax = float("%.3g" % (float(np.percentile(pat, 99.95)) * 1.02))
+        v = np.clip(pat / rmax, 0, 1) ** (1.0 / GAMMA)
+        name = "%s_%s.png" % (body, band)
+        Image.fromarray((v * 255.0 + 0.5).astype(np.uint8), "L").save(os.path.join(self.out, name), optimize=True)
+        self.meta.setdefault(body, {})[band] = {"file": name, "rmax": rmax, "mean": 1.0, "real": real, "note": note}
+        print("  %-8s %-3s %5dx%-5d rmax %-6.3g (pattern, mean 1) %s" % (body, band, pat.shape[1], pat.shape[0], rmax, "real" if real else "derived"))
+
+    def save_meta(self):
+        path = os.path.join(self.out, "bodies.json")
+        old = {}
+        if os.path.exists(path):
+            with open(path) as f:
+                old = json.load(f).get("bodies", {})
+        old.update(self.meta)
+        with open(path, "w") as f:
+            json.dump({"version": 1, "gamma": GAMMA, "bodies": old}, f, indent=1, sort_keys=True)
+        print("wrote", path)
+
+
+def scale_to_mean(refl, target):
+    """Scales a reflectance map so that its mean (of the luminance for RGB) is `target`."""
+    m = float(lum(refl).mean() if refl.ndim == 3 else refl.mean())
+    return refl * (target / max(m, 1e-9))
+
+
+def derived(vis_rgb, ratio, contrast=1.0, from_blue=False):
+    """A band that is a darker or brighter copy of the visible one: the pattern of its luminance (or its blue) raised to
+    `contrast`, with the mean of the luminance times `ratio`."""
+    base = vis_rgb[..., 2] if from_blue else lum(vis_rgb)
+    mean = float(lum(vis_rgb).mean())
+    pat = (base / max(float(base.mean()), 1e-9)) ** contrast
+    pat = pat / max(float(pat.mean()), 1e-9)
+    return pat * mean * ratio
+
+
+# ---------------------------------------------------------------------------------------------
+# the bodies
+
+
+def make_sun(D, w):
+    src = os.path.join(D, "bodies/sun")
+
+    def disc(path):
+        a = load_picture(path).mean(axis=2)
+        lab, n = ndimage.label(a > 0.12 * np.percentile(a, 99))
+        sizes = ndimage.sum(np.ones_like(a), lab, range(1, n + 1))
+        mask = lab == (1 + int(np.argmax(sizes)))
+        ys, xs = np.nonzero(mask)
+        return a, float(xs.mean()), float(ys.mean()), float(np.sqrt(mask.sum() / np.pi))
+
+    def square(path):
+        """The disc of a picture of the Sun, cropped to a square of 2048 pixels, with a mean of 1; what lies outside the disc
+        repeats its edge, so that the limb has no dark fringe when it is sampled."""
+        a, cx, cy, r = disc(path)
+        half = r * 1.03
+        crop = cv2.getRectSubPix(a, (int(2 * half), int(2 * half)), (cx, cy))
+        pic = resize(crop, 2048, 2048)
+        yy, xx = np.mgrid[0:2048, 0:2048]
+        rho = np.hypot(xx - 1023.5, yy - 1023.5) / (2048 / 2 / 1.03)
+        pic = fill_nearest(pic, rho < 0.995, blur=3.0)
+        return pic / max(float(pic[rho < 0.9].mean()), 1e-9)
+
+    vis = square(os.path.join(src, "sdo_hmi_continuum_4096.jpg"))
+    w.pattern("sun", "vis", vis, "SDO/HMI continuum, flattened (the game puts the limb darkening back)", True)
+    w.pattern("sun", "nir", vis, "derived: the HMI continuum picture again", False)
+    uv = square(os.path.join(src, "sdo_aia_1700_4096.jpg"))
+    w.pattern("sun", "uv", uv, "SDO/AIA 1700 A (limb darkening included)", True)
+
+
+def make_mercury(D, w):
+    rgb, ok = gdal_small(os.path.join(D, "bodies/mercury/messenger_md3_color_665m.tif"), 2048, 1024, bands=(1, 2, 3))
+    a = np.moveaxis(rgb, 0, -1) / 255.0
+    a = fill_nearest(a, ok, blur=8.0)
+    r996, g749, b433 = [np.clip(a[..., i], 0, 1) ** 2.0 for i in range(3)]
+    red, green, blue = g749, 0.55 * g749 + 0.45 * b433, b433
+    vis = np.stack([red, green, blue], axis=-1)
+    gray = lum(vis)[..., None]
+    vis = gray + 0.45 * (vis - gray)
+    vis = scale_to_mean(vis, 0.13)
+    w.reflectance("mercury", "vis", vis, "MESSENGER MDIS colour mosaic (749, 749/433, 433 nm), desaturated", True)
+    nir = r996 * (0.13 * 1.4 / max(float(r996.mean()), 1e-9))
+    w.reflectance("mercury", "nir", nir, "MESSENGER MDIS 996 nm", True)
+    uv = (b433 / max(float(b433.mean()), 1e-9)) ** 1.2
+    w.reflectance("mercury", "uv", uv * (0.13 * 0.55 / max(float(uv.mean()), 1e-9)), "derived from the 433 nm band", False)
+
+
+def make_venus(D, w):
+    im = load_picture(os.path.join(D, "bodies/venus/pioneer_venus_orbiter_uv.jpg")).mean(axis=2) / 255.0
+    lab, n = ndimage.label(im > 0.16)
+    sizes = ndimage.sum(np.ones_like(im), lab, range(1, n + 1))
+    mask = lab == (1 + int(np.argmax(sizes)))
+    ys, xs = np.nonzero(mask)
+    cx, cy, r = float(xs.mean()), float(ys.mean()), float(np.sqrt(mask.sum() / np.pi)) * 1.01
+    yy, xx = np.mgrid[0:im.shape[0], 0:im.shape[1]]
+    rho = np.hypot(xx - cx, yy - cy) / r
+    # the picture is darker towards the limb (vignetting and limb darkening): divide by the mean at each radius
+    prof = np.zeros(101, np.float32)
+    for i in range(101):
+        sel = (rho >= i / 100.0 - 0.01) & (rho < i / 100.0 + 0.01)
+        prof[i] = im[sel].mean() if sel.any() else 0.0
+    prof = ndimage.gaussian_filter1d(np.maximum(prof, 1e-3), 2.0)
+    flat = im / np.interp(np.clip(rho, 0, 1), np.linspace(0, 1, 101), prof)
+    flat = flat / max(float(flat[rho < 0.9].mean()), 1e-9)
+    # the orthographic picture as a map of the face, then the same face mirrored about the limb on the back (no seam at the limb),
+    # with the zonal mean where the picture is seen too obliquely
+    W, H = 2048, 1024
+    lon = (np.arange(W) + 0.5) / W * 360.0 - 180.0
+    lat = 90.0 - (np.arange(H) + 0.5) / H * 180.0
+    lo, la = np.deg2rad(lon)[None, :], np.deg2rad(lat)[:, None]
+    back = np.abs(lon)[None, :] > 90.0
+    lo_f = np.where(back, np.sign(lo) * (np.pi - np.abs(lo)), lo)
+    x = np.cos(la) * np.sin(lo_f)
+    y = np.broadcast_to(np.sin(la), x.shape)
+    mu = np.cos(la) * np.cos(lo_f)
+    mapx = (cx + 0.97 * r * x).astype(np.float32)
+    mapy = (cy - 0.97 * r * y).astype(np.float32)
+    samp = cv2.remap(flat.astype(np.float32), mapx, mapy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    zonal = np.zeros((H, 1), np.float32)
+    good = mu > 0.5
+    for j in range(H):
+        zonal[j, 0] = samp[j][good[j]].mean() if good[j].any() else 1.0
+    zonal = ndimage.gaussian_filter1d(zonal, 3.0, axis=0)
+    t = np.clip((mu - 0.12) / 0.30, 0, 1)
+    t = t * t * (3 - 2 * t)
+    pat = zonal * (1 - t) + samp * t
+    pat = ndimage.gaussian_filter(pat, 0.8, mode="wrap")
+    pat = pat / float(pat.mean())
+    uv = 0.46 * (1.0 + 1.1 * (pat - 1.0))
+    w.reflectance("venus", "uv", uv, "Pioneer Venus Orbiter UV picture (one face, repeated)", True)
+    tint = np.array([1.0, 0.91, 0.72], np.float32)
+    vis = 0.78 * tint[None, None, :] * (1.0 + 0.10 * (pat - 1.0))[..., None]
+    w.reflectance("venus", "vis", vis, "cream cloud tops, the UV pattern at a tenth of its contrast", False)
+    w.reflectance("venus", "nir", 0.85 * (1.0 + 0.04 * (pat - 1.0)), "the UV pattern at a twentieth of its contrast", False)
+
+
+def inverse_palette(png, xml_path):
+    """A GIBS brightness temperature picture (a palette with an alpha channel) as kelvin, NaN where there is no data."""
+    root = ET.parse(xml_path).getroot()
+    pal, val = [], []
+    for cm in root.iter("ColorMap"):
+        if cm.get("title") != "Brightness Temperature":
+            continue
+        for e in cm.iter("ColorMapEntry"):
+            lo, hi = e.get("value").strip("()[]").split(",")
+            pal.append([int(c) for c in e.get("rgb").split(",")])
+            val.append((float(lo) + float(hi)) / 2.0)
+    pal, val = np.array(pal, np.float32), np.array(val, np.float32)
+    im = np.asarray(Image.open(png).convert("RGBA"))
+    ok = im[..., 3] > 0
+    _, idx = cKDTree(pal).query(im[..., :3].reshape(-1, 3).astype(np.float32), workers=-1)
+    k = val[idx].reshape(im.shape[:2])
+    k[~ok] = np.nan
+    return k
+
+
+def make_earth(D, w):
+    src = os.path.join(D, "bodies/earth")
+    W, H = 4096, 2048
+    tc = lin(load_picture(os.path.join(src, "gibs_viirs_truecolor_20210621.jpg"), W, H))
+    nr = lin(load_picture(os.path.join(src, "gibs_viirs_swir_nir_red_20210621.jpg"), W, H))
+    bm = lin(load_picture(os.path.join(src, "bmng_topo_bathy_200403_21600x10800.jpg"), W, H))
+    valid = (tc.max(axis=2) > 0.01) & (nr.max(axis=2) > 0.01)
+    valid = ndimage.binary_opening(valid, iterations=2)
+    wt = ndimage.gaussian_filter(ndimage.binary_erosion(valid, iterations=4).astype(np.float32), 5.0)
+    vis = tc * wt[..., None] + bm * (1 - wt[..., None])
+    nir_bm = lum(bm) ** 1.0
+    nir = nr[..., 1] * wt + nir_bm * (1 - wt)
+    w.reflectance("earth", "vis", vis, "Suomi NPP VIIRS true colour 2021-06-21 (NASA GIBS), Blue Marble where it is dark", True)
+    w.reflectance("earth", "nir", nir, "Suomi NPP VIIRS 0.865 um (NASA GIBS), Blue Marble where it is dark", True)
+    white = np.clip((vis.min(axis=2) - 0.28) / 0.45, 0, 1)
+    uv = ndimage.gaussian_filter(0.10 + 0.62 * white, 1.2, mode="wrap")
+    w.reflectance("earth", "uv", uv, "derived: air scatters the ultraviolet, clouds and ice are bright, the ground is not seen", False)
+    cm = os.path.join(src, "gibs_viirs_bt_i5_colormap.xml")
+    day = inverse_palette(os.path.join(src, "gibs_viirs_bt_i5_day_20210621.png"), cm)
+    night = inverse_palette(os.path.join(src, "gibs_viirs_bt_i5_night_20210621.png"), cm)
+    for name, first, second in [("tday", day, night), ("tnight", night, day)]:
+        k = np.where(np.isfinite(first), first, second)
+        ok = np.isfinite(k)
+        k = fill_nearest(np.nan_to_num(k, nan=250.0), ok, blur=10.0)
+        w.kelvin("earth", name, k, 180.0, 330.0, "Suomi NPP VIIRS band I5 11.45 um brightness temperature, 2021-06-21 (NASA GIBS)")
+
+
+def make_moon(D, w):
+    src = os.path.join(D, "bodies/moon")
+    rgb, _ = gdal_small(os.path.join(src, "lroc_color_poles_8k.tif"), 2048, 1024, bands=(1, 2, 3))
+    vis = lin(np.moveaxis(rgb, 0, -1))
+    vis = scale_to_mean(vis, 0.12)
+    w.reflectance("moon", "vis", vis, "LRO WAC colour map", True)
+    # the LOLA 1064 nm albedo has data along the ground tracks only (4 of 10 pixels): its smooth part says how much brighter
+    # each region is at 1064 nm than at 643 nm, the fine detail is that of the 643 nm band of the colour map
+    lola, ok = gdal_small(os.path.join(src, "lola_albedo_1064nm_10ppd.tif"), 3600, 1800, bands=(1,))
+    lola, ok = roll_to_signed(lola[0]), roll_to_signed(ok & (lola[0] > 0))
+    m = ok.astype(np.float32)
+    modes = ("nearest", "wrap")
+    sig = 20.0
+    num = ndimage.gaussian_filter(lola * m, sig, mode=modes)
+    den = ndimage.gaussian_filter(m, sig, mode=modes)
+    red = ndimage.gaussian_filter(resize(vis[..., 0], 3600, 1800), sig, mode=modes)
+    ratio = np.where(den > 0.05, num / np.maximum(den, 1e-6) / np.maximum(red, 1e-6), np.nan)
+    ratio = fill_nearest(np.nan_to_num(ratio, nan=1.0), np.isfinite(ratio), blur=6.0)
+    ratio = np.clip(ratio / float(np.median(ratio)), 0.6, 1.6)
+    ratio = resize(ratio, 2048, 1024)
+    nir = vis[..., 0] * ratio
+    w.reflectance("moon", "nir", nir * (0.12 * 1.5 / float(nir.mean())), "LROC 643 nm detail with the LOLA 1064 nm albedo as its large scale colour", True)
+    w.reflectance("moon", "uv", derived(vis, 0.5, contrast=1.3, from_blue=True), "derived from the blue of the colour map", False)
+
+
+def make_viking_moon(D, w, body, path, size, mean, tint, nir_ratio, uv_ratio, is_gray_rgb=False, flatten=0.0):
+    if is_gray_rgb:
+        rgb, ok = gdal_small(path, size[0], size[1], bands=(1, 2, 3))
+        g = rgb.mean(axis=0)
+        ok = ok & (g < 250)
+    else:
+        g, ok = gdal_small(path, size[0], size[1])
+        g = g[0]
+    g = fill_nearest(g, ok & (g > 0), blur=3.0) / 255.0
+    if flatten:
+        # a painted texture: its broad shading is not albedo, so only the craters and ridges are kept
+        low = ndimage.gaussian_filter(g, flatten, mode=("nearest", "wrap"))
+        g = np.clip(0.5 * g / np.maximum(low, 1e-3), 0.0, 1.0)
+    base = g ** GAMMA
+    base = base / float(base.mean())
+    vis = scale_to_mean(base[..., None] * np.array(tint, np.float32)[None, None, :], mean)
+    w.reflectance(body, "vis", vis, "Viking mosaic, reddish tint added", True)
+    w.reflectance(body, "nir", base * mean * nir_ratio, "derived: the reflectance rises to the near infrared", False)
+    w.reflectance(body, "uv", (base ** 1.15) * mean * uv_ratio, "derived: the reflectance falls to the ultraviolet", False)
+
+
+def make_phobos(D, w):
+    make_viking_moon(D, w, "phobos", os.path.join(D, "bodies/phobos/viking_mosaic_40ppd.tif"), (4096, 2048), 0.071, (1.0, 0.86, 0.72), 1.33, 0.55)
+
+
+def make_deimos(D, w):
+    make_viking_moon(D, w, "deimos", os.path.join(D, "bodies/deimos/nasa3d_viking_deimos.tif"), (1440, 720), 0.068, (1.0, 0.88, 0.76), 1.30, 0.58, is_gray_rgb=True, flatten=40.0)
+
+
+def erode_wrap(ok, n):
+    """A mask eroded by n pixels, the longitude wrapping round and the image edges at the poles not counting as an edge."""
+    pad = np.concatenate([ok[:, -n:], ok, ok[:, :n]], axis=1)
+    return ndimage.binary_erosion(pad, iterations=n, border_value=1)[:, n:-n]
+
+
+def opal(D, planet, year, filt, factor, edge=0):
+    """An OPAL map as I/F, east longitude 0..360 left to right, north up, NaN without data (an odd last column repeats the first);
+    `edge` pixels along the edge of the observed part are dropped too: the limb correction makes streaks there."""
+    a, _ = read_fits(os.path.join(D, "bodies", planet, "opal_%s_%s.fits" % (year, filt)))
+    a = a * factor
+    a[~np.isfinite(a) | (a <= 0)] = np.nan
+    a = a[:, :-1] if a.shape[1] % 2 else a
+    if edge:
+        a[~erode_wrap(np.isfinite(a), edge)] = np.nan
+    return a
+
+
+def fill_poles(a, full=0.5):
+    """What was not observed (the polar caps, the gaps along the edge of the observed part) takes the zonal mean of the nearest
+    rows that were mostly observed, joined softly."""
+    ok = np.isfinite(a)
+    cov = ok.mean(axis=1)
+    rows = np.nonzero(cov > full)[0]
+    h = a.shape[0]
+    zon = np.full(h, np.nan, np.float32)
+    for r in rows:
+        zon[r] = a[r][ok[r]].mean()
+    first, last = int(rows[0]), int(rows[-1])
+    zon[:first] = zon[first]
+    zon[last + 1:] = zon[last]
+    zon[first:last + 1] = np.interp(np.arange(first, last + 1), rows, zon[rows])
+    zon = ndimage.gaussian_filter1d(zon, 2.0, mode="nearest")[:, None]
+    valid = ok & (cov > full)[:, None]
+    soft = ndimage.gaussian_filter(valid.astype(np.float32), 2.5, mode=("nearest", "wrap"))
+    return np.where(valid, soft * np.where(valid, a, 0.0) + (1.0 - soft) * zon, zon)
+
+
+def mirror_south(a, feather=15):
+    """Saturn was observed from -8 degrees to the pole in the north: the missing south is the north mirrored, joined softly."""
+    h = a.shape[0]
+    rows_ok = np.isfinite(a).mean(axis=1) > 0.6
+    out = a.copy()
+    last = int(np.nonzero(rows_ok)[0][-1])
+    for r in range(last + 1, h):
+        out[r] = a[h - 1 - r]
+    for k in range(feather):
+        r = last - k
+        t = k / feather
+        out[r] = a[r] * (1 - t) + a[h - 1 - r] * t if np.isfinite(a[h - 1 - r]).mean() > 0.6 else a[r]
+    return out
+
+
+def giant(D, w, body, year, spec, south=False, edge=0):
+    """spec: band -> (channels, note, real). A channel is a list of (filter, factor, weight, k) or with a year of its own as a
+    fifth item: the sum of the filters (I/F times the weights); k is their Minnaert exponent. One channel is a gray map, three
+    are colour."""
+    for band, (channels, note, real) in spec.items():
+        maps, ks = [], []
+        for ch in channels:
+            acc, kk = 0.0, []
+            for item in ch:
+                filt, factor, weight, k = item[:4]
+                acc = acc + weight * opal(D, body, item[4] if len(item) > 4 else year, filt, factor, edge)
+                kk.append(k)
+            maps.append(roll_to_signed(fill_poles(mirror_south(acc) if south else acc)))
+            ks.append(float(np.mean(kk)))
+        refl = np.stack(maps, axis=-1) if len(maps) == 3 else maps[0]
+        w.reflectance(body, band, refl, note, real, k=round(float(np.mean(ks)), 3))
+
+
+def make_jupiter(D, w):
+    giant(D, w, "jupiter", "2017a", {
+        "vis": ([[("f631n", 0.00421, 1.0, 0.999)], [("f547m", 0.00363, 1.0, 0.97)], [("f467m", 0.00405, 1.0, 0.95)]], "HST WFC3/UVIS OPAL 2017 (F631N, F547M, F467M)", True),
+        "nir": ([[("f658n", 0.00505, 0.45, 0.999), ("fq889n", 0.00080, 2.0, 1.0)]], "HST WFC3/UVIS OPAL 2017 (F658N and the methane filter FQ889N)", True),
+        "uv": ([[("f343n", 0.00258, 1.0, 0.85, "2017b")]], "HST WFC3/UVIS OPAL 2017 (F343N)", True),
+    })
+
+
+def make_saturn(D, w):
+    giant(D, w, "saturn", "2018a", {
+        "vis": ([[("f631n", 0.00335, 1.0, 0.80)], [("f502n", 0.00313, 0.65, 0.65), ("f631n", 0.00335, 0.35, 0.80)], [("f467m", 0.00553, 1.0, 0.75)]],
+                "HST WFC3/UVIS OPAL 2018 (F631N, F502N with F631N for 547 nm, F467M); the south is the north mirrored", True),
+        "nir": ([[("f763m", 0.00414, 0.5, 0.85), ("f658n", 0.00859, 0.5, 0.86)]], "HST WFC3/UVIS OPAL 2018 (F763M, F658N)", True),
+        "uv": ([[("f343n", 0.00263, 1.0, 0.40)]], "HST WFC3/UVIS OPAL 2018 (F343N)", True),
+    }, south=True)
+
+
+def make_ice_giant(D, w, body, year, red, red_factor, red_k, green_factor, blue_factor, nir_factor, blue_k):
+    giant(D, w, body, year, {
+        "vis": ([[(red, red_factor, 1.0, red_k)], [("f547m", green_factor, 1.0, 0.80)], [("f467m", blue_factor, 1.0, blue_k)]],
+                "HST WFC3/UVIS OPAL (%s, F547M, F467M)" % red.upper(), True),
+        "nir": ([[("f845m", nir_factor, 1.0, 1.0)]], "HST WFC3/UVIS OPAL (F845M)", True),
+    }, edge=20)
+    blue = roll_to_signed(fill_poles(opal(D, body, year, "f467m", blue_factor, 20)))
+    w.reflectance(body, "uv", blue * 0.5, "derived from the blue filter: the hazes absorb the ultraviolet", False, k=blue_k)
+
+
+def make_uranus(D, w):
+    make_ice_giant(D, w, "uranus", "2014a", "f658n", 0.00127, 0.57, 0.00260, 0.00325, 0.00047, 0.85)
+
+
+def make_neptune(D, w):
+    make_ice_giant(D, w, "neptune", "2016a", "f657n", 0.00414, 0.55, 0.00255, 0.00488, 0.00131, 0.88)
+
+
+def make_galilean(D, w, body, path, size, signed, mean_vis, nir_ratio, uv_ratio, tint=None, rgb=True):
+    if rgb:
+        a, ok = gdal_small(path, size[0], size[1], bands=(1, 2, 3))
+        pic = np.moveaxis(a, 0, -1) / 255.0
+    else:
+        a, ok = gdal_small(path, size[0], size[1])
+        pic = (a[0] / 255.0)[..., None] * np.ones(3, np.float32)
+    ok = ok & (pic.sum(axis=-1) > 0.02)
+    pic = fill_nearest(pic, ok, blur=4.0)
+    if not signed:
+        pic = roll_to_signed(pic)
+    vis = lin(pic * 255.0)
+    if tint is not None:
+        g = lum(vis)[..., None]
+        vis = g * np.array(tint, np.float32)[None, None, :]
+    vis = scale_to_mean(vis, mean_vis)
+    w.reflectance(body, "vis", vis, "Voyager / Galileo mosaic (USGS)", True)
+    w.reflectance(body, "nir", derived(vis, nir_ratio, 1.0), "derived from the visible map", False)
+    w.reflectance(body, "uv", derived(vis, uv_ratio, 1.2, from_blue=rgb and tint is None), "derived from the visible map", False)
+
+
+def make_io(D, w):
+    make_galilean(D, w, "io", os.path.join(D, "bodies/io/galileo_voyager_clrmerge_1km.tif"), (1024, 512), True, 0.60, 0.95, 0.35)
+
+
+def make_europa(D, w):
+    make_galilean(D, w, "europa", os.path.join(D, "bodies/europa/voyager_galileo_500m.tif"), (1024, 512), False, 0.67, 0.90, 0.45, tint=(1.0, 0.97, 0.90), rgb=False)
+
+
+def make_ganymede(D, w):
+    make_galilean(D, w, "ganymede", os.path.join(D, "bodies/ganymede/voyager_galileo_clr_1435m.tif"), (1024, 512), False, 0.43, 0.90, 0.40)
+
+
+def make_callisto(D, w):
+    make_galilean(D, w, "callisto", os.path.join(D, "bodies/callisto/voyager_galileo_1km.tif"), (1024, 512), False, 0.17, 1.20, 0.55, tint=(1.0, 0.93, 0.85), rgb=False)
+
+
+def make_titan(D, w):
+    g, ok = gdal_small(os.path.join(D, "bodies/titan/cassini_iss_938nm_4km.tif"), 1024, 512)
+    g = roll_to_signed(fill_nearest(g[0] / 255.0, ok[0] if ok.ndim == 3 else ok, blur=3.0))
+    base = g ** GAMMA
+    base = base / float(base.mean())
+    w.reflectance("titan", "nir", base * 0.15, "Cassini ISS 938 nm: the surface that shows through the haze", True)
+    haze = np.array([0.30, 0.21, 0.10], np.float32)
+    vis = haze[None, None, :] * (1.0 + 0.04 * (base - 1.0))[..., None]
+    w.reflectance("titan", "vis", vis, "the orange haze, the surface hardly shows", False)
+    w.reflectance("titan", "uv", 0.03 * (1.0 + 0.02 * (base - 1.0)), "the haze absorbs the ultraviolet", False)
+
+
+MAKERS = {"sun": make_sun, "mercury": make_mercury, "venus": make_venus, "earth": make_earth, "moon": make_moon, "phobos": make_phobos,
+          "deimos": make_deimos, "jupiter": make_jupiter, "io": make_io, "europa": make_europa, "ganymede": make_ganymede,
+          "callisto": make_callisto, "saturn": make_saturn, "titan": make_titan, "uranus": make_uranus, "neptune": make_neptune}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--data", default=DATA)
+    ap.add_argument("bodies", nargs="*")
+    args = ap.parse_args()
+    names = args.bodies or BODIES
+    bad = [n for n in names if n not in MAKERS]
+    if bad:
+        sys.exit("unknown body: %s (one of %s)" % (", ".join(bad), " ".join(BODIES)))
+    w = Writer(os.path.join(args.data, "bodies", "maps"))
+    for n in names:
+        print(n)
+        MAKERS[n](args.data, w)
+        w.save_meta()
+
+
+if __name__ == "__main__":
+    main()

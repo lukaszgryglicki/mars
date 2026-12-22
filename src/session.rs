@@ -118,10 +118,10 @@ pub fn build_ground(geo: &Geo, chaos: Chaos, anchor: (f64, f64), lon: f64, lat: 
     Ok(Arc::new(PlanetGround::new(gen)))
 }
 
-/// The closure the simulation uses to move the map windows to the rover (arguments: longitude, latitude, anchor).
-pub fn ground_factory(assets: &Assets, chaos: Chaos) -> GroundFactory {
+/// The closure the simulation uses to move the map windows to the rover (arguments: longitude, latitude, anchor, randomness).
+pub fn ground_factory(assets: &Assets) -> GroundFactory {
     let geo = assets.geo.clone();
-    Box::new(move |lon, lat, anchor| build_ground(&geo, chaos, anchor, lon, lat).ok())
+    Box::new(move |lon, lat, anchor, chaos| build_ground(&geo, chaos, anchor, lon, lat).ok())
 }
 
 pub enum Request {
@@ -230,7 +230,7 @@ fn run(assets: &Assets, req: Request, job: &Job) -> Result<Loaded, String> {
         Request::New { spec, chaos } => Sim::new(assets.astro.clone(), assets.catalog.clone(), ground, chaos, &spec)?,
         Request::Resume(st) => Sim::restore(assets.astro.clone(), assets.catalog.clone(), ground, *st)?,
     };
-    sim.set_ground_factory(ground_factory(assets, chaos));
+    sim.set_ground_factory(ground_factory(assets));
     sim.set_async_rebase(true);
     job.step.store(LOAD_STEPS, Ordering::Relaxed);
     Ok(Loaded { sim, terrain })
@@ -283,7 +283,7 @@ mod tests {
             return;
         };
         let assets = Arc::new(assets);
-        let spec = StartSpec { lon: 137.4417, lat: -4.5895, unix: crate::clock::unix_from_ymdhms(2021, 3, 10, 12, 0, 0.0), heading_deg: 0.0 };
+        let spec = StartSpec { lon: 137.4417, lat: -4.5895, unix: crate::clock::unix_from_ymdhms(2021, 3, 10, 12, 0, 0.0), heading_deg: 0.0, max_slope_deg: crate::rover::SLOPE_DEFAULT_DEG };
         let t0 = std::time::Instant::now();
         let loaded = load_blocking(assets, Request::New { spec, chaos: Chaos::default() }).expect("loads");
         eprintln!("game ready in {:.1} s", t0.elapsed().as_secs_f64());

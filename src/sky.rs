@@ -3,10 +3,11 @@
 //! exposure and show stars exactly as faint as that exposure allows.
 
 use crate::astro::{surface_radius, Enu, Snapshot};
+use crate::comms::RelaySight;
 use crate::env::{CloudKind, Clouds, Env, Site, SkyState, SOLAR_CONST};
 use crate::stars::{MilkyWay, StarCatalog};
 use crate::util::*;
-use std::f64::consts::PI;
+use std::f64::consts::{FRAC_PI_2, PI};
 
 pub type Rgb = [f32; 3];
 
@@ -29,13 +30,23 @@ pub fn mix3(a: Rgb, b: Rgb, t: f32) -> Rgb {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
 }
 
-/// Pinhole camera looking along `fwd` (east, north, up).
+/// A camera is rectilinear, like a pinhole (straight lines stay straight), up to this half field of view: a picture 110
+/// degrees wide. A wider lens keeps the middle as it is and bends the rest, so that the edge is stretched no more than
+/// the edge of that picture is.
+const RECTILINEAR_HALF_FOV: f64 = 55.0 * PI / 180.0;
+
+/// Camera looking along `fwd` (east, north, up). Up to 110 degrees wide it is a pinhole; wider it is a lens
+/// `r = f/s * tan(s * theta)` (`theta` the angle from the axis, `r` the distance from the middle of the picture), which is
+/// the pinhole's own `f * tan(theta)` where `s` is 1. A lens shows even a picture 180 degrees wide.
 #[derive(Clone, Copy, Debug)]
 pub struct Projector {
     pub fwd: V3,
     pub right: V3,
     pub up: V3,
+    /// Focal length in pixels at the middle of the picture.
     pub f: f64,
+    /// 1 for a pinhole; below 1 the outer part of the picture is compressed.
+    pub s: f64,
     pub cx: f64,
     pub cy: f64,
     pub w: usize,
@@ -50,21 +61,57 @@ impl Projector {
         let fwd = V3::new(sy * cp, cyaw * cp, sp);
         let right = V3::new(cyaw, -sy, 0.0);
         let up = right.cross(fwd);
-        let f = (w as f64 * 0.5) / (fov_h * 0.5).tan();
-        Projector { fwd, right, up, f, cx: w as f64 * 0.5, cy: h as f64 * 0.5, w, h }
+        let half = fov_h * 0.5;
+        let (s, f) = if half <= RECTILINEAR_HALF_FOV * (1.0 + 1e-9) {
+            (1.0, (w as f64 * 0.5) / half.tan())
+        } else {
+            let s = RECTILINEAR_HALF_FOV / half;
+            (s, s * (w as f64 * 0.5) / RECTILINEAR_HALF_FOV.tan())
+        };
+        Projector { fwd, right, up, f, s, cx: w as f64 * 0.5, cy: h as f64 * 0.5, w, h }
     }
 
     /// Unit direction through the pixel position (px, py), pixel centres at +0.5.
     pub fn dir(&self, px: f64, py: f64) -> V3 {
-        (self.fwd + self.right * ((px - self.cx) / self.f) - self.up * ((py - self.cy) / self.f)).unit()
+        let (x, y) = (px - self.cx, py - self.cy);
+        if self.s == 1.0 {
+            return (self.fwd + self.right * (x / self.f) - self.up * (y / self.f)).unit();
+        }
+        let r = x.hypot(y);
+        if r < 1e-12 {
+            return self.fwd;
+        }
+        let (st, ct) = ((r * self.s / self.f).atan() / self.s).sin_cos();
+        (self.fwd * ct + (self.right * (x / r) - self.up * (y / r)) * st).unit()
     }
 
+    /// Where a direction falls in the picture (which may be outside it); None for a direction the camera cannot show at all:
+    /// behind a pinhole, or beyond what the lens reaches.
     pub fn project(&self, d: V3) -> Option<(f64, f64)> {
         let z = d.dot(self.fwd);
-        if z <= 1e-6 {
+        if self.s == 1.0 {
+            if z <= 1e-6 {
+                return None;
+            }
+            return Some((self.cx + self.f * d.dot(self.right) / z, self.cy - self.f * d.dot(self.up) / z));
+        }
+        let (a, b) = (d.dot(self.right), d.dot(self.up));
+        let sin_t = a.hypot(b);
+        let st = sin_t.atan2(z) * self.s;
+        if st >= FRAC_PI_2 - 1e-6 {
             return None;
         }
-        Some((self.cx + self.f * d.dot(self.right) / z, self.cy - self.f * d.dot(self.up) / z))
+        if sin_t < 1e-12 {
+            return Some((self.cx, self.cy));
+        }
+        let k = self.f / self.s * st.tan() / sin_t;
+        Some((self.cx + k * a, self.cy - k * b))
+    }
+
+    /// The angle from the axis to the corners of the picture, the widest the picture reaches.
+    pub fn corner_angle(&self) -> f64 {
+        let r = (self.w as f64 * 0.5).hypot(self.h as f64 * 0.5);
+        (r * self.s / self.f).atan() / self.s
     }
 }
 
@@ -75,6 +122,8 @@ pub struct Disc {
     pub dir: V3,
     pub radius: f64,
     pub albedo: f32,
+    /// Apparent magnitude, phase included.
+    pub mag: f32,
     /// False while the body is inside the shadow of Mars.
     pub lit: bool,
 }
@@ -87,6 +136,21 @@ pub struct Point {
     pub mag: f32,
     pub rgb: Rgb,
 }
+
+/// Something to look for in the sky: its name, where it is (east, north, up) and its apparent magnitude.
+#[derive(Clone, Debug)]
+pub struct SkyBody {
+    pub name: &'static str,
+    pub dir: V3,
+    pub mag: f32,
+}
+
+/// The relay orbiters as spheres of this radius (km, with the panels and the dish) and albedo.
+const RELAY_RADIUS_KM: f64 = 0.004;
+const RELAY_ALBEDO: f64 = 0.35;
+pub use crate::comms::{RELAY2_NAME, RELAY_NAME};
+/// Display level (linear, before the tone curve) that the sky opposite the Sun is exposed to at most.
+const SKY_DISPLAY_LEVEL: f32 = 0.45;
 
 pub struct SkyModel {
     /// Unit vector towards the Sun (east, north, up).
@@ -133,8 +197,10 @@ impl SkyModel {
         let mu_c = mu.max(0.04);
         let clear_h = if mu > 0.0 { e_top * mu * (-tau * 0.40 / mu_c).exp() } else { 0.0 };
         let lux_total = env.lux as f64;
-        // dust scatters a good part of the light: the diffuse share is at least a fifth at tau 0.5, and clouds add to it
-        let dif_min = if mu > 0.0 { 0.10 + 0.32 * (1.0 - (-tau / 1.1).exp()) } else { 1.0 };
+        // dust scatters a good part of the light: the diffuse share is at least a fifth at tau 0.5, and clouds add to it;
+        // the gas itself adds a little that thins out with the pressure (the sky of a summit is dark, that of a basin is not)
+        let thin = (env.pressure_pa as f64 / crate::env::P_DATUM).clamp(0.05, 2.5).powf(0.7);
+        let dif_min = if mu > 0.0 { 0.10 * thin + 0.32 * (1.0 - (-tau / 1.1).exp()) } else { 1.0 };
         let dif_min = 1.0 - (1.0 - dif_min) * (-0.8 * ceff).exp();
         let e_dir_h = (clear_h * (-ceff).exp()).min(lux_total * (1.0 - dif_min));
         let e_dif = (lux_total - e_dir_h).max(0.0);
@@ -172,11 +238,15 @@ impl SkyModel {
         let mut discs = Vec::new();
         for b in [&snap.phobos, &snap.deimos] {
             let (dir, dist) = topo(b.vec);
+            let albedo: f64 = if b.id == crate::astro::BODY_PHOBOS { 0.071 } else { 0.068 };
+            // as the rover sees the moon: its range and phase angle, not those at the centre of Mars (Phobos overhead is 3 400 km closer)
+            let phase = (snap.sun - b.vec).unit().dot((rover_icrf - b.vec).unit()).clamp(-1.0, 1.0).acos() / DEG;
             discs.push(Disc {
                 name: b.name,
                 dir,
                 radius: (b.radius_km / dist).atan(),
-                albedo: if b.id == crate::astro::BODY_PHOBOS { 0.071 } else { 0.068 },
+                albedo: albedo as f32,
+                mag: crate::astro::diffuse_mag(snap.sun.norm() / AU_KM, albedo, b.radius_km, dist, phase) as f32,
                 lit: !snap.in_mars_shadow(b),
             });
         }
@@ -233,6 +303,15 @@ impl SkyModel {
     /// Mean level of a surface-referred scene: what an auto-exposure meter would see (cd/m^2).
     pub fn meter(&self) -> f32 {
         (self.lux_total.max(1e-5) * 0.22 / std::f32::consts::PI).max(2e-6)
+    }
+
+    /// The exposure gain at which the sky half way up, opposite the Sun, shows at a bright-sky display level (0.25 is
+    /// mid-grey). A meter that looks at the ground asks for far more when the sky is several times brighter than the
+    /// ground (a low Sun, a dust storm), which would blow the whole sky out.
+    pub fn sky_exposure(&self) -> f32 {
+        let (az, el) = (self.sun.x.atan2(self.sun.y) + PI, 45f64.to_radians());
+        let r = self.radiance(V3::new(az.sin() * el.cos(), az.cos() * el.cos(), el.sin()));
+        SKY_DISPLAY_LEVEL / (0.2126 * r[0] + 0.7152 * r[1] + 0.0722 * r[2]).max(1e-9)
     }
 
     /// Brightest clear-sky radiance (cd/m^2) overhead and towards and away from the Sun: what a low-light camera must not blow out.
@@ -292,8 +371,9 @@ impl SkyModel {
         [c[0] * k, c[1] * k * 0.95, c[2] * k * 0.9]
     }
 
-    /// Adds stars, planets, Phobos, Deimos and the Sun to a linear radiance buffer.
-    pub fn draw_bodies(&self, buf: &mut [Rgb], proj: &Projector, cat: Option<&StarCatalog>, gain: f32, mag_cap: f32) {
+    /// Adds stars, planets, Phobos, Deimos, the Sun and `extra` (the relay orbiters, which move too fast for the model)
+    /// to a linear radiance buffer.
+    pub fn draw_bodies(&self, buf: &mut [Rgb], proj: &Projector, cat: Option<&StarCatalog>, gain: f32, mag_cap: f32, extra: &[Point]) {
         let lim = self.star_limit(gain, proj.f).min(mag_cap);
         if let Some(cat) = cat {
             // dust dims every star by at least 1.086 tau magnitudes (at the zenith)
@@ -309,7 +389,7 @@ impl SkyModel {
                 }
             }
         }
-        for p in &self.points {
+        for p in self.points.iter().chain(extra) {
             if p.mag > lim + 1.0 && p.mag > 2.0 {
                 continue;
             }
@@ -321,6 +401,28 @@ impl SkyModel {
             self.draw_disc(buf, proj, dsc);
         }
         self.draw_sun(buf, proj);
+    }
+
+    /// A relay orbiter as a point of light: a sphere of 4 m radius and albedo 0.35 lit by the Sun, seen under its
+    /// phase angle. `None` in the shadow of Mars and below the horizon.
+    pub fn relay_point(&self, s: &RelaySight) -> Option<Point> {
+        if !s.sunlit || s.dir.z <= 0.0 {
+            return None;
+        }
+        let a = s.phase_deg * DEG;
+        let phase = ((a.sin() + (PI - a) * a.cos()) / PI).max(1e-6);
+        let lux = 2.0 / 3.0 * RELAY_ALBEDO * self.e_top as f64 * (RELAY_RADIUS_KM / s.range_km).powi(2) * phase;
+        Some(Point { name: s.name, dir: s.dir, mag: (-2.5 * (lux / LUX_MAG0).log10()) as f32, rgb: tint(1.0, 0.95, 0.85) })
+    }
+
+    /// What there is to look for in the sky, above the horizon: the Sun, Phobos and Deimos (when they are lit), the
+    /// planets, the Earth and its Moon, and the relay orbiters when they are in view.
+    pub fn bodies(&self, relay: &[Point]) -> Vec<SkyBody> {
+        let mut v = vec![SkyBody { name: "Sun", dir: self.sun, mag: (-2.5 * (self.e_top as f64 / LUX_MAG0).log10()) as f32 }];
+        v.extend(self.discs.iter().filter(|d| d.lit).map(|d| SkyBody { name: d.name, dir: d.dir, mag: d.mag }));
+        v.extend(self.points.iter().chain(relay).map(|p| SkyBody { name: p.name, dir: p.dir, mag: p.mag }));
+        v.retain(|b| b.dir.z > 0.0);
+        v
     }
 
     fn draw_disc(&self, buf: &mut [Rgb], proj: &Projector, dsc: &Disc) {
@@ -549,6 +651,76 @@ mod tests {
     }
 
     #[test]
+    fn up_to_110_degrees_the_camera_is_the_old_pinhole_and_wider_it_is_a_lens() {
+        for fov in [1.0, 6.0, 40.0, 70.0, 110.0] {
+            let p = Projector::new(0.7, 0.3, fov * DEG, 800, 440);
+            assert_eq!(p.s, 1.0, "{} degrees", fov);
+            assert!((p.f - 400.0 / (fov * DEG / 2.0).tan()).abs() < 1e-9 * p.f);
+            for (x, y) in [(0.5, 0.5), (400.0, 220.0), (799.5, 439.5), (123.4, 400.0)] {
+                let straight = (p.fwd + p.right * ((x - p.cx) / p.f) - p.up * ((y - p.cy) / p.f)).unit();
+                assert!((p.dir(x, y) - straight).norm() < 1e-12, "{} degrees at ({}, {})", fov, x, y);
+            }
+        }
+        for fov in [110.5, 150.0, 180.0] {
+            let p = Projector::new(0.7, 0.3, fov * DEG, 800, 440);
+            assert!(p.s < 1.0 && p.s > 0.6, "{} degrees: {}", fov, p.s);
+            // the middle keeps the scale the pinhole has there, and the edge is stretched no more than at 110 degrees
+            assert!(p.f < 400.0 / (55.0 * DEG).tan() + 1e-9);
+            let edge_scale = 1.0 / (p.s * 55.0 * DEG).cos().powi(2);
+            assert!(edge_scale < 1.0 / (55.0 * DEG).cos().powi(2) + 1e-9, "{}", edge_scale);
+        }
+    }
+
+    #[test]
+    fn every_field_of_view_maps_pixels_and_directions_both_ways() {
+        for fov in [1.0, 6.0, 70.0, 110.0, 110.5, 140.0, 150.0, 180.0] {
+            let p = Projector::new(2.0, 0.4, fov * DEG, 1024, 576);
+            for j in 0..=8 {
+                for i in 0..=8 {
+                    let (x, y) = (i as f64 * 128.0, j as f64 * 72.0);
+                    let (px, py) = p.project(p.dir(x, y)).expect("a pixel of the picture looks somewhere");
+                    assert!((px - x).abs() < 1e-6 && (py - y).abs() < 1e-6, "{} degrees: ({}, {}) came back as ({}, {})", fov, x, y, px, py);
+                }
+            }
+            // the left and the right edge of the picture are `fov` apart, and the middle is the axis
+            let edge = p.dir(0.0, 288.0).dot(p.dir(1024.0, 288.0)).clamp(-1.0, 1.0).acos();
+            assert!((edge - fov * DEG).abs() < 1e-9, "{} degrees: the edges are {} apart", fov, edge / DEG);
+            assert!((p.dir(512.0, 288.0).dot(p.fwd) - 1.0).abs() < 1e-12);
+            // the corner angle is what the corner pixel really is
+            let corner = p.dir(0.0, 0.0).dot(p.fwd).clamp(-1.0, 1.0).acos();
+            assert!((corner - p.corner_angle()).abs() < 1e-9, "{} degrees: {} against {}", fov, corner / DEG, p.corner_angle() / DEG);
+        }
+    }
+
+    #[test]
+    fn the_lens_takes_over_from_the_pinhole_without_a_jump() {
+        let a = Projector::new(0.0, 0.0, 110.0 * DEG, 800, 600);
+        let b = Projector::new(0.0, 0.0, 110.001 * DEG, 800, 600);
+        assert_eq!(a.s, 1.0);
+        assert!(b.s < 1.0);
+        for d in [V3::new(0.1, 1.0, 0.05), V3::new(1.2, 1.0, -0.4), V3::new(-0.9, 1.0, 0.6)] {
+            let (pa, pb) = (a.project(d.unit()).unwrap(), b.project(d.unit()).unwrap());
+            assert!((pa.0 - pb.0).hypot(pa.1 - pb.1) < 0.05, "{:?} against {:?}", pa, pb);
+        }
+    }
+
+    #[test]
+    fn a_fish_eye_sees_what_is_beside_the_camera_and_nothing_behind_it() {
+        let p = Projector::new(0.0, 0.0, 180.0 * DEG, 800, 600);
+        // 90 degrees off the axis is the left or right edge of the picture, and above it (the picture is 154 degrees tall)
+        let (x, y) = p.project(V3::new(1.0, 0.0, 0.0)).expect("the side is in view");
+        assert!((x - 800.0).abs() < 1e-6 && (y - 300.0).abs() < 1e-6, "({}, {})", x, y);
+        let (x, y) = p.project(V3::new(0.0, 0.0, 1.0)).expect("so is straight up");
+        assert!((x - 400.0).abs() < 1e-6 && (y + 100.0).abs() < 1e-6, "({}, {})", x, y);
+        // a little behind the side is just outside the picture and still has a place; far behind has none
+        let t = 100.0 * DEG;
+        assert!(p.project(V3::new(t.sin(), t.cos(), 0.0)).is_some_and(|(x, _)| x > 800.0));
+        assert!(p.project(V3::new(0.0, -1.0, 0.0)).is_none());
+        // a pinhole cannot show the side at all
+        assert!(Projector::new(0.0, 0.0, 110.0 * DEG, 800, 600).project(V3::new(1.0, 0.0, 0.0)).is_none());
+    }
+
+    #[test]
     fn daylight_is_orders_of_magnitude_brighter_than_twilight_and_night() {
         let noon = model(60.0, 0.5);
         let dusk = model(-8.0, 0.5);
@@ -577,6 +749,45 @@ mod tests {
         assert!(lum(near) > 3.0 * lum(far), "aureole {:?} far {:?}", near, far);
     }
 
+    #[test]
+    fn a_low_sun_or_a_dust_storm_makes_the_exposure_follow_the_sky_not_the_ground() {
+        let ground = |m: &SkyModel| 0.25 / m.meter();
+        let day = model(60.0, 0.5);
+        assert!(day.sky_exposure() > ground(&day), "in a clear day the ground meter rules: {} vs {}", day.sky_exposure(), ground(&day));
+        for (name, m) in [("sunset", model(2.0, 0.5)), ("dusk", model(-5.0, 0.5)), ("storm", model(40.0, 8.9))] {
+            let ratio = m.sky_exposure() / ground(&m);
+            assert!(ratio < 0.5, "{}: the sky is several times brighter than the ground, so it sets the exposure ({:.2})", name, ratio);
+            // so that the sky opposite the Sun shows at the display level and is not blown out
+            let r = m.radiance(V3::new(-m.sun.x, -m.sun.y, 1.0).unit());
+            assert!(lum(r) * m.sky_exposure() < 0.6, "{}: {}", name, lum(r) * m.sky_exposure());
+            // and the camera really uses it
+            let gain = crate::render::auto_gain(&m, crate::render::CamMode::Visible);
+            assert!(lum(r) * gain < 0.6, "{}: the camera gain {} blows the sky out", name, gain);
+        }
+    }
+
+    #[test]
+    fn a_moons_magnitude_is_what_the_rover_sees_not_what_the_centre_of_mars_sees() {
+        let rover = V3::new(surface_radius(0.0) / 1000.0, 0.0, 0.0);
+        // with the Sun high (the moons are thin crescents) and with the Sun down (a quarter moon)
+        for sun_el in [60.0f64, -20.0] {
+            let m = model(sun_el, 0.5);
+            let s = snap(V3::new(sun_el.to_radians().sin(), sun_el.to_radians().cos(), 0.0));
+            let sun_au = s.sun.norm() / AU_KM;
+            let phase_at = |b: &BodyState, from: V3| (s.sun - b.vec).unit().dot((from - b.vec).unit()).acos() / DEG;
+            for (d, b) in m.discs.iter().zip([&s.phobos, &s.deimos]) {
+                let want = crate::astro::diffuse_mag(sun_au, d.albedo as f64, b.radius_km, (b.vec - rover).norm(), phase_at(b, rover));
+                assert!((d.mag as f64 - want).abs() < 0.01, "Sun at {}: {}: {} against {}", sun_el, d.name, d.mag, want);
+            }
+            if sun_el < 0.0 {
+                // Phobos is overhead and so 3 400 km nearer to the rover than to the centre of Mars: about a magnitude brighter
+                let b = &s.phobos;
+                let from_centre = crate::astro::diffuse_mag(sun_au, 0.071, b.radius_km, b.vec.norm(), phase_at(b, V3::new(0.0, 0.0, 0.0)));
+                assert!((m.discs[0].mag as f64) < from_centre - 0.5, "{} against {} from the centre", m.discs[0].mag, from_centre);
+            }
+        }
+    }
+
     /// Local direction of the test star: 60 degrees above the western horizon (the test Sun is in the east).
     const STAR_LOCAL: V3 = V3 { x: -0.5, y: 0.0, z: 0.866_025_4 };
 
@@ -595,7 +806,7 @@ mod tests {
         let p2 = Projector::new(dir_up.x.atan2(dir_up.y), dir_up.z.asin(), 1.0, 64, 64);
         let mut buf = vec![[0.0f32; 3]; 64 * 64];
         let gain = 0.18 / night.meter();
-        night.draw_bodies(&mut buf, &p2, Some(&cat), gain, 10.0);
+        night.draw_bodies(&mut buf, &p2, Some(&cat), gain, 10.0, &[]);
         let peak = buf.iter().map(|c| lum(*c)).fold(0.0f32, f32::max);
         assert!(peak * gain > 1.0, "a mag 2 star must saturate a night exposure: {}", peak * gain);
         let day = model(60.0, 0.5);
@@ -603,7 +814,7 @@ mod tests {
         let gain_d = 0.18 / day.meter();
         let dir_up_d = STAR_LOCAL;
         let p3 = Projector::new(dir_up_d.x.atan2(dir_up_d.y), dir_up_d.z.asin(), 1.0, 64, 64);
-        day.draw_bodies(&mut buf2, &p3, Some(&cat), gain_d, 10.0);
+        day.draw_bodies(&mut buf2, &p3, Some(&cat), gain_d, 10.0, &[]);
         // the daytime buffer may hold planets or moons, never this star
         let peak_d = buf2.iter().map(|c| lum(*c)).fold(0.0f32, f32::max) * gain_d;
         assert!(peak_d < 0.05, "stars must vanish in daylight: {}", peak_d);
@@ -623,7 +834,7 @@ mod tests {
             let up = STAR_LOCAL;
             let p = Projector::new(up.x.atan2(up.y), up.z.asin(), 1.0, 64, 64);
             let mut buf = vec![[0.0f32; 3]; 64 * 64];
-            m.draw_bodies(&mut buf, &p, Some(&cat), 0.18 / clear.meter(), 10.0);
+            m.draw_bodies(&mut buf, &p, Some(&cat), 0.18 / clear.meter(), 10.0, &[]);
             buf.iter().map(|c| lum(*c)).fold(0.0f32, f32::max)
         };
         assert!(peak(&clear) > 1000.0 * peak(&storm).max(1e-30), "clear {} storm {}", peak(&clear), peak(&storm));
@@ -670,10 +881,69 @@ mod tests {
         assert!(m.discs[0].radius > m.discs[1].radius);
         let p = Projector::new(PI / 2.0, 30.0 * DEG, 0.6, 200, 150);
         let mut buf = vec![[0.0f32; 3]; 200 * 150];
-        m.draw_bodies(&mut buf, &p, None, 1.0, 10.0);
+        m.draw_bodies(&mut buf, &p, None, 1.0, 10.0, &[]);
         let peak = buf.iter().map(|c| lum(*c)).fold(0.0f32, f32::max);
         assert!(peak > 1.0e6, "the sun disc is far brighter than the sky: {}", peak);
         let centre = buf[75 * 200 + 100];
         assert!(lum(centre) > 1.0e6);
+    }
+
+    fn sight(range_km: f64, phase_deg: f64) -> RelaySight {
+        RelaySight { name: RELAY_NAME, dir: V3::new(0.0, 0.0, 1.0), range_km, phase_deg, sunlit: true }
+    }
+
+    #[test]
+    fn the_relay_orbiter_is_a_sunlit_sphere_that_dims_with_distance_and_phase() {
+        let m = model(-50.0, 0.4);
+        let full = m.relay_point(&sight(393.0, 0.0)).expect("overhead and sunlit").mag;
+        assert!((0.0..1.5).contains(&full), "a 4 m satellite 393 km up at full phase: mag {}", full);
+        let half = m.relay_point(&sight(393.0, 90.0)).unwrap().mag;
+        assert!((half - full - 1.24).abs() < 0.02, "a half-lit sphere gives 1/pi of the light: {} vs {}", half, full);
+        let far = m.relay_point(&sight(786.0, 0.0)).unwrap().mag;
+        assert!((far - full - 1.505).abs() < 0.01, "twice as far is 4 times fainter: {} vs {}", far, full);
+        let back = m.relay_point(&sight(393.0, 170.0)).unwrap().mag;
+        assert!(back > half + 2.0, "nearly all of the lit side faces away: {}", back);
+        assert!(m.relay_point(&RelaySight { sunlit: false, ..sight(393.0, 0.0) }).is_none(), "nothing to see in the shadow of Mars");
+        assert!(m.relay_point(&RelaySight { dir: V3::new(0.9, 0.0, -0.1).unit(), ..sight(1500.0, 0.0) }).is_none(), "below the horizon");
+        assert!(m.relay_point(&RelaySight { dir: V3::new(1.0, 0.0, 0.0), ..sight(2200.0, 0.0) }).is_none(), "exactly on the horizon is out of sight");
+    }
+
+    #[test]
+    fn the_relay_orbiter_shows_against_a_dark_sky_only() {
+        let zenith = Projector::new(0.0, 89.9 * DEG, 0.6, 64, 64);
+        // what the satellite adds to a picture of the zenith, in display units (Phobos is up there too, so look at the difference)
+        let added = |m: &SkyModel| {
+            let r = m.relay_point(&sight(393.0, 60.0)).unwrap();
+            let gain = 0.18 / m.meter();
+            let (mut with, mut without) = (vec![[0.0f32; 3]; 64 * 64], vec![[0.0f32; 3]; 64 * 64]);
+            m.draw_bodies(&mut with, &zenith, None, gain, 10.0, std::slice::from_ref(&r));
+            m.draw_bodies(&mut without, &zenith, None, gain, 10.0, &[]);
+            with.iter().zip(&without).map(|(a, b)| lum(*a) - lum(*b)).fold(0.0f32, f32::max) * gain
+        };
+        let night = added(&model(-50.0, 0.4));
+        assert!(night > 0.5, "the satellite is a clear point in a night exposure: {}", night);
+        let day = added(&model(60.0, 0.5));
+        assert!(day < 0.05, "and it vanishes in daylight: {}", day);
+    }
+
+    #[test]
+    fn the_sky_guide_lists_what_is_above_the_horizon() {
+        let day = model(30.0, 0.5);
+        let names: Vec<&str> = day.bodies(&[]).iter().map(|b| b.name).collect();
+        assert_eq!(names.first(), Some(&"Sun"), "{:?}", names);
+        assert!(names.contains(&"Phobos"), "Phobos is up and lit in this fixture: {:?}", names);
+        assert!(!names.contains(&"Deimos"), "Deimos is below the horizon: {:?}", names);
+        let sun = day.bodies(&[])[0].clone();
+        assert!((-27.0..-25.0).contains(&sun.mag), "{}", sun.mag);
+        let night = model(-50.0, 0.4);
+        assert!(!night.bodies(&[]).iter().any(|b| b.name == "Sun"), "the Sun is below the horizon");
+        let relay = night.relay_point(&sight(393.0, 60.0));
+        assert_eq!(night.bodies(relay.as_slice()).last().map(|b| b.name), Some(RELAY_NAME));
+        assert!(!night.bodies(&[]).iter().any(|b| b.name == RELAY_NAME));
+        // both orbiters are listed, each under its own name
+        let polar = night.relay_point(&RelaySight { name: RELAY2_NAME, ..sight(8000.0, 60.0) }).unwrap();
+        let both = [relay.unwrap(), polar];
+        let names: Vec<&str> = night.bodies(&both).iter().map(|b| b.name).collect();
+        assert_eq!(&names[names.len() - 2..], [RELAY_NAME, RELAY2_NAME], "{:?}", names);
     }
 }

@@ -1,17 +1,20 @@
 //! Software 3D renderer. The terrain is marched column by column into a cylindrical (azimuth, elevation) G-buffer, which is
 //! re-projected to a pinhole camera and shaded per pixel for the visible, low-light, near-infrared, thermal, ultraviolet,
-//! radar and lidar cameras. Sky, clouds, stars, Phobos and Deimos come from `sky`, human-made objects from their part lists.
+//! radar and lidar cameras, the false-colour multispectrum and triple thermal pictures, and the 3D views of the elevation and
+//! slope maps. Sky, clouds, stars, Phobos and Deimos come from `sky`, human-made objects from their part lists.
 
 use crate::env::{thermal_solve, Env, ThermalParams};
+use crate::mapview::{local_elevation_colour, slope_colour};
 use crate::objects::{Material, Part};
 use crate::rayobj;
-use crate::sky::{mix3, Projector, Rgb, SkyModel};
+use crate::sky::{mix3, Point, Projector, Rgb, SkyModel};
 use crate::stars::{MilkyWay, StarCatalog};
 use crate::terrain::*;
 use crate::util::*;
 use rayon::prelude::*;
 
-const PLANET_R: f64 = 3_396_190.0;
+/// Radius of Mars in the renderer: the ground far away sinks by `d^2 / 2R` below the straight line of sight.
+pub const PLANET_R: f64 = 3_396_190.0;
 const MAX_GBUF_PIXELS: usize = 900_000;
 const SUN_PENUMBRA: f64 = 0.009;
 
@@ -24,10 +27,31 @@ pub enum CamMode {
     Uv,
     Radar,
     Lidar,
+    /// Red is the near infrared, green the visible light and blue the ultraviolet.
+    Multispectrum,
+    /// Red is the thermal camera, green the daytime and blue the night-time infrared mosaic of the orbiter THEMIS.
+    ThermalTriple,
+    /// The ground in the colours of the elevation map, lit from the north-west like it.
+    Elevation3d,
+    /// The ground in the colours of the slope map.
+    Slope3d,
 }
 
 impl CamMode {
-    pub const ALL: [CamMode; 7] = [CamMode::Visible, CamMode::LowLight, CamMode::Nir, CamMode::Thermal, CamMode::Uv, CamMode::Radar, CamMode::Lidar];
+    /// In the order of the keys 1 to 9 and 0 (the last two share the 0) and of Tab.
+    pub const ALL: [CamMode; 11] = [
+        CamMode::Visible,
+        CamMode::LowLight,
+        CamMode::Nir,
+        CamMode::Thermal,
+        CamMode::Uv,
+        CamMode::Radar,
+        CamMode::Lidar,
+        CamMode::Multispectrum,
+        CamMode::ThermalTriple,
+        CamMode::Elevation3d,
+        CamMode::Slope3d,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             CamMode::Visible => "VISIBLE",
@@ -37,6 +61,34 @@ impl CamMode {
             CamMode::Uv => "ULTRAVIOLET",
             CamMode::Radar => "RADAR",
             CamMode::Lidar => "LIDAR",
+            CamMode::Multispectrum => "MULTISPECTRUM",
+            CamMode::ThermalTriple => "THERMAL TRIPLE",
+            CamMode::Elevation3d => "3D ELEVATION",
+            CamMode::Slope3d => "3D SLOPE",
+        }
+    }
+    /// What the three colours of a false-colour mode stand for, red first.
+    pub fn bands(self) -> Option<[&'static str; 3]> {
+        match self {
+            CamMode::Multispectrum => Some(["R NEAR IR", "G VISIBLE", "B ULTRAVIOLET"]),
+            CamMode::ThermalTriple => Some(["R THERMAL", "G IR DAY", "B IR NIGHT"]),
+            _ => None,
+        }
+    }
+    /// The name on a button, at most nine characters.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            CamMode::Visible => "VISIBLE",
+            CamMode::LowLight => "LOW LIGHT",
+            CamMode::Nir => "NEAR IR",
+            CamMode::Thermal => "THERMAL",
+            CamMode::Uv => "UV",
+            CamMode::Radar => "RADAR",
+            CamMode::Lidar => "LIDAR",
+            CamMode::Multispectrum => "MULTISPEC",
+            CamMode::ThermalTriple => "THERMAL 3",
+            CamMode::Elevation3d => "3D ELEV",
+            CamMode::Slope3d => "3D SLOPE",
         }
     }
     pub fn next(self) -> CamMode {
@@ -47,8 +99,13 @@ impl CamMode {
         let i = Self::ALL.iter().position(|m| *m == self).unwrap_or(0);
         Self::ALL[(i + Self::ALL.len() - 1) % Self::ALL.len()]
     }
-    fn is_light(self) -> bool {
-        matches!(self, CamMode::Visible | CamMode::LowLight | CamMode::Nir | CamMode::Uv)
+    /// The modes that show reflected light, and with it the stars, the planets and the Sun.
+    pub fn is_light(self) -> bool {
+        matches!(self, CamMode::Visible | CamMode::LowLight | CamMode::Nir | CamMode::Uv | CamMode::Multispectrum)
+    }
+    /// The two 3D views of the map layers: no sky, no weather, no pebbles, one fixed light.
+    pub fn is_analysis(self) -> bool {
+        matches!(self, CamMode::Elevation3d | CamMode::Slope3d)
     }
 }
 
@@ -60,7 +117,7 @@ pub fn auto_gain(sky: &SkyModel, mode: CamMode) -> f32 {
     match mode {
         // the sky must not be blown out in twilight, where the exposure meter (which looks at the ground) asks for far too much
         CamMode::LowLight => (g * 4.0).min(cap * 5.0).min(0.6 / sky.peak_radiance().max(1e-9)).clamp(1e-6, 6e5),
-        _ => g.min(cap).clamp(1e-6, 3e4),
+        _ => g.min(cap).min(sky.sky_exposure()).clamp(1e-6, 3e4),
     }
 }
 
@@ -123,7 +180,7 @@ impl ThermalLut {
         let mut grid = [[0.0f32; 5]; 5];
         for (i, &a) in ALB_G.iter().enumerate() {
             for (j, &ti) in TI_G.iter().enumerate() {
-                grid[i][j] = thermal_solve(&ThermalParams { lat_deg, decl, r_au, tau, albedo: a as f64, ti: ti as f64, pressure, hour_now }).t_now;
+                grid[i][j] = thermal_solve(&ThermalParams { lat_deg, decl, r_au, tau, albedo: a as f64, ti: ti as f64, pressure, hour_now, ice: 0.0 }).t_now;
             }
         }
         let mut lut = ThermalLut { grid, shift: 0.0, t_air: t_air_k, t_lo: 0.0, t_hi: 0.0 };
@@ -168,6 +225,8 @@ pub struct Scene<'a> {
     pub thermal: &'a ThermalLut,
     /// Metres (east, north) the wind has carried the clouds since the game began.
     pub cloud_shift: (f64, f64),
+    /// The relay orbiters when they are in view and lit; the sky model is too old for them by the time they have moved.
+    pub relay: Vec<Point>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -188,6 +247,10 @@ pub struct Image {
     pub rgb: Vec<u8>,
     /// Slant range of the nearest surface per pixel; infinite for the sky.
     pub depth: Vec<f32>,
+    /// The mode the picture was made in.
+    pub mode: CamMode,
+    /// The elevations (m) that the colours of a 3D elevation picture are spread over.
+    pub range: Option<(f32, f32)>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -262,9 +325,11 @@ struct GPix {
     ti: f32,
     rough: f32,
     rock: f32,
+    /// Elevation of the ground (m).
+    h: f32,
 }
 
-const SKY_PIX: GPix = GPix { depth: -1.0, n: [0.0, 0.0, 1.0], shadow: 1.0, alb: [0.0; 3], ti: 0.0, rough: 0.0, rock: 0.0 };
+const SKY_PIX: GPix = GPix { depth: -1.0, n: [0.0, 0.0, 1.0], shadow: 1.0, alb: [0.0; 3], ti: 0.0, rough: 0.0, rock: 0.0, h: 0.0 };
 
 struct GGeo {
     a_lo: f64,
@@ -327,6 +392,8 @@ struct March<'a> {
     tv: TView<'a>,
     cam: Camera,
     sun_up: bool,
+    /// A 3D view of a map layer: the ground is as smooth as the map, without the pebbles that the pixels could resolve.
+    plain: bool,
     sun_h: (f64, f64),
     sun_tan: f64,
     ceiling: f64,
@@ -386,7 +453,7 @@ impl March<'_> {
         let px_m = (d * self.geo.da).max(1e-4);
         // the noise is anchored in 3D so steep faces do not smear into vertical streaks
         let (x, y) = (x + 1.3 * h_seg, y + 0.9 * h_seg);
-        if px_m < 0.25 {
+        if px_m < 0.25 && !self.plain {
             let strength = 0.35 + 0.5 * (s.rock + s.rough / 255.0).min(1.0);
             let mut dv = 0.0f32;
             for (i, lam) in [0.035f64, 0.11, 0.35].into_iter().enumerate() {
@@ -412,7 +479,7 @@ impl March<'_> {
         let n = [(-gx * inv) as f32, (-gy * inv) as f32, inv as f32];
         let shadow = if self.sun_up { self.shadow(gx0, gy0, s.h as f64 + 0.01, n, cell) } else { 0.0 };
         let eye_dz = h_seg - self.cam.z;
-        GPix { depth: (d * d + eye_dz * eye_dz).sqrt() as f32, n, shadow, alb, ti: s.ti, rough: s.rough, rock: s.rock }
+        GPix { depth: (d * d + eye_dz * eye_dz).sqrt() as f32, n, shadow, alb, ti: s.ti, rough: s.rough, rock: s.rock, h: h_seg as f32 }
     }
 
     /// Soft shadow of the terrain towards the Sun: 1 lit, 0 in shadow.
@@ -462,6 +529,7 @@ struct Hit {
     ti: f32,
     rough: f32,
     rock: f32,
+    h: f32,
 }
 
 struct Visible {
@@ -479,13 +547,15 @@ struct Frame<'a> {
     scene: &'a Scene<'a>,
     cam: &'a Camera,
     set: &'a Settings,
-    proj: Projector,
+    proj: &'a Projector,
     geo: &'a GGeo,
     g: &'a [GPix],
-    bodies: Vec<Rgb>,
-    vis: Vec<Visible>,
+    bodies: &'a [Rgb],
+    vis: &'a [Visible],
     beta: f64,
     stars_on: bool,
+    /// The elevations that the colours of the 3D elevation view are spread over.
+    elev: (f32, f32),
 }
 
 #[inline]
@@ -531,6 +601,41 @@ fn rainbow(t: f32) -> Rgb {
     }
 }
 
+/// The direction towards the light of the 3D views of the map layers: the light of the elevation map, from the north-west
+/// and 38 degrees up (east, north, up).
+const ANALYSIS_LIGHT: [f32; 3] = [-0.557_196, 0.557_196, 0.615_661];
+
+/// How bright that light makes a surface of the normal `n`, as the elevation map shades its relief: 1.2 for flat ground.
+fn hillshade(n: [f32; 3]) -> f32 {
+    let l = ANALYSIS_LIGHT;
+    let dot = n[0] * l[0] + n[1] * l[1] + n[2] * l[2];
+    (0.45 + 0.75 * (dot / l[2]).clamp(0.0, 1.6)).clamp(0.25, 1.4)
+}
+
+/// The sky behind a 3D view of a map layer: a plain dark one, a little lighter at the horizon.
+fn analysis_sky(dir: V3) -> [f32; 3] {
+    mix3([0.17, 0.18, 0.22], [0.03, 0.04, 0.07], (dir.z.max(0.0) as f32).sqrt())
+}
+
+/// The elevations between which the colours of the 3D elevation view are spread: from the 2nd to the 98th percentile of the
+/// ground in the buffer, so that one far peak does not use up the colours the ground around the rover needs (what lies
+/// beyond them has the colour of the end), and 2 m at least.
+fn elevation_range(g: &[GPix]) -> (f32, f32) {
+    let mut v: Vec<f32> = g.iter().step_by(5).filter(|p| p.depth >= 0.0).map(|p| p.h).collect();
+    if v.len() < 2 {
+        return (0.0, 2.0);
+    }
+    let at = |q: f64| ((v.len() - 1) as f64 * q).round() as usize;
+    let (i_lo, i_hi) = (at(0.02), at(0.98));
+    v.select_nth_unstable_by(i_lo, f32::total_cmp);
+    let lo = v[i_lo];
+    v.select_nth_unstable_by(i_hi, f32::total_cmp);
+    let hi = v[i_hi];
+    let mid = 0.5 * (lo + hi);
+    let half = (0.5 * (hi - lo)).max(1.0);
+    (mid - half, mid + half)
+}
+
 impl Frame<'_> {
     /// Nearest-cell attributes blended by the bilinear weights; coverage tells how much of the pixel is ground.
     fn lookup(&self, dir: V3) -> (Option<Hit>, f32) {
@@ -572,7 +677,7 @@ impl Frame<'_> {
             return (None, 0.0);
         }
         let reference = px[best.1].unwrap().depth;
-        let mut acc = Hit { depth: 0.0, n: [0.0; 3], shadow: 0.0, alb: [0.0; 3], ti: 0.0, rough: 0.0, rock: 0.0 };
+        let mut acc = Hit { depth: 0.0, n: [0.0; 3], shadow: 0.0, alb: [0.0; 3], ti: 0.0, rough: 0.0, rock: 0.0, h: 0.0 };
         let mut wsum = 0.0f32;
         for i in 0..4 {
             let Some(p) = px[i] else { continue };
@@ -590,6 +695,7 @@ impl Frame<'_> {
             acc.ti += p.ti * wi;
             acc.rough += p.rough * wi;
             acc.rock += p.rock * wi;
+            acc.h += p.h * wi;
         }
         let k = 1.0 / wsum.max(1e-6);
         acc.depth *= k;
@@ -597,6 +703,7 @@ impl Frame<'_> {
         acc.ti *= k;
         acc.rough *= k;
         acc.rock *= k;
+        acc.h *= k;
         for c in 0..3 {
             acc.n[c] *= k;
             acc.alb[c] *= k;
@@ -692,23 +799,107 @@ impl Frame<'_> {
         l
     }
 
+    /// The temperature (K) of the ground that the thermal camera sees.
+    fn thermal_ground(&self, h: &Hit) -> f32 {
+        let sky = self.scene.sky;
+        let lut = self.scene.thermal;
+        let a = (lum(h.alb) * 1.15).clamp(0.05, 0.45);
+        let t0 = lut.at(a, h.ti.max(40.0));
+        let t = if sky.sun_el > 0.0 {
+            let n = V3::new(h.n[0] as f64, h.n[1] as f64, h.n[2] as f64);
+            let flat = (sky.sun.z as f32).max(0.15);
+            let q = ((n.dot(sky.sun) as f32).max(0.0) * h.shadow / flat).clamp(0.0, 1.6);
+            lut.t_air + (t0 - lut.t_air) * (0.35 + 0.65 * q)
+        } else {
+            t0
+        };
+        // frost holds the ground at its freezing point whatever the Sun does
+        let c = self.frost_cover(h);
+        if c > 0.0 {
+            lerp(t, crate::env::frost_point_k(self.scene.env.pressure_pa as f64) as f32, c)
+        } else {
+            t
+        }
+    }
+
+    /// How much of the ground at a hit is under frost. The season gives the place a share of frost (`Env::ice_cover`);
+    /// it is lost first where the Sun faces the ground, on rock and on the darkest ground, and held longest on flat, shaded,
+    /// bright, fine ground, so that a thin slab is patchy and a thick one covers everything.
+    fn frost_cover(&self, h: &Hit) -> f32 {
+        let base = self.scene.env.ice_cover;
+        if base <= 0.0 {
+            return 0.0;
+        }
+        let sun = self.scene.sky.sun;
+        let facing = if sun.z > 0.0 { ((h.n[0] as f64 * sun.x + h.n[1] as f64 * sun.y + h.n[2] as f64 * sun.z) / sun.z.max(0.1)).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        let dark = (1.0 - lum(h.alb) / 0.3).clamp(0.0, 1.0);
+        let keeps = (0.3 + 0.3 * (1.0 - facing) + 0.25 * (1.0 - h.rock.min(1.0)) + 0.15 * (1.0 - dark)).clamp(0.0, 1.0);
+        let need = 0.85 * (1.0 - keeps);
+        smoothstep(need - 0.12, need + 0.12, base)
+    }
+
+    /// The albedo of the ground at a hit with its frost.
+    fn frosted(&self, h: &Hit) -> [f32; 3] {
+        let c = self.frost_cover(h);
+        if c <= 0.0 {
+            return h.alb;
+        }
+        let f = crate::polar::FROST_RGB;
+        [lerp(h.alb[0], f[0], c), lerp(h.alb[1], f[1], c), lerp(h.alb[2], f[2], c)]
+    }
+
+    /// The temperature (K) of the sky that the thermal camera sees.
+    fn thermal_sky(&self, dir: V3) -> f32 {
+        let el = dir.z.max(0.0) as f32;
+        let tau = self.scene.sky.tau;
+        150.0 + 22.0 * tau.min(2.0) + 55.0 * (-el / 0.2).exp() + self.scene.thermal.t_air * 0.0
+    }
+
+    /// A temperature as a brightness from 0 to 1 over the display range of the thermal camera.
+    fn thermal_level(&self, t: f32) -> f32 {
+        let lut = self.scene.thermal;
+        ((t - lut.t_lo) / (lut.t_hi - lut.t_lo)).clamp(0.0, 1.0)
+    }
+
+    /// The daytime and the night-time infrared brightness (0 to 1, as the map layers show it) that the orbiter THEMIS
+    /// measured at the place of a hit; 0 where its mosaics have no data.
+    fn themis(&self, h: &Hit, dir: V3) -> [f32; 2] {
+        let gen = &self.scene.terrain.gen;
+        let (x, y) = (self.cam.x + dir.x * h.depth as f64, self.cam.y + dir.y * h.depth as f64);
+        let (lon, lat) = gen.world.to_lonlat(x, y);
+        let reg = &gen.region;
+        let level = |near: &Option<crate::region::Layer>, far: &Option<crate::region::Layer>| {
+            let v = [near, far].into_iter().flatten().find(|l| l.contains(lon, lat)).map_or(f32::NAN, |l| l.sample(0, lon, lat));
+            if v.is_nan() {
+                0.0
+            } else {
+                ((v - 30.0) / 205.0).clamp(0.0, 1.0).powf(0.9)
+            }
+        };
+        [level(&reg.day_near, &reg.day_far), level(&reg.night_near, &reg.night_far)]
+    }
+
+    /// The colour of the ground in the 3D views of the map layers: the colour of the layer, lit like the map.
+    fn analysis_colour(&self, h: &Hit) -> [f32; 3] {
+        let shade = hillshade(h.n);
+        let (base, k) = if self.set.mode == CamMode::Elevation3d {
+            let (lo, hi) = self.elev;
+            (local_elevation_colour((h.h - lo) / (hi - lo).max(1.0)), shade)
+        } else {
+            // the colours carry the slope: the light only shows the shape
+            (slope_colour(h.n[2].clamp(-1.0, 1.0).acos().to_degrees()), 1.0 + 0.5 * (shade - 1.0))
+        };
+        [0, 1, 2].map(|c| (base[c] as f32 / 255.0 * k).clamp(0.0, 1.0))
+    }
+
     fn ground_value(&self, h: &Hit, dir: V3) -> [f32; 3] {
         match self.set.mode {
-            CamMode::Thermal => {
-                let sky = self.scene.sky;
-                let lut = self.scene.thermal;
-                let a = (lum(h.alb) * 1.15).clamp(0.05, 0.45);
-                let t0 = lut.at(a, h.ti.max(40.0));
-                let mut t = t0;
-                if sky.sun_el > 0.0 {
-                    let n = V3::new(h.n[0] as f64, h.n[1] as f64, h.n[2] as f64);
-                    let flat = (sky.sun.z as f32).max(0.15);
-                    let q = ((n.dot(sky.sun) as f32).max(0.0) * h.shadow / flat).clamp(0.0, 1.6);
-                    t = lut.t_air + (t0 - lut.t_air) * (0.35 + 0.65 * q);
-                }
-                let _ = dir;
-                [t, 0.0, 0.0]
+            CamMode::Thermal => [self.thermal_ground(h), 0.0, 0.0],
+            CamMode::ThermalTriple => {
+                let [day, night] = self.themis(h, dir);
+                [self.thermal_level(self.thermal_ground(h)), day, night]
             }
+            CamMode::Elevation3d | CamMode::Slope3d => self.analysis_colour(h),
             CamMode::Radar => {
                 let cos_i = -(h.n[0] as f64 * dir.x + h.n[1] as f64 * dir.y + h.n[2] as f64 * dir.z);
                 let cos_i = cos_i.max(0.02) as f32;
@@ -721,7 +912,7 @@ impl Frame<'_> {
                 [h.depth, cos_i.max(0.0) as f32, 0.0]
             }
             _ => {
-                let alb = self.light_albedo(h.alb);
+                let alb = self.light_albedo(self.frosted(h));
                 self.ground_light(h, dir, alb, 1.0)
             }
         }
@@ -729,11 +920,9 @@ impl Frame<'_> {
 
     fn sky_value(&self, dir: V3, idx: usize) -> [f32; 3] {
         match self.set.mode {
-            CamMode::Thermal => {
-                let el = dir.z.max(0.0) as f32;
-                let tau = self.scene.sky.tau;
-                [150.0 + 22.0 * tau.min(2.0) + 55.0 * (-el / 0.2).exp() + self.scene.thermal.t_air * 0.0, 0.0, 0.0]
-            }
+            CamMode::Thermal => [self.thermal_sky(dir), 0.0, 0.0],
+            CamMode::ThermalTriple => [self.thermal_level(self.thermal_sky(dir)), 0.0, 0.0],
+            CamMode::Elevation3d | CamMode::Slope3d => analysis_sky(dir),
             CamMode::Radar | CamMode::Lidar => [0.0, 0.0, -1.0],
             _ => self.sky_pixel(dir, idx),
         }
@@ -743,7 +932,8 @@ impl Frame<'_> {
     fn finish(&self, v: [f32; 3], i: usize, j: usize) -> Rgb {
         let g = self.set.gain;
         match self.set.mode {
-            CamMode::Visible => [tone(v[0] * g), tone(v[1] * g), tone(v[2] * g)],
+            CamMode::Visible | CamMode::Multispectrum => [tone(v[0] * g), tone(v[1] * g), tone(v[2] * g)],
+            CamMode::ThermalTriple | CamMode::Elevation3d | CamMode::Slope3d => [v[0].clamp(0.0, 1.0), v[1].clamp(0.0, 1.0), v[2].clamp(0.0, 1.0)],
             CamMode::LowLight => {
                 let y = tone(lum(v) * g);
                 [y * 0.35, y, y * 0.42]
@@ -790,13 +980,12 @@ impl Frame<'_> {
 
     fn object_pixel(&self, dir: V3, i: i64, j: i64, ground_depth: f32) -> Option<(f32, [f32; 3])> {
         let mut best: Option<(f32, [f32; 3])> = None;
-        for v in &self.vis {
+        for v in self.vis {
             if i < v.x0 || i > v.x1 || j < v.y0 || j > v.y1 {
                 continue;
             }
             // quick reject against the bounding sphere
-            let along = dir.dot(v.rel);
-            if along <= 0.0 || (v.rel.dot(v.rel) - along * along) > v.rad * v.rad {
+            if !ray_may_hit(dir, v.rel, v.rad) {
                 continue;
             }
             let ob = &self.scene.objects[v.obj];
@@ -829,12 +1018,22 @@ impl Frame<'_> {
     fn object_value(&self, ob: &ObjInst, mat: Material, heat: f32, alb: [f32; 3], nw: V3, dir: V3, depth: f32) -> [f32; 3] {
         let sky = self.scene.sky;
         let cs = (nw.dot(sky.sun) as f32).max(0.0);
+        // the temperature of a part: the air, what it keeps warm, what the Sun heats
+        let temperature = || {
+            let warm = if ob.warm { heat } else { 0.0 };
+            let sun = if sky.sun_el > 0.0 { 14.0 * cs * (1.0 - 0.6 * lum(alb).min(1.0)) } else { 0.0 };
+            self.scene.thermal.t_air + warm + sun
+        };
         match self.set.mode {
-            CamMode::Thermal => {
-                let lut = self.scene.thermal;
-                let warm = if ob.warm { heat } else { 0.0 };
-                let sun = if sky.sun_el > 0.0 { 14.0 * cs * (1.0 - 0.6 * lum(alb).min(1.0)) } else { 0.0 };
-                [lut.t_air + warm + sun, 0.0, 0.0]
+            CamMode::Thermal => [temperature(), 0.0, 0.0],
+            CamMode::ThermalTriple => {
+                // no mosaic of the orbiter has the machine in it: grey, hotter is lighter
+                let t = self.thermal_level(temperature());
+                [t, t, t]
+            }
+            CamMode::Elevation3d | CamMode::Slope3d => {
+                let k = 0.72 * hillshade([nw.x as f32, nw.y as f32, nw.z as f32]);
+                [k, k, k * 1.03]
             }
             CamMode::Radar => {
                 let cos_i = (-(nw.dot(dir))).max(0.0) as f32;
@@ -919,10 +1118,13 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
         let hl = (sky.sun.x * sky.sun.x + sky.sun.y * sky.sun.y).sqrt().max(1e-9);
         (sky.sun.x / hl, sky.sun.y / hl)
     };
+    let analysis = set.mode.is_analysis();
     let march = March {
         tv: TView { lv: &scene.terrain.levels },
         cam: *cam,
-        sun_up: sky.sun.z > 0.0 && sky.e_dir_n > 0.0,
+        // the 3D views of the map layers have a light of their own, and no shadows
+        sun_up: sky.sun.z > 0.0 && sky.e_dir_n > 0.0 && !analysis,
+        plain: analysis,
         sun_h,
         sun_tan: sky.sun.z / (sky.sun.x * sky.sun.x + sky.sun.y * sky.sun.y).sqrt().max(1e-9),
         ceiling: scene.terrain.h_ceiling as f64,
@@ -934,13 +1136,14 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
         let az = cam.yaw + geo.a_lo + (j as f64 + 0.5) * geo.da;
         march.column(az, col);
     });
+    let elev = if set.mode == CamMode::Elevation3d { elevation_range(&g) } else { (0.0, 1.0) };
 
     // stars, planets, moons and the Sun
     let mut bodies = vec![[0.0f32; 3]; if set.mode.is_light() { w * h } else { 0 }];
     let night = sky.sun_el < (-3.0f32).to_radians();
     if set.mode.is_light() {
         let cap = if set.mode == CamMode::LowLight { 9.0 } else { 7.8 };
-        sky.draw_bodies(&mut bodies, &proj, if night || sky.lux_total < 400.0 { scene.stars } else { None }, set.gain, cap);
+        sky.draw_bodies(&mut bodies, &proj, if night || sky.lux_total < 400.0 { scene.stars } else { None }, set.gain, cap, &scene.relay);
     } else {
         bodies.clear();
     }
@@ -960,37 +1163,41 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
         if dist < 0.5 || dist > 20_000.0 {
             continue;
         }
-        let u = rel.unit();
-        // the whole bounding sphere must lie outside the view cone (its corner angle) for the object to be skipped
-        let corner = (w as f64 * 0.5).hypot(h as f64 * 0.5).atan2(proj.f);
-        if u.dot(proj.fwd).clamp(-1.0, 1.0).acos() > corner + (r / dist).min(1.0).asin() + 0.02 {
-            continue;
-        }
-        let (bx0, bx1, by0, by1) = cone_box(&proj, u, r / dist).unwrap_or((0.0, w as f64, 0.0, h as f64));
-        if bx1 < 0.0 || bx0 > w as f64 || by1 < 0.0 || by0 > h as f64 {
-            continue;
-        }
+        let Some((bx0, bx1, by0, by1)) = object_box(&proj, rel.unit(), dist, r, w as f64, h as f64) else { continue };
         vis.push(Visible { obj: k, x0: (bx0 - 2.0).floor() as i64, x1: (bx1 + 2.0).ceil() as i64, y0: (by0 - 2.0).floor() as i64, y1: (by1 + 2.0).ceil() as i64, rel, rad: r });
     }
 
-    let frame = Frame {
-        scene,
-        cam,
-        set,
-        proj,
-        geo: &geo,
-        g: &g,
-        bodies,
-        vis,
-        beta: haze_beta(scene.env, set.mode),
-        stars_on: night && scene.stars.is_some() && set.mode.is_light(),
-    };
+    // the multispectrum picture is three pictures of one scene in one: the near infrared is its red, the visible light its
+    // green and the ultraviolet its blue
+    let sets: Vec<Settings> = if set.mode == CamMode::Multispectrum { [CamMode::Nir, CamMode::Visible, CamMode::Uv].map(|mode| Settings { mode, ..*set }).to_vec() } else { vec![*set] };
+    let frames: Vec<Frame> = sets
+        .iter()
+        .map(|s| Frame {
+            scene,
+            cam,
+            set: s,
+            proj: &proj,
+            geo: &geo,
+            g: &g,
+            bodies: &bodies,
+            vis: &vis,
+            beta: haze_beta(scene.env, s.mode),
+            stars_on: night && scene.stars.is_some() && s.mode.is_light(),
+            elev,
+        })
+        .collect();
 
     let mut rgb = vec![0u8; w * h * 3];
     let mut depth = vec![f32::INFINITY; w * h];
     rgb.par_chunks_mut(w * 3).zip(depth.par_chunks_mut(w)).enumerate().for_each(|(j, (row, drow))| {
         for i in 0..w {
-            let (c, d) = frame.pixel(i, j);
+            let (c, d) = match frames.as_slice() {
+                [nir, visible, uv] => {
+                    let (r, v, b) = (nir.pixel(i, j), visible.pixel(i, j), uv.pixel(i, j));
+                    ([r.0[0], lum(v.0), b.0[2]], v.1)
+                }
+                _ => frames[0].pixel(i, j),
+            };
             drow[i] = d;
             // dither so that dark gradients do not band
             let n = hash2f(i as i64, j as i64, 0xD17) - 0.5;
@@ -999,7 +1206,39 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
             }
         }
     });
-    Image { w, h, rgb, depth }
+    Image { w, h, rgb, depth, mode: set.mode, range: (set.mode == CamMode::Elevation3d).then_some(elev) }
+}
+
+/// Whether a sphere seen under the half-angle `asin(sin_a)` around the unit direction `u` lies wholly outside the view
+/// cone, the cone of the corner angle of the picture, so that it cannot show in it.
+fn outside_view(proj: &Projector, u: V3, sin_a: f64) -> bool {
+    u.dot(proj.fwd).clamp(-1.0, 1.0).acos() > proj.corner_angle() + sin_a.min(1.0).asin() + 0.02
+}
+
+/// The pixel box in which the bounding sphere of an object (radius `r`, its centre at the distance `dist` in the direction
+/// `u`) can show in a picture of w by h pixels, None when it cannot show at all. A camera inside the sphere sees parts of
+/// the object in any direction, so the whole picture is the box then.
+fn object_box(proj: &Projector, u: V3, dist: f64, r: f64, w: f64, h: f64) -> Option<(f64, f64, f64, f64)> {
+    let all = (0.0, w, 0.0, h);
+    if dist <= r {
+        return Some(all);
+    }
+    if outside_view(proj, u, r / dist) {
+        return None;
+    }
+    let (x0, x1, y0, y1) = cone_box(proj, u, r / dist).unwrap_or(all);
+    (x1 >= 0.0 && x0 <= w && y1 >= 0.0 && y0 <= h).then_some((x0, x1, y0, y1))
+}
+
+/// Whether a ray from the camera in the direction `dir` can meet the bounding sphere of an object (its centre `rel`
+/// from the camera, its radius `rad`): a ray that starts inside the sphere always can.
+fn ray_may_hit(dir: V3, rel: V3, rad: f64) -> bool {
+    let d2 = rel.dot(rel);
+    if d2 <= rad * rad {
+        return true;
+    }
+    let along = dir.dot(rel);
+    along > 0.0 && d2 - along * along <= rad * rad
 }
 
 /// Pixel box that holds a sphere seen under the half-angle `asin(sin_a)` around the unit direction `u`. A sphere is
@@ -1034,25 +1273,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_object_in_the_picture_is_never_left_out_even_at_the_corner_of_a_fish_eye() {
+        for fov_deg in [1.0, 70.0, 110.0, 150.0, 180.0] {
+            let proj = Projector::new(0.6, 0.2, fov_deg * DEG, 640, 352);
+            for i in 0..=32 {
+                let t = i as f64 / 32.0;
+                for (x, y) in [(t * 640.0, 0.0), (t * 640.0, 352.0), (0.0, t * 352.0), (640.0, t * 352.0)] {
+                    assert!(!outside_view(&proj, proj.dir(x, y), 0.0), "{} degrees: the pixel ({}, {}) is in the picture", fov_deg, x, y);
+                }
+            }
+            // a point well beyond the corner is out, unless the sphere around it is big enough to reach in
+            let beyond = proj.corner_angle() + 0.3;
+            let u = proj.fwd * beyond.cos() + proj.right * beyond.sin();
+            assert!(outside_view(&proj, u, 0.0), "{} degrees", fov_deg);
+            assert!(!outside_view(&proj, u, 0.5), "{} degrees", fov_deg);
+        }
+    }
+
+    #[test]
+    fn a_camera_inside_the_sphere_of_an_object_can_see_its_parts_in_any_direction() {
+        // the origin of the object 1 m behind the camera, a part of it 1 m ahead on the line of sight
+        let rel = V3::new(0.0, -1.0, -2.0);
+        assert!(ray_may_hit(V3::new(0.0, 1.0, 0.0), rel, 2.5), "the ray starts inside the sphere");
+        // from outside the sphere only the rays that pass through it can hit
+        let far = V3::new(0.0, 10.0, 0.0);
+        assert!(ray_may_hit(V3::new(0.0, 1.0, 0.0), far, 2.0));
+        assert!(!ray_may_hit(V3::new(0.0, -1.0, 0.0), far, 2.0), "the sphere is behind");
+        assert!(!ray_may_hit(V3::new(1.0, 0.0, 0.0), far, 2.0), "the sphere is to the side");
+        for fov_deg in [1.0, 70.0, 110.0, 150.0, 180.0] {
+            let proj = Projector::new(0.0, 0.0, fov_deg * DEG, 640, 352);
+            let behind = proj.fwd * -1.0;
+            assert_eq!(object_box(&proj, behind, 1.0, 2.5, 640.0, 352.0), Some((0.0, 640.0, 0.0, 352.0)), "{} degrees: inside the sphere", fov_deg);
+            assert_eq!(object_box(&proj, behind, 10.0, 2.5, 640.0, 352.0), None, "{} degrees: a sphere behind the camera", fov_deg);
+            assert!(object_box(&proj, proj.fwd, 10.0, 2.5, 640.0, 352.0).is_some(), "{} degrees: a sphere ahead", fov_deg);
+        }
+    }
+
+    #[test]
     fn the_object_box_holds_the_whole_sphere_even_far_off_axis() {
-        let proj = Projector::new(0.0, 0.0, 110f64.to_radians(), 640, 352);
         let mut rng = Rng::new(3);
-        for theta_deg in [0.0, 20.0, 40.0, 50.0, 55.0] {
-            let th = theta_deg * DEG;
-            let u = V3::new(th.sin(), th.cos(), 0.0);
-            let e1 = u.cross(V3::new(0.0, 0.0, 1.0)).unit();
-            let e2 = u.cross(e1);
-            for sin_a in [0.02, 0.1, 0.3] {
-                let (x0, x1, y0, y1) = cone_box(&proj, u, sin_a).expect("the sphere is in front of the camera");
-                let alpha = f64::asin(sin_a);
-                for _ in 0..2000 {
-                    let (b, phi) = (alpha * rng.f64(), TAU * rng.f64());
-                    let (px, py) = proj.project(u * b.cos() + (e1 * phi.cos() + e2 * phi.sin()) * b.sin()).unwrap();
-                    assert!(px >= x0 && px <= x1 && py >= y0 && py <= y1, "{} deg, sin {}: ({}, {}) outside {:?}", theta_deg, sin_a, px, py, (x0, x1, y0, y1));
+        // a pinhole up to 110 degrees, a lens beyond; the sphere sits up to the edge of the picture
+        for fov_deg in [110.0, 150.0, 180.0] {
+            let proj = Projector::new(0.0, 0.0, fov_deg * DEG, 640, 352);
+            for theta_deg in [0.0, 20.0, 40.0, 50.0, 55.0, 75.0, 90.0] {
+                if theta_deg > fov_deg / 2.0 {
+                    continue;
+                }
+                let th = theta_deg * DEG;
+                let u = V3::new(th.sin(), th.cos(), 0.0);
+                let e1 = u.cross(V3::new(0.0, 0.0, 1.0)).unit();
+                let e2 = u.cross(e1);
+                for sin_a in [0.02, 0.1, 0.3] {
+                    let (x0, x1, y0, y1) = cone_box(&proj, u, sin_a).expect("the sphere is in front of the camera");
+                    let alpha = f64::asin(sin_a);
+                    for _ in 0..2000 {
+                        let (b, phi) = (alpha * rng.f64(), TAU * rng.f64());
+                        let (px, py) = proj.project(u * b.cos() + (e1 * phi.cos() + e2 * phi.sin()) * b.sin()).unwrap();
+                        assert!(px >= x0 && px <= x1 && py >= y0 && py <= y1, "{} view, {} deg, sin {}: ({}, {}) outside {:?}", fov_deg, theta_deg, sin_a, px, py, (x0, x1, y0, y1));
+                    }
                 }
             }
         }
         // a sphere that reaches behind the camera has no finite box
-        assert!(cone_box(&proj, V3::new(1.0, 0.0, 0.0), 0.5).is_none());
+        let pinhole = Projector::new(0.0, 0.0, 110f64.to_radians(), 640, 352);
+        assert!(cone_box(&pinhole, V3::new(1.0, 0.0, 0.0), 0.5).is_none());
+        let fish_eye = Projector::new(0.0, 0.0, 180f64.to_radians(), 640, 352);
+        assert!(cone_box(&fish_eye, V3::new(0.0, -1.0, 0.0), 0.3).is_none());
     }
 }

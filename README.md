@@ -7,9 +7,9 @@ one light time ago. Real Mars data is used wherever it exists (elevation, colour
 the planets' real positions, the stars, the machines that landed there); where there is no data the game
 interpolates and invents plausible detail.
 
-Written in Rust. The 3D view is a software renderer; SDL2 only opens the 800x600 window and the picture is
-shown through one fixed-function OpenGL textured quad (no shaders, OpenGL 1.x/2.1 compatibility; a plain
-software window is the fallback).
+Written in Rust. The 3D view is a software renderer; SDL2 only opens the window (an 800x600 canvas, shown in a window from
+400x300 to 1024x768 or in full screen) and the picture is shown through one fixed-function OpenGL textured quad (no shaders,
+OpenGL 1.x/2.1 compatibility; a plain software window is the fallback).
 
 ## What you get
 
@@ -17,38 +17,121 @@ software window is the fallback).
   `4°35'22"S`) or decimals, or `random`; a date `YYYY-MM-DD HH:MI:SS` between 1970-01-01 and today, or
   `random`, or `best` (a moment with a working radio link and an afternoon sun). Places such as Gale,
   Jezero, Gusev, Olympus Mons and Valles Marineris are one key press away.
-* **360 degree cameras that never stop.** Visible, low light (night), near infrared, thermal infrared,
-  ultraviolet, radar and lidar. Pick the camera, turn it (azimuth, elevation) and zoom in real time.
-* **A real sky.** Butterscotch daylight, the blue sunset aureole, twilight, dust storms, clouds (aphelion belt
-  cirrus, volcano clouds, polar hood, fog, noctilucent clouds), Phobos, Deimos, planets, Earth and, at night, the stars
-  and the Milky Way (329 570 stars of the AT-HYG catalogue). The night view needs a night: look at the sun
-  elevation in the corner of the picture.
+* **360 degree cameras that never stop.** Eleven pictures: visible, low light (night), near infrared, thermal infrared,
+  ultraviolet, radar and lidar, and four more. **Multispectrum** is a false-colour composite (red = near infrared, green =
+  visible, blue = ultraviolet); **thermal triple** is another (red = the thermal camera of the rover, green = the daytime and
+  blue = the night-time infrared mosaic of the orbiter THEMIS); **3D elevation** and **3D slope** paint the ground in the colours
+  of the elevation and slope maps (lit from the north-west like them), so that the relief can be read in the camera view itself.
+  Pick one with Tab or the keys 1 to 9 and 0 (0 goes from the 3D elevation to the 3D slope), turn the camera (azimuth, elevation)
+  and zoom in real time, from a 0.01 degree telescope (a 5 m CTX pixel is many screen pixels at 20 km) to a 180 degree fish-eye that
+  shows the sky from horizon to horizon: up to 110 degrees the picture is rectilinear like any camera, beyond that a lens bends the
+  outer part so that the edge is stretched no more than it is at 110 degrees (the compass tape on top follows the lens). Under
+  the picture the readout gives the direction and field of view, the rover's heading, pitch, roll, speed and altitude, and the light in lux and as LV (the
+  photographer's light value at ISO 100: 15 is full sun on Earth, a Martian noon is about 13 to 14).
+* **A real sky.** Butterscotch daylight, the blue sunset aureole, twilight, dust storms that dim and tint the view,
+  clouds (aphelion belt cirrus, volcano clouds, polar hood, fog, noctilucent clouds), Phobos, Deimos, the planets, Earth and its
+  Moon, our two relay orbiters and, at night, the stars and the Milky Way (329 570 stars of the AT-HYG catalogue). The cameras
+  are 360 degree and look up to the zenith (U): by day there are no stars, at dusk the first ones and the planets come out,
+  a sunrise or sunset is a matter of waiting for it. K points the camera at the next body (the Sun, Phobos, Deimos, Earth, Jupiter ...
+  whatever is above the horizon, Shift+K the previous one) and L puts names and magnitudes on them. A relay orbiter is a
+  lit sphere: you see it as a moving star-like point only while it is above the horizon and the sky is dark enough. The
+  equatorial one (400 km up) shows for at most about 19 minutes of every 129, and not at all beyond about 26 degrees of
+  latitude; the polar one (see Two relay orbiters) is a slow point in the sky of the high latitudes for a good part of its 18.5 hour orbit. The night
+  view needs a night: look at the sun elevation in the corner of the picture.
 * **Sensors and charts.** Pressure, air and ground temperature, wind speed and direction, gas composition,
   dust opacity, UV, cosmic radiation, light level (lux and LV), humidity, longitude, latitude, altitude, slope,
   pitch, roll, power, RTG level, light time, distance to Earth and Sun, Mars date (month, sol, time zone), sols
-  since the start. Every reading has a line chart (one sample every 10 s, 2 h of pre-history, scrollable).
-* **Commands with real delays.** Up to 10 waypoints per command (a leg is at most 2000 km), SEND, STOP, a speed limit and CANCEL. A
+  since the start. Every reading has a line chart (one sample every 10 s, 2 h of pre-history, scrollable). **Log scale:** `L`
+  (or the L LOG button) turns a chart into a logarithmic one, for every reading that is never negative: the light level, which
+  falls from tens of thousands of lux at noon to 0.0003 lx under the stars, is a flat line near zero on a linear chart and a smooth
+  S on a log one. A line at every power of ten (1, 2, 5 between them over a few decades, every digit over less than two), a
+  zero reading is drawn on a bottom line marked 0, and the unit keeps the smallest reading readable (0.0003 lx, not 3e-7 klx).
+  Temperatures, the altitude, the coordinates, the angles (wind direction, pitch, roll, sun elevation) and the LV, which is a
+  logarithm already, say `L n/a`. Each chart has its own scale, remembered in `saves/prefs.txt` (`chartlog`).
+* **Commands with real delays.** Up to 10 waypoints per command (a leg is at most 2000 km), SEND, STOP, a speed limit, CANCEL, the
+  reductor (T) and the panic key RECOVER (R), both described below. A
   command flies at the speed of light (up to about 22 minutes one way), waits at the rover while there is no
   link and runs in order; you see its state (in flight, received, executing, completed, aborted, cancelled) as
-  the news comes back.
-* **Maps.** 2D maps (colour, infrared by day, infrared by night, elevation, slope) from the whole planet to a few
-  hundred metres, the driven path, planned and sent routes, slope profile along the plan, click to add a waypoint.
+  the news comes back. The COMMANDS SENT table counts every command down twice: AT ROVER is when it gets to the rover, and
+  BACK TO OP is when the first news of it is back with the operator, so you know when its effect will be live on your screens.
+* **Maps.** 2D maps (colour, infrared by day, infrared by night, elevation, slope) from the whole planet down to 30 m across,
+  the driven path, planned and sent routes, slope profile along the plan, click to add a waypoint.
 * **A machine that can fail.** Maximum 25 km/h on a 52 kW RTG supply, speed limited by terrain, slope, loose
   sand and rock fields; it aborts steep climbs (recoverable), tries to avoid cliffs, and rarely falls (game over).
   The RTG fades with the half-life of plutonium-238.
-* **Blackouts.** When neither Earth nor the single relay orbiter (low Mars orbit, equatorial) is visible,
+* **How steep it climbs (max slope, 4 to 60 degrees).** The steepest slope the rover climbs on loose sand is 14 degrees by default;
+  choose 4 (a hard game) to 60 (an extreme climber) with `--max-slope`, the Max slope field of the New game form (type it, or F9 / F10
+  and the buttons step it by a tenth of a degree, Shift by a degree, Ctrl by a hundredth) or the preferences. Other ground follows: regolith holds 10 degrees more, rock 14, ice 2
+  less, and the limits for climbing across a slope, going down and tipping over move with it. Near its limit the rover slows
+  down to a crawl (at least 0.12 m/s) but keeps going; above it the wheels slip and the drive aborts after a while with
+  `WHEELS SLIPPING ON 20° SLOPE (loose sand LIMIT 14°) - TRY ANOTHER WAY`. A slope itself is never counted as an obstacle: only a ledge on it
+  is. The max slope is chosen once for a game and saved with it (older saves have 14); it changes while playing only in the
+  `--allow-params-edit` mode (the SETTINGS row is `(locked)` otherwise).
+* **The reductor (T).** The low range of an all-terrain vehicle: 10 degrees more climb, but at most 5 km/h (5 times less) and only
+  one waypoint, at most 1 km from the rover (the planner replaces the waypoint instead of adding one, and refuses a farther one).
+  T sends `REDUCTOR ON`, and with exactly one waypoint planned also the drive behind it; T again sends `REDUCTOR OFF` and normal driving is back.
+  The gear command waits in the queue like a drive, so the rover never changes gear while it is moving.
+* **Recover (R), the panic key.** After a slope has stopped the rover a red `R RECOVER` button shows on every page; the key works at any
+  time. The command stops the rover and drops what it was doing and what was queued, then the rover looks at the ground around it
+  (at most 1 km) and picks the cheapest way to firm ground: at least 25 m away, gentle enough for its climbing ability, with
+  no ledge, using the reductor when it has to. It decides the speed (0.3 to 3 m/s, at most 1.2 m/s in the low range) and drives
+  that one waypoint. When the ground around it is too steep in every direction it says `NO WAY OUT` and waits. The way it chose
+  is on the map and in the camera once Earth has heard that the rover took it.
+* **Blackouts.** When neither Earth nor either of the two relay orbiters is visible,
   or the Sun is in the way, the screen says BLACKOUT for up to a minute and time skips to the moment the link
   returns. Camera pictures of that time are lost; sensor readings and the path are sent when the link is back. No rewind.
+* **Two relay orbiters.** The first circles Mars 400 km over the equator and never serves the polar regions, where Earth is often
+  below the horizon as well. The second flies a long Molniya-type ellipse: a period of three quarters of a sol (18.5 hours, four
+  orbits in three sols), eccentricity 0.6, 3356 km above the ground at the closest point and 23591 km at the farthest,
+  inclination 63.4 degrees (the critical one, so that the orbit does not turn) and its major axis in the plane of the equator: it
+  climbs to 63 degrees of latitude in both hemispheres in every orbit, its four far points over the equator are 90 degrees of
+  longitude apart, and no place is left without it. It gives the high latitudes a link when neither Earth nor the first
+  relay is in view (the direct link is used first, then the first relay, then this one). It has less powerful equipment: its link is
+  weaker (it shows magenta `VIA POLAR` in the top bar) and it adds 3 seconds of delay for switching between the satellites and
+  processing the data, which builds up slowly when the link changes to it, so that the view of the rover only runs slower for a moment and never jumps.
+  Radio level 0 is an ideal link: the quality is 100 % whenever there is a link at all, by this relay too (the delay is still there), and a
+  blackout is still a blackout.
 * **Human machines.** Landers, rovers, wrecks and entry hardware appear from their landing date (Viking 1976, Pathfinder
   and Sojourner, Spirit, Opportunity, Phoenix, Curiosity, InSight, Zhurong, Perseverance, Ingenuity ...), the rovers
   drive along their real traverses. Find them on the OBJECTS page, on the map and in the camera.
 * **Randomness 0..2.** 1 is the default, 0 is fully deterministic (the same game every time), 2 is the most random;
-  any value in between works (`--random-level 0.755`). Weather, storms, terrain detail and hazards follow it.
+  any value in between works (`--random-level 0.755`, or typed into the New game form). Weather, storms, terrain detail and
+  hazards follow it. The level belongs to the game and is saved with it.
+* **Radio level 0..2.** How much the radio link spoils the picture. 1 (the default) is the game as it was made: the
+  picture is as good as the link of the moment, with a slow drift. 0 is an ideal link at every moment (no snow, no torn
+  lines, the best that the data can show, for example the faintest stars). 2 is a rescue mode: every link is almost gone,
+  the quality keeps swinging between snow and a glimpse of a picture, with fades and held frames (a weak-signal warning is
+  written on the picture). Any value in between works (`--radio-level 1.5`); the swings grow with the randomness level.
+  It is a parameter of the game like the randomness and the max slope: the New game form has a **Radio level** field next to
+  them (type it, or F1 / F12 and the buttons step it by a hundredth, Shift by a tenth, Ctrl by a thousandth), the loading
+  screen, the menu and the SYSTEM page show it, a saved game keeps its own (saves of an older version leave the level of the
+  run as it is), and the form starts with the last level used. The **Old-TV picture effect** of the SETTINGS page is a different
+  thing, a taste of your own about how much of the link's snow and torn lines is drawn (off hides them); it can be changed in
+  any game, while the radio level can be changed in a game only in the editing mode below.
+* **Editing the three parameters while playing.** Off by default: the SETTINGS page shows the Random level, the Radio level and the
+  Max slope rows as `(locked)`. Start with `--allow-params-edit` to change them live (Left/Right step the levels by 0.01 and the
+  slope by 0.1 degree, Shift by ten times and Ctrl by a tenth of that, or type the value: Enter, E or the TYPE button; a click
+  jumps through 0, 0.5, 1, 1.5, 2 and through 4, 8, 14, 20, 30, 45, 60 degrees, a right click
+  steps back): a new random level builds the terrain again, with the seed of the game, a new max slope is felt by the rover at once and
+  saved with the game; the switch cannot be turned on or off inside a game, and nothing else is locked. Without it the three
+  are chosen once, at the start (the New game form).
 * **Units.** Metric with the best fitting prefix by default (a dose rate of 5e-8 Sv/h reads `50.0 nSv/h`), switch
   to imperial or plain SI, or change every single unit on the SETTINGS page.
 * **Old-TV look and Mars sound.** Snow, torn lines, dropouts, hum bars and colour bleed grow as the radio link
-  gets worse; wind and dust are heard through the rover's microphone.
-* **Save and load at any time**: 20 slots plus an autosave (every 5 minutes of play and on exit).
+  gets worse; wind and dust are heard through the rover's microphone. `,` makes it quieter, `.` louder (a percent a press,
+  Shift: 5 %, Ctrl: a tenth of a percent), `/` mutes, and the buttons next to MENU and PAUSE at the top do the same; `--no-sound` never opens the sound system.
+* **Save and load at any time**: 20 slots plus an autosave (every 5 minutes of play and on exit); F9 saves at once, Esc then S / L
+  opens the save and load lists, and the SETTINGS page (F8) has Save game and Load game rows (see Saving and loading).
+* **Fine steps and typed values everywhere.** Every key or click that changes a number makes a small step; Shift makes a big step
+  (five to ten times more) and Ctrl a tiny one (a fifth to a tenth): the camera turn and zoom (the field of view goes down to 0.01
+  degrees), the map scale and its panning, the chart window and its scrolling, the speed limit, the volume, the levels and the max slope.
+  The wheel works the same way. Wherever a number is set, E (or the TYPE button, or Enter on a settings row) opens a dialog in which the
+  value is typed: the camera aim (azimuth, elevation, field of view), the map scale, the chart window, the speed limit of a command,
+  the volume, and, where editing is allowed, the random level, the radio level and the max slope.
+* **Keyboard and mouse.** Every button on the screen is also a key (the button says which), and what used to need the
+  keyboard has a button now: the top bar has MENU (Esc), PAUSE (P), the volume buttons and SHOT (F12); the camera page has
+  BACK, PREV / NEXT BODY, LABELS and ZENITH; the charts page OLDEST, UNIT and LOG; the commands page REDUCTOR and RECOVER; the map page W, a waypoint at the cross in the
+  middle of a map that was moved.
 
 ## Requirements
 
@@ -63,8 +146,9 @@ software window is the fallback).
 
 ```bash
 make data       # first time only: download the planetary data (about 63 GB) into ./data, see Data below
+make release    # only compile the final optimized binary: target/release/marsrover (make build is the same); then ./target/release/marsrover play
 make            # tests, then the release build
-make run        # play: target/release/marsrover play
+make run        # build if needed, then play: target/release/marsrover play
 make run ARGS="--new --lon 137.4417 --lat -4.5895 --date best --random-level 0.755"
 make selftest   # walk through the menus, console pages, camera modes, map layers and a blackout without a window; check and time them, pictures in shots/selftest
 make lint       # cargo clippy --all-targets
@@ -75,11 +159,17 @@ make lint       # cargo clippy --all-targets
 | Option | Meaning |
 |---|---|
 | `--random-level X` | randomness of new games, 0 (deterministic) .. 2, default 1 |
+| `--radio-level X` | radio level of new games, 0 (an ideal link, no picture effects) .. 2 (a rescue mode), default 1; the New game form starts with it, and a saved game keeps its own |
+| `--max-slope DEG` | the steepest slope the rover climbs on loose sand, 4 (a hard game) .. 60 (an extreme climber), default 14; chosen once for a game and saved with it |
+| `--allow-params-edit` | the SETTINGS page may change the random level, the radio level and the max slope while playing; off by default, fixed for the run |
 | `--seed N` | the same number repeats a random game |
 | `--lon L --lat L` | start place, e.g. `137.4417`, `137d26m30sE`, `-4.5895`, `4d35m22sS` or `random` |
 | `--date D` | start moment in UTC, `random` or `best` |
 | `--new` | skip the menu and start with these values |
-| `--fullscreen`, `--software` | full screen; no OpenGL, copy the picture to the window |
+| `--fullscreen`, `--software` | full screen (F11 toggles it while playing); no OpenGL, copy the picture to the window |
+| `--size WxH` | window: 400x300, 512x384, 640x480, 800x600 (the default) or 1024x768 (the largest); remembered |
+| `--resolution R` | camera picture: `auto`, `low` 320x176, `medium` 480x264 or `high` 640x352 (the largest); remembered |
+| `--no-sound` | silent: the sound system is never opened (no sound card needed) |
 | `--frames N --screenshot F.png` | leave after N frames and save the last picture |
 | `--data DIR`, `--saves DIR` | data and save folders (`$MARS_DATA`, `$MARS_SAVES`; default `./data` and `./saves`); `--data` also goes with `prepare-sky`, `prepare-overview`, `ctx-fetch` and `ctx-import` |
 
@@ -87,21 +177,51 @@ Environment: `MARS_DATA` and `MARS_SAVES` (folders), `MARS_OFFLINE=1` (never dow
 where a tile is missing), `MARS_SHOTS` (where F12 saves pictures), `MARS_TRACE=1` (timings of loading and tile decoding), `MARS_JXL_DISTANCE` (JPEG XL quality of newly converted tiles, default 1.5; lower is better and bigger).
 
 Without a window, `marsrover screenshot --out F.png --page 3 --map-zoom 3 --lon 137.4417 --lat=-4.5895 --advance 70`
-renders one console page (`--screen menu|setup|help`, `--overlay pause|help|saves`, `--mode 1..7`, `--az --el --fov`,
-`--map-layer`, `--chart`); `marsrover selftest` walks through the menus, the eight console pages, every camera mode and map
+renders one console page (`--screen menu|setup|help`, `--overlay pause|help|saves`, `--mode 1..11`, `--az --el --fov` with `--el 90`
+the zenith and `--fov` from 0.01 to 180 degrees, `--labels` to name the sky bodies, `--map-layer`, `--map-zoom 0..11` or `--map-km 0.03..4000`,
+`--chart`, `--chart-window 1..7`, `--radio-level`, `--allow-params-edit`); `marsrover selftest` walks through the menus, the eight console pages, every camera mode and map
 layer, the pause and save screens and a blackout.
 
 ## Controls
 
 | Where | Keys |
 |---|---|
-| everywhere | F1 camera, F2 sensors, F3 map, F4 charts, F5 commands, F6 system, F7 objects, F8 settings; Esc menu; P pause; F9 quick save; F10 help; F11 full screen; F12 screenshot (`shots/`) |
-| camera | arrows turn (Shift faster), + / - or wheel zoom, drag with the mouse, Tab or 1..7 pick the camera, H home, N north, B back, W add a waypoint ahead, D distance ahead, Enter send, S stop |
-| map | click adds a waypoint, drag pans, wheel zooms, right click removes, 1..5 layers, G global, C follow the rover, Backspace undo, Delete clear |
-| commands | Enter send the plan, V send a speed limit, [ and ] change it, S stop, X cancel the selected command |
+| everywhere | F1 camera, F2 sensors, F3 map, F4 charts, F5 commands, F6 system, F7 objects, F8 settings; Esc menu; P pause; **R recover (the panic key; in the pause menu R resumes)**; F9 quick save; F10 help; F11 full screen; F12 screenshot (`shots/`); `,` quieter, `.` louder, `/` mute; **Shift makes the step of any number a big one, Ctrl a tiny one; E types the number of the page** (camera aim, map scale, chart window, speed limit). The top bar has buttons for MENU, PAUSE, the volume and SHOT; a red R RECOVER button shows above the message line when a slope has stopped the rover |
+| camera | arrows turn, + / - or wheel zoom (0.01 to 180 degrees: 3 % a press, Shift 15 %, Ctrl 0.6 %), drag with the mouse, Tab or 1..9 and 0 pick the picture (11 of them: visible, night, near infrared, thermal, ultraviolet, radar, lidar, multispectrum, thermal triple, 3D elevation, 3D slope; 0 goes from one 3D view to the other), E types the azimuth, elevation and field of view, H home, N north, B back, U look at the zenith, K / Shift+K point at the next / previous sky body (Sun, moons, planets, Earth, relay orbiters), L name the sky bodies, W add a waypoint ahead, D distance ahead, Enter send, S stop, T reductor on / off |
+| map | click adds a waypoint, drag or arrows pan (a cross marks the middle of a moved map: W adds a waypoint there), wheel or + / - zoom (from the whole planet to 30 m across), E types the scale, right click removes, 1..5 layers, G global, C follow the rover, Backspace undo, Delete clear |
+| commands | Enter send the plan, V send a speed limit, [ and ] change it (E types it), S stop, X cancel the selected command, T reductor on / off (with one waypoint planned it sends the drive too), R recover |
 | sensors | Up/Down pick a reading, U change its unit, S metric/imperial/SI, C coordinate style |
-| charts | Up/Down pick a channel, 1..7 window (or + / -), Left/Right scroll (Shift faster), Home oldest, End live, U change the unit |
+| charts | Up/Down pick a channel, 1..7 window, + / - stretch or shrink it (E types its length), Left/Right scroll (Shift faster, Ctrl slower), Home oldest, End live, U change the unit, L log scale on / off (readings that are never negative) |
 | objects | Up/Down, G drive next to it, M show on the map, C look at it |
+| settings | Up/Down pick a row, Left/Right, a click or Enter change it (Shift: big steps, Ctrl: tiny ones; E or the TYPE button types a number): unit system, coordinates, old-TV effect, random level, radio level and max slope (all three locked unless the game was started with `--allow-params-edit`), scan lines, camera resolution, volume, sound, window size, full screen, Save game and Load game (Enter opens the slot list), then every display unit |
+| new game | Tab / Up / Down pick a field, F2 random place, F3 random date, F4 best date, F5 / F6 randomness, **F1 / F12 radio level**, F9 / F10 max slope (Shift: big steps, Ctrl: tiny ones), F7 / F8 places, Enter starts |
+
+## Saving and loading
+
+A save holds the whole simulation: where the rover is, its heading, health, odometer and RTG level, both clocks, the commands in
+flight and in the queue (the gear and recover commands included), the sensor history behind the charts, the driven track, the message log, the
+max slope and the gear (the reductor) of the rover, the radio level, and the seed and randomness level
+(terrain and weather are rebuilt from those). Loading brings back exactly the saved moment; nothing happens to the rover while the
+game is not running. The camera direction, zoom and mode, the map view and the selections on the pages are not saved and start at their
+defaults. Loading replaces the game that is running, so
+save it first if you want to keep it.
+
+| To | Do |
+|---|---|
+| Save at once | **F9** while playing (quick save). It writes into the slot this game was last saved to or loaded from, or, in a new game, into the first free slot of 1 to 20 (and keeps using that one), so one game never overwrites another; a "quick saved to slot N" message appears |
+| Save into a slot you choose | **Esc** (the pause menu; the game pauses), then **S**. Pick a slot with Up/Down, PgUp/PgDn, Home/End or a click, and press **Enter** (button ENTER SAVE HERE); a game already in that slot is replaced. **N** saves into the first free slot, **D** twice deletes the selected slot, **Esc** goes back |
+| Load | **Esc**, then **L** (in the main menu: L LOAD A SAVED GAME). The list opens on the newest save; pick a slot and press **Enter**. A "PREPARING THE ROVER" screen reads the maps, then the game goes on from the saved moment |
+| Save or load from the settings | **F8**, the **Save game** and **Load game** rows: **Enter** (or a click, Space) opens the same slot list as above |
+| Autosave | slot 0, shown as `autosave` in cyan: written every 5 minutes of play (not while paused, in a blackout, or after the rover is lost) and when the program ends (closing the window, or **Esc**, **Q** SAVE AND QUIT). It loads like any slot; by hand only slots 1 to 20 can be written |
+
+A quick test: press F9, let the game run (or turn the camera, or send a command), then Esc, **L**, Enter: the clocks and the rover are back
+at the moment of the save.
+
+The saves are folders `saves/slotN/` (`meta.txt` is a readable summary, `state.bin` the checksummed state), and `saves/prefs.txt` keeps
+the units, picture, sound and window settings, the log scales of the charts and the randomness, radio level and max slope that the New game form
+starts with (the ones of the last game). Saves of an older version
+load as they were made: a game saved before the max slope existed has the default 14 degrees and the normal gear, and one saved before the radio level was
+kept (saves of version 4 and older) leaves the radio level of the run as it is. `--saves DIR` or `MARS_SAVES` choose another folder; `saves/` is not part of the git history.
 
 ## Data
 
@@ -146,7 +266,7 @@ The core set that `make data` downloads, about 63 GB:
 | Global CTX mosaic V01, 5 m | on demand | detail from orbit | Caltech Murray Lab; images by MRO CTX, Malin Space Science Systems, NASA/JPL; Earth and Space Science, doi:10.1029/2024EA003555 |
 
 The THEMIS night mosaic only reaches 60 degrees of latitude: further out the night infrared map shows no data and the
-ground gets no thermal correction from it.
+ground gets no thermal correction from it. The licence of every data set is listed under [License](#license) at the end.
 
 **5 m CTX imagery is downloaded on demand.** The whole mosaic is 5.7 terapixels (several terabytes), so the game
 fetches one 4 x 4 degree tile when you start in it or drive close to it. The start screen says whether the tile
@@ -174,33 +294,79 @@ the star cache is built the same way (`marsrover prepare-sky`).
   that kernel covers 1995 to 2050, outside it Phobos and Deimos follow circular orbits).
   What you see is the rover state one light time old; a command sent now reaches the rover one light time later,
   while the link allows it.
-* Links: direct to Earth when Earth is above the (terrain) horizon and not too close to the Sun, otherwise through the
-  one relay orbiter when it sees both the rover and Earth; otherwise a blackout. Link quality drives the TV noise.
+* Links, in this order: direct to Earth when Earth is above the (terrain) horizon and not too close to the Sun; otherwise through the
+  equatorial relay orbiter when it sees both the rover and Earth; otherwise through the polar relay orbiter when it does; otherwise a
+  blackout. The link budget (25 dB at 1 AU, the free-space loss, dust and the Sun's noise) gives each path a quality and a data rate: the
+  equatorial relay about 0.6 and the polar one about 0.3 on average, against about 0.85 for the direct link in March 2021, and the polar
+  relay adds 3 seconds of delay (`Sim::step` ramps it at 0.25 s per second). Link quality drives the TV noise; radio level 0 makes it 1.
+* Climbing: `rover::Limits` turns the max slope S and the gear into the limits of every kind of ground (climbing S, S + 10 on regolith, S + 14
+  on rock, S - 2 on ice, plus 10 in the low range; across a slope 22 + (S - 14) / 2 and so on), and the drive code and the recover planner
+  use the same numbers. The slope of the ground is not an obstacle by itself: a step or a bump counts only beyond what the slope explains.
+  Recover (`recover.rs`) marches 36 headings out to 1 km on the true ground with the rover's own verdicts, picks the cheapest haven (25 m away or more,
+  gentle enough, no ledge, normal gear first, then the low range), and dry-runs the best six with the real drive step before it commits.
 * Terrain: a clipmap of 13 levels (12.5 cm to 512 m cells) around the rover, real heights where they exist, procedural
-  detail below. The camera picture is rendered by a column march into a cylindrical G-buffer (depth, albedo, light) from which all seven
-  camera modes are cheap post-processes. The sky is computed per pixel.
+  detail below. The camera picture is rendered by a column march into a cylindrical G-buffer (depth, albedo, light) from which all eleven
+  camera modes are cheap post-processes (the 3D views read the elevation and slope of the ground at every pixel). The sky is computed per pixel.
+* Lens: up to a 110 degree field of view the camera is a pinhole (`r = f tan(theta)`, straight lines stay straight). Beyond that
+  it is a lens `r = (f / s) tan(s theta)` with `s = 55 degrees / (half the field of view)`: the middle keeps the scale of the
+  pinhole, the picture edge is stretched no more than that of a 110 degree picture, and 180 degrees shows everything from
+  horizon to horizon. The sky, the objects, the waypoint marks and the compass tape all use the same projection.
+* Radio level: the camera effects (snow, torn lines, dropouts, held frames) come from the quality of the link, which is a function of the real
+  link, the random level and the radio level; level 0 skips the effects altogether. It is presentation only and never touches the simulation,
+  but it is a parameter of the game: the form chooses it, a saved game (version 5) keeps it, and the Old-TV setting only decides how much of the effect is drawn.
+* Sky: the Sun and its aureole, Phobos and Deimos (phase, and eclipsed in Mars' shadow), the planets and the Earth and Moon
+  from the ephemeris with phase-dependent magnitudes, the stars and the Milky Way, clouds, and the two relay orbiters, placed from their
+  orbits as sunlit spheres (the equatorial one, 400 km up, is in Mars' shadow for about a third of every orbit and never above the horizon
+  beyond about 26 degrees of latitude; the polar one is a two-body ellipse at the critical inclination), drawn only against a dark sky. The camera exposure looks at the sky as well as the ground, so a sunset or a
+  dust storm is dim instead of blown out.
 * Environment: pressure from altitude and season, a 1-D soil heat model for ground and air temperature, dust opacity with
   seasonal storms, wind, cosmic radiation and rare solar particle events, composition, light level, clouds.
 * RTG: plutonium-238 has a half-life of 87.7 years (the commonly quoted "about 82" is a rounder figure from the
   older literature); the level starts at 100 % and is shown with seven decimals.
-* Saves are folders `saves/slotN/` (`meta.txt` is readable, `state.bin` is checksummed, `save.lock` keeps two running programs from writing one slot at the same time); `saves/prefs.txt` keeps units and picture settings.
+* Saves are folders `saves/slotN/` (`meta.txt` is readable, `state.bin` is checksummed, `save.lock` keeps two running programs from writing one slot at the same time); `saves/prefs.txt` keeps units, picture settings, chart scales and the randomness, radio level and climb ability that the New game form starts with.
 
 ## Source layout
 
 | Module | Contents |
 |---|---|
 | `app`, `runner`, `cli`, `screens`, `ui`, `gfx`, `gl`, `audio` | the program without SDL, the SDL window and loop, command line, menu/setup/help/saves screens, widgets, software canvas, OpenGL presentation, procedural sound |
-| `game`, `pages`, `panels`, `charts`, `mappage`, `mapview`, `prefs`, `units` | the console pages, charts, maps, settings and display units |
-| `sim`, `rover`, `comms`, `telemetry`, `save`, `chaos`, `setup`, `session` | simulation, machine, radio links, sensor channels, saved games, randomness level, start form, loading job |
+| `game`, `pages`, `panels`, `charts`, `mappage`, `mapview`, `prefs`, `units` | the console pages, charts (linear and log axes), maps, settings and display units |
+| `sim`, `rover`, `recover`, `comms`, `telemetry`, `save`, `chaos`, `radio`, `setup`, `session` | simulation, machine (climb limits, the reductor gear), the recover planner, radio links (three paths), sensor channels, saved games, randomness level, radio level, start form, loading job |
 | `astro`, `spk`, `clock`, `env`, `world`, `sky`, `stars`, `objects` | ephemeris and geometry, environment model, sky, stars, human objects |
 | `render`, `terrain`, `ground`, `region`, `rayobj`, `fx`, `dev` | 3D renderer, terrain clipmap, ground model, map windows, object ray casting, TV effect, development pictures |
 | `geo`, `tiff`, `ctx`, `jxl`, `overview` | reading the big GeoTIFFs, the on-demand CTX store, JPEG XL tools, global map cache |
 
-`cargo test` runs about 260 unit and integration tests (tests that need the downloaded data skip themselves when it is missing);
+`cargo test` runs 374 unit and integration tests (tests that need the downloaded data skip themselves when it is missing);
 `make selftest` drives the real data through the screens listed above (not the loading and rover-lost screens).
 
-## Licences
+## License
 
-The code is the project's own. The fonts are the public-domain X11 misc-fixed bitmap fonts (`tools/gen_font.py`).
-Data licences are those of the sources above; the AT-HYG catalogue is CC BY-SA 4.0 and the azmth.space data CC BY 4.0,
-so credit "azmth.space" and the cited agencies when you share pictures made with them.
+This application's source (`src/`, `tests/`, `tools/`, the `Makefile` and the documentation) is licensed under
+[AGPL-3.0-only](LICENSE), the same licence as the author's `dng-monochrome`; `Cargo.toml` says the same. The source files carry no
+per-file headers. Dependencies retain their respective licences, and the application's AGPL licence does not relicense
+them: the Rust crates in `Cargo.lock` that `cargo metadata` shows for a normal build are all permissive (MIT, Apache-2.0,
+BSD-2-Clause, BSD-3-Clause, Zlib, 0BSD, Unlicense, Unicode-3.0; none is copyleft), SDL2 is zlib-licensed, and `cjxl` / `djxl` (libjxl,
+BSD-3-Clause) and `curl` are only run as separate programs. Distributing a built binary means observing those notices.
+
+**The data is not part of this repository and is not covered by the AGPL.** It is downloaded from the original publishers
+(`make data`, and the CTX tiles on demand), keeps their terms, and neither relicenses the code nor is relicensed by it.
+The terms below were read from the publishers' pages when the data was chosen (December 2026); check the sources before
+you redistribute anything.
+
+| Data | Licence or terms | Credit and citation |
+|---|---|---|
+| HRSC+MOLA blended elevation, 200 m v2 (USGS Astropedia) | MOLA part CC0, HRSC part CC BY-SA 3.0 IGO (share-alike); USGS asks to cite the authors | Fergason, Hare, Laura (2018), *HRSC and MOLA Blended Digital Elevation Model at 200m v2*, Astrogeology PDS Annex, USGS; DLR, ESA, FU Berlin (HRSC); NASA GSFC (MOLA) |
+| Viking MDIM 2.1 colour mosaic, 232 m | public domain, no use constraints (USGS) | USGS Astrogeology Science Center; NASA/JPL; colourised by NASA Ames |
+| THEMIS infrared day v12 and night v14 mosaics, 100 m | public domain (USGS Astropedia); USGS asks to cite the authors | Edwards et al. (2011), doi:10.1029/2010JE003755; NASA/JPL-Caltech/Arizona State University |
+| NAIF SPICE kernels: `naif0012.tls`, `pck00011.tpc`, `de440s.bsp`, `mar099s.bsp` | free for anyone to download and use, commercial use included; unmodified kernels may be redistributed; acknowledgement encouraged ([NAIF rules](https://naif.jpl.nasa.gov/naif/rules.html)) | NASA/JPL NAIF |
+| Milky Way 2020 (NASA SVS 4851, `milkyway_2020_16k.exr`) | public domain (NASA SVS: its content is public domain unless noted) | NASA/Goddard Space Flight Center Scientific Visualization Studio; Ernie Wright (USRA); from Gaia DR2 (ESA/Gaia/DPAC), Hipparcos-2, Tycho-2, Yale BSC, UCAC3 |
+| AT-HYG v4.0 star catalogue | CC BY-SA 4.0 (share-alike) | astronexus/athyg; from Hipparcos and Tycho-2 (ESA), Gaia DR3 (ESA/Gaia/DPAC), Yale Bright Star Catalogue, Gliese-Jahreiss |
+| Global CTX mosaic V01, 5 m tiles (on demand) | no licence text found on the publisher's pages; the images are NASA MRO CTX data: cite and acknowledge, fetch one tile at a time | Dickson et al. (2024), *Earth and Space Science*, doi:10.1029/2024EA003555; Caltech Murray Lab; MRO CTX: Malin Space Science Systems, NASA/JPL |
+| Human objects and rover traverses (azmth.space) | CC BY 4.0 (every file carries its own `license` and `citation` fields) | "azmth.space Mars mission catalogue", https://azmth.space/mars/data; data from NASA/JPL-Caltech (MMGIS, PDS Imaging Node), Washington University Analyst's Notebook, CNSA / GRAS (Zhurong, CC BY 4.0) |
+| Fonts (the only data inside the source) | public domain ("Public domain font. Share and enjoy.") | X11 misc-fixed 6x13 and 10x20 bitmap fonts, compiled into `src/font_data.rs` by `tools/gen_font.py` |
+
+Everything else (sounds, terrain detail below the map resolution, the sky and the pictures) is generated by the program. The files the
+game builds from the data (`overview/overview_v1.bin`, the star caches and `milkyway_4k.png` in `sky/`, the JPEG XL tiles in `ctx/`)
+are adaptations and keep the terms of their sources, share-alike included; they live in the git-ignored `data/` and must
+not be committed. When you share screenshots, credit the agencies and projects above (for example "azmth.space" and
+NASA/JPL), and respect the share-alike terms of the CC BY-SA sources.

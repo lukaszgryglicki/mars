@@ -147,6 +147,17 @@ pub fn wrap180(d: f64) -> f64 {
     wrap360(d + 180.0) - 180.0
 }
 
+/// A number with at most `decimals` decimals and none of the zeros that would end them (12.5, not 12.50; 12, not 12.00).
+pub fn trim_num(v: f64, decimals: usize) -> String {
+    let t = format!("{:.*}", decimals, v);
+    let t = if t.contains('.') { t.trim_end_matches('0').trim_end_matches('.') } else { t.as_str() };
+    if t.is_empty() || t == "-" || t == "-0" {
+        "0".to_string()
+    } else {
+        t.to_string()
+    }
+}
+
 /// xorshift64* generator, deterministic and good enough for game randomness.
 #[derive(Clone, Debug)]
 pub struct Rng {
@@ -367,11 +378,14 @@ pub fn dist_bearing(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> (f64, f64) {
 }
 
 /// Point reached from (lon, lat) after `dist` metres along `bearing` degrees; longitude wrapped to [-180, 180).
+/// Done with vectors, so that it also works from a pole itself (the bearing is taken as at `lon`: from the north pole 0
+/// leads away along meridian `lon` + 180, from the south pole along meridian `lon`).
 pub fn destination(lon: f64, lat: f64, bearing: f64, dist: f64) -> (f64, f64) {
-    let (p1, b, d) = (lat * DEG, bearing * DEG, dist / R_MARS);
-    let p2 = (p1.sin() * d.cos() + p1.cos() * d.sin() * b.cos()).clamp(-1.0, 1.0).asin();
-    let dl = (b.sin() * d.sin() * p1.cos()).atan2(d.cos() - p1.sin() * p2.sin());
-    (wrap180(lon + dl / DEG), p2 / DEG)
+    let ((sl, cl), (sp, cp), (sb, cb), (sd, cd)) = ((lon * DEG).sin_cos(), (lat * DEG).sin_cos(), (bearing * DEG).sin_cos(), (dist / R_MARS).sin_cos());
+    // position, north and east at the start
+    let (p, n, e) = ([cp * cl, cp * sl, sp], [-sp * cl, -sp * sl, cp], [-sl, cl, 0.0]);
+    let q: Vec<f64> = (0..3).map(|i| p[i] * cd + (n[i] * cb + e[i] * sb) * sd).collect();
+    (wrap180(q[1].atan2(q[0]) / DEG), q[2].atan2(q[0].hypot(q[1])) / DEG)
 }
 
 #[cfg(test)]

@@ -4,7 +4,8 @@
 use crate::ctx::TileId;
 use crate::fx;
 use crate::gfx::*;
-use crate::pages::{big, hms, txt, utc};
+use crate::pages::{big, hms, txt, utc, ROVER_CLOCK_X};
+use crate::rover::SLOPE_DEFAULT_DEG;
 use crate::save::{SlotInfo, MAX_SLOT};
 use crate::session::{Job, LOAD_STEPS};
 use crate::setup::*;
@@ -152,12 +153,30 @@ const FIELD_HINTS: [&str; FIELDS] = [
     "4\u{b0}35'22\"S  or  -4.5895 (north positive, up to 85\u{b0})  or  random",
     "YYYY-MM-DD HH:MI:SS (UTC), 1970-01-01 .. today  or  random  or  best",
     "0 = deterministic, 1 = default, 2 = most random; any value, e.g. 0.755",
+    "0 = ideal link, no quality loss, 1 = default, 2 = rescue mode; e.g. 0.5",
+    "loose-sand climb, degrees: 4 (hard) .. 14 (default) .. 60 (extreme)",
     "a whole number repeats a game; empty = a new random game",
 ];
-const FIELD_NAMES: [&str; FIELDS] = ["Longitude", "Latitude", "Date and time", "Randomness", "Random seed"];
+const FIELD_NAMES: [&str; FIELDS] = ["Longitude", "Latitude", "Date and time", "Randomness", "Radio level", "Max slope", "Random seed"];
 
 pub fn field_rect(i: usize) -> Rect {
-    Rect::new(170, 84 + i as i32 * 46, 300, 22)
+    Rect::new(170, 72 + i as i32 * 36, 300, 22)
+}
+
+/// Where the word for a level starts (after the - and + buttons); the longest word ends before the places panel at 616.
+const LEVEL_WORD_X: i32 = 534;
+
+/// What a randomness level is called beside its field.
+fn level_word(lv: f32) -> &'static str {
+    if lv == 0.0 {
+        "deterministic"
+    } else if lv < 1.0 {
+        "calmer"
+    } else if lv == 1.0 {
+        "default"
+    } else {
+        "wilder"
+    }
 }
 
 pub fn setup(c: &mut Canvas, ui: &mut Ui, s: &Setup, preview: Option<&Preview>, tile: Option<(TileId, bool)>) {
@@ -175,10 +194,15 @@ pub fn setup(c: &mut Canvas, ui: &mut Ui, s: &Setup, preview: Option<&Preview>, 
     ui.button(c, Rect::new(480, field_rect(F_LON).y, 120, 22), "F2 RANDOM PLACE", fkey(2), false);
     ui.button(c, Rect::new(480, field_rect(F_DATE).y, 66, 22), "F3 RANDOM", fkey(3), false);
     ui.button(c, Rect::new(550, field_rect(F_DATE).y, 50, 22), "F4 BEST", fkey(4), false);
-    ui.button(c, Rect::new(480, field_rect(F_LEVEL).y, 26, 22), "-", fkey(5), false);
-    ui.button(c, Rect::new(510, field_rect(F_LEVEL).y, 26, 22), "+", fkey(6), false);
-    let lv = s.level_value().unwrap_or(1.0);
-    txt(c, 544, field_rect(F_LEVEL).y + 5, if lv == 0.0 { "deterministic" } else if lv < 1.0 { "calmer" } else if lv == 1.0 { "default" } else { "wilder" }, pal::DIM);
+    ui.button(c, Rect::new(480, field_rect(F_LEVEL).y, 22, 22), "-", fkey(5), false);
+    ui.button(c, Rect::new(506, field_rect(F_LEVEL).y, 22, 22), "+", fkey(6), false);
+    txt(c, LEVEL_WORD_X, field_rect(F_LEVEL).y + 5, level_word(s.level_value().unwrap_or(1.0)), pal::DIM);
+    ui.button(c, Rect::new(480, field_rect(F_RADIO).y, 22, 22), "-", fkey(1), false);
+    ui.button(c, Rect::new(506, field_rect(F_RADIO).y, 22, 22), "+", fkey(12), false);
+    txt(c, LEVEL_WORD_X, field_rect(F_RADIO).y + 5, crate::radio::name(s.radio_value().unwrap_or(crate::radio::DEFAULT_LEVEL)), pal::DIM);
+    ui.button(c, Rect::new(480, field_rect(F_SLOPE).y, 22, 22), "-", fkey(9), false);
+    ui.button(c, Rect::new(506, field_rect(F_SLOPE).y, 22, 22), "+", fkey(10), false);
+    txt(c, LEVEL_WORD_X, field_rect(F_SLOPE).y + 5, slope_name(s.slope_value().unwrap_or(SLOPE_DEFAULT_DEG)), pal::DIM);
 
     // the places
     let pr = Rect::new(616, 84, 178, 14 + PRESETS.len() as i32 * 16);
@@ -193,7 +217,7 @@ pub fn setup(c: &mut Canvas, ui: &mut Ui, s: &Setup, preview: Option<&Preview>, 
     }
 
     // what the choice means
-    let pv = Rect::new(20, 322, 760, 150);
+    let pv = Rect::new(20, 336, 760, 136);
     panel(c, pv, "THIS START");
     let mut y = pv.y + 12;
     match preview {
@@ -204,7 +228,12 @@ pub fn setup(c: &mut Canvas, ui: &mut Ui, s: &Setup, preview: Option<&Preview>, 
             txt(c, pv.x + 10, y, &format!("Mars date {}   season Ls {:.0}\u{b0}   Sun-Earth-Mars angle {:.1}\u{b0}", p.mars_date.clone().unwrap_or_default(), p.ls_deg, p.link.sep_deg), pal::TEXT);
             y += 15;
             let (text, col) = if p.link.up() {
-                (format!("Radio: {} at {:.0} %, one-way light time {} ({:.0} million km)", if p.link.kind == crate::comms::LinkKind::Direct { "direct link to Earth" } else { "link via the orbiter" }, p.link.quality * 100.0, fmt_duration(p.link.owlt_s), p.link.distance_km / 1e6), pal::GREEN)
+                let path = match p.link.kind {
+                    crate::comms::LinkKind::Direct => "direct link to Earth",
+                    crate::comms::LinkKind::Relay => "link via the equatorial orbiter",
+                    _ => "link via the polar orbiter",
+                };
+                (format!("Radio: {} at {:.0} %, one-way light time {} ({:.0} million km)", path, p.link.quality * 100.0, fmt_duration(p.link.owlt_s), p.link.distance_km / 1e6), pal::GREEN)
             } else {
                 (format!("Radio: NO LINK at this moment ({}): the game starts with a BLACKOUT", if p.link.reason.is_empty() { "no signal" } else { p.link.reason }), pal::AMBER)
             };
@@ -231,7 +260,8 @@ pub fn setup(c: &mut Canvas, ui: &mut Ui, s: &Setup, preview: Option<&Preview>, 
     if !s.message.is_empty() {
         txt(c, 20, 482, &ellipsize(&s.message, 128), pal::AMBER);
     }
-    txt(c, 20, 502, "Tab / Up / Down: next field    Left / Right / Home / End: edit    PageUp / PageDown or F7 / F8: places", pal::DIM);
+    txt(c, 20, 496, "Tab / Up / Down: next field    Left / Right / Home / End: edit    PageUp / PageDown or F7 / F8: places", pal::DIM);
+    txt(c, 20, 509, "F5 / F6 randomness    F1 / F12 radio level    F9 / F10 max slope    (Shift: big steps, Ctrl: tiny steps)", pal::DIM);
     ui.button(c, Rect::new(20, 526, 120, 30), "ESC  BACK", Act::Key(Key::Escape, Mods::NONE), false);
     ui.button(c, Rect::new(270, 522, 260, 36), "ENTER  START THE GAME", Act::Key(Key::Enter, Mods::NONE), true);
 }
@@ -246,7 +276,9 @@ pub fn loading(c: &mut Canvas, ui: &mut Ui, job: Option<&Job>, title: &str, fram
     c.fill_rect(p.x, p.y, p.w, p.h, pal::PANEL);
     c.frame(p.x, p.y, p.w, p.h, pal::BORDER);
     big(c, 400, p.y + 14, "PREPARING THE ROVER", pal::AMBER, 2, Align::Center);
-    c.text_aligned(400, p.y + 54, &ellipsize(title, 100), pal::TEXT, &SMALL, 1, Align::Center);
+    for (i, line) in title.lines().take(2).enumerate() {
+        c.text_aligned(400, p.y + 54 + i as i32 * 14, &ellipsize(line, 100), pal::TEXT, &SMALL, 1, Align::Center);
+    }
     if let Some(e) = error {
         c.text_aligned(400, p.y + 110, "COULD NOT START", pal::RED, &LARGE, 2, Align::Center);
         for (i, l) in wrap(e, 96).iter().take(6).enumerate() {
@@ -346,18 +378,21 @@ pub fn saves(c: &mut Canvas, ui: &mut Ui, mode: SaveMode, slots: &[SlotInfo], se
 // ---------------------------------------------------------------------------------------------
 // help
 
-const HELP: [(&str, &str); 10] = [
-    ("PAGES", "F1 camera, F2 sensors, F3 map, F4 charts, F5 commands, F6 system, F7 objects, F8 settings. Esc opens the pause menu, P pauses, F9 quick save, F12 saves a screenshot, F10 shows this help."),
-    ("CAMERA F1", "Arrow keys turn the 360\u{b0} camera (Shift: faster), + and - or the wheel zoom, drag with the mouse. Tab or 1-7 pick the camera: visible, night, near infrared, thermal, ultraviolet, radar, lidar. H home, N north, B back. W adds a waypoint ahead, D sets how far ahead, Enter sends the plan, S stops the rover."),
-    ("MAP F3", "Click the map to add a waypoint (up to 10 per command), drag to pan, wheel or + and - zoom, right click removes a waypoint. 1-5 or L change the layer: colour, infrared by day, infrared by night, elevation, slope. G global view, C back to the rover. Backspace undoes, Delete clears the plan. The strip below shows the slope profile of the route."),
-    ("COMMANDS F5", "Enter sends the plan. Commands travel at the speed of light, wait for a radio link, and are carried out in order. Telemetry comes back one light time later. V sets the speed limit, [ and ] change it, S stops the rover and clears its queue, X cancels the selected command (a cancel can arrive too late)."),
-    ("SENSORS F2, CHARTS F4", "Up and Down pick a reading, U changes its unit. Sensors: S metric / imperial / SI, C coordinate style. Charts: 1-7 choose the window, Left and Right scroll back, End is live. The first two hours were recorded before you started."),
-    ("TIME", "The game runs in real time, one second per second; Earth time is the clock of the real solar system at the chosen date. What you see is what the rover did one light time ago. Mars date and local solar time are on the sensors page."),
-    ("BLACKOUT", "When the rover has no path to Earth (it is behind the planet and so is the relay orbiter, or the Sun is in the way) the screen shows BLACKOUT for up to a minute and time skips to the moment the link returns. Camera pictures of that time are lost; sensors and the track are sent when the link is back. You cannot rewind."),
-    ("DANGER", "Steep slopes, loose sand, cliffs and rock fields can stop the rover or hurt it. A command can abort with a reason and the rover waits for orders. A fall from a cliff can end the mission. The rover sees what its camera sees, so rocks behind a ridge can surprise it."),
+const HELP: [(&str, &str); 9] = [
+    ("PAGES", "F1 camera, F2 sensors, F3 map, F4 charts, F5 commands, F6 system, F7 objects, F8 settings (units, levels, save and load, window, sound). Esc opens the pause menu, P pauses, F9 quick save, F10 this help, F11 full screen, F12 screenshot. , and . change the volume, / mutes. Every key or click that changes a number takes a big step with Shift and a tiny one with Ctrl; E (or the TYPE button) types the number itself. The buttons do it all with the mouse."),
+    ("CAMERA F1", "Arrows or a drag turn the 360\u{b0} camera, + and - or the wheel zoom from 0.01\u{b0} to 180\u{b0}. Tab or 1-9 and 0 pick one of 11 pictures: visible, night, near infrared, thermal, ultraviolet, radar, lidar, multispectrum (R infrared, G visible, B ultraviolet), thermal triple (R thermal, G IR day, B IR night), 3D elevation and 3D slope (0 toggles). H home, N north, B back, W waypoint ahead, D how far ahead. U looks up, K turns to the Sun, the moons, planets and orbiters in turn (Shift+K back), L names them."),
+    ("MAP F3", "Click the map to add a waypoint (up to 10 per command), drag or arrow keys pan (W: a waypoint at the cross in the middle), wheel or + and - zoom from the whole planet down to 30 m, right click removes one. 1-5 or L change the layer (colour, IR day, IR night, elevation, slope). G global view, C back to the rover, Backspace undoes, Delete clears the plan."),
+    ("COMMANDS F5", "Enter sends the plan. Commands travel at light speed, wait for a link and run in order; AT ROVER and BACK TO OP count down to the rover and back to you. V sets the speed limit ([ and ] change it), S stops the rover and clears its queue, X cancels the selected one. T switches the reductor on or off: 10 degrees more climb, 5 km/h at most, one waypoint up to 1 km. R is the panic key, also a red button after a stop on a slope: it drops all commands and drives one way out, 1 km at most."),
+    ("SENSORS F2, CHARTS F4", "Up and Down pick a reading, U changes its unit. Sensors: S metric / imperial / SI, C coordinate style. Charts: 1-7 choose the window, + and - stretch it, Left and Right scroll back (Home: the start, End: live), L a log scale for readings that are never negative (the light level, say). The first two hours were recorded before you started."),
+    ("TIME AND BLACKOUT", "One game second per real second; Earth time is that of the real solar system. You see what the rover did one light time ago. No path to Earth (behind the planet and out of reach of both relay orbiters, or the Sun in the way): BLACKOUT for up to a minute, then time skips to the link's return. Pictures of that time are lost; sensors and the track are sent later. No rewind."),
+    ("DANGER", "Steep slopes, loose sand, cliffs and rock fields can stop or hurt the rover. A command can abort with a reason and the rover waits for orders. A fall from a cliff can end the mission. Rocks behind a ridge can surprise it."),
     ("OBJECTS F7", "Landers and rovers that reached Mars before the game date are listed with their landing dates. G sends the rover next to one, M shows it on the map, C looks at it with the camera. Clouds, dust devils and frost are real weather: look at the sky."),
-    ("RANDOMNESS", "Level 0 is fully deterministic (the same game every time), 1 is the default, 2 is the most random. Hazards, weather and the terrain details follow it. The level and seed are on the system page; a saved game keeps them."),
+    ("RANDOM LEVEL, RADIO LEVEL, MAX SLOPE", "Random level 0 is the same game every time, 1 the default, 2 the most random. Radio level 0 is an ideal link with no loss of quality, 1 the default, 2 a rescue mode. Max slope, 4 to 60 degrees (14 by default), is the steepest climb on loose sand. The new game form sets all three, a saved game keeps them, F8 changes them in the game only with --allow-params-edit."),
 ];
+
+/// Pixels under a heading of the help and between its paragraphs.
+const HELP_HEAD_H: i32 = 13;
+const HELP_GAP: i32 = 4;
 
 pub fn help(c: &mut Canvas, ui: &mut Ui) {
     c.clear(pal::BG);
@@ -365,12 +400,12 @@ pub fn help(c: &mut Canvas, ui: &mut Ui) {
     let mut y = 44;
     for (head, body) in HELP.iter() {
         txt(c, 12, y, head, pal::CYAN);
-        y += 14;
+        y += HELP_HEAD_H;
         for l in wrap(body, 126) {
             txt(c, 24, y, &l, pal::TEXT);
             y += 13;
         }
-        y += 5;
+        y += HELP_GAP;
     }
     ui.button(c, Rect::new(340, 566, 120, 24), "ESC  BACK", Act::Key(Key::Escape, Mods::NONE), true);
 }
@@ -435,7 +470,7 @@ pub fn blackout(c: &mut Canvas, b: &Blackout, earth: f64, view: f64, frame: u32)
     c.blit_rgb_scaled(0, 0, W as i32, H as i32, w, h, &rgb);
     c.fill_rect(0, 0, W as i32, 20, pal::BLACK);
     txt(c, 6, 3, &format!("EARTH {}", utc(earth)), pal::TEXT);
-    txt(c, 196, 3, &format!("ROVER {}", utc(view)), pal::AMBER);
+    txt(c, ROVER_CLOCK_X, 3, &format!("ROVER {}", utc(view)), pal::AMBER);
     let flicker = if frame / 7 % 5 == 0 { pal::DIM } else { pal::RED };
     big(c, 400, 188, "BLACKOUT", flicker, 6, Align::Center);
     c.text_aligned(400, 290, "NO SIGNAL FROM THE ROVER", pal::TEXT, &LARGE, 2, Align::Center);
@@ -490,12 +525,53 @@ mod tests {
     }
 
     #[test]
+    fn the_hints_beside_the_places_stop_before_them() {
+        // the places panel is drawn over whatever is at its right: a hint that runs into it is cut off
+        let (places_x, places_bottom) = (616, 84 + 14 + PRESETS.len() as i32 * 16);
+        for (i, hint) in FIELD_HINTS.iter().enumerate() {
+            let r = field_rect(i);
+            if r.y + 25 < places_bottom {
+                let end = r.x + SMALL.width_of(hint, 1) as i32;
+                assert!(end < places_x, "the hint of {} ends at {} where the places start at {}: {:?}", FIELD_NAMES[i], end, places_x, hint);
+            }
+        }
+    }
+
+    #[test]
+    fn the_radio_level_has_a_row_with_buttons_and_every_word_beside_the_fields_stops_before_the_places() {
+        let mut c = Canvas::new(W, H);
+        let mut ui = Ui::default();
+        let s = Setup::new(1.0, 1.6e9, None);
+        setup(&mut c, &mut ui, &s, None, None);
+        // the radio level has a row of its own between the randomness and the max slope, and so do its - and + buttons
+        assert!(field_rect(F_LEVEL).y < field_rect(F_RADIO).y && field_rect(F_RADIO).y < field_rect(F_SLOPE).y);
+        for (key, row) in [(5, F_LEVEL), (6, F_LEVEL), (1, F_RADIO), (12, F_RADIO), (9, F_SLOPE), (10, F_SLOPE)] {
+            let h = ui.hits.iter().find(|h| h.act == fkey(key)).unwrap_or_else(|| panic!("F{} has a button", key));
+            assert_eq!(h.rect.y, field_rect(row).y, "the button of F{} is beside the field {}", key, FIELD_NAMES[row]);
+            assert!(h.rect.x >= 480 && h.rect.right() < LEVEL_WORD_X, "the button of F{} is between the field and its word", key);
+        }
+        // the buttons are clicked where they are drawn: the - of the radio level is not the - of another row
+        let minus = ui.hits.iter().find(|h| h.act == fkey(1)).unwrap().rect;
+        assert_eq!(ui.at(minus.x + 3, minus.y + 3).map(|h| h.act), Some(fkey(1)));
+        // a word that is cut off by the places panel (it is drawn over the right of the form) is not a word
+        let words = [0.0f32, 0.4, 1.0, 1.6, 2.0].map(level_word).into_iter().chain([0.0f32, 0.5, 1.0, 1.4, 2.0].map(crate::radio::name)).chain([4.0, 10.0, 14.0, 20.0, 45.0].map(slope_name)).collect::<Vec<_>>();
+        for w in words {
+            let end = LEVEL_WORD_X + SMALL.width_of(w, 1) as i32;
+            assert!(end <= 616 - 2, "{:?} ends at {} where the places start at 616", w, end);
+        }
+    }
+
+    #[test]
     fn the_help_ends_above_its_button() {
         let mut y = 44;
         for (_, body) in HELP.iter() {
-            y += 14 + 13 * wrap(body, 126).len() as i32 + 5;
+            y += HELP_HEAD_H + 13 * wrap(body, 126).len() as i32 + HELP_GAP;
         }
         assert!(y <= 566, "the help text ends at {} and the button starts at 566", y);
+        let all = HELP.iter().map(|(h, b)| format!("{} {}", h, b)).collect::<Vec<_>>().join("\n");
+        for word in ["reductor", "panic", "red button", "log scale", "Max slope", "--allow-params-edit", "Radio level", "multispectrum", "thermal triple", "3D slope", "BACK TO OP", "Ctrl", "0.01"] {
+            assert!(all.contains(word), "the help does not mention {:?}", word);
+        }
     }
 
     #[test]

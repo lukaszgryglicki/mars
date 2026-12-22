@@ -16,10 +16,11 @@ pub struct Atmosphere {
     pub env: Env,
 }
 
-pub fn atmosphere(astro: &Astro, chaos: &Chaos, site: &Site, unix: f64, surf: &Surface) -> Option<Atmosphere> {
+pub fn atmosphere(astro: &Astro, chaos: &Chaos, site: &Site, grid: f64, unix: f64, surf: &Surface) -> Option<Atmosphere> {
     let et = clock::et_from_unix(unix);
     let snap = astro.snapshot(et)?;
-    let enu = astro::enu(site.lon, site.lat);
+    // the sky is turned to the axes of the map grid of the ground, so that its azimuths go with those of the camera
+    let enu = astro::enu(site.lon, site.lat).rotated(grid);
     let (az, el) = astro::az_el(snap.local_dir(snap.sun, &enu));
     let ltst = astro::ltst_hours(snap.frame.m.mulv(snap.sun), site.lon);
     let md = astro.mars_date(unix, site.lon)?;
@@ -40,6 +41,8 @@ pub fn atmosphere(astro: &Astro, chaos: &Chaos, site: &Site, unix: f64, surf: &S
 pub struct Conditions {
     pub unix: f64,
     pub site: Site,
+    /// True azimuth (radians) of the north of the map grid at the site: the sky is in the azimuths of that grid.
+    pub grid: f64,
     pub snap: Snapshot,
     pub enu: Enu,
     pub sky: SkyState,
@@ -71,10 +74,11 @@ fn moon_illuminance(snap: &Snapshot, enu: &Enu, site: &Site) -> f64 {
     lux
 }
 
-pub fn conditions(astro: &Astro, chaos: &Chaos, site: Site, unix: f64, surf: &Surface) -> Option<Conditions> {
-    let Atmosphere { snap, enu, sky, env } = atmosphere(astro, chaos, &site, unix, surf)?;
+/// `grid` is the true azimuth (radians) of the north of the map grid of the ground at the site (see `World::convergence`).
+pub fn conditions(astro: &Astro, chaos: &Chaos, site: Site, grid: f64, unix: f64, surf: &Surface) -> Option<Conditions> {
+    let Atmosphere { snap, enu, sky, env } = atmosphere(astro, chaos, &site, grid, unix, surf)?;
     let model = SkyModel::new(&site, &sky, &env, &snap, &enu, chaos.feature_seed(77, 0x5C10D));
-    Some(Conditions { unix, site, snap, enu, sky, env, model })
+    Some(Conditions { unix, site, grid, snap, enu, sky, env, model })
 }
 
 /// Ground properties for the thermal model from a terrain sample.

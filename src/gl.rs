@@ -180,9 +180,10 @@ impl Gl {
         (self.end)();
     }
 
-    /// Window pixel to picture position (for the mouse), also for the black bars around the picture: a drag may leave
-    /// it. `None` for an empty picture or window.
-    pub fn window_to_picture_f(w: usize, h: usize, win_w: i32, win_h: i32, x: i32, y: i32) -> Option<(f32, f32)> {
+    /// Where a `w` x `h` picture lies in the window when it is scaled to fit and centred: x, y (counted from the top),
+    /// width and height. `None` for an empty picture or window. With an odd difference the bar above the picture is the
+    /// taller one: GL counts the bar below it from the bottom.
+    pub fn letterbox(w: usize, h: usize, win_w: i32, win_h: i32) -> Option<(i32, i32, i32, i32)> {
         if w == 0 || h == 0 || win_w <= 0 || win_h <= 0 {
             return None;
         }
@@ -192,9 +193,13 @@ impl Gl {
             vh = win_h;
             vw = (win_h as f32 * aspect) as i32;
         }
-        // GL counts the bar below the picture from the bottom, the mouse counts the bar above it from the top: an odd
-        // difference makes the bar above one pixel taller
-        let (vx, vy) = ((win_w - vw) / 2, win_h - vh - (win_h - vh) / 2);
+        Some(((win_w - vw) / 2, win_h - vh - (win_h - vh) / 2, vw, vh))
+    }
+
+    /// Window pixel to picture position (for the mouse), also for the black bars around the picture: a drag may leave
+    /// it. `None` for an empty picture or window.
+    pub fn window_to_picture_f(w: usize, h: usize, win_w: i32, win_h: i32, x: i32, y: i32) -> Option<(f32, f32)> {
+        let (vx, vy, vw, vh) = Self::letterbox(w, h, win_w, win_h)?;
         Some(((x - vx) as f32 * w as f32 / vw.max(1) as f32, (y - vy) as f32 * h as f32 / vh.max(1) as f32))
     }
 
@@ -218,6 +223,21 @@ impl Gl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_letterbox_is_exactly_what_the_mouse_maps_into_the_picture() {
+        for (win_w, win_h) in [(800, 600), (400, 300), (1920, 1080), (1000, 1001), (1366, 768), (801, 600), (300, 900)] {
+            let (x, y, w, h) = Gl::letterbox(800, 600, win_w, win_h).unwrap();
+            assert!(x >= 0 && y >= 0 && x + w <= win_w && y + h <= win_h && (w == win_w || h == win_h), "{}x{}: {:?}", win_w, win_h, (x, y, w, h));
+            let inside = |px: i32, py: i32| Gl::window_to_picture(800, 600, win_w, win_h, px, py).is_some();
+            assert!(inside(x, y) && inside(x + w - 1, y + h - 1), "{}x{}: the corners of the box are the picture", win_w, win_h);
+            assert!(!inside(x - 1, y) && !inside(x, y - 1) && !inside(x + w, y) && !inside(x, y + h), "{}x{}: just outside is a bar", win_w, win_h);
+        }
+        assert_eq!(Gl::letterbox(800, 600, 1920, 1080), Some((240, 0, 1440, 1080)), "a wide screen gets bars left and right");
+        assert_eq!(Gl::letterbox(800, 600, 800, 600), Some((0, 0, 800, 600)));
+        assert_eq!(Gl::letterbox(0, 600, 800, 600), None);
+        assert_eq!(Gl::letterbox(800, 600, 0, 600), None);
+    }
 
     #[test]
     fn mouse_positions_map_through_the_letterbox() {

@@ -1,10 +1,17 @@
 //! Operator preferences kept between runs (`saves/prefs.txt`): units, picture effects, sound.
 
+use crate::ui::Pace;
 use crate::units::Units;
+use crate::util::trim_num;
 use std::path::Path;
 
 pub const TV_NAMES: [&str; 4] = ["off", "light", "normal", "heavy"];
 pub const QUALITY_NAMES: [&str; 4] = ["auto", "low", "medium", "high"];
+/// Window sizes to choose from. The picture is 800x600, which is what a new window has (`DEFAULT_SIZE`): a smaller window
+/// scales it down, the largest one (and full screen or a dragged window edge) scales it up.
+pub const WINDOW_SIZES: [(u32, u32); 5] = [(400, 300), (512, 384), (640, 480), (800, 600), (1024, 768)];
+/// Index of the 800x600 window in `WINDOW_SIZES`.
+pub const DEFAULT_SIZE: u8 = 3;
 
 #[derive(Clone, Debug)]
 pub struct Prefs {
@@ -16,8 +23,26 @@ pub struct Prefs {
     pub quality: u8,
     pub volume: f32,
     pub muted: bool,
+    /// The game was started with `--no-sound`: the sound system is never opened. For this run only, never saved.
+    pub no_sound: bool,
+    /// Window size: an index into `WINDOW_SIZES`.
+    pub size: u8,
+    /// Full screen. For this run only, never saved: a game always opens in a window unless `--fullscreen` says otherwise.
+    pub fullscreen: bool,
     /// Randomness of new games, 0 (deterministic) .. 2.
     pub level: f32,
+    /// The climb ability of the rover in new games: the steepest slope on loose sand, degrees (`rover::Limits`).
+    pub slope: f64,
+    /// The charts drawn on a logarithmic scale: bit n is channel n of `telemetry::CHANNELS` (see `charts::log_scale_ok`).
+    pub chart_log: u64,
+    /// The radio level of the game that runs, 0 (an ideal link: no loss of quality) .. 2 (a rescue mode); 1 is the game as it
+    /// was made. See `radio`. It is a parameter of the game, like its randomness and its max slope: the new game form asks
+    /// for it and a saved game keeps it. The last level used is written here and starts the next form (`--radio-level`
+    /// overrides it for one run); the settings change it in a game only with `--allow-params-edit`.
+    pub radio: f32,
+    /// The game was started with `--allow-params-edit`: the settings can change the random level of the game, the radio
+    /// level and the max slope of the rover. For this run only, never saved, and nothing in the game turns it on or off.
+    pub params_edit: bool,
 }
 
 /// A randomness level as text: three decimals, more only when they are needed to keep the value (0.0004, 0.7555).
@@ -37,21 +62,40 @@ pub fn level_text(l: f32) -> String {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { units: Units::new(), tv: 2, scanlines: true, quality: 0, volume: 0.7, muted: false, level: crate::chaos::DEFAULT_LEVEL }
+        Prefs {
+            units: Units::new(),
+            tv: 2,
+            scanlines: true,
+            quality: 0,
+            volume: 0.7,
+            muted: false,
+            no_sound: false,
+            size: DEFAULT_SIZE,
+            fullscreen: false,
+            level: crate::chaos::DEFAULT_LEVEL,
+            slope: crate::rover::SLOPE_DEFAULT_DEG,
+            chart_log: 0,
+            radio: crate::radio::DEFAULT_LEVEL,
+            params_edit: false,
+        }
     }
 }
 
 impl Prefs {
     pub fn to_text(&self) -> String {
         format!(
-            "{}tv={}\nscanlines={}\nquality={}\nvolume={:.2}\nmuted={}\nlevel={}\n",
+            "{}tv={}\nscanlines={}\nquality={}\nvolume={:.3}\nmuted={}\nsize={}\nlevel={}\nslope={}\nradio={}\nchartlog={:x}\n",
             self.units.to_text(),
             self.tv,
             self.scanlines,
             self.quality,
             self.volume,
             self.muted,
-            level_text(self.level)
+            self.size,
+            level_text(self.level),
+            crate::setup::slope_text(self.slope),
+            level_text(self.radio),
+            self.chart_log
         )
     }
 
@@ -67,7 +111,11 @@ impl Prefs {
                 "quality" => p.quality = v.parse::<u8>().map_or(p.quality, |n| n.min(3)),
                 "volume" => p.volume = v.parse::<f32>().map_or(p.volume, |n| n.clamp(0.0, 1.0)),
                 "muted" => p.muted = v.parse().unwrap_or(p.muted),
+                "size" => p.size = v.parse::<u8>().map_or(p.size, |n| n.min(WINDOW_SIZES.len() as u8 - 1)),
                 "level" => p.level = v.parse::<f32>().map_or(p.level, |n| if n.is_finite() { n.clamp(0.0, crate::chaos::MAX_LEVEL) } else { p.level }),
+                "slope" => p.slope = v.parse::<f64>().map_or(p.slope, |n| if n.is_finite() { n.clamp(crate::rover::SLOPE_MIN_DEG, crate::rover::SLOPE_MAX_DEG) } else { p.slope }),
+                "radio" => p.radio = v.parse::<f32>().map_or(p.radio, |n| if n.is_finite() { crate::radio::clamp_level(n) } else { p.radio }),
+                "chartlog" => p.chart_log = u64::from_str_radix(v, 16).map_or(0, |n| n & ((1u64 << crate::telemetry::NCH) - 1)),
                 _ => {}
             }
         }
@@ -93,6 +141,43 @@ impl Prefs {
             _ => Some((1.0 - bad * 1.35 - 0.04).clamp(0.0, 1.0)),
         }
     }
+
+    /// Raises (or lowers, when `steps` is negative) the volume by `steps` steps of the pace: a percent at the plain step, 5 % at
+    /// the coarse one (Shift), a tenth of a percent at the finest (Ctrl); a louder volume also ends the mute.
+    pub fn step_volume(&mut self, steps: i32, pace: Pace) {
+        self.set_volume(self.volume + steps as f32 * pace.pick(0.001, 0.01, 0.05));
+        if steps > 0 {
+            self.muted = false;
+        }
+    }
+
+    /// Sets the volume, 0 to 1, to a tenth of a percent.
+    pub fn set_volume(&mut self, v: f32) {
+        if v.is_finite() {
+            self.volume = ((v * 1000.0).round() / 1000.0).clamp(0.0, 1.0);
+        }
+    }
+
+    /// The volume as the screens show it: percents, with a decimal only where it has one.
+    pub fn volume_text(&self) -> String {
+        format!("{} %", trim_num(self.volume as f64 * 100.0, 1))
+    }
+
+    /// The sound state as the screens show it.
+    pub fn sound_text(&self) -> &'static str {
+        if self.no_sound {
+            "off (--no-sound)"
+        } else if self.muted {
+            "muted"
+        } else {
+            "on"
+        }
+    }
+
+    /// The chosen window size in pixels.
+    pub fn window_size(&self) -> (u32, u32) {
+        WINDOW_SIZES[(self.size as usize).min(WINDOW_SIZES.len() - 1)]
+    }
 }
 
 #[cfg(test)]
@@ -102,20 +187,110 @@ mod tests {
 
     #[test]
     fn preferences_round_trip_and_survive_garbage() {
-        let mut p = Prefs { tv: 3, scanlines: false, quality: 2, volume: 0.25, muted: true, level: 0.755, ..Prefs::default() };
+        let mut p = Prefs { tv: 3, scanlines: false, quality: 2, volume: 0.25, muted: true, size: 1, fullscreen: true, no_sound: true, level: 0.755, radio: 0.4, params_edit: true, slope: 33.5, ..Prefs::default() };
         p.units.cycle(Quantity::Pressure);
         p.units.cycle_coord_style();
         let q = Prefs::from_text(&p.to_text());
-        assert_eq!((q.tv, q.scanlines, q.quality, q.muted), (3, false, 2, true));
+        assert_eq!((q.tv, q.scanlines, q.quality, q.muted, q.size), (3, false, 2, true, 1));
         assert!((q.volume - 0.25).abs() < 1e-6 && (q.level - 0.755).abs() < 1e-6);
+        assert_eq!(q.slope, 33.5, "the climb ability of the last game is the one of the next");
         assert_eq!(q.units.label(Quantity::Pressure), p.units.label(Quantity::Pressure));
         assert_eq!(q.units.coord_style(), p.units.coord_style());
+        assert!(!q.fullscreen && !q.no_sound && !q.params_edit, "full screen, --no-sound and --allow-params-edit are for one run only: they are never saved");
+        assert_eq!(q.radio, 0.4, "the radio level of the last game is the one the next form starts with");
+        assert!(p.to_text().contains("radio=0.400") && !p.to_text().contains("params"));
+        assert_eq!(Prefs::default().slope, 14.0);
+        for (text, want) in [("slope=99\n", 60.0), ("slope=-3\n", 4.0), ("slope=abc\n", 14.0), ("slope=NaN\n", 14.0), ("slope=inf\n", 14.0), ("slope=12.5\n", 12.5), ("", 14.0)] {
+            assert_eq!(Prefs::from_text(text).slope, want, "{:?}", text);
+        }
+        for (text, want) in [("radio=0\n", 0.0), ("radio=0.002\n", 0.002), ("radio=2\n", 2.0), ("radio=9\n", 2.0), ("radio=-1\n", 0.0), ("radio=abc\n", 1.0), ("radio=NaN\n", 1.0), ("radio=inf\n", 1.0), ("", 1.0)] {
+            assert_eq!(Prefs::from_text(text).radio, want, "{:?}", text);
+        }
+        for radio in [0.0f32, 0.002, 0.755, 1.0, 1.234_567_9e-8, 2.0] {
+            assert_eq!(Prefs::from_text(&Prefs { radio, ..Prefs::default() }.to_text()).radio, radio, "{}", radio);
+        }
 
-        let g = Prefs::from_text("tv=9\nvolume=abc\nlevel=99\nnonsense\nscanlines=maybe\nquality=-1\n");
+        let g = Prefs::from_text("tv=9\nvolume=abc\nlevel=99\nnonsense\nscanlines=maybe\nquality=-1\nsize=9\nradio=0\nparams_edit=true\n");
         assert_eq!((g.tv, g.quality), (3, Prefs::default().quality));
+        assert_eq!(g.size as usize, WINDOW_SIZES.len() - 1, "a size beyond the list is the largest");
+        assert_eq!(Prefs::from_text("size=-1\n").size, DEFAULT_SIZE);
         assert_eq!(g.volume, Prefs::default().volume);
         assert_eq!(g.level, 2.0);
         assert!(g.scanlines);
+        assert!(!g.params_edit, "a file edited by hand cannot turn the editing mode on");
+        assert_eq!(g.radio, 0.0, "but it can say which radio level the next game form starts with");
+    }
+
+    #[test]
+    fn a_new_window_has_the_size_of_the_picture_and_the_sound_text_tells_why_it_is_silent() {
+        assert_eq!((WINDOW_SIZES[DEFAULT_SIZE as usize].0 as usize, WINDOW_SIZES[DEFAULT_SIZE as usize].1 as usize), (crate::gfx::W, crate::gfx::H), "a new window shows the picture as it is");
+        assert_eq!(WINDOW_SIZES.iter().copied().max(), Some((1024, 768)), "the largest window");
+        assert_eq!(WINDOW_SIZES.last(), Some(&(1024, 768)), "the sizes are listed from the smallest to the largest");
+        assert!(WINDOW_SIZES.iter().all(|&(w, h)| w * 3 == h * 4), "every size keeps the 4:3 of the picture");
+        assert!(WINDOW_SIZES.windows(2).all(|p| p[0].0 < p[1].0));
+        // a remembered 800x600 stays what it was when sizes are added after it
+        assert_eq!(Prefs::from_text("size=3\n").window_size(), (800, 600));
+        assert_eq!(Prefs::from_text("size=4\n").window_size(), (1024, 768));
+        let mut p = Prefs::default();
+        assert_eq!(p.sound_text(), "on");
+        p.muted = true;
+        assert_eq!(p.sound_text(), "muted");
+        p.no_sound = true;
+        assert_eq!(p.sound_text(), "off (--no-sound)");
+    }
+
+    #[test]
+    fn the_volume_moves_by_a_percent_five_when_coarse_a_tenth_when_finest_and_a_louder_volume_ends_the_mute() {
+        let mut p = Prefs { volume: 0.7, ..Prefs::default() };
+        p.step_volume(1, Pace::Normal);
+        assert_eq!(p.volume, 0.71);
+        p.step_volume(-4, Pace::Normal);
+        assert_eq!(p.volume, 0.67);
+        p.step_volume(1, Pace::Coarse);
+        assert_eq!(p.volume, 0.72);
+        p.step_volume(-1, Pace::Fine);
+        assert_eq!(p.volume, 0.719);
+        for _ in 0..300 {
+            p.step_volume(1, Pace::Normal);
+        }
+        assert_eq!(p.volume, 1.0, "the loudest volume is 100 %");
+        for _ in 0..300 {
+            p.step_volume(-1, Pace::Normal);
+        }
+        assert_eq!(p.volume, 0.0, "the quietest volume is 0 %");
+        // the steps stay on thousandths instead of drifting
+        for _ in 0..70 {
+            p.step_volume(1, Pace::Normal);
+        }
+        assert_eq!(p.volume, 0.7);
+        for _ in 0..13 {
+            p.step_volume(1, Pace::Fine);
+        }
+        assert_eq!(p.volume, 0.713);
+        p.muted = true;
+        p.step_volume(-1, Pace::Normal);
+        assert!(p.muted, "a quieter volume keeps the mute");
+        p.step_volume(1, Pace::Fine);
+        assert!(!p.muted, "a louder volume ends it");
+        let mut off_grid = Prefs { volume: 0.7344, ..Prefs::default() };
+        off_grid.step_volume(0, Pace::Normal);
+        assert_eq!(off_grid.volume, 0.734, "a volume typed into the file snaps to a tenth of a percent");
+        for (typed, kept) in [(0.5, 0.5), (1.7, 1.0), (-1.0, 0.0), (0.0005, 0.001)] {
+            off_grid.set_volume(typed);
+            assert_eq!(off_grid.volume, kept, "{}", typed);
+        }
+        off_grid.set_volume(f32::NAN);
+        assert_eq!(off_grid.volume, 0.001, "not a number: unchanged");
+    }
+
+    #[test]
+    fn the_volume_reads_as_percents_with_a_decimal_only_where_it_has_one() {
+        for (v, shown) in [(0.7, "70 %"), (0.073, "7.3 %"), (0.0, "0 %"), (1.0, "100 %"), (0.005, "0.5 %"), (0.12, "12 %")] {
+            assert_eq!(Prefs { volume: v, ..Prefs::default() }.volume_text(), shown, "{}", v);
+        }
+        let p = Prefs { volume: 0.073, ..Prefs::default() };
+        assert!(p.to_text().contains("volume=0.073\n"));
+        assert_eq!(Prefs::from_text(&p.to_text()).volume, 0.073, "a fine volume survives a restart");
     }
 
     #[test]
@@ -137,6 +312,18 @@ mod tests {
         assert_eq!(Prefs::from_text(&p.to_text()).level, 4e-7, "a small level must not turn into the deterministic 0");
         let p = Prefs { level: 0.7555, ..Prefs::default() };
         assert_eq!(Prefs::from_text(&p.to_text()).level, 0.7555);
+    }
+
+    #[test]
+    fn the_log_scales_of_the_charts_are_written_in_hex_and_a_file_edited_by_hand_cannot_set_more_than_there_are_charts() {
+        let nch = crate::telemetry::NCH;
+        let p = Prefs { chart_log: 1 | 1 << 10 | 1 << (nch - 1), ..Prefs::default() };
+        assert!(p.to_text().contains(&format!("chartlog={:x}\n", p.chart_log)));
+        assert_eq!(Prefs::from_text(&p.to_text()).chart_log, p.chart_log);
+        assert_eq!(Prefs::default().chart_log, 0, "every chart starts linear");
+        for (text, want) in [("chartlog=ffffffffffffffff\n", (1u64 << nch) - 1), ("chartlog=0\n", 0), ("chartlog=zz\n", 0), ("chartlog=-1\n", 0), ("chartlog=\n", 0), ("", 0)] {
+            assert_eq!(Prefs::from_text(text).chart_log, want, "{:?}", text);
+        }
     }
 
     #[test]

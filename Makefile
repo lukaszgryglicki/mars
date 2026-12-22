@@ -13,6 +13,7 @@ build: release
 
 release:
 	PATH="$(BUILD_PATH)" $(CARGO) build --locked --release -j $(JOBS)
+	@echo "built $(BINARY): play with ./$(BINARY) play, all options with ./$(BINARY) help"
 
 debug:
 	PATH="$(BUILD_PATH)" $(CARGO) build --locked -j $(JOBS)

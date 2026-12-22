@@ -26,6 +26,11 @@ pub trait Ground: Send + Sync {
     fn surface(&self, x: f64, y: f64) -> Surface;
     fn to_lonlat(&self, x: f64, y: f64) -> (f64, f64);
     fn to_xy(&self, lon: f64, lat: f64) -> (f64, f64);
+    /// True azimuth (radians) of the +y direction of the frame at a point of it (see `World::convergence`).
+    fn convergence(&self, x: f64, y: f64) -> f64 {
+        let (lon, lat) = self.origin();
+        World::new(lon, lat).convergence(x, y)
+    }
     fn generator(&self) -> Option<Arc<Generator>> {
         None
     }

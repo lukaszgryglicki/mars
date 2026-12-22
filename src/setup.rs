@@ -4,18 +4,47 @@ use crate::astro::{self, Astro, BODY_SUN};
 use crate::chaos::{Chaos, MAX_LEVEL};
 use crate::clock;
 use crate::comms::{self, LinkKind};
+use crate::rover::{SLOPE_DEFAULT_DEG, SLOPE_MAX_DEG, SLOPE_MIN_DEG};
 use crate::sim::StartSpec;
-use crate::ui::TextField;
+use crate::ui::{Pace, TextField};
 use crate::util::*;
 
 pub const MIN_UNIX: f64 = 0.0;
-pub const MAX_LAT: f64 = 85.0;
+pub const MAX_LAT: f64 = 90.0;
 /// Mixed into a typed seed to make the stream of random picks.
 const SEED_MIX: u64 = 0x57A2_7C0D_E5EE_D001;
 /// The year (1 January) before which the random dates of a game with a typed seed fall.
 const SEEDED_DATES_END: i32 = 2026;
 /// Characters of the randomness field: the longest `prefs::level_text` (1.23456789e-38).
 const LEVEL_CHARS: usize = 14;
+/// Characters of the slope field: three digits and a decimal point leave room for 60.5.
+const SLOPE_CHARS: usize = 6;
+
+/// A climb ability as the form shows it: whole degrees without a point (14), others with up to two decimals (14.25).
+pub fn slope_text(deg: f64) -> String {
+    trim_num(deg, 2)
+}
+
+/// What a climb ability is called: the default, harder or stronger than it, or extreme.
+pub fn slope_name(deg: f64) -> &'static str {
+    if deg == SLOPE_DEFAULT_DEG {
+        "default"
+    } else if deg < SLOPE_DEFAULT_DEG {
+        "harder"
+    } else if deg <= 30.0 {
+        "stronger"
+    } else {
+        "extreme"
+    }
+}
+
+/// The climb ability after a step in the settings: a tenth of a degree up or down for `dir` +1 and -1 (a degree at the
+/// coarse pace, a hundredth at the finest), and for 0 the next of the usual abilities (the one after the last is the first).
+pub fn step_slope(deg: f64, dir: i32, pace: Pace) -> f64 {
+    const USUAL: [f64; 7] = [4.0, 8.0, 14.0, 20.0, 30.0, 45.0, 60.0];
+    let next = if dir == 0 { USUAL.iter().copied().find(|u| *u > deg + 1e-9).unwrap_or(USUAL[0]) } else { deg + dir.signum() as f64 * pace.pick(0.01, 0.1, 1.0) };
+    ((next * 100.0).round() / 100.0).clamp(SLOPE_MIN_DEG, SLOPE_MAX_DEG)
+}
 
 pub struct Preset {
     pub name: &'static str,
@@ -46,14 +75,18 @@ pub const F_LON: usize = 0;
 pub const F_LAT: usize = 1;
 pub const F_DATE: usize = 2;
 pub const F_LEVEL: usize = 3;
-pub const F_SEED: usize = 4;
-pub const FIELDS: usize = 5;
+pub const F_RADIO: usize = 4;
+pub const F_SLOPE: usize = 5;
+pub const F_SEED: usize = 6;
+pub const FIELDS: usize = 7;
 
 /// A game ready to be started.
 #[derive(Clone, Copy, Debug)]
 pub struct Choice {
     pub spec: StartSpec,
     pub chaos: Chaos,
+    /// The radio level of the game (see `radio`): not part of the simulation, so not part of `spec`.
+    pub radio: f32,
 }
 
 pub struct Setup {
@@ -61,6 +94,8 @@ pub struct Setup {
     pub lat: TextField,
     pub date: TextField,
     pub level: TextField,
+    pub radio: TextField,
+    pub slope: TextField,
     pub seed: TextField,
     pub focus: usize,
     pub preset: usize,
@@ -101,12 +136,19 @@ fn is_word(text: &str, words: &[&str]) -> bool {
 
 impl Setup {
     pub fn new(level: f32, now: f64, astro: Option<&Astro>) -> Setup {
+        Setup::with_params(level, crate::radio::DEFAULT_LEVEL, SLOPE_DEFAULT_DEG, now, astro)
+    }
+
+    /// The form with the randomness, the radio level and the max slope that it starts with (the last ones used).
+    pub fn with_params(level: f32, radio: f32, slope: f64, now: f64, astro: Option<&Astro>) -> Setup {
         let rng = Rng::new(Chaos::entropy_seed() ^ now.to_bits());
         let mut s = Setup {
             lon: TextField::new("", 40),
             lat: TextField::new("", 40),
             date: TextField::new("", 24),
             level: TextField::new(&crate::prefs::level_text(level), LEVEL_CHARS),
+            radio: TextField::new(&crate::prefs::level_text(crate::radio::clamp_level(radio)), LEVEL_CHARS),
+            slope: TextField::new(&slope_text(slope), SLOPE_CHARS),
             seed: TextField::new("", 20),
             focus: F_LON,
             preset: 0,
@@ -125,6 +167,8 @@ impl Setup {
             F_LAT => &mut self.lat,
             F_DATE => &mut self.date,
             F_LEVEL => &mut self.level,
+            F_RADIO => &mut self.radio,
+            F_SLOPE => &mut self.slope,
             _ => &mut self.seed,
         }
     }
@@ -135,6 +179,8 @@ impl Setup {
             F_LAT => &self.lat,
             F_DATE => &self.date,
             F_LEVEL => &self.level,
+            F_RADIO => &self.radio,
+            F_SLOPE => &self.slope,
             _ => &self.seed,
         }
     }
@@ -221,12 +267,41 @@ impl Setup {
         self.level.set(&format!("{:.3}", v.clamp(0.0, MAX_LEVEL)));
     }
 
+    /// The radio level as typed: from 0 (an ideal link, no loss of quality) to `radio::MAX_LEVEL` (a rescue mode).
+    pub fn radio_value(&self) -> Result<f32, String> {
+        match self.radio.text.trim().parse::<f32>() {
+            Ok(v) if v.is_finite() && (0.0..=crate::radio::MAX_LEVEL).contains(&v) => Ok(v),
+            _ => Err(format!("the radio level is a number from 0 to {}", crate::radio::MAX_LEVEL)),
+        }
+    }
+
+    pub fn adjust_radio(&mut self, delta: f32) {
+        let v = self.radio_value().unwrap_or(crate::radio::DEFAULT_LEVEL);
+        let v = ((v + delta) * 1000.0).round() / 1000.0;
+        self.radio.set(&format!("{:.3}", v.clamp(0.0, crate::radio::MAX_LEVEL)));
+    }
+
+    /// The climb ability as typed: degrees, from `SLOPE_MIN_DEG` to `SLOPE_MAX_DEG`.
+    pub fn slope_value(&self) -> Result<f64, String> {
+        match self.slope.text.trim().parse::<f64>() {
+            Ok(v) if v.is_finite() && (SLOPE_MIN_DEG..=SLOPE_MAX_DEG).contains(&v) => Ok(v),
+            _ => Err(format!("the maximum slope is a number of degrees from {} to {}", SLOPE_MIN_DEG, SLOPE_MAX_DEG)),
+        }
+    }
+
+    pub fn adjust_slope(&mut self, delta: f64) {
+        let v = self.slope_value().unwrap_or(SLOPE_DEFAULT_DEG);
+        self.slope.set(&slope_text((((v + delta) * 100.0).round() / 100.0).clamp(SLOPE_MIN_DEG, SLOPE_MAX_DEG)));
+    }
+
     pub fn valid(&self, i: usize) -> bool {
         match i {
             F_LON => self.lon.text.trim().is_empty() || is_word(&self.lon.text, &["random", "r"]) || parse_lon(&self.lon.text).is_some(),
             F_LAT => self.lat.text.trim().is_empty() || is_word(&self.lat.text, &["random", "r"]) || parse_lat(&self.lat.text).is_some(),
             F_DATE => self.date.text.trim().is_empty() || is_word(&self.date.text, &["random", "r", "best", "b"]) || clock::parse_utc(&self.date.text).is_some(),
             F_LEVEL => self.level_value().is_ok(),
+            F_RADIO => self.radio_value().is_ok(),
+            F_SLOPE => self.slope_value().is_ok(),
             _ => self.seed.text.trim().is_empty() || is_word(&self.seed.text, &["random", "r"]) || {
                 let t = self.seed.text.trim();
                 t.parse::<u64>().is_ok() || t.strip_prefix("0x").is_some_and(|h| u64::from_str_radix(h, 16).is_ok())
@@ -268,12 +343,14 @@ impl Setup {
             return Err(format!("the date cannot be in the future (now is {})", clock::format_utc(now)));
         }
         let level = self.level_value()?;
+        let radio = self.radio_value()?;
+        let max_slope_deg = self.slope_value()?;
         let seed = explicit.unwrap_or_else(Chaos::entropy_seed);
         // the heading follows from the start itself: level 0 (and any typed seed) repeats the same game
         let hseed = if level <= 0.0 { 0 } else { seed };
         let mut h = Rng::new(hseed ^ lon.to_bits().rotate_left(13) ^ lat.to_bits().rotate_left(29) ^ unix.to_bits().rotate_left(47));
         let heading = h.range(0.0, 360.0).floor();
-        Ok(Choice { spec: StartSpec { lon, lat, unix, heading_deg: heading }, chaos: Chaos::new(level, seed) })
+        Ok(Choice { spec: StartSpec { lon, lat, unix, heading_deg: heading, max_slope_deg }, chaos: Chaos::new(level, seed), radio })
     }
 }
 
@@ -428,6 +505,99 @@ mod tests {
         s.seed.set("0xFF");
         assert!(s.valid(F_SEED));
         assert_eq!(s.seed_value(), Ok(255));
+    }
+
+    #[test]
+    fn the_max_slope_field_starts_at_the_default_is_kept_in_range_and_goes_into_the_game() {
+        let now = clock::unix_from_ymdhms(2026, 12, 21, 12, 0, 0.0);
+        let mut s = Setup::new(1.0, now, None);
+        s.date.set("2021-03-10 12:00:00");
+        assert_eq!((s.slope.text.as_str(), s.slope_value(), s.valid(F_SLOPE)), ("14", Ok(14.0), true));
+        assert_eq!(s.choice(now, None).unwrap().spec.max_slope_deg, 14.0);
+        // a game that was given another one at the start (the last one played) shows it
+        let t = Setup::with_params(1.0, 1.0, 33.5, now, None);
+        assert_eq!((t.slope.text.as_str(), t.slope_value()), ("33.5", Ok(33.5)));
+        // the arrows move it by a degree, and stop at both ends
+        s.adjust_slope(1.0);
+        assert_eq!(s.slope_value(), Ok(15.0));
+        s.adjust_slope(-1.0);
+        s.adjust_slope(-1.0);
+        assert_eq!(s.slope_value(), Ok(13.0));
+        for _ in 0..80 {
+            s.adjust_slope(-1.0);
+        }
+        assert_eq!(s.slope.text, "4", "no harder than the hardest game");
+        for _ in 0..80 {
+            s.adjust_slope(5.0);
+        }
+        assert_eq!(s.slope.text, "60", "and no stronger than the strongest rover");
+        // typed values: in range they are the game's, outside the range or text they are refused with the reason
+        for (typed, ok) in [("4", true), ("60", true), ("14.5", true), (" 20 ", true), ("3.9", false), ("60.1", false), ("0", false), ("-5", false), ("abc", false), ("", false), ("NaN", false), ("inf", false)] {
+            s.slope.set(typed);
+            assert_eq!(s.valid(F_SLOPE), ok, "{:?}", typed);
+            let r = s.choice(now, None);
+            assert_eq!(r.is_ok(), ok, "{:?}", typed);
+            if !ok {
+                assert!(r.unwrap_err().contains("maximum slope"), "{:?}", typed);
+            } else {
+                assert_eq!(r.unwrap().spec.max_slope_deg, typed.trim().parse::<f64>().unwrap());
+            }
+        }
+        // an arrow on a field with nonsense starts from the default
+        s.slope.set("abc");
+        s.adjust_slope(1.0);
+        assert_eq!(s.slope_value(), Ok(15.0));
+    }
+
+    #[test]
+    fn climb_abilities_are_named_and_stepped_in_the_settings() {
+        use Pace::{Coarse, Fine, Normal};
+        assert_eq!((slope_text(14.0), slope_text(14.04), slope_text(14.004), slope_text(14.5), slope_text(60.0)), ("14".to_string(), "14.04".to_string(), "14".to_string(), "14.5".to_string(), "60".to_string()));
+        assert_eq!((slope_name(14.0), slope_name(4.0), slope_name(13.9), slope_name(14.1), slope_name(30.0), slope_name(30.1), slope_name(60.0)), ("default", "harder", "harder", "stronger", "stronger", "extreme", "extreme"));
+        // a tenth of a degree a step, a degree when coarse, a hundredth at the finest; no step leaves a rounding error behind
+        assert_eq!((step_slope(14.0, 1, Normal), step_slope(14.0, -1, Normal), step_slope(14.0, 1, Coarse), step_slope(14.0, -1, Coarse), step_slope(14.0, 1, Fine), step_slope(14.0, -1, Fine)), (14.1, 13.9, 15.0, 13.0, 14.01, 13.99));
+        assert_eq!((step_slope(4.0, -1, Normal), step_slope(4.05, -1, Coarse), step_slope(60.0, 1, Normal), step_slope(59.5, 1, Coarse)), (4.0, 4.0, 60.0, 60.0), "both ends stop it");
+        let mut v = 4.0;
+        for _ in 0..30 {
+            v = step_slope(v, 1, Normal);
+        }
+        assert_eq!(v, 7.0, "thirty steps of a tenth");
+        for _ in 0..30 {
+            v = step_slope(v, -1, Normal);
+        }
+        assert_eq!(v, 4.0, "and back to where it began");
+        // Enter goes through the usual abilities and round again
+        let mut v = 4.0;
+        let mut seen = vec![v];
+        for _ in 0..7 {
+            v = step_slope(v, 0, Fine);
+            seen.push(v);
+        }
+        assert_eq!(seen, [4.0, 8.0, 14.0, 20.0, 30.0, 45.0, 60.0, 4.0]);
+        assert_eq!(step_slope(10.0, 0, Normal), 14.0, "from between two it goes to the next");
+    }
+
+    #[test]
+    fn the_slope_field_steps_by_tenths_hundredths_and_degrees() {
+        let now = clock::unix_from_ymdhms(2026, 12, 21, 12, 0, 0.0);
+        let mut s = Setup::new(1.0, now, None);
+        s.adjust_slope(0.1);
+        assert_eq!(s.slope.text, "14.1");
+        s.adjust_slope(0.01);
+        assert_eq!(s.slope.text, "14.11");
+        s.adjust_slope(-0.1);
+        s.adjust_slope(-0.01);
+        assert_eq!(s.slope.text, "14", "no rounding error is left behind");
+        s.adjust_slope(1.0);
+        assert_eq!(s.slope.text, "15");
+        for _ in 0..3 {
+            s.adjust_level(0.01);
+        }
+        assert_eq!(s.level.text, "1.030");
+        s.adjust_level(-0.001);
+        assert_eq!(s.level.text, "1.029");
+        s.adjust_level(-0.1);
+        assert_eq!(s.level.text, "0.929");
     }
 
     #[test]
@@ -605,6 +775,90 @@ mod tests {
     }
 
     #[test]
+    fn the_radio_level_field_starts_at_the_given_level_is_kept_in_range_and_goes_into_the_game() {
+        let now = clock::unix_from_ymdhms(2026, 12, 21, 12, 0, 0.0);
+        let mut s = Setup::new(1.0, now, None);
+        s.date.set("2021-03-10 12:00:00");
+        assert_eq!((s.radio.text.as_str(), s.radio_value(), s.valid(F_RADIO)), ("1.000", Ok(1.0), true));
+        assert_eq!(s.choice(now, None).unwrap().radio, 1.0);
+        // a form given the level last used shows it; a level that cannot be used shows the default or the nearest one
+        let t = Setup::with_params(1.0, 0.25, 14.0, now, None);
+        assert_eq!((t.radio.text.as_str(), t.radio_value()), ("0.250", Ok(0.25)));
+        assert_eq!(Setup::with_params(1.0, 7.0, 14.0, now, None).radio.text, "2.000");
+        assert_eq!(Setup::with_params(1.0, -3.0, 14.0, now, None).radio.text, "0.000");
+        assert_eq!(Setup::with_params(1.0, f32::NAN, 14.0, now, None).radio.text, "1.000");
+        // typed values: in range they are the game's, outside it or text they are refused with the reason
+        for (typed, ok) in [("0", true), ("2", true), ("0.002", true), (" 1.5 ", true), ("2.001", false), ("-0.1", false), ("abc", false), ("", false), ("NaN", false), ("inf", false)] {
+            s.radio.set(typed);
+            assert_eq!(s.valid(F_RADIO), ok, "{:?}", typed);
+            let r = s.choice(now, None);
+            assert_eq!(r.is_ok(), ok, "{:?}", typed);
+            match r {
+                Ok(c) => assert_eq!(c.radio, typed.trim().parse::<f32>().unwrap(), "{:?}", typed),
+                Err(e) => assert!(e.contains("radio level"), "{:?}: {}", typed, e),
+            }
+        }
+        // the radio level is no part of the simulation: the same start with another level is the same game
+        s.radio.set("0");
+        let a = s.choice(now, None).unwrap();
+        s.radio.set("2");
+        let b = s.choice(now, None).unwrap();
+        assert_eq!((a.radio, b.radio), (0.0, 2.0));
+        assert_eq!((a.spec.lon, a.spec.lat, a.spec.unix, a.spec.max_slope_deg), (b.spec.lon, b.spec.lat, b.spec.unix, b.spec.max_slope_deg));
+        // randomness is checked first, then the radio level, then the slope
+        s.level.set("9");
+        s.radio.set("9");
+        s.slope.set("99");
+        assert!(s.choice(now, None).unwrap_err().contains("randomness"));
+        s.level.set("1");
+        assert!(s.choice(now, None).unwrap_err().contains("radio level"));
+        s.radio.set("1");
+        assert!(s.choice(now, None).unwrap_err().contains("maximum slope"));
+    }
+
+    #[test]
+    fn the_radio_buttons_step_finely_and_stay_within_zero_and_two() {
+        let mut s = Setup::new(1.0, 1.6e9, None);
+        s.adjust_radio(0.001);
+        assert_eq!(s.radio.text, "1.001");
+        s.adjust_radio(0.01);
+        s.adjust_radio(0.1);
+        assert_eq!(s.radio.text, "1.111");
+        s.adjust_radio(-0.1);
+        s.adjust_radio(-0.01);
+        s.adjust_radio(-0.001);
+        assert_eq!(s.radio.text, "1.000", "no rounding error is left behind");
+        for _ in 0..40 {
+            s.adjust_radio(0.1);
+        }
+        assert_eq!(s.radio.text, "2.000");
+        for _ in 0..60 {
+            s.adjust_radio(-0.1);
+        }
+        assert_eq!(s.radio.text, "0.000", "level 0 is reached: the ideal link");
+        // an arrow on a field with nonsense starts from the default
+        s.radio.set("abc");
+        s.adjust_radio(0.1);
+        assert_eq!(s.radio.text, "1.100");
+        // the radio buttons never touch the other levels
+        assert_eq!((s.level.text.as_str(), s.slope.text.as_str()), ("1.000", "14"));
+    }
+
+    #[test]
+    fn every_field_of_the_form_is_a_field_of_its_own() {
+        let mut s = Setup::new(1.0, 1.6e9, None);
+        for i in 0..FIELDS {
+            s.field(i).set(&format!("{}", i + 10));
+        }
+        let texts = [&s.lon.text, &s.lat.text, &s.date.text, &s.level.text, &s.radio.text, &s.slope.text, &s.seed.text];
+        assert_eq!(texts.len(), FIELDS);
+        for (i, t) in texts.iter().enumerate() {
+            assert_eq!(**t, format!("{}", i + 10), "field {}", i);
+            assert_eq!(s.field_ref(i).text, format!("{}", i + 10), "field_ref {}", i);
+        }
+    }
+
+    #[test]
     fn a_link_loss_comes_after_a_long_stretch_of_link() {
         let Some(a) = astro() else {
             eprintln!("SKIP: no ephemeris");
@@ -638,7 +892,7 @@ mod tests {
         let et = clock::et_from_unix(t);
         let link = comms::link_state(&a, et, lon, lat, 0.0, 0.5, &|_| 0.0).unwrap();
         assert!(link.kind != LinkKind::None, "{}", clock::format_utc(t));
-        let at = crate::world::atmosphere(&a, &Chaos::default(), &crate::env::Site { lon, lat, alt_m: -4400.0 }, t, &Default::default()).unwrap();
+        let at = crate::world::atmosphere(&a, &Chaos::default(), &crate::env::Site { lon, lat, alt_m: -4400.0 }, 0.0, t, &Default::default()).unwrap();
         assert!(at.sky.sun_el > 5.0 * DEG, "sun {:.1} deg at {}", at.sky.sun_el / DEG, clock::format_utc(t));
     }
 }

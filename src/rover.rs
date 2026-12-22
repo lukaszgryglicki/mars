@@ -20,12 +20,76 @@ const CHECK_M: f64 = 3.5;
 /// Beyond this heading error the rover turns on the spot: it must not roll along the old heading, which was never checked.
 const PIVOT_DEG: f64 = 30.0;
 
-pub fn climb_limit_deg(mat: u8) -> f64 {
-    match mat {
-        MAT_SAND => 14.0,
-        MAT_ICE => 12.0,
-        MAT_ROCK => 28.0,
-        _ => 24.0,
+/// The steepest slope the rover climbs on loose sand, degrees: what a game has unless it is set up otherwise.
+pub const SLOPE_DEFAULT_DEG: f64 = 14.0;
+pub const SLOPE_MIN_DEG: f64 = 4.0;
+pub const SLOPE_MAX_DEG: f64 = 60.0;
+/// What the low range (the reductor) adds to every climb limit, degrees.
+pub const LOW_RANGE_BONUS_DEG: f64 = 10.0;
+/// The speed limit of the low range: five times less than the highest speed of the rover.
+pub const LOW_RANGE_SPEED_MS: f64 = MAX_SPEED_MS / 5.0;
+/// In the low range the rover is given one waypoint at a time, at most this far from it, metres.
+pub const LOW_RANGE_MAX_LEG_M: f64 = 1000.0;
+/// What a slope takes from the speed never stops the rover: close to its limit it creeps on at this speed (m/s).
+const CREEP_MS: f64 = 0.12;
+/// No ground is climbed beyond this, whatever the ability and the gear.
+const CLIMB_CAP_DEG: f64 = 80.0;
+
+/// How steep the ground may be for the rover. The climb ability the game was set up with (`max_slope`, the limit on loose
+/// sand) sets the climb limits of every kind of ground, the low range adds to them, and the limits that are not about
+/// climbing, which are about sliding and tipping over, move half as far as the ability does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Limits {
+    pub max_slope: f64,
+    pub low_range: bool,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits::new(SLOPE_DEFAULT_DEG, false)
+    }
+}
+
+impl Limits {
+    pub fn new(max_slope: f64, low_range: bool) -> Limits {
+        let max_slope = if max_slope.is_finite() { max_slope.clamp(SLOPE_MIN_DEG, SLOPE_MAX_DEG) } else { SLOPE_DEFAULT_DEG };
+        Limits { max_slope, low_range }
+    }
+
+    /// The steepest climb on a kind of ground, degrees.
+    pub fn climb(&self, mat: u8) -> f64 {
+        let ground = match mat {
+            MAT_SAND => 0.0,
+            MAT_ICE => -2.0,
+            MAT_ROCK => 14.0,
+            _ => 10.0,
+        };
+        ((self.max_slope + ground).max(2.0) + if self.low_range { LOW_RANGE_BONUS_DEG } else { 0.0 }).min(CLIMB_CAP_DEG)
+    }
+
+    fn shift(&self) -> f64 {
+        0.5 * (self.max_slope - SLOPE_DEFAULT_DEG)
+    }
+
+    /// The steepest slope across the way that is driven along.
+    pub fn side(&self) -> f64 {
+        (SIDE_LIMIT_DEG + self.shift()).max(12.0)
+    }
+
+    /// The steepest way down that is driven.
+    pub fn descent(&self) -> f64 {
+        (DESCENT_LIMIT_DEG + self.shift()).max(20.0)
+    }
+
+    /// The slope across at which the rover tips over, and down which it falls.
+    pub fn tip(&self) -> f64 {
+        (ROLLOVER_DEG + self.shift()).max(self.side() + 10.0)
+    }
+
+    /// How far the ground may fall between two looks 1.5 m apart before it is a drop-off: a metre, or more where the
+    /// descent limit allows ways down that are steeper than that.
+    pub fn drop_m(&self) -> f64 {
+        (1.5 * self.descent().to_radians().tan()).max(1.0)
     }
 }
 
@@ -58,7 +122,7 @@ pub fn surface_label(mat: u8) -> &'static str {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Verdict {
+pub(crate) enum Verdict {
     Clear,
     /// Passable at a reduced speed (factor 0..1).
     Slow(f64),
@@ -69,7 +133,7 @@ enum Verdict {
 }
 
 impl Verdict {
-    fn rank(self) -> u8 {
+    pub(crate) fn rank(self) -> u8 {
         match self {
             Verdict::Clear => 0,
             Verdict::Slow(_) => 1,
@@ -79,7 +143,7 @@ impl Verdict {
             Verdict::Cliff => 5,
         }
     }
-    fn blocked(self) -> bool {
+    pub(crate) fn blocked(self) -> bool {
         self.rank() >= 2
     }
     fn is_hazard_to_perceive(self) -> bool {
@@ -96,6 +160,41 @@ impl Verdict {
     }
 }
 
+/// What the rover makes of one place of its way: `drop` is how far the ground fell since the place before it.
+pub(crate) fn verdict(lim: &Limits, mat: u8, p: &Probe, drop: f64) -> Verdict {
+    let limit = lim.climb(mat);
+    let up = p.along.atan() / DEG;
+    let side = p.across.atan().abs() / DEG;
+    let bump = p.bump(mat);
+    if drop > lim.drop_m() || -up > lim.descent() {
+        Verdict::Cliff
+    } else if side > lim.side() {
+        Verdict::Tilt
+    } else if bump > WHEEL_STEP_M {
+        Verdict::Obstacle
+    } else if up > limit {
+        Verdict::Steep(up)
+    } else {
+        let mut f = 1.0;
+        if up > 0.0 {
+            f = (1.0 - (up / limit).powi(2)).clamp(0.15, 1.0);
+        } else if -up > 10.0 {
+            f = (1.0 - (-up - 10.0) / 22.0).clamp(0.3, 1.0);
+        }
+        f *= (1.0 - bump / 0.6).clamp(0.3, 1.0);
+        if f < 0.97 {
+            Verdict::Slow(f)
+        } else {
+            Verdict::Clear
+        }
+    }
+}
+
+/// Whether the reason a drive was given up is a slope that was too steep to climb or to drive along.
+pub fn is_slope_fault(reason: &str) -> bool {
+    reason.contains("SLOPE")
+}
+
 /// What the wheels feel at one place, looking along a heading.
 #[derive(Clone, Copy, Debug)]
 pub struct Probe {
@@ -108,6 +207,25 @@ pub struct Probe {
     pub step: f64,
     /// Largest rise only: what a wheel has to climb over.
     pub rise: f64,
+}
+
+/// What the steepness of the ground itself makes of the height change between wheels 0.7 m apart, beyond what the slopes of
+/// the default rover's climb limit make of it: ground steeper than that is the climb limit's business, and a rover that
+/// climbs more must not take it for an obstacle (the default rover is not affected, below its limit).
+fn slope_step(mat: u8, along: f64) -> f64 {
+    0.7 * (along.abs() - Limits::default().climb(mat).to_radians().tan()).max(0.0)
+}
+
+impl Probe {
+    /// The largest height change between neighbouring wheels, less what the slope explains: a ledge or a rock.
+    pub fn bump(&self, mat: u8) -> f64 {
+        (self.step - slope_step(mat, self.along)).max(0.0)
+    }
+
+    /// The largest rise between neighbouring wheels, less what a slope up explains.
+    pub fn bump_up(&self, mat: u8) -> f64 {
+        (self.rise - slope_step(mat, self.along.max(0.0))).max(0.0)
+    }
 }
 
 pub fn probe(g: &dyn Ground, x: f64, y: f64, heading: f64) -> Probe {
@@ -165,8 +283,11 @@ pub struct Rover {
     pub struggle: f64,
     pub power_use_w: f64,
     pub plan: Plan,
+    /// The steepest slope the rover climbs on loose sand, degrees (`Limits` has the rest of its abilities).
+    pub max_slope: f64,
 }
 
+#[derive(Clone, Copy)]
 pub struct DriveCtx<'a> {
     pub ground: &'a dyn Ground,
     pub chaos: &'a Chaos,
@@ -174,6 +295,8 @@ pub struct DriveCtx<'a> {
     pub rtg_w: f64,
     /// Distance at which the stereo cameras and lidar still see hazards, metres.
     pub sensing_m: f64,
+    /// The low range (the reductor) is engaged.
+    pub low_range: bool,
 }
 
 impl Rover {
@@ -194,9 +317,15 @@ impl Rover {
             struggle: 0.0,
             power_use_w: BASE_LOAD_W,
             plan: Plan::default(),
+            max_slope: SLOPE_DEFAULT_DEG,
         };
         r.settle(g);
         r
+    }
+
+    /// What the ground may be like for the rover now.
+    pub fn limits(&self, ctx: &DriveCtx) -> Limits {
+        Limits::new(self.max_slope, ctx.low_range)
     }
 
     /// Reads height, attitude and surface class under the wheels.
@@ -230,9 +359,8 @@ impl Rover {
     }
 
     /// Verdict for the path ahead along `heading`, looking `look` metres.
-    fn assess(&self, g: &dyn Ground, heading: f64, look: f64, mat: u8) -> (Verdict, f64) {
+    fn assess(&self, g: &dyn Ground, heading: f64, look: f64, mat: u8, lim: &Limits) -> (Verdict, f64) {
         let (s, c) = heading.sin_cos();
-        let limit = climb_limit_deg(mat);
         let mut worst = Verdict::Clear;
         let mut at = 0.0;
         let mut d = 1.5;
@@ -240,32 +368,9 @@ impl Rover {
         while d <= look {
             let (px, py) = (self.x + s * d, self.y + c * d);
             let p = probe(g, px, py, heading);
-            let up = p.along.atan() / DEG;
-            let side = p.across.atan().abs() / DEG;
             let drop = prev_h - p.h;
             prev_h = p.h;
-            let v = if drop > 1.0 || -up > DESCENT_LIMIT_DEG {
-                Verdict::Cliff
-            } else if side > SIDE_LIMIT_DEG {
-                Verdict::Tilt
-            } else if p.step > WHEEL_STEP_M {
-                Verdict::Obstacle
-            } else if up > limit {
-                Verdict::Steep(up)
-            } else {
-                let mut f = 1.0;
-                if up > 0.0 {
-                    f = (1.0 - (up / limit).powi(2)).clamp(0.15, 1.0);
-                } else if -up > 10.0 {
-                    f = (1.0 - (-up - 10.0) / 22.0).clamp(0.3, 1.0);
-                }
-                f *= (1.0 - p.step / 0.6).clamp(0.3, 1.0);
-                if f < 0.97 {
-                    Verdict::Slow(f)
-                } else {
-                    Verdict::Clear
-                }
-            };
+            let v = verdict(lim, mat, &p, drop);
             if v.rank() > worst.rank() || (v.rank() == worst.rank() && matches!(v, Verdict::Slow(f) if matches!(worst, Verdict::Slow(w) if f < w))) {
                 worst = v;
                 at = d;
@@ -338,16 +443,20 @@ impl Rover {
         let here = probe(g, self.x, self.y, self.heading);
         let mat = g.material(self.x, self.y);
         self.mat = mat;
-        let limit = climb_limit_deg(mat);
+        let lim = self.limits(ctx);
+        let limit = lim.climb(mat);
         let up = here.along.atan() / DEG;
         let health_k = 0.4 + 0.6 * (self.health / 100.0).clamp(0.0, 1.0);
-        let mut v_t = cmd_speed.min(MAX_SPEED_MS) * health_k;
+        let mut v_t = cmd_speed.min(if ctx.low_range { LOW_RANGE_SPEED_MS } else { MAX_SPEED_MS }) * health_k;
         v_t = v_t.min(Self::safe_speed(ctx.sensing_m, mat, (-up).max(0.0)));
         if mat == MAT_SAND {
             v_t = v_t.min(3.6);
         }
+        let flat_speed = v_t;
         let slow = if up > 0.0 { (1.0 - (up / limit).powi(2)).clamp(0.0, 1.0) } else if -up > 10.0 { (1.0 - (-up - 10.0) / 22.0).clamp(0.3, 1.0) } else { 1.0 };
-        v_t *= slow * (1.0 - here.step / 0.6).clamp(0.3, 1.0);
+        v_t *= slow * (1.0 - here.bump(mat) / 0.6).clamp(0.3, 1.0);
+        // what a slope takes from the speed never stops the rover: close to its limit it creeps on
+        v_t = v_t.max(CREEP_MS.min(flat_speed));
         // power: what the RTGs leave after the base load
         let avail = (ctx.rtg_w - BASE_LOAD_W).max(500.0);
         let force = MASS_KG * MARS_G * (rolling_resistance(mat) * up.to_radians().cos() + up.to_radians().sin());
@@ -387,19 +496,20 @@ impl Rover {
         let drop = here.h - there.h;
         let down = (-there.along).atan() / DEG;
         let tip = there.across.atan().abs() / DEG;
-        if step > 0.01 && (drop > 1.0 || (down > 38.0 && drop > 0.25 * step)) {
+        if step > 0.01 && (drop > 1.0 || (down > lim.tip() && drop > 0.25 * step)) {
             return self.fall(ctx, nx, ny);
         }
-        if tip > ROLLOVER_DEG {
+        if tip > lim.tip() {
             self.x = nx;
             self.y = ny;
             self.settle(g);
             return self.die("ROVER TIPPED OVER ON A STEEP SIDE SLOPE");
         }
-        if there.rise > STUCK_STEP_M && step > 0.01 {
+        let blocking = there.bump_up(mat);
+        if blocking > STUCK_STEP_M && step > 0.01 {
             self.halt();
             self.settle(g);
-            return DriveOutcome::Aborted(format!("BLOCKED BY A {:.1} m OBSTACLE - TRY ANOTHER WAY", there.rise));
+            return DriveOutcome::Aborted(format!("BLOCKED BY A {:.1} m OBSTACLE - TRY ANOTHER WAY", blocking));
         }
         self.x = nx;
         self.y = ny;
@@ -414,9 +524,10 @@ impl Rover {
     fn decide(&mut self, ctx: &DriveCtx, bearing: f64, dist: f64) -> Option<DriveOutcome> {
         let g = ctx.ground;
         let mat = g.material(self.x, self.y);
+        let lim = self.limits(ctx);
         // ground beyond the waypoint is never driven over: the rover stops ARRIVE_M short of it
         let look = (self.speed * 2.2 + 7.0).clamp(8.0, ctx.sensing_m.max(8.0)).min((dist - ARRIVE_M).max(3.0));
-        let (v0, at0) = self.assess(g, bearing, look, mat);
+        let (v0, at0) = self.assess(g, bearing, look, mat, &lim);
         if !v0.blocked() {
             self.plan.offset = 0.0;
             self.plan.missed = false;
@@ -434,7 +545,7 @@ impl Rover {
         }
         for deg in [12.0, -12.0, 24.0, -24.0, 40.0, -40.0, 60.0, -60.0] {
             let off = deg * DEG;
-            let (v, _) = self.assess(g, bearing + off, look, mat);
+            let (v, _) = self.assess(g, bearing + off, look, mat, &lim);
             if !v.blocked() {
                 self.plan.offset = off;
                 self.plan.missed = false;
@@ -499,7 +610,11 @@ mod tests {
     use crate::ground::FnGround;
 
     fn run(g: &dyn Ground, chaos: &Chaos, r: &mut Rover, target: (f64, f64), speed: f64, max_s: f64) -> (DriveOutcome, f64, f64) {
-        let ctx = DriveCtx { ground: g, chaos, rtg_w: 50_000.0, sensing_m: 20.0 };
+        run_in(g, chaos, r, target, speed, max_s, false)
+    }
+
+    fn run_in(g: &dyn Ground, chaos: &Chaos, r: &mut Rover, target: (f64, f64), speed: f64, max_s: f64, low_range: bool) -> (DriveOutcome, f64, f64) {
+        let ctx = DriveCtx { ground: g, chaos, rtg_w: 50_000.0, sensing_m: 20.0, low_range };
         let (mut t, mut vmax) = (0.0, 0.0f64);
         loop {
             let out = r.drive_step(0.1, target, speed, &ctx);
@@ -566,7 +681,7 @@ mod tests {
         let g = FnGround::new(10.0, 0.0, |_, y| if y > 2.5 { -30.0 } else { 0.0 });
         let chaos = Chaos::deterministic();
         let mut r = Rover::new(&g, 0.0, 0.0, 0.0);
-        let ctx = DriveCtx { ground: &g, chaos: &chaos, rtg_w: 50_000.0, sensing_m: 20.0 };
+        let ctx = DriveCtx { ground: &g, chaos: &chaos, rtg_w: 50_000.0, sensing_m: 20.0, low_range: false };
         let (mut ymax, mut out) = (r.y, DriveOutcome::Driving);
         for _ in 0..3000 {
             out = r.drive_step(0.1, (0.0, -100.0), 4.0, &ctx);
@@ -638,7 +753,7 @@ mod tests {
         let mut r = Rover::new(&sand, 0.0, 0.0, 0.0);
         let (_, _, vmax_sand) = run(&sand, &chaos, &mut r, (0.0, 200.0), MAX_SPEED_MS, 300.0);
         assert!(vmax_sand <= 3.61, "loose sand is slow: {}", vmax_sand);
-        let ctx = DriveCtx { ground: &g, chaos: &chaos, rtg_w: BASE_LOAD_W + 3000.0, sensing_m: 20.0 };
+        let ctx = DriveCtx { ground: &g, chaos: &chaos, rtg_w: BASE_LOAD_W + 3000.0, sensing_m: 20.0, low_range: false };
         let mut r = Rover::new(&g, 0.0, 0.0, 0.0);
         let mut vmax = 0.0f64;
         for _ in 0..1200 {
@@ -654,5 +769,225 @@ mod tests {
         assert!(Rover::safe_speed(8.0, MAT_REGOLITH, 0.0) < Rover::safe_speed(20.0, MAT_REGOLITH, 0.0));
         assert!(Rover::safe_speed(20.0, MAT_REGOLITH, 25.0) < Rover::safe_speed(20.0, MAT_REGOLITH, 0.0));
         assert!(Rover::safe_speed(1000.0, MAT_ROCK, 0.0) <= MAX_SPEED_MS);
+    }
+
+    fn climbs(lim: &Limits) -> [f64; 4] {
+        [lim.climb(MAT_SAND), lim.climb(MAT_ICE), lim.climb(MAT_REGOLITH), lim.climb(MAT_ROCK)]
+    }
+
+    #[test]
+    fn the_default_limits_are_the_ones_the_rover_always_had() {
+        let d = Limits::default();
+        assert_eq!(climbs(&d), [14.0, 12.0, 24.0, 28.0]);
+        assert_eq!((d.side(), d.descent(), d.tip(), d.drop_m()), (22.0, 30.0, 38.0, 1.0));
+        assert_eq!(d, Limits::new(SLOPE_DEFAULT_DEG, false));
+        assert_eq!(Rover::new(&FnGround::flat(0.0, 0.0, 0.0), 0.0, 0.0, 0.0).max_slope, SLOPE_DEFAULT_DEG);
+    }
+
+    #[test]
+    fn the_climb_ability_moves_every_limit_and_is_kept_between_4_and_60_degrees() {
+        let hard = Limits::new(4.0, false);
+        assert_eq!(climbs(&hard), [4.0, 2.0, 14.0, 18.0]);
+        assert_eq!((hard.side(), hard.descent(), hard.tip()), (17.0, 25.0, 33.0));
+        let strong = Limits::new(60.0, false);
+        assert_eq!(climbs(&strong), [60.0, 58.0, 70.0, 74.0]);
+        assert_eq!((strong.side(), strong.descent(), strong.tip()), (45.0, 53.0, 61.0));
+        assert!(strong.drop_m() > 1.9 && strong.drop_m() < 2.1, "{}", strong.drop_m());
+        let mut last = Limits::new(SLOPE_MIN_DEG, false);
+        for s in 5..=60 {
+            let l = Limits::new(s as f64, false);
+            assert!(l.climb(MAT_SAND) > last.climb(MAT_SAND) && l.side() >= last.side() && l.descent() >= last.descent() && l.tip() >= last.tip());
+            assert!(l.tip() >= l.side() + 10.0, "the rover tips over only well beyond the slope it slides on: {}", s);
+            last = l;
+        }
+        // out of range and nonsense are put right
+        assert_eq!(Limits::new(1.0, false).max_slope, SLOPE_MIN_DEG);
+        assert_eq!(Limits::new(90.0, false).max_slope, SLOPE_MAX_DEG);
+        assert_eq!(Limits::new(f64::NAN, false).max_slope, SLOPE_DEFAULT_DEG);
+        assert_eq!(Limits::new(f64::INFINITY, false).max_slope, SLOPE_DEFAULT_DEG);
+    }
+
+    #[test]
+    fn the_low_range_adds_ten_degrees_to_every_climb_but_never_beyond_80() {
+        assert_eq!(climbs(&Limits::new(14.0, true)), [24.0, 22.0, 34.0, 38.0]);
+        assert_eq!(climbs(&Limits::new(4.0, true)), [14.0, 12.0, 24.0, 28.0]);
+        assert_eq!(climbs(&Limits::new(60.0, true)), [70.0, 68.0, 80.0, 80.0], "capped at 80");
+        let (n, l) = (Limits::new(25.0, false), Limits::new(25.0, true));
+        assert_eq!((n.side(), n.descent(), n.tip()), (l.side(), l.descent(), l.tip()), "only the climb changes in the low range");
+        let g = FnGround::flat(0.0, 0.0, 0.0);
+        let chaos = Chaos::deterministic();
+        let mut r = Rover::new(&g, 0.0, 0.0, 0.0);
+        r.max_slope = 33.0;
+        let ctx = DriveCtx { ground: &g, chaos: &chaos, rtg_w: 50_000.0, sensing_m: 20.0, low_range: true };
+        assert_eq!(r.limits(&ctx), Limits::new(33.0, true));
+        assert_eq!(r.limits(&DriveCtx { low_range: false, ..ctx }), Limits::new(33.0, false));
+    }
+
+    fn probe_of(up_deg: f64, across_deg: f64, step: f64) -> Probe {
+        let (along, across) = (up_deg.to_radians().tan(), across_deg.to_radians().tan());
+        Probe { h: 0.0, along, across, step, rise: if up_deg > 0.0 { step } else { 0.0 } }
+    }
+
+    #[test]
+    fn the_verdict_of_a_place_follows_the_limits_of_the_rover() {
+        let d = Limits::default();
+        assert_eq!(verdict(&d, MAT_SAND, &probe_of(0.0, 0.0, 0.0), 0.0), Verdict::Clear);
+        assert!(matches!(verdict(&d, MAT_SAND, &probe_of(10.0, 0.0, 0.0), 0.0), Verdict::Slow(f) if (f - (1.0 - (10.0f64 / 14.0).powi(2))).abs() < 1e-9));
+        assert!(matches!(verdict(&d, MAT_SAND, &probe_of(15.0, 0.0, 0.0), 0.0), Verdict::Steep(u) if (u - 15.0).abs() < 1e-9), "beyond the limit of sand");
+        assert!(matches!(verdict(&d, MAT_ROCK, &probe_of(15.0, 0.0, 0.0), 0.0), Verdict::Slow(_)), "the same slope on rock is fine");
+        assert_eq!(verdict(&d, MAT_SAND, &probe_of(-31.0, 0.0, 0.0), 0.0), Verdict::Cliff, "too steep down");
+        assert!(!verdict(&d, MAT_SAND, &probe_of(-29.0, 0.0, 0.0), 0.0).blocked());
+        assert_eq!(verdict(&d, MAT_SAND, &probe_of(0.0, 23.0, 0.0), 0.0), Verdict::Tilt);
+        assert_eq!(verdict(&d, MAT_SAND, &probe_of(0.0, 0.0, 0.5), 0.0), Verdict::Obstacle, "a ledge of 0.5 m");
+        assert_eq!(verdict(&d, MAT_SAND, &probe_of(0.0, 0.0, 0.0), 1.2), Verdict::Cliff, "ground that falls 1.2 m in 1.5 m");
+        // a rover of 4 degrees refuses what the default rover takes, one of 30 takes what it refuses
+        let hard = Limits::new(4.0, false);
+        assert!(matches!(verdict(&hard, MAT_SAND, &probe_of(5.0, 0.0, 0.0), 0.0), Verdict::Steep(_)));
+        assert_eq!(verdict(&hard, MAT_SAND, &probe_of(-27.0, 0.0, 0.0), 0.0), Verdict::Cliff);
+        assert!(!verdict(&d, MAT_SAND, &probe_of(-27.0, 0.0, 0.0), 0.0).blocked());
+        assert_eq!(verdict(&hard, MAT_SAND, &probe_of(0.0, 18.0, 0.0), 0.0), Verdict::Tilt);
+        assert!(!verdict(&d, MAT_SAND, &probe_of(0.0, 18.0, 0.0), 0.0).blocked());
+        let strong = Limits::new(30.0, false);
+        assert!(!verdict(&strong, MAT_SAND, &probe_of(25.0, 0.0, 0.0), 0.0).blocked());
+        assert!(!verdict(&strong, MAT_SAND, &probe_of(0.0, 28.0, 0.0), 0.0).blocked());
+        // the low range climbs ten degrees more
+        assert!(matches!(verdict(&d, MAT_SAND, &probe_of(20.0, 0.0, 0.0), 0.0), Verdict::Steep(_)));
+        assert!(!verdict(&Limits::new(14.0, true), MAT_SAND, &probe_of(20.0, 0.0, 0.0), 0.0).blocked());
+    }
+
+    #[test]
+    fn a_steep_slope_is_not_an_obstacle_for_a_rover_that_climbs_it_and_a_ledge_on_it_still_is() {
+        let strong = Limits::new(60.0, false);
+        let slope = 55.0f64.to_radians().tan();
+        // neighbouring wheels 0.7 m apart on a smooth 55 degree slope differ by 0.7 m x tan
+        let smooth = Probe { h: 0.0, along: slope, across: 0.0, step: 0.7 * slope, rise: 0.7 * slope };
+        assert!(0.7 * slope > WHEEL_STEP_M && 0.7 * slope < STUCK_STEP_M + 0.3);
+        assert!(matches!(verdict(&strong, MAT_REGOLITH, &smooth, 0.0), Verdict::Slow(_)), "{:?}", verdict(&strong, MAT_REGOLITH, &smooth, 0.0));
+        assert!(smooth.bump_up(MAT_REGOLITH) < STUCK_STEP_M);
+        let ledge = Probe { step: smooth.step + 0.5, rise: smooth.rise + 0.5, ..smooth };
+        assert_eq!(verdict(&strong, MAT_REGOLITH, &ledge, 0.0), Verdict::Obstacle, "half a metre more than the slope makes");
+        assert!(ledge.bump_up(MAT_REGOLITH) > WHEEL_STEP_M);
+        // the default rover feels nothing of it below its limit: the old numbers
+        let gentle = Probe { h: 0.0, along: 20.0f64.to_radians().tan(), across: 0.0, step: 0.7 * 20.0f64.to_radians().tan(), rise: 0.7 * 20.0f64.to_radians().tan() };
+        assert_eq!((gentle.bump(MAT_REGOLITH), gentle.bump_up(MAT_REGOLITH)), (gentle.step, gentle.rise));
+        // and where it does, ground it refuses is refused for the slope
+        assert!(matches!(verdict(&Limits::default(), MAT_REGOLITH, &smooth, 0.0), Verdict::Steep(_)), "not an obstacle but a slope");
+    }
+
+    #[test]
+    fn what_ends_a_drive_on_a_slope_is_told_by_its_words() {
+        assert!(is_slope_fault("WHEELS SLIPPING ON 20° SLOPE (loose sand LIMIT 14°) - TRY ANOTHER WAY"));
+        assert!(is_slope_fault("SIDE SLOPE TOO STEEP 12 m AHEAD - NO SAFE PATH, TRY ANOTHER WAY"));
+        assert!(!is_slope_fault("OBSTACLE TOO BIG 9 m AHEAD - NO SAFE PATH, TRY ANOTHER WAY"));
+        assert!(!is_slope_fault("DROP-OFF AHEAD"));
+        assert!(!is_slope_fault("BLOCKED BY A 0.9 m OBSTACLE - TRY ANOTHER WAY"));
+        assert!(!is_slope_fault("FELL 3.0 m - DAMAGED, HEALTH 40%"));
+        assert!(!is_slope_fault(""));
+    }
+
+    fn sand_ramp(deg: f64, from_y: f64) -> FnGround {
+        let t = deg.to_radians().tan();
+        FnGround::new(10.0, 0.0, move |_, y| ((y - from_y).max(0.0) * t) as f32).with_sand(|_, _| true)
+    }
+
+    #[test]
+    fn close_to_its_limit_the_rover_slows_down_a_lot_but_keeps_going() {
+        // 13.9 degrees of loose sand at a limit of 14: what the slope leaves of the speed is 1 %, then the creep
+        let g = sand_ramp(13.9, 0.0);
+        let chaos = Chaos::deterministic();
+        let mut r = Rover::new(&g, 0.0, 5.0, 0.0);
+        let (out, _, vmax) = run(&g, &chaos, &mut r, (0.0, 400.0), 3.0, 400.0);
+        assert_eq!(out, DriveOutcome::Driving, "no abort");
+        assert!(vmax < 0.2, "the speed is very low: {}", vmax);
+        assert!(r.y > 5.0 + 0.1 * 300.0, "but at least the creep of 0.12 m/s goes on: it climbed {} m", r.y - 5.0);
+        assert!(r.speed >= CREEP_MS - 1e-9, "{}", r.speed);
+        // an easier slope is driven faster
+        let g = sand_ramp(7.0, 0.0);
+        let mut e = Rover::new(&g, 0.0, 5.0, 0.0);
+        let (_, _, easy) = run(&g, &chaos, &mut e, (0.0, 400.0), 3.0, 60.0);
+        assert!(easy > 3.0 * vmax, "{} against {}", easy, vmax);
+        // the creep never exceeds what the rover was told to do
+        let g = sand_ramp(13.9, 0.0);
+        let mut s = Rover::new(&g, 0.0, 5.0, 0.0);
+        let (_, _, slow) = run(&g, &chaos, &mut s, (0.0, 400.0), 0.05, 30.0);
+        assert!(slow <= 0.05 + 1e-9, "{}", slow);
+    }
+
+    #[test]
+    fn beyond_its_limit_the_wheels_slip_and_the_drive_ends_with_a_slope_fault() {
+        let g = sand_ramp(30.0, 30.0);
+        let chaos = Chaos::deterministic();
+        let mut r = Rover::new(&g, 0.0, 0.0, 0.0);
+        let (out, _, _) = run(&g, &chaos, &mut r, (0.0, 200.0), 3.0, 900.0);
+        let DriveOutcome::Aborted(msg) = out else { panic!("{:?}", out) };
+        assert!(msg.contains("WHEELS SLIPPING") && msg.contains("LIMIT 14"), "{}", msg);
+        assert!(is_slope_fault(&msg));
+        assert!(r.dead.is_none() && r.health == 100.0 && r.y < 60.0, "it stayed at the foot of the slope: {}", r.y);
+    }
+
+    #[test]
+    fn a_stronger_rover_climbs_the_slope_that_stops_the_default_one() {
+        // 30 degrees of loose sand: no diagonal helps the default rover (it slides on 22 degrees across, climbs 14 along)
+        let chaos = Chaos::deterministic();
+        let g = sand_ramp(30.0, 20.0);
+        let mut weak = Rover::new(&g, 0.0, 0.0, 0.0);
+        let (out, _, _) = run(&g, &chaos, &mut weak, (0.0, 80.0), 3.0, 900.0);
+        assert!(matches!(&out, DriveOutcome::Aborted(m) if is_slope_fault(m)), "{:?}", out);
+        let mut strong = Rover::new(&g, 0.0, 0.0, 0.0);
+        strong.max_slope = 40.0;
+        let (out, _, _) = run(&g, &chaos, &mut strong, (0.0, 80.0), 3.0, 900.0);
+        assert_eq!(out, DriveOutcome::Arrived, "r.y = {}", strong.y);
+        // and one that climbs less than the default stops on a gentler slope
+        let g = sand_ramp(12.0, 20.0);
+        let mut hard = Rover::new(&g, 0.0, 0.0, 0.0);
+        hard.max_slope = SLOPE_MIN_DEG;
+        let (out, _, _) = run(&g, &chaos, &mut hard, (0.0, 80.0), 3.0, 900.0);
+        assert!(matches!(&out, DriveOutcome::Aborted(m) if is_slope_fault(m)), "{:?}", out);
+        let mut normal = Rover::new(&g, 0.0, 0.0, 0.0);
+        assert_eq!(run(&g, &chaos, &mut normal, (0.0, 80.0), 3.0, 900.0).0, DriveOutcome::Arrived);
+    }
+
+    #[test]
+    fn the_most_extreme_climber_drives_up_ground_as_steep_as_55_degrees() {
+        // regolith: 70 degrees of climb ability, but neighbouring wheels differ by 1 m on such a slope; it eases in over 20 m
+        let t = 55.0f64.to_radians().tan();
+        let g = FnGround::new(10.0, 0.0, move |_, y| {
+            let d = y - 20.0;
+            (if d <= 0.0 { 0.0 } else if d < 20.0 { t * d * d / 40.0 } else { t * (d - 10.0) }) as f32
+        });
+        let chaos = Chaos::deterministic();
+        let mut r = Rover::new(&g, 0.0, 0.0, 0.0);
+        r.max_slope = SLOPE_MAX_DEG;
+        let (out, _, _) = run(&g, &chaos, &mut r, (0.0, 60.0), 6.0, 900.0);
+        assert_eq!(out, DriveOutcome::Arrived, "r.y = {}", r.y);
+        assert!(r.dead.is_none() && r.health == 100.0);
+        // the default rover is stopped by the slope, and says so
+        let mut d = Rover::new(&g, 0.0, 0.0, 0.0);
+        let (out, _, _) = run(&g, &chaos, &mut d, (0.0, 60.0), 6.0, 900.0);
+        assert!(matches!(&out, DriveOutcome::Aborted(m) if is_slope_fault(m)), "{:?}", out);
+    }
+
+    #[test]
+    fn the_low_range_climbs_ten_degrees_more_but_never_faster_than_five_km_h() {
+        // 30 degrees of regolith (24 degrees for the normal gear, 34 in the low range)
+        let chaos = Chaos::deterministic();
+        let t = 30.0f64.to_radians().tan();
+        let g = FnGround::new(10.0, 0.0, move |_, y| ((y - 20.0).max(0.0) * t) as f32);
+        let mut normal = Rover::new(&g, 0.0, 0.0, 0.0);
+        let (out, _, _) = run(&g, &chaos, &mut normal, (0.0, 60.0), 6.0, 900.0);
+        assert!(matches!(&out, DriveOutcome::Aborted(m) if is_slope_fault(m)), "{:?}", out);
+        let mut low = Rover::new(&g, 0.0, 0.0, 0.0);
+        let (out, _, vmax) = run_in(&g, &chaos, &mut low, (0.0, 60.0), 6.0, 1500.0, true);
+        assert_eq!(out, DriveOutcome::Arrived, "r.y = {}", low.y);
+        assert!(vmax <= LOW_RANGE_SPEED_MS + 1e-9, "{} against {}", vmax, LOW_RANGE_SPEED_MS);
+        // on flat ground the low range has the five times lower top speed, the normal gear has the full one
+        let flat = FnGround::flat(10.0, 0.0, 0.0);
+        let mut a = Rover::new(&flat, 0.0, 0.0, 0.0);
+        let (_, _, slow) = run_in(&flat, &chaos, &mut a, (0.0, 600.0), MAX_SPEED_MS, 200.0, true);
+        let mut b = Rover::new(&flat, 0.0, 0.0, 0.0);
+        let (_, _, fast) = run_in(&flat, &chaos, &mut b, (0.0, 600.0), MAX_SPEED_MS, 200.0, false);
+        assert!(slow <= MAX_SPEED_MS / 5.0 + 1e-9 && slow > 1.0, "{}", slow);
+        assert!(fast > 4.0 * slow, "{} against {}", fast, slow);
+        assert_eq!(LOW_RANGE_SPEED_MS * 3.6, 5.0, "5 km/h");
     }
 }

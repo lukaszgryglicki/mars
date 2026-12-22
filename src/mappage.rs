@@ -15,7 +15,7 @@ const PROF: Rect = Rect::new(4, CONTENT_Y + 446, 792, 68);
 
 fn grid_step(deg_per_px: f64) -> f64 {
     let raw = 90.0 * deg_per_px;
-    [0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0].iter().copied().find(|s| *s >= raw).unwrap_or(30.0)
+    [0.0001, 0.0002, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0].iter().copied().find(|s| *s >= raw).unwrap_or(30.0)
 }
 
 /// Whether a segment can touch the rectangle (both ends outside on the same side means it cannot).
@@ -46,7 +46,7 @@ pub fn view_geom(g: &mut Game) -> Geom {
             (p.lon, p.lat)
         }
     };
-    Geom::for_zoom(g.map.zoom, lon, lat, MAP.w, MAP.h)
+    Geom::for_extent(g.map.extent_km, lon, lat, MAP.w, MAP.h)
 }
 
 pub fn map(d: &mut Draw, g: &mut Game) {
@@ -104,7 +104,8 @@ pub fn map(d: &mut Draw, g: &mut Game) {
     // routes: sent commands, then the plan
     let e = g.sim.earth_time();
     for cmd in &g.sim.cmds {
-        if let crate::sim::CmdKind::Drive { wps, .. } = &cmd.kind {
+        let wps = cmd.route_at(e);
+        if !wps.is_empty() {
             let st = cmd.state_at(e).label();
             if matches!(st, "IN FLIGHT" | "RECEIVED" | "EXECUTING") {
                 let col = if st == "EXECUTING" { pal::GREEN } else { pal::MAGENTA };
@@ -138,7 +139,7 @@ pub fn map(d: &mut Draw, g: &mut Game) {
             c.fill_rect(xi - 6, yi - 6, 13, 13, pal::BLACK);
             c.frame(xi - 6, yi - 6, 13, 13, if p.active { pal::GREEN } else { pal::DIM });
             c.text_aligned(xi, yi - 6, &o.kind.glyph().to_string(), if p.active { pal::GREEN } else { pal::TEXT }, &SMALL, 1, Align::Center);
-            if g.map.zoom <= 9 {
+            if !g.map.is_global() && g.map.extent_km <= EXTENTS_KM[9] {
                 let label = Rect::new(xi - 7, yi - 7, 18 + SMALL.width_of(&o.name, 1) as i32, 15);
                 if !taken.iter().any(|t| t.x < label.right() && label.x < t.right() && t.y < label.bottom() && label.y < t.bottom()) {
                     c.text_shadow(xi + 9, yi - 6, &o.name, pal::WHITE, &SMALL);
@@ -149,7 +150,7 @@ pub fn map(d: &mut Draw, g: &mut Game) {
     }
     // the rover as the operator sees it
     let (rx, ry) = to_screen(pose.lon, pose.lat);
-    let th = pose.heading as f64 * DEG;
+    let th = (pose.heading as f64 + g.grid_deg(pose.lon, pose.lat)) * DEG;
     let (s, co) = (th.sin(), th.cos());
     let tip = (rx + 11.0 * s, ry - 11.0 * co);
     let (l1, l2) = ((rx - 7.0 * co - 6.0 * s, ry - 7.0 * s + 6.0 * co), (rx + 7.0 * co - 6.0 * s, ry + 7.0 * s + 6.0 * co));
@@ -165,6 +166,14 @@ pub fn map(d: &mut Draw, g: &mut Game) {
         c.hline(x as i32 + 3, y as i32, 6, pal::AMBER);
         c.vline(x as i32, y as i32 - 8, 6, pal::AMBER);
         c.vline(x as i32, y as i32 + 3, 6, pal::AMBER);
+    }
+    // the middle of a map that was moved away from the rover: where the key W puts a waypoint (a global map has no middle)
+    if g.map.centre.is_some() && !g.map.is_global() {
+        let (x, y) = to_screen(view.lon_c, view.lat_c);
+        c.hline(x as i32 - 12, y as i32, 8, pal::CYAN);
+        c.hline(x as i32 + 5, y as i32, 8, pal::CYAN);
+        c.vline(x as i32, y as i32 - 12, 8, pal::CYAN);
+        c.vline(x as i32, y as i32 + 5, 8, pal::CYAN);
     }
     // scale bar and north
     let mpp = view.m_per_px();
@@ -218,9 +227,10 @@ fn side(d: &mut Draw, g: &mut Game, pose: &crate::telemetry::Pose) {
     d.ui.button(c, Rect::new(SIDE.x + 118, y, 52, 18), "GLOBAL", Act::Key(Key::Char('g'), Mods::NONE), g.map.is_global());
     d.ui.button(c, Rect::new(SIDE.x + 174, y, 54, 18), "FOLLOW", Act::Key(Key::Char('c'), Mods::NONE), g.map.centre.is_none());
     y += 24;
-    let extent = EXTENTS_KM[g.map.zoom];
+    let extent = g.map.extent_km;
     let extent_text = if extent <= 0.0 { "whole planet".to_string() } else { format!("{} across", d.prefs.units.fmt(Q::Length, extent * 1000.0)) };
     txt(c, SIDE.x + 8, y, &format!("scale: {}", extent_text), pal::DIM);
+    d.ui.button(c, Rect::new(SIDE.x + 174, y - 3, 54, 16), "E TYPE", Act::Key(Key::Char('e'), Mods::NONE), false);
     y += 16;
 
     // under the mouse
@@ -238,6 +248,7 @@ fn side(d: &mut Draw, g: &mut Game, pose: &crate::telemetry::Pose) {
             let col = if sl > 25.0 { pal::RED } else if sl > 14.0 { pal::AMBER } else { pal::GREEN };
             txt(c, SIDE.x + 8, y + 42, &format!("slope {}", d.prefs.units.fmt(Q::Slope, sl as f64)), col);
             let (dist, brg) = dist_bearing(pose.lon, pose.lat, lon, lat);
+            let brg = wrap360(brg - g.grid_deg(pose.lon, pose.lat));
             txt(c, SIDE.x + 8, y + 56, &format!("from rover {} at {:03.0}\u{b0}", d.prefs.units.fmt(Q::Length, dist), brg), pal::DIM);
         }
         None => {
@@ -268,6 +279,7 @@ fn side(d: &mut Draw, g: &mut Game, pose: &crate::telemetry::Pose) {
     d.ui.button(c, Rect::new(SIDE.x + 62, y, 52, 18), "UNDO", Act::Key(Key::Backspace, Mods::NONE), false);
     d.ui.button(c, Rect::new(SIDE.x + 118, y, 52, 18), "CLEAR", Act::Key(Key::Delete, Mods::NONE), false);
     d.ui.button(c, Rect::new(SIDE.x + 174, y, 54, 18), "STOP", Act::Key(Key::Char('s'), Mods::NONE), false);
+    d.ui.button(c, Rect::new(SIDE.x + 6, y + 22, 222, 18), "W  WAYPOINT AT THE CROSS", Act::Key(Key::Char('w'), Mods::NONE), false);
     // legend
     let legend = legend(g.map.layer, g.map.range());
     if !legend.is_empty() {
@@ -342,8 +354,14 @@ fn profile_strip(d: &mut Draw, g: &mut Game, pose: &crate::telemetry::Pose, ov: 
 
 pub fn map_key(g: &mut Game, k: Key, m: Mods) -> bool {
     let view = view_geom(g);
+    let pace = m.pace();
+    // an arrow key moves the map by a fortieth of the view, with Shift by a quarter (as a plain key did before), with Ctrl by 1/400
+    let frac = pace.pick(0.0025, 0.025, 0.25);
     let pan = |g: &mut Game, dx: f64, dy: f64| {
-        let (lon, lat) = view.to_lonlat(view.w as f64 / 2.0 + dx * view.w as f64 * 0.25, view.h as f64 / 2.0 + dy * view.h as f64 * 0.25);
+        if g.map.is_global() {
+            return;
+        }
+        let (lon, lat) = view.to_lonlat(view.w as f64 / 2.0 + dx * view.w as f64 * frac, view.h as f64 / 2.0 + dy * view.h as f64 * frac);
         g.map.centre = Some((lon, lat));
     };
     match k {
@@ -351,10 +369,10 @@ pub fn map_key(g: &mut Game, k: Key, m: Mods) -> bool {
         Key::Right => pan(g, 1.0, 0.0),
         Key::Up => pan(g, 0.0, -1.0),
         Key::Down => pan(g, 0.0, 1.0),
-        Key::Char('+') | Key::Char('=') | Key::PageUp => g.map.zoom_in(),
-        Key::Char('-') | Key::Char('_') | Key::PageDown => g.map.zoom_out(),
+        Key::Char('+') | Key::Char('=') | Key::PageUp => g.map.zoom_in(pace),
+        Key::Char('-') | Key::Char('_') | Key::PageDown => g.map.zoom_out(pace),
         Key::Char('g') => {
-            g.map.zoom = EXTENTS_KM.len() - 1;
+            g.map.extent_km = 0.0;
             g.map.centre = None;
         }
         Key::Char('c') | Key::Home => g.map.centre = None,
@@ -364,6 +382,19 @@ pub fn map_key(g: &mut Game, k: Key, m: Mods) -> bool {
             g.plan.pop();
         }
         Key::Delete | Key::Char('x') => g.plan.clear(),
+        // the keyboard's way to what a click does: the arrow keys move the map, W puts a waypoint at its middle
+        Key::Char('w') => match g.map.centre {
+            _ if g.map.is_global() => g.say("zoom in first: W adds a waypoint at the cross in the middle of a map that is not global"),
+            // the middle as drawn (near a pole it is kept 2 degrees short of it), where the cross is
+            Some(_) => match g.add_waypoint(view.lon_c, view.lat_c) {
+                Ok(()) => {
+                    let n = g.plan.len();
+                    g.say(&format!("waypoint {} added at the middle of the map: Enter sends the plan", n));
+                }
+                Err(e) => g.say(&e),
+            },
+            None => g.say("move the map first (arrow keys, or drag it): W adds a waypoint at the cross in its middle"),
+        },
         _ => return false,
     }
     true
@@ -388,10 +419,13 @@ pub fn map_move(g: &mut Game, x: i32, y: i32, buttons_down: bool) {
         let (dx, dy) = (x - from.0, y - from.1);
         if dx.abs() + dy.abs() > 4 || g.map.drag_moved {
             g.map.drag_moved = true;
-            // the view of the current centre, not the last drawn one: several moves can arrive between two frames
-            let view = view_geom(g);
-            let (lon, lat) = view.to_lonlat(view.w as f64 / 2.0 - dx as f64, view.h as f64 / 2.0 - dy as f64);
-            g.map.centre = Some((lon, lat));
+            // the view of the current centre, not the last drawn one: several moves can arrive between two frames; a
+            // global map shows the same whole planet wherever its centre is, so it has nothing to move
+            if !g.map.is_global() {
+                let view = view_geom(g);
+                let (lon, lat) = view.to_lonlat(view.w as f64 / 2.0 - dx as f64, view.h as f64 / 2.0 - dy as f64);
+                g.map.centre = Some((lon, lat));
+            }
             g.map.drag_from = Some((x, y));
         }
     }
@@ -439,11 +473,11 @@ pub fn map_release(g: &mut Game, x: i32, y: i32, button: u8) {
     }
 }
 
-pub fn map_wheel(g: &mut Game, dy: i32) {
+pub fn map_wheel(g: &mut Game, dy: i32, pace: Pace) {
     if dy > 0 {
-        g.map.zoom_in();
+        g.map.zoom_in(pace);
     } else if dy < 0 {
-        g.map.zoom_out();
+        g.map.zoom_out(pace);
     }
 }
 

@@ -1,6 +1,7 @@
 //! A running game: the simulation, the 3D terrain around the rover, and everything the operator is looking at
 //! (camera direction, plan, chart and map settings).
 
+use crate::astro::{az_el, Astro};
 use crate::audio::SoundParams;
 use crate::chaos::Chaos;
 use crate::ctx::{Stage, TileId};
@@ -9,10 +10,13 @@ use crate::ground::{Ground, PlanetGround};
 use crate::mapview::MapState;
 use crate::prefs::Prefs;
 use crate::render::*;
+use crate::rover::LOW_RANGE_MAX_LEG_M;
 use crate::session::{self, Assets, Loaded};
 use crate::sim::{Sim, MAX_WAYPOINTS};
+use crate::sky::{Point, SkyBody};
 use crate::telemetry::{Pose, Reading};
 use crate::terrain::{Terrain, MAT_SAND};
+use crate::ui::Pace;
 use crate::util::*;
 use crate::world::{self, Conditions};
 use std::collections::HashMap;
@@ -23,10 +27,17 @@ use std::sync::{Arc, Mutex};
 pub const EYE_M: f64 = 2.0;
 /// How far a camera-direction waypoint goes (cycled with a key).
 pub const AHEAD_M: [f64; 6] = [30.0, 100.0, 300.0, 1000.0, 3000.0, 10_000.0];
-/// Picture sizes (width, height) the camera is rendered at; the screen shows them scaled up.
-pub const RESOLUTIONS: [(usize, usize); 3] = [(320, 176), (480, 264), (640, 352)];
+/// Picture sizes (width, height) the camera is rendered at; the screen shows them scaled up to the 800x420 picture, so they
+/// are all of that shape.
+pub const RESOLUTIONS: [(usize, usize); 3] = [(320, 168), (480, 252), (640, 336)];
 pub const CHART_WINDOWS_S: [f64; 7] = [300.0, 900.0, 3600.0, 3.0 * 3600.0, 6.0 * 3600.0, 24.0 * 3600.0, 0.0];
+/// The shortest and the longest window that a chart can be zoomed or typed to, seconds: three samples of the ten-second
+/// period, and some two months.
+pub const CHART_WINDOW_MIN_S: f64 = 30.0;
+pub const CHART_WINDOW_MAX_S: f64 = 6.0e6;
 pub const MAX_SPEED_KMH: f64 = 25.0;
+/// The slowest speed limit: the 0.2 m/s that the rover keeps as its slowest drive.
+pub const MIN_SPEED_KMH: f64 = 0.72;
 /// The drawn terrain is rebuilt around the rover when it is this far (times 1.2) from the centre of its map windows.
 const REBASE_DRAWN_M: f64 = 25_000.0;
 
@@ -71,24 +82,69 @@ impl Page {
 pub struct CameraView {
     /// Compass bearing the camera looks at, degrees clockwise from north.
     pub az: f64,
+    /// Degrees above the horizon: up to 90, the zenith.
     pub el: f64,
     /// Horizontal field of view, degrees.
     pub fov: f64,
     pub mode: CamMode,
     pub ahead: usize,
+    /// Names of the bodies in the sky are written on the picture.
+    pub labels: bool,
+    /// The body in the sky that the camera was last pointed at (empty: none).
+    pub body: &'static str,
 }
 
 impl CameraView {
-    pub const FOV_MIN: f64 = 6.0;
-    pub const FOV_MAX: f64 = 110.0;
+    /// A hundredth of a degree is a telescope: Earth, Jupiter and Deimos show as discs (the ground is only magnified: the
+    /// terrain has nothing finer than its 12 cm cells); 180 degrees is a fish-eye that shows the whole sky down to the horizon.
+    pub const FOV_MIN: f64 = 0.01;
+    pub const FOV_MAX: f64 = 180.0;
+    pub const EL_MAX: f64 = 90.0;
 
     pub fn new(heading: f64) -> CameraView {
-        CameraView { az: heading, el: 0.0, fov: 70.0, mode: CamMode::Visible, ahead: 1 }
+        CameraView { az: heading, el: 0.0, fov: 70.0, mode: CamMode::Visible, ahead: 1, labels: false, body: "" }
+    }
+
+    /// The field of view for a readout, with as many decimals as a narrow view needs to be told from the next one.
+    pub fn fov_text(&self) -> String {
+        match self.fov {
+            f if f < 0.1 => format!("{:.3}\u{b0}", f),
+            f if f < 1.0 => format!("{:.2}\u{b0}", f),
+            f if f < 10.0 => format!("{:.1}\u{b0}", f),
+            f => format!("{:.0}\u{b0}", f),
+        }
+    }
+
+    /// Decimals of the degrees of the aim in a readout: a view of a few degrees is aimed in steps of a few thousandths.
+    pub fn aim_decimals(&self) -> usize {
+        match self.fov {
+            f if f < 0.1 => 5,
+            f if f < 1.0 => 3,
+            f if f < 10.0 => 2,
+            _ => 1,
+        }
+    }
+
+    /// Degrees that one press of an arrow key turns the camera: a fourteenth of the view at the coarse step (Shift), what a
+    /// plain key turned before; a tenth of that at the plain key (some six pixels of the picture), a hundredth at the finest (Ctrl).
+    pub fn turn_step(&self, pace: Pace) -> f64 {
+        self.fov / 14.0 * pace.pick(0.01, 0.1, 1.0)
+    }
+
+    /// What one press of a zoom key (or one turn of the wheel) multiplies the field of view by: 15 % narrower at the coarse
+    /// step (Shift), what a plain key did before, a fifth of that at the plain key and a twentieth at the finest (Ctrl). A
+    /// turn of the wheel goes further than a key press.
+    pub fn zoom_factor(pace: Pace, wheel: bool) -> f64 {
+        if wheel {
+            pace.pick(0.98, 0.92, 0.8)
+        } else {
+            pace.pick(0.85f64.powf(0.04), 0.85f64.powf(0.2), 0.85)
+        }
     }
 
     pub fn turn(&mut self, d_az: f64, d_el: f64) {
         self.az = wrap360(self.az + d_az);
-        self.el = (self.el + d_el).clamp(-45.0, 85.0);
+        self.el = (self.el + d_el).clamp(-45.0, Self::EL_MAX);
     }
 
     pub fn zoom(&mut self, factor: f64) {
@@ -96,14 +152,76 @@ impl CameraView {
     }
 }
 
+/// What the camera picture shows of the sky, kept with the picture: the labels follow the picture, not the controls
+/// (which move on while the game is paused or between two pictures).
+#[derive(Clone, Debug)]
+pub struct SkyShot {
+    pub az: f64,
+    pub el: f64,
+    pub fov: f64,
+    pub bodies: Vec<SkyBody>,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ChartState {
     pub sel: usize,
+    /// The preset of `CHART_WINDOWS_S` that gives the length of the window, unless `custom_s` does.
     pub window: usize,
+    /// The length of the window in seconds after a zoom or a typed length (0: that of the preset).
+    pub custom_s: f64,
     /// Seconds the window is scrolled back from the newest sample.
     pub back_s: f64,
     /// Newest sample time at the previous draw, used to keep a scrolled-back window in place.
     pub last_seen: f64,
+}
+
+impl ChartState {
+    /// The length of the window in seconds; `all` is the length of the whole history, which the last preset shows.
+    pub fn window_s(&self, all: f64) -> f64 {
+        if self.custom_s > 0.0 {
+            return self.custom_s;
+        }
+        match CHART_WINDOWS_S[self.window.min(CHART_WINDOWS_S.len() - 1)] {
+            w if w > 0.0 => w,
+            _ => all.max(10.0),
+        }
+    }
+
+    /// Takes one of the presets (and goes back to the newest samples).
+    pub fn set_preset(&mut self, i: usize) {
+        self.window = i.min(CHART_WINDOWS_S.len() - 1);
+        self.custom_s = 0.0;
+        self.back_s = 0.0;
+    }
+
+    /// A window of the typed length: 0 or less shows the whole history, others stay between the shortest and the longest window
+    /// (the length of a preset is the preset).
+    pub fn set_window_s(&mut self, s: f64) {
+        if s.is_nan() {
+            return;
+        }
+        if s <= 0.0 {
+            self.window = CHART_WINDOWS_S.len() - 1;
+            self.custom_s = 0.0;
+            return;
+        }
+        let s = s.clamp(CHART_WINDOW_MIN_S, CHART_WINDOW_MAX_S);
+        match CHART_WINDOWS_S[..CHART_WINDOWS_S.len() - 1].iter().position(|w| (w - s).abs() < 1e-6) {
+            Some(i) => {
+                self.window = i;
+                self.custom_s = 0.0;
+            }
+            None => self.custom_s = s,
+        }
+    }
+
+    /// The window one step longer or shorter: a tenth of its length, three times at the coarse pace (Shift; about what the
+    /// steps between the presets were), a hundredth at the finest (Ctrl). `all` as for `window_s`.
+    pub fn zoom_window(&mut self, longer: bool, pace: Pace, all: f64) {
+        let factor = pace.pick(1.01, 1.1, 3.0);
+        let now = self.window_s(all);
+        self.set_window_s(if longer { now * factor } else { now / factor });
+    }
 }
 
 struct CondCache {
@@ -120,6 +238,8 @@ struct RebaseJob {
     done: AtomicBool,
     /// The frame of the simulation (see `Sim::ground_gen`) when the job began.
     gen: u64,
+    /// The randomness the terrain of the job is built with.
+    chaos: Chaos,
 }
 
 pub struct Game {
@@ -139,6 +259,8 @@ pub struct Game {
     pub paused: bool,
     pub frame: u32,
     pub picture: Option<Image>,
+    /// The sky of `picture`: where the camera looked and which bodies were where.
+    pub sky_shot: Option<SkyShot>,
     /// Real time (seconds in this game) at which `picture` was drawn.
     pub picture_at: f64,
     pub render_ms: f32,
@@ -190,6 +312,7 @@ impl Game {
             paused: false,
             frame: 0,
             picture: None,
+            sky_shot: None,
             picture_at: -1.0,
             render_ms: 50.0,
             auto_res: 1,
@@ -260,6 +383,12 @@ impl Game {
                 if job.gen != self.sim.ground_gen() {
                     return;
                 }
+                // the randomness was changed while the terrain was being built: its details are those of the old level
+                if job.chaos != self.sim.chaos {
+                    self.sim.rebase_failed();
+                    self.refresh_terrain = true;
+                    return;
+                }
                 match job.result.lock().ok().and_then(|mut r| r.take()) {
                     Some(Ok((ground, terrain))) => {
                         self.sim.install_ground(ground);
@@ -302,8 +431,9 @@ impl Game {
             request = request.or(Some((pose.lon, pose.lat)));
         }
         if let Some((lon, lat)) = request {
-            let job = Arc::new(RebaseJob { result: Mutex::new(None), done: AtomicBool::new(false), gen: self.sim.ground_gen() });
-            let (j, assets, chaos) = (job.clone(), self.assets.clone(), self.sim.chaos);
+            let chaos = self.sim.chaos;
+            let job = Arc::new(RebaseJob { result: Mutex::new(None), done: AtomicBool::new(false), gen: self.sim.ground_gen(), chaos });
+            let (j, assets) = (job.clone(), self.assets.clone());
             std::thread::spawn(move || {
                 let r = build_world(&assets, chaos, anchor, lon, lat);
                 if let Ok(mut g) = j.result.lock() {
@@ -346,7 +476,8 @@ impl Game {
     /// A terrain job that has finished, as if it had been running since the simulation was at frame `gen`.
     #[cfg(test)]
     pub(crate) fn inject_finished_rebase(&mut self, built: (Arc<dyn Ground>, Terrain), gen: u64) {
-        self.rebase = Some(Arc::new(RebaseJob { result: Mutex::new(Some(Ok(built))), done: AtomicBool::new(true), gen }));
+        let chaos = self.sim.chaos;
+        self.rebase = Some(Arc::new(RebaseJob { result: Mutex::new(Some(Ok(built))), done: AtomicBool::new(true), gen, chaos }));
     }
 
     /// Starts the download of the CTX tiles around the rover when it nears them (or stands on one that is missing).
@@ -413,6 +544,28 @@ impl Game {
         self.reading.as_ref().map(|(_, r)| r)
     }
 
+    /// The quality of the radio link as the operator gets it now: the real `link` quality after the radio level of the
+    /// preferences (see `radio`).
+    pub fn radio_of(&self, prefs: &Prefs, link: f32) -> f32 {
+        crate::radio::quality(prefs.radio, link, &self.sim.chaos, self.real_t)
+    }
+
+    /// Changes how random this game is while it runs (the settings do it when the game was started with
+    /// `--allow-params-edit`; the seed stays). The weather, the hazards and the noise of the sensors follow from the next
+    /// moment, the details of the terrain when it has been built again, which starts at once. A saved game keeps the new
+    /// level.
+    pub fn set_random_level(&mut self, level: f32) {
+        let chaos = Chaos::new(level, self.sim.chaos.seed);
+        if chaos == self.sim.chaos {
+            return;
+        }
+        self.sim.chaos = chaos;
+        self.cond = None;
+        self.reading = None;
+        self.refresh_terrain = true;
+        self.dirty = true;
+    }
+
     pub fn sound_params(&mut self, prefs: &Prefs) -> SoundParams {
         let blackout = self.sim.blackout().is_some();
         // the ground under the wheels as the operator sees the rover, not as it is now
@@ -421,8 +574,9 @@ impl Game {
         let sand = if self.sim.ground().material(x, y) == MAT_SAND { 1.0 } else { 0.35 };
         let speed = self.sim.view_pose().speed;
         let base = SoundParams { volume: prefs.volume, muted: prefs.muted, blackout, sand, speed_ms: speed, ..Default::default() };
-        match self.reading() {
-            Some(r) => SoundParams { wind_ms: r.env.wind_ms, pressure_pa: r.env.pressure_pa, dust_tau: r.env.tau, link_quality: r.link.quality, ..base },
+        let seen = self.reading().map(|r| (r.env.wind_ms, r.env.pressure_pa, r.env.tau, r.link.quality));
+        match seen {
+            Some((wind_ms, pressure_pa, dust_tau, link)) => SoundParams { wind_ms, pressure_pa, dust_tau, link_quality: self.radio_of(prefs, link), ..base },
             None => base,
         }
     }
@@ -439,7 +593,8 @@ impl Game {
         let ground = self.terrain.sample(x, y);
         let surf = world::surface_of(ground.albedo, ground.ti);
         let site = Site { lon: pose.lon, lat: pose.lat, alt_m: ground.h as f64 };
-        if let Some(cond) = world::conditions(&self.assets.astro, &self.sim.chaos, site, tv, &surf) {
+        let grid = self.terrain.gen.world.convergence(x, y);
+        if let Some(cond) = world::conditions(&self.assets.astro, &self.sim.chaos, site, grid, tv, &surf) {
             let lut = ThermalLut::new(
                 pose.lat,
                 declination(cond.sky.ls_deg),
@@ -448,7 +603,8 @@ impl Game {
                 cond.env.pressure_pa as f64,
                 (cond.sky.ltst_h - 12.0) * TAU / 24.0,
                 cond.env.air_temp_c + 273.15,
-                Some((surf.albedo, surf.ti, cond.env.ground_temp_c + 273.15)),
+                // ground under frost is held at the frost point: the sensor value says nothing about the bare ground
+                if cond.env.ice_cover > 0.05 { None } else { Some((surf.albedo, surf.ti, cond.env.ground_temp_c + 273.15)) },
             );
             self.cond = Some(CondCache { t: tv, x, y, gen_id, cond, lut });
         }
@@ -493,7 +649,9 @@ impl Game {
         }
         self.cloud_t = tv;
         let sky = self.assets.sky.as_ref();
-        let scene = Scene { terrain: &self.terrain, sky: &cc.cond.model, stars: sky.map(|s| &s.catalog), milky: sky.and_then(|s| s.milkyway.as_ref()), objects: &insts, env: &cc.cond.env, thermal: &cc.lut, cloud_shift: self.cloud_shift };
+        let relay = relay_in_sky(&self.assets.astro, &cc.cond, tv, &pose);
+        let bodies = cc.cond.model.bodies(&relay);
+        let scene = Scene { terrain: &self.terrain, sky: &cc.cond.model, stars: sky.map(|s| &s.catalog), milky: sky.and_then(|s| s.milkyway.as_ref()), objects: &insts, env: &cc.cond.env, thermal: &cc.lut, cloud_shift: self.cloud_shift, relay };
         let cam = Camera { x, y, z: self.terrain.height(x, y) as f64 + EYE_M, yaw: self.cam.az * DEG, pitch: self.cam.el * DEG, fov: self.cam.fov * DEG };
         self.frame = self.frame.wrapping_add(1);
         let set = Settings { w, h, mode: self.cam.mode, gain: auto_gain(&cc.cond.model, self.cam.mode), frame: self.frame, max_range: 80_000.0 };
@@ -502,6 +660,7 @@ impl Game {
         let ms = t0.elapsed().as_secs_f32() * 1000.0;
         self.render_ms = if self.picture.is_some() { 0.8 * self.render_ms + 0.2 * ms } else { ms };
         self.picture = Some(img);
+        self.sky_shot = Some(SkyShot { az: self.cam.az, el: self.cam.el, fov: self.cam.fov, bodies });
         self.picture_at = self.real_t;
         self.dirty = false;
         self.adapt_resolution(prefs);
@@ -538,18 +697,51 @@ impl Game {
         self.cond.as_ref().map(|c| &c.cond)
     }
 
+    /// What is above the horizon now: the Sun, lit moons, planets and the relay orbiters, as seen from the rover.
+    pub fn sky_bodies(&self) -> Vec<SkyBody> {
+        let Some(cc) = self.cond.as_ref() else { return Vec::new() };
+        let relay = relay_in_sky(&self.assets.astro, &cc.cond, self.sim.view_time(), &self.sim.view_pose());
+        cc.cond.model.bodies(&relay)
+    }
+
+    /// Turns the camera to the next (`step` 1) or previous (-1) body in the sky. Returns what it points at: the name, the
+    /// elevation (degrees) and the magnitude; `None` when the sky is not known yet.
+    pub fn point_at_body(&mut self, step: i32) -> Option<(&'static str, f64, f32)> {
+        let bodies = self.sky_bodies();
+        if bodies.is_empty() {
+            return None;
+        }
+        let n = bodies.len() as i32;
+        let at = bodies.iter().position(|b| b.name == self.cam.body).map_or(if step > 0 { -1 } else { 0 }, |i| i as i32);
+        let b = &bodies[(at + step).rem_euclid(n) as usize];
+        let (az, el) = az_el(b.dir);
+        self.cam.az = wrap360(az / DEG);
+        self.cam.el = (el / DEG).clamp(-45.0, CameraView::EL_MAX);
+        self.cam.body = b.name;
+        self.dirty = true;
+        Some((b.name, el / DEG, b.mag))
+    }
+
     // ---------------------------------------------------------------------------------------------
     // commands
 
     pub fn add_waypoint(&mut self, lon: f64, lat: f64) -> Result<(), String> {
-        if self.plan.len() >= MAX_WAYPOINTS {
+        let low = self.sim.gear_commanded();
+        if self.plan.len() >= MAX_WAYPOINTS && !low {
             return Err(format!("a command holds at most {} waypoints: send or clear the plan first", MAX_WAYPOINTS));
         }
-        let (lon, lat) = (wrap180(lon), lat.clamp(-89.0, 89.0));
-        let from = self.plan.last().copied().unwrap_or_else(|| {
-            let p = self.sim.view_pose();
-            (p.lon, p.lat)
-        });
+        let (lon, lat) = (wrap180(lon), lat.clamp(-90.0, 90.0));
+        let rover = self.sim.view_pose();
+        if low {
+            // the reductor drives one waypoint at a time, from the rover: a new one takes the place of the one planned
+            if dist_bearing(rover.lon, rover.lat, lon, lat).0 > LOW_RANGE_MAX_LEG_M {
+                return Err(format!("reductor mode: a waypoint is at most {:.0} km from the rover", LOW_RANGE_MAX_LEG_M / 1000.0));
+            }
+            self.plan.clear();
+            self.plan.push((lon, lat));
+            return Ok(());
+        }
+        let from = self.plan.last().copied().unwrap_or((rover.lon, rover.lat));
         if dist_bearing(from.0, from.1, lon, lat).0 > crate::sim::MAX_LEG_M {
             return Err(format!("too far: a waypoint is at most {:.0} km from the one before it (or from the rover)", crate::sim::MAX_LEG_M / 1000.0));
         }
@@ -560,9 +752,17 @@ impl Game {
     /// A waypoint straight ahead along the camera bearing from the rover as the operator sees it.
     pub fn add_waypoint_ahead(&mut self) -> Result<(), String> {
         let p = self.sim.view_pose();
-        let from = self.plan.last().copied().unwrap_or((p.lon, p.lat));
-        let (lon, lat) = destination(from.0, from.1, self.cam.az, AHEAD_M[self.cam.ahead]);
+        let from = if self.sim.gear_commanded() { (p.lon, p.lat) } else { self.plan.last().copied().unwrap_or((p.lon, p.lat)) };
+        let (lon, lat) = destination(from.0, from.1, self.cam.az + self.grid_deg(from.0, from.1), AHEAD_M[self.cam.ahead]);
         self.add_waypoint(lon, lat)
+    }
+
+    /// The true azimuth, degrees, of the north of the grid the camera and the rover heading are in, at a place: near a
+    /// pole the meridians converge, and a bearing of the grid is not one measured from the north of the place.
+    pub fn grid_deg(&self, lon: f64, lat: f64) -> f64 {
+        let world = &self.terrain.gen.world;
+        let (x, y) = world.to_xy(lon, lat);
+        world.convergence(x, y) / DEG
     }
 
     pub fn send_plan(&mut self) -> Result<u32, String> {
@@ -578,6 +778,43 @@ impl Game {
         self.sim.send_stop()
     }
 
+    /// Engages the reductor (the low range) or leaves it. When it is engaged with exactly one waypoint in the plan, that
+    /// drive is sent behind it, so that one key does both.
+    pub fn toggle_reductor(&mut self) -> Result<String, String> {
+        let low = !self.sim.gear_commanded();
+        let id = self.sim.send_gear(low)?;
+        if !low {
+            return Ok(format!("reductor off #{}: normal driving once it has arrived", id));
+        }
+        if self.plan.len() != 1 {
+            return Ok(format!("reductor on #{}: now plan one waypoint up to 1 km away and send it", id));
+        }
+        match self.send_plan() {
+            Ok(drive) => Ok(format!("reductor on #{} and the drive #{} sent", id, drive)),
+            Err(e) => Ok(format!("reductor on #{}, but the drive was not sent: {}", id, e)),
+        }
+    }
+
+    /// The panic button: the rover stops, finds a way out within a kilometre and drives it.
+    pub fn send_recover(&mut self) -> Result<u32, String> {
+        self.sim.send_recover()
+    }
+
+    /// The panic key: sends the recovery and says so.
+    pub fn press_recover(&mut self) {
+        let text = match self.send_recover() {
+            Ok(id) => format!("RECOVER #{} sent: the rover plans its way out when it arrives, in {}", id, crate::units::fmt_duration(self.sim.uplink_s())),
+            Err(e) => e,
+        };
+        self.say(&text);
+    }
+
+    /// Changes the climb ability of the rover while the game runs (the settings do it when the game was started with
+    /// `--allow-params-edit`). The rover feels it at once, and a saved game keeps the new value.
+    pub fn set_max_slope(&mut self, deg: f64) {
+        self.sim.set_max_slope(deg);
+    }
+
     pub fn send_speed(&mut self) -> Result<u32, String> {
         self.sim.send_speed(self.speed_kmh / 3.6)
     }
@@ -589,9 +826,24 @@ impl Game {
         self.sim.send_cancel(id)
     }
 
-    pub fn adjust_speed(&mut self, delta_kmh: f64) {
-        self.speed_kmh = (self.speed_kmh + delta_kmh).clamp(1.0, MAX_SPEED_KMH);
+    /// One step of the speed limit up (`dir` +1) or down (-1): a tenth of a km/h, a whole one at the coarse step (Shift,
+    /// what a plain key did before), a hundredth at the finest (Ctrl).
+    pub fn adjust_speed(&mut self, pace: Pace, dir: f64) {
+        self.set_speed(self.speed_kmh + dir * pace.pick(0.01, 0.1, 1.0));
     }
+
+    /// Sets the speed limit of the next drives, km/h, to a hundredth and within what the rover can do.
+    pub fn set_speed(&mut self, kmh: f64) {
+        if kmh.is_finite() {
+            self.speed_kmh = ((kmh * 100.0).round() / 100.0).clamp(MIN_SPEED_KMH, MAX_SPEED_KMH);
+        }
+    }
+}
+
+/// The relay orbiters as points of light in the sky of the rover at a time, those that are above the horizon and lit by the Sun.
+fn relay_in_sky(astro: &Astro, cond: &Conditions, unix: f64, pose: &Pose) -> Vec<Point> {
+    let sights = crate::comms::relay_sights(astro, crate::clock::et_from_unix(unix), pose.lon, pose.lat, pose.alt as f64);
+    sights.into_iter().filter_map(|s| cond.model.relay_point(&crate::comms::RelaySight { dir: crate::astro::to_grid(s.dir, cond.grid), ..s })).collect()
 }
 
 /// Generator, ground and terrain with the map windows centred on a place, in the frame anchored at `anchor` (the heavy
@@ -624,7 +876,7 @@ mod tests {
         c.turn(20.0, 0.0);
         assert!((c.az - 10.0).abs() < 1e-9);
         c.turn(0.0, 500.0);
-        assert_eq!(c.el, 85.0);
+        assert_eq!(c.el, 90.0, "the camera can look straight up");
         c.turn(0.0, -500.0);
         assert_eq!(c.el, -45.0);
         for _ in 0..50 {
@@ -635,5 +887,262 @@ mod tests {
             c.zoom(2.0);
         }
         assert_eq!(c.fov, CameraView::FOV_MAX);
+
+        // one press of + or - zooms by 15 %: the whole range, one degree to the whole sky, takes about 30 presses
+        let mut c = CameraView::new(0.0);
+        let mut presses = 0;
+        while c.fov > 1.0 {
+            c.zoom(0.85);
+            presses += 1;
+            assert!(presses <= 30, "the default view is still {} degrees wide after 30 presses", c.fov);
+        }
+        let mut presses = 0;
+        while c.fov < 180.0 {
+            c.zoom(1.0 / 0.85);
+            presses += 1;
+            assert!(presses <= 36, "one degree is still {} degrees wide after 36 presses", c.fov);
+        }
+    }
+
+    /// A game at Gale on the real data at a moment, or `None` when the data or Gale's CTX tile is not on this computer.
+    fn gale_game(unix: f64) -> Option<Game> {
+        let data = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data");
+        let assets = Arc::new(Assets::open(&data).ok()?);
+        let (lon, lat) = (137.4417, -4.5895);
+        if !assets.geo.ctx.is_ready(crate::ctx::TileId::containing(lon, lat)?) {
+            eprintln!("SKIP: the Gale CTX tile is not on this computer");
+            return None;
+        }
+        assets.geo.ctx.set_offline(true);
+        let spec = crate::sim::StartSpec { lon, lat, unix, heading_deg: 0.0, max_slope_deg: crate::rover::SLOPE_DEFAULT_DEG };
+        let loaded = session::load_blocking(assets.clone(), session::Request::New { spec, chaos: Chaos::deterministic() }).ok()?;
+        Some(Game::new(assets, loaded))
+    }
+
+    #[test]
+    fn a_new_random_level_keeps_the_seed_and_the_terrain_is_built_again_with_it() {
+        let Some(mut g) = gale_game(crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0)) else { return };
+        let seed = g.sim.chaos.seed;
+        assert_eq!(g.sim.chaos.level(), 0.0, "the helper starts a deterministic game");
+        g.dirty = false;
+        g.set_random_level(0.0);
+        assert!(!g.refresh_terrain && !g.dirty, "the same level changes nothing");
+        g.set_random_level(1.5);
+        assert_eq!((g.sim.chaos.level(), g.sim.chaos.seed), (1.5, seed), "the level is new and the seed is the game's");
+        let saved = g.sim.state();
+        assert_eq!((saved.level, saved.seed), (1.5, seed), "a saved game keeps the new level");
+        assert!(g.refresh_terrain && g.dirty);
+        assert_eq!(g.terrain.gen.chaos.level(), 0.0, "the ground on show is the old one until the new one is built");
+        let wait_until_built = |g: &mut Game| {
+            let t0 = std::time::Instant::now();
+            while (g.terrain.gen.chaos != g.sim.chaos || g.rebuilding()) && t0.elapsed().as_secs() < 180 {
+                g.update(0.05);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(g.terrain.gen.chaos == g.sim.chaos && !g.rebuilding(), "the ground was built again for the level of the game");
+        };
+        wait_until_built(&mut g);
+        assert_eq!(g.terrain.gen.chaos.level(), 1.5);
+
+        // a terrain that finishes after the level changed again belongs to the old level: it is dropped, and built once more
+        let (anchor, pose) = ((g.terrain.gen.world.lon0, g.terrain.gen.world.lat0), g.sim.view_pose());
+        let stale = build_world(&g.assets, g.sim.chaos, anchor, pose.lon, pose.lat).expect("a world for the stale job");
+        let gen = g.sim.ground_gen();
+        let on_show = Arc::as_ptr(&g.terrain.gen);
+        g.inject_finished_rebase(stale, gen);
+        g.set_random_level(0.5);
+        g.update(0.05);
+        assert!(!g.rebuilding(), "the finished job is gone");
+        assert_eq!(Arc::as_ptr(&g.terrain.gen), on_show, "the terrain of the old level was not installed");
+        assert!(g.refresh_terrain, "it is asked for again");
+        wait_until_built(&mut g);
+        assert_eq!(g.terrain.gen.chaos.level(), 0.5);
+    }
+
+    #[test]
+    fn the_camera_goes_to_each_body_of_the_sky_in_turn_and_looks_straight_up() {
+        // local morning at Gale: the Sun is up
+        let Some(mut g) = gale_game(crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0)) else { return };
+        let prefs = Prefs::default();
+        assert!(g.render_camera(&prefs));
+        let bodies = g.sky_bodies();
+        let names: Vec<&str> = bodies.iter().map(|b| b.name).collect();
+        assert_eq!(names.first(), Some(&"Sun"), "{:?}", names);
+        let sun = g.conditions_at_camera().unwrap().sky.sun_el.to_degrees();
+        assert!(sun > 5.0, "the Sun is up: {}", sun);
+
+        let (name, el, mag) = g.point_at_body(1).expect("the sky is known");
+        assert_eq!(name, "Sun");
+        assert!((el - sun).abs() < 0.3 && (g.cam.el - sun).abs() < 0.3, "{} {} {}", el, g.cam.el, sun);
+        assert!(mag < -20.0, "{}", mag);
+        let n = names.len();
+        for _ in 0..n {
+            g.point_at_body(1);
+        }
+        assert_eq!(g.cam.body, "Sun", "after {} presses the list is round again", n);
+        let (last, _, _) = g.point_at_body(-1).unwrap();
+        assert_eq!(last, *names.last().unwrap(), "Shift+K goes backwards from the first body to the last");
+        assert!(g.point_at_body(1).is_some_and(|(first, _, _)| first == "Sun"));
+
+        g.cam.turn(0.0, 500.0);
+        assert_eq!(g.cam.el, 90.0);
+        assert!(g.render_camera(&prefs));
+        let img = g.picture.as_ref().unwrap();
+        assert!(img.depth.iter().all(|d| d.is_infinite()), "nothing but sky overhead");
+    }
+
+    #[test]
+    fn the_sky_labels_belong_to_the_picture_they_are_drawn_on() {
+        let Some(mut g) = gale_game(crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0)) else { return };
+        let prefs = Prefs::default();
+        assert!(g.render_camera(&prefs));
+        let shot = g.sky_shot.clone().expect("a picture has its sky");
+        assert_eq!((shot.az, shot.el, shot.fov), (g.cam.az, g.cam.el, g.cam.fov));
+        assert_eq!(shot.bodies.first().map(|b| b.name), Some("Sun"));
+        // the controls move on (a paused game does not draw): the picture and its sky stay together
+        g.point_at_body(1);
+        g.cam.turn(30.0, 10.0);
+        let kept = g.sky_shot.as_ref().unwrap();
+        assert_eq!((kept.az, kept.el, kept.fov), (shot.az, shot.el, shot.fov));
+        assert_ne!((kept.az, kept.el), (g.cam.az, g.cam.el));
+        // the next picture brings the sky along
+        assert!(g.render_camera(&prefs));
+        let now = g.sky_shot.as_ref().unwrap();
+        assert_eq!((now.az, now.el, now.fov), (g.cam.az, g.cam.el, g.cam.fov));
+    }
+
+    #[test]
+    fn the_camera_draws_every_field_of_view_from_one_degree_to_the_whole_sky() {
+        let Some(mut g) = gale_game(crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0)) else { return };
+        let fovs = [1.0, 6.0, 70.0, 110.0, 111.0, 150.0, 180.0];
+        let prefs = Prefs { quality: 3, ..Prefs::default() };
+
+        // the same direction is the middle of the picture at any field of view, so it sees the same ground
+        g.cam.el = -3.0;
+        let mut ahead = Vec::new();
+        for fov in fovs {
+            g.cam.fov = fov;
+            assert!(g.render_camera(&prefs), "{} degrees", fov);
+            let img = g.picture.as_ref().unwrap();
+            assert_eq!((img.w, img.h), RESOLUTIONS[2]);
+            ahead.push(img.depth[(img.h / 2) * img.w + img.w / 2]);
+            eprintln!("fov {:5.1}: the ground in the middle is {:.1} m away, {:.0} ms", fov, ahead.last().unwrap(), g.render_ms);
+        }
+        assert!(ahead.iter().all(|d| d.is_finite() && (d / ahead[0] - 1.0).abs() < 0.25), "{:?}", ahead);
+
+        // looking straight up through a fish-eye: the whole sky to the horizon, and a little ground in the corners
+        g.cam.el = 90.0;
+        g.cam.fov = 180.0;
+        assert!(g.render_camera(&prefs));
+        let img = g.picture.as_ref().unwrap();
+        let at = |x: usize, y: usize| img.depth[y * img.w + x];
+        assert!(at(img.w / 2, img.h / 2).is_infinite(), "the zenith is sky");
+        for (x, y) in [(0, 0), (img.w - 1, 0), (0, img.h - 1), (img.w - 1, img.h - 1)] {
+            assert!(at(x, y).is_finite(), "the corner ({}, {}) is below the horizon", x, y);
+        }
+
+        // the Sun in the middle of the picture, as a disc that fills a 1 degree view and a point in a fish-eye
+        g.cam.el = 0.0;
+        g.point_at_body(1);
+        assert_eq!(g.cam.body, "Sun");
+        for fov in fovs {
+            g.cam.fov = fov;
+            assert!(g.render_camera(&prefs));
+            let img = g.picture.as_ref().unwrap();
+            let i = ((img.h / 2) * img.w + img.w / 2) * 3;
+            assert!(img.rgb[i..i + 3].iter().all(|&v| v > 240), "{} degrees: the middle of the picture is {:?}", fov, &img.rgb[i..i + 3]);
+        }
+    }
+
+    #[test]
+    fn the_reductor_takes_one_waypoint_up_to_a_kilometre_from_the_rover_and_one_key_sends_it_with_the_gear() {
+        let Some(mut g) = gale_game(crate::clock::unix_from_ymdhms(2021, 3, 10, 20, 42, 0.0)) else { return };
+        let rover = g.sim.view_pose();
+        let at = |bearing: f64, m: f64| destination(rover.lon, rover.lat, bearing, m);
+        let kinds = |g: &Game| g.sim.cmds.iter().map(|c| c.kind.clone()).collect::<Vec<_>>();
+        assert!(!g.sim.gear_commanded());
+        // normal driving: up to ten waypoints, each reached from the one before it
+        for k in 1..=3 {
+            let (lon, lat) = at(90.0, 400.0 * k as f64);
+            g.add_waypoint(lon, lat).unwrap();
+        }
+        assert_eq!(g.plan.len(), 3);
+
+        // the reductor key with a plan of three: the gear is sent and the plan is left for the operator to cut down to one
+        let said = g.toggle_reductor().unwrap();
+        assert!(said.contains("reductor on") && said.contains("plan one waypoint"), "{}", said);
+        assert_eq!((g.plan.len(), kinds(&g).len()), (3, 1));
+        assert!(matches!(kinds(&g)[0], crate::sim::CmdKind::Gear { low: true }) && g.sim.gear_commanded());
+        let e = g.send_plan().unwrap_err();
+        assert!(e.contains("ONE WAYPOINT") && g.sim.cmds.len() == 1, "{}", e);
+
+        // the waypoints now: one at a time, from the rover (not from the one before), at most a kilometre away; a new one replaces it
+        let far = at(90.0, 1500.0);
+        let e = g.add_waypoint(far.0, far.1).unwrap_err();
+        assert!(e.contains("at most 1 km"), "{}", e);
+        assert_eq!(g.plan.len(), 3, "a refused waypoint changes nothing");
+        let (a, b) = (at(0.0, 400.0), at(180.0, 900.0));
+        g.add_waypoint(a.0, a.1).unwrap();
+        assert_eq!(g.plan, vec![a]);
+        g.add_waypoint(b.0, b.1).unwrap();
+        assert_eq!(g.plan, vec![b], "the new waypoint takes the place of the one planned");
+        let beyond_the_first = at(180.0, 1000.0 - 1.0);
+        g.add_waypoint(beyond_the_first.0, beyond_the_first.1).unwrap();
+        assert_eq!(g.plan.len(), 1, "up to a kilometre from the rover, however far from the waypoint it replaces");
+        g.plan.clear();
+        g.cam.ahead = 4;
+        assert!(g.add_waypoint_ahead().unwrap_err().contains("at most 1 km"), "3 km ahead is too far for the reductor");
+        g.cam.ahead = 2;
+        g.add_waypoint_ahead().unwrap();
+        g.add_waypoint_ahead().unwrap();
+        assert_eq!(g.plan.len(), 1, "300 m ahead of the rover again, not 600 m ahead of the first");
+        let ahead = g.plan[0];
+        assert!((dist_bearing(rover.lon, rover.lat, ahead.0, ahead.1).0 - 300.0).abs() < 1.0);
+
+        // the key again: the reductor is left (the plan stays); and once more: with ONE waypoint planned the same key sends the drive
+        let said = g.toggle_reductor().unwrap();
+        assert!(said.contains("reductor off") && !g.sim.gear_commanded() && g.plan.len() == 1, "{}", said);
+        let said = g.toggle_reductor().unwrap();
+        assert!(said.contains("reductor on") && said.contains("drive #"), "{}", said);
+        let k = kinds(&g);
+        assert_eq!(k.len(), 4, "{:?}", k);
+        assert!(matches!(k[2], crate::sim::CmdKind::Gear { low: true }) && matches!(&k[3], crate::sim::CmdKind::Drive { wps, .. } if wps.len() == 1));
+        assert!(g.plan.is_empty(), "the plan was sent");
+    }
+
+    #[test]
+    fn the_panic_key_says_what_it_sent_and_the_max_slope_follows_the_settings_within_its_range() {
+        let Some(mut g) = gale_game(crate::clock::unix_from_ymdhms(2021, 3, 10, 20, 42, 0.0)) else { return };
+        g.press_recover();
+        let said = g.toast_text().unwrap_or_default().to_string();
+        assert!(said.starts_with("RECOVER #1 sent") && said.contains("plans its way out"), "{}", said);
+        assert!(matches!(g.sim.cmds.last().map(|c| &c.kind), Some(crate::sim::CmdKind::Recover { plan: None })), "the rover makes the plan when it arrives");
+        g.press_recover();
+        assert!(g.toast_text().unwrap().starts_with("RECOVER #2"), "it can be pressed again: nothing is refused");
+
+        assert_eq!(g.sim.max_slope(), crate::rover::SLOPE_DEFAULT_DEG);
+        for (asked, got) in [(30.0, 30.0), (3.0, 4.0), (100.0, 60.0), (f64::NAN, crate::rover::SLOPE_DEFAULT_DEG)] {
+            g.set_max_slope(asked);
+            assert_eq!(g.sim.max_slope(), got, "{}", asked);
+        }
+        g.set_max_slope(33.0);
+        assert_eq!(g.sim.state().max_slope, 33.0, "a saved game keeps the one it has");
+    }
+
+    #[test]
+    fn the_relay_orbiter_crosses_the_sky_of_the_rover_every_orbit() {
+        // the first hour of the game is during the day: the orbiter is lit all along
+        let Some(mut g) = gale_game(crate::clock::unix_from_ymdhms(2021, 3, 10, 5, 0, 0.0)) else { return };
+        assert!(g.render_camera(&Prefs::default()));
+        let (cc, pose) = (g.cond.as_ref().unwrap(), g.sim.view_pose());
+        let t0 = g.sim.view_time();
+        let seen: Vec<Vec<Point>> = (0..120).map(|k| relay_in_sky(&g.assets.astro, &cc.cond, t0 + k as f64 * 60.0, &pose)).collect();
+        let equatorial: Vec<&Point> = seen.iter().flatten().filter(|p| p.name == crate::sky::RELAY_NAME).collect();
+        let n = seen.iter().filter(|v| v.iter().any(|p| p.name == crate::sky::RELAY_NAME)).count();
+        assert!((8..40).contains(&n), "above the horizon and lit for {} of 120 minutes", n);
+        let best = equatorial.iter().map(|p| p.mag).fold(f32::MAX, f32::min);
+        eprintln!("relay orbiter: up and lit for {} of 120 minutes, brightest magnitude {:+.1}", n, best);
+        assert!((-1.0..4.0).contains(&best), "the best pass is about as bright as a star or a planet: {}", best);
+        assert!(seen.iter().flatten().all(|p| (p.name == crate::sky::RELAY_NAME || p.name == crate::sky::RELAY2_NAME) && p.dir.z > 0.0));
     }
 }

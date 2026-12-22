@@ -3,16 +3,17 @@
 
 use crate::clock;
 use crate::comms::LinkKind;
-use crate::env::dust_class;
+use crate::env::{dust_class, Env};
 use crate::fx;
 use crate::game::*;
 use crate::gfx::*;
 use crate::prefs::Prefs;
-use crate::render::CamMode;
+use crate::render::{CamMode, PLANET_R};
 use crate::sim::Level;
-use crate::telemetry::{ch, Reading, CHANNELS, NCH};
+use crate::sky::{Projector, RELAY2_NAME, RELAY_NAME};
+use crate::telemetry::{ch, Pose, Reading, CHANNELS, NCH};
 use crate::ui::*;
-use crate::units::fmt_duration;
+use crate::units::{fmt_duration, Quantity as Q, Units};
 use crate::util::*;
 
 pub const LIST_SENS: u16 = 1;
@@ -21,6 +22,10 @@ pub const LIST_CMD: u16 = 3;
 pub const LIST_OBJ: u16 = 4;
 pub const LIST_SET: u16 = 5;
 pub const LIST_PLAN: u16 = 6;
+/// The fields of the dialog that types a number, and the small buttons of a number in the settings (row * 3 + the button:
+/// 0 smaller, 1 larger, 2 type).
+pub const LIST_ENTRY: u16 = 7;
+pub const LIST_SET_BTN: u16 = 8;
 pub const AREA_CAMERA: u16 = 1;
 pub const AREA_MAP: u16 = 2;
 pub const AREA_CHART: u16 = 3;
@@ -31,7 +36,7 @@ pub const TAB_Y: i32 = 20;
 pub const CONTENT_Y: i32 = 42;
 pub const CONTENT_H: i32 = 516;
 pub const LOG_Y: i32 = 560;
-pub const CAM_H: i32 = 440;
+pub const CAM_H: i32 = 420;
 
 /// Everything a page needs to draw itself.
 pub struct Draw<'a> {
@@ -94,6 +99,7 @@ pub fn link_colour(kind: LinkKind) -> Color {
     match kind {
         LinkKind::Direct => pal::GREEN,
         LinkKind::Relay => pal::CYAN,
+        LinkKind::Relay2 => pal::MAGENTA,
         LinkKind::None => pal::RED,
     }
 }
@@ -113,6 +119,37 @@ pub fn channel_text(prefs: &Prefs, i: usize, v: f64) -> String {
 // ---------------------------------------------------------------------------------------------
 // the frame around every page
 
+/// Where the rover clock starts in the top bar (the blackout screen has the same bar).
+pub const ROVER_CLOCK_X: i32 = 166;
+/// Where the buttons of `system_pad` start in the top bar.
+const PAD_X: i32 = 500;
+
+/// The volume as the top bar writes it, and whether it is muted.
+fn volume_readout(prefs: &Prefs) -> (String, bool) {
+    if prefs.no_sound {
+        ("OFF".to_string(), false)
+    } else if prefs.muted {
+        ("MUTE".to_string(), true)
+    } else {
+        (format!("{}%", trim_num(prefs.volume as f64 * 100.0, 1)), false)
+    }
+}
+
+/// The top-bar buttons of what has no page of its own: the menu (Esc), the pause (P), the volume (`,` and `.`; the readout
+/// between them mutes, `/`) and a screenshot (F12). `paused` is None where the game cannot be paused (a blackout).
+pub fn system_pad(c: &mut Canvas, ui: &mut Ui, prefs: &Prefs, paused: Option<bool>) {
+    let key = |ch: char| Act::Key(Key::Char(ch), Mods::NONE);
+    ui.button(c, Rect::new(PAD_X, 2, 32, 16), "MENU", Act::Key(Key::Escape, Mods::NONE), false);
+    if let Some(on) = paused {
+        ui.button(c, Rect::new(PAD_X + 34, 2, 38, 16), "PAUSE", key('p'), on);
+    }
+    ui.button(c, Rect::new(PAD_X + 78, 2, 16, 16), "-", key(','), false);
+    let (readout, muted) = volume_readout(prefs);
+    ui.button(c, Rect::new(PAD_X + 96, 2, 36, 16), &readout, key('/'), muted);
+    ui.button(c, Rect::new(PAD_X + 134, 2, 16, 16), "+", key('.'), false);
+    ui.button(c, Rect::new(PAD_X + 156, 2, 32, 16), "SHOT", Act::Key(Key::F(12), Mods::NONE), false);
+}
+
 pub fn frame(d: &mut Draw, g: &mut Game) {
     let reading = g.reading().cloned();
     let c = &mut *d.c;
@@ -124,18 +161,21 @@ pub fn frame(d: &mut Draw, g: &mut Game) {
     let earth = g.sim.earth_time();
     let view = g.sim.view_time();
     txt(c, 6, 3, &format!("EARTH {}", utc(earth)), pal::TEXT);
-    txt(c, 196, 3, &format!("ROVER {}", utc(view)), pal::AMBER);
+    txt(c, ROVER_CLOCK_X, 3, &format!("ROVER {}", utc(view)), pal::AMBER);
     if let Some(r) = &reading {
         let lc = link_colour(r.link.kind);
+        let rq = g.radio_of(d.prefs, r.link.quality);
         let kind = match r.link.kind {
             LinkKind::Direct => "DIRECT",
             LinkKind::Relay => "VIA RELAY",
+            LinkKind::Relay2 => "VIA POLAR",
             LinkKind::None => "NO LINK",
         };
-        txt(c, 396, 3, &format!("{} {:.0}%", kind, r.link.quality * 100.0), lc);
-        txt(c, 500, 3, &format!("LIGHT {}", fmt_duration(g.sim.owlt())), pal::CYAN);
+        txt(c, 324, 3, &format!("{} {:.0}%", kind, rq * 100.0), lc);
+        txt(c, 414, 3, &format!("LIGHT {}", fmt_duration(g.sim.owlt())), pal::CYAN);
         txt_r(c, W as i32 - 6, 3, &format!("RTG {:.7}%", r.rtg_frac * 100.0), pal::GREEN);
     }
+    system_pad(c, d.ui, d.prefs, Some(g.paused));
     // page tabs
     for (i, p) in Page::ALL.iter().enumerate() {
         let r = Rect::new(i as i32 * 100, TAB_Y, 100, 20);
@@ -154,6 +194,17 @@ pub fn frame(d: &mut Draw, g: &mut Game) {
     } else if g.rebuilding() {
         txt_r(c, W as i32 - 8, LOG_Y + 26, "re-centring the 3D terrain...", pal::DIM);
     }
+    // a slope has stopped the rover and Earth knows it: the panic button is one click away on every page
+    if g.sim.slope_fault_known() {
+        let text = "R  RECOVER: A SLOPE STOPPED THE ROVER";
+        let w = SMALL.width_of(text, 1) as i32 + 16;
+        let r = Rect::new(W as i32 - 6 - w, LOG_Y - 24, w, 20);
+        let hot = d.ui.hovered(r);
+        c.fill_rect(r.x, r.y, r.w, r.h, if hot { pal::AMBER } else { pal::RED });
+        c.frame(r.x, r.y, r.w, r.h, pal::WHITE);
+        txt(c, r.x + 8, r.y + 4, text, if hot { pal::BLACK } else { pal::WHITE });
+        d.ui.add(r, Act::Key(Key::Char('r'), Mods::NONE));
+    }
     if let Some(t) = g.toast_text() {
         let w = SMALL.width_of(t, 1) as i32 + 16;
         let x = (W as i32 - w) / 2;
@@ -166,22 +217,36 @@ pub fn frame(d: &mut Draw, g: &mut Game) {
 // ---------------------------------------------------------------------------------------------
 // camera
 
-const CAM_MODE_KEYS: [char; 7] = ['1', '2', '3', '4', '5', '6', '7'];
+/// The key of each camera mode, in the order of `CamMode::ALL`: 1 to 9, and 0 for the two 3D views (0 goes from one to the
+/// other; the buttons say which they mean with Ctrl+0 and Shift+0).
+const CAM_MODE_KEYS: [char; 11] = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '0'];
+
+/// What a button of a camera mode sends: its key, with the modifier that tells the two 3D views apart.
+fn mode_key(i: usize) -> (char, Mods) {
+    match CamMode::ALL[i] {
+        CamMode::Elevation3d => ('0', Mods::CTRL),
+        CamMode::Slope3d => ('0', Mods::SHIFT),
+        _ => (CAM_MODE_KEYS[i], Mods::NONE),
+    }
+}
 
 pub fn camera(d: &mut Draw, g: &mut Game) {
     let pic = Rect::new(0, CONTENT_Y, W as i32, CAM_H);
     let blackout = g.sim.blackout().is_some();
     let lost = g.sim.game_over().is_some();
-    if !blackout && !lost && !g.paused && g.render_due() {
+    let reading = g.reading().cloned();
+    let rq = g.radio_of(d.prefs, reading.as_ref().map_or(1.0, |r| r.link.quality));
+    // a link that loses frames holds the last picture (never before there is one)
+    let held = g.picture.is_some() && crate::radio::held(d.prefs.radio, rq, &g.sim.chaos, g.real_t);
+    if !blackout && !lost && !g.paused && !held && g.render_due() {
         g.render_camera(d.prefs);
     }
-    let reading = g.reading().cloned();
-    let quality = reading.as_ref().map_or(1.0, |r| r.link.quality);
-    let tv = fx::Tv { quality: d.prefs.picture_quality(quality).unwrap_or(1.0), frame: d.frame, t: d.t as f32, scanlines: d.prefs.scanlines };
+    let tv = fx::Tv { quality: d.prefs.picture_quality(rq).unwrap_or(1.0), frame: d.frame, t: d.t as f32, scanlines: d.prefs.scanlines };
     match &g.picture {
         Some(img) if !lost => {
             let mut rgb = img.rgb.clone();
-            if d.prefs.tv != 0 {
+            // radio level 0 is an ideal link: the picture is what the data make of it
+            if d.prefs.tv != 0 && d.prefs.radio > 0.0 {
                 fx::apply(&mut rgb, img.w, img.h, &tv);
             }
             d.c.blit_rgb_scaled(pic.x, pic.y, pic.w, pic.h, img.w, img.h, &rgb);
@@ -197,34 +262,72 @@ pub fn camera(d: &mut Draw, g: &mut Game) {
         }
     }
     d.ui.add(pic, Act::Area(AREA_CAMERA));
-    camera_overlay(d, g, &reading, pic);
+    // in a rescue mode the weak signal is said on the picture
+    let signal = (d.prefs.radio > 1.0 && rq < 0.4).then_some((rq, held));
+    camera_overlay(d, g, &reading, pic, signal);
     camera_controls(d, g, &reading);
 }
 
-fn camera_overlay(d: &mut Draw, g: &mut Game, reading: &Option<Reading>, pic: Rect) {
+/// Degrees between two ticks of the compass tape: wider apart for a wide view, down to a tenth of a degree for a narrow
+/// one. A long tick is every third, and 3 steps always divide 90, so N, E, S and W are always on one.
+fn tape_step(fov: f64) -> f64 {
+    match fov {
+        f if f > 110.0 => 15.0,
+        f if f > 60.0 => 10.0,
+        f if f > 25.0 => 5.0,
+        f if f > 6.0 => 1.0,
+        f if f > 3.0 => 0.5,
+        f if f > 1.5 => 0.2,
+        _ => 0.1,
+    }
+}
+
+/// A tick of the compass tape: how far across the picture, which bearing it stands for, and whether it is a long one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Tick {
+    x: i32,
+    bearing: f64,
+    major: bool,
+}
+
+/// The ticks of the compass tape over a picture `width` pixels wide, for a camera looking at bearing `az` with the field
+/// of view `fov`. A bearing sits where the camera shows the point of the horizon that far off its axis.
+fn tape_ticks(az: f64, fov: f64, width: usize) -> Vec<Tick> {
+    let step = tape_step(fov);
+    let lens = Projector::new(0.0, 0.0, fov * DEG, width, 1);
+    let (first, last) = (((az - fov / 2.0) / step).ceil() as i64, ((az + fov / 2.0) / step).floor() as i64);
+    (first..=last)
+        .filter_map(|k| {
+            let bearing = k as f64 * step;
+            let t = (bearing - az) * DEG;
+            let (x, _) = lens.project(V3::new(t.sin(), t.cos(), 0.0))?;
+            Some(Tick { x: x as i32, bearing, major: k % 3 == 0 })
+        })
+        .collect()
+}
+
+/// The text of a long tick, and whether it is a compass point: N, E, S and W, else the bearing in degrees (to a tenth
+/// when the tape is fine).
+fn tape_label(bearing: f64, fov: f64) -> (String, bool) {
+    let quarter = (bearing / 90.0).round();
+    if (bearing - quarter * 90.0).abs() < 1e-6 {
+        return (["N", "E", "S", "W"][quarter.rem_euclid(4.0) as usize].to_string(), true);
+    }
+    let b = bearing.rem_euclid(360.0);
+    (if tape_step(fov) < 1.0 { format!("{:.1}", b) } else { format!("{:.0}", b) }, false)
+}
+
+fn camera_overlay(d: &mut Draw, g: &mut Game, reading: &Option<Reading>, pic: Rect, signal: Option<(f32, bool)>) {
     let c = &mut *d.c;
     // compass tape
-    let (az, fov) = (g.cam.az, g.cam.fov);
     c.fill_rect_alpha(pic.x, pic.y, pic.w, 18, pal::BLACK, 0.55);
-    let (lo, hi) = (az - fov / 2.0, az + fov / 2.0);
-    let step = if fov > 60.0 { 10 } else if fov > 25.0 { 5 } else { 1 };
-    let mut a = (lo / step as f64).ceil() as i64 * step;
-    while (a as f64) <= hi {
-        let x = pic.x + ((a as f64 - lo) / fov * pic.w as f64) as i32;
-        let d360 = (a as f64).rem_euclid(360.0);
-        let major = (d360 as i64) % (step * 3) == 0;
-        c.vline(x, pic.y + if major { 11 } else { 14 }, if major { 7 } else { 4 }, pal::TEXT);
-        if major {
-            let label = match d360 as i64 {
-                0 => "N".to_string(),
-                90 => "E".to_string(),
-                180 => "S".to_string(),
-                270 => "W".to_string(),
-                v => format!("{}", v),
-            };
-            c.text_aligned(x, pic.y + 1, &label, if matches!(d360 as i64, 0 | 90 | 180 | 270) { pal::AMBER } else { pal::TEXT }, &SMALL, 1, Align::Center);
+    for t in tape_ticks(g.cam.az, g.cam.fov, pic.w as usize) {
+        let x = pic.x + t.x;
+        c.vline(x, pic.y + if t.major { 11 } else { 14 }, if t.major { 7 } else { 4 }, pal::TEXT);
+        if t.major {
+            let (label, compass) = tape_label(t.bearing, g.cam.fov);
+            c.text_aligned(x, pic.y + 1, &label, if compass { pal::AMBER } else { pal::TEXT }, &SMALL, 1, Align::Center);
         }
-        a += step;
     }
     c.fill_rect(pic.x + pic.w / 2 - 1, pic.y + 14, 3, 5, pal::AMBER);
     // crosshair
@@ -241,12 +344,17 @@ fn camera_overlay(d: &mut Draw, g: &mut Game, reading: &Option<Reading>, pic: Re
     c.text_shadow(pic.x + 22, pic.y + 24, &format!("{}  {}", g.cam.mode.label(), utc(g.sim.view_time())), pal::WHITE, &SMALL);
     let delay = g.sim.owlt();
     c.text_shadow(pic.x + 22, pic.y + 37, &format!("LIVE - SHOWS {} AGO", fmt_duration(delay)), pal::AMBER, &SMALL);
+    if let Some((q, held)) = signal {
+        let text = format!("WEAK SIGNAL {:.0}%{}", q * 100.0, if held { "  FRAME HELD" } else { "" });
+        c.text_shadow(pic.x + 22, pic.y + 50, &text, if q < 0.2 { pal::RED } else { pal::AMBER }, &SMALL);
+    }
     if let Some(r) = reading {
         let sun = r.sky.sun_el.to_degrees();
         c.text_aligned(pic.right() - 8, pic.y + 24, &format!("SUN {:+.0}\u{b0}  LTST {}", sun, hms(r.sky.ltst_h)), pal::WHITE, &SMALL, 1, Align::Right);
         let cloud = r.env.clouds.kind.label();
         c.text_aligned(pic.right() - 8, pic.y + 37, &format!("DUST {}  CLOUDS {}", dust_class(r.env.tau), cloud), pal::AMBER, &SMALL, 1, Align::Right);
     }
+    picture_key(c, g, pic);
     // waypoints and other machines in view
     let waypoints = waypoint_marks(g);
     for (n, (lon, lat, col)) in waypoints.iter().enumerate() {
@@ -266,6 +374,96 @@ fn camera_overlay(d: &mut Draw, g: &mut Game, reading: &Option<Reading>, pic: Re
             c.text_aligned(x, y - 38, &format!("{} {:.0} m", o.name, dist), pal::CYAN, &SMALL, 1, Align::Center);
         }
     }
+    if g.cam.labels && g.cam.mode.is_light() {
+        sky_labels(c, g, pic);
+    }
+}
+
+/// What the colours of the picture stand for, when they are not those of the scene: the three bands of a false-colour
+/// picture, and the scale of a 3D view of a map layer. It says it of the picture on show, not of the camera controls.
+fn picture_key(c: &mut Canvas, g: &Game, pic: Rect) {
+    use crate::mapview::{canvas_colour, legend, local_elevation_colour, Layer};
+    let Some(img) = g.picture.as_ref() else { return };
+    if let Some(bands) = img.mode.bands() {
+        let mut x = pic.right() - 8;
+        for (text, col) in bands.iter().zip([rgb(255, 120, 120), rgb(120, 255, 130), rgb(130, 165, 255)]).rev() {
+            let w = SMALL.width_of(text, 1) as i32;
+            c.text_shadow(x - w, pic.y + 50, text, col, &SMALL);
+            x -= w + 14;
+        }
+    }
+    let (layer, caption) = match img.mode {
+        CamMode::Elevation3d => (Layer::Elevation, "ELEVATION IN THE VIEW, METRES".to_string()),
+        CamMode::Slope3d => (Layer::Slope, format!("SLOPE   THE ROVER CLIMBS {}\u{b0} ON LOOSE SAND", trim_num(g.sim.max_slope(), 1))),
+        _ => return,
+    };
+    let entries: Vec<([u8; 3], String)> = match (layer, img.range) {
+        (Layer::Elevation, Some((lo, hi))) => {
+            let decimals = if hi - lo < 12.0 { 1 } else { 0 };
+            (0..5).map(|i| i as f32 / 4.0).map(|t| (local_elevation_colour(t), format!("{:+.*}", decimals, lo + (hi - lo) * t))).collect()
+        }
+        _ => legend(layer, None),
+    };
+    let cell = 48;
+    let w = (entries.len() as i32 * cell).max(SMALL.width_of(&caption, 1) as i32) + 12;
+    let (x, y) = (pic.x + 6, pic.bottom() - 46);
+    c.fill_rect_alpha(x, y, w, 40, pal::BLACK, 0.6);
+    c.text(x + 6, y + 3, &caption, pal::WHITE, &SMALL, 1);
+    for (i, (col, label)) in entries.iter().enumerate() {
+        let sx = x + 6 + i as i32 * cell;
+        c.fill_rect(sx, y + 18, cell - 2, 7, canvas_colour(*col));
+        c.text_aligned(sx + cell / 2 - 1, y + 26, label, pal::WHITE, &SMALL, 1, Align::Center);
+    }
+}
+
+/// The top of a label of width `w` that would like to start at `y`, inside the picture (rows `top` to `bottom`): moved down
+/// while it would print over a label that is already there (the Earth and its Moon are in the same place), or up when
+/// there is no room below. It stays where it is if the picture has no free row for it.
+fn free_row(placed: &[Rect], x: i32, y: i32, w: i32, top: i32, bottom: i32) -> i32 {
+    let hit = |y: i32| placed.iter().any(|r| x < r.right() && x + w > r.x && y < r.bottom() && y + 13 > r.y);
+    let mut down = y;
+    while hit(down) && down + 26 <= bottom {
+        down += 13;
+    }
+    if !hit(down) {
+        return down;
+    }
+    let mut up = y;
+    while hit(up) && up - 13 >= top {
+        up -= 13;
+    }
+    if hit(up) {
+        y
+    } else {
+        up
+    }
+}
+
+/// A ring and the name of every body that is in the picture against the sky: the Sun, Phobos, Deimos, planets, and the
+/// relay orbiter. Anything behind a hill is left out. The sky is that of the picture, not of the camera controls.
+fn sky_labels(c: &mut Canvas, g: &Game, pic: Rect) {
+    let (Some(img), Some(shot)) = (g.picture.as_ref(), g.sky_shot.as_ref()) else { return };
+    let proj = Projector::new(shot.az * DEG, shot.el * DEG, shot.fov * DEG, pic.w as usize, pic.h as usize);
+    let mut placed: Vec<Rect> = Vec::new();
+    for b in &shot.bodies {
+        let Some((px, py)) = proj.project(b.dir) else { continue };
+        if px < 0.0 || py < 40.0 || px >= pic.w as f64 || py >= pic.h as f64 {
+            continue;
+        }
+        let (ix, iy) = ((px / pic.w as f64 * img.w as f64) as usize, (py / pic.h as f64 * img.h as f64) as usize);
+        if !img.depth[iy * img.w + ix].is_infinite() {
+            continue;
+        }
+        let (x, y) = (pic.x + px as i32, pic.y + py as i32);
+        let col = if b.name == RELAY_NAME || b.name == RELAY2_NAME { pal::GREEN } else { pal::WHITE };
+        let text = if b.name == "Sun" { b.name.to_string() } else { format!("{} {:+.1}", b.name, b.mag) };
+        let width = SMALL.width_of(&text, 1) as i32;
+        let tx = if x + 14 + width < pic.right() { x + 14 } else { x - 14 - width };
+        let ty = free_row(&placed, tx, (y - 6).clamp(pic.y + 40, pic.bottom() - 13), width, pic.y + 40, pic.bottom());
+        placed.push(Rect::new(tx, ty, width, 13));
+        c.ring(x, y, 9, col);
+        c.text_shadow(tx, ty, &text, col, &SMALL);
+    }
 }
 
 /// Plan waypoints (amber) and the waypoints of commands that are still being driven (green).
@@ -273,7 +471,8 @@ fn waypoint_marks(g: &Game) -> Vec<(f64, f64, Color)> {
     let mut v: Vec<(f64, f64, Color)> = g.plan.iter().map(|(lon, lat)| (*lon, *lat, pal::AMBER)).collect();
     let e = g.sim.earth_time();
     for cmd in &g.sim.cmds {
-        if let crate::sim::CmdKind::Drive { wps, .. } = &cmd.kind {
+        let wps = cmd.route_at(e);
+        if !wps.is_empty() {
             let st = cmd.state_at(e).label();
             if matches!(st, "IN FLIGHT" | "RECEIVED" | "EXECUTING") {
                 let done = cmd.reached_at(e);
@@ -286,7 +485,7 @@ fn waypoint_marks(g: &Game) -> Vec<(f64, f64, Color)> {
     v
 }
 
-/// Screen position and distance of a map point seen from the camera, if it is in front of it.
+/// Screen position and distance of a map point seen from the camera, if it is in the picture.
 fn project(g: &Game, lon: f64, lat: f64, pic: Rect) -> Option<(i32, i32, f64)> {
     let p = g.sim.view_pose();
     let world = g.terrain.gen.world;
@@ -294,103 +493,133 @@ fn project(g: &Game, lon: f64, lat: f64, pic: Rect) -> Option<(i32, i32, f64)> {
     let cz = g.terrain.height(cx, cy) as f64 + EYE_M;
     let (px, py) = world.to_xy(lon, lat);
     let pz = g.terrain.height(px, py) as f64;
-    let (dx, dy, dz) = (px - cx, py - cy, pz - cz);
-    let (yaw, pitch) = (g.cam.az * DEG, g.cam.el * DEG);
-    let fwd = (yaw.sin() * pitch.cos(), yaw.cos() * pitch.cos(), pitch.sin());
-    let right = (yaw.cos(), -yaw.sin(), 0.0);
-    let up = (-yaw.sin() * pitch.sin(), -yaw.cos() * pitch.sin(), pitch.cos());
-    let dot = |a: (f64, f64, f64)| a.0 * dx + a.1 * dy + a.2 * dz;
-    let depth = dot(fwd);
-    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-    if depth < 1.0 || dist < 3.0 {
+    mark_at(&g.cam, V3::new(px - cx, py - cy, pz - cz), pic)
+}
+
+/// Where a point `rel` metres from the camera (east, north, up) falls in the picture and how far it is, if the camera
+/// shows it there (and it is not right at the camera).
+fn mark_at(cam: &CameraView, rel: V3, pic: Rect) -> Option<(i32, i32, f64)> {
+    let dist = rel.norm();
+    if dist < 3.0 {
         return None;
     }
-    let tan_half = (g.cam.fov * DEG / 2.0).tan();
-    let sx = pic.x as f64 + pic.w as f64 / 2.0 + dot(right) / depth / tan_half * pic.w as f64 / 2.0;
-    let sy = pic.y as f64 + pic.h as f64 / 2.0 - dot(up) / depth / tan_half * pic.w as f64 / 2.0;
+    // the picture is drawn on a round planet: far ground, and a mark on it, sinks below the straight line
+    let seen = V3::new(rel.x, rel.y, rel.z - (rel.x * rel.x + rel.y * rel.y) / (2.0 * PLANET_R));
+    let proj = Projector::new(cam.az * DEG, cam.el * DEG, cam.fov * DEG, pic.w as usize, pic.h as usize);
+    let (x, y) = proj.project(seen.unit())?;
+    let (sx, sy) = (pic.x as f64 + x, pic.y as f64 + y);
     if sx < pic.x as f64 || sx >= pic.right() as f64 || sy < (pic.y + 40) as f64 || sy >= pic.bottom() as f64 {
         return None;
     }
     Some((sx as i32, sy as i32, dist))
 }
 
-fn camera_controls(d: &mut Draw, g: &mut Game, reading: &Option<Reading>) {
-    let y0 = CONTENT_Y + CAM_H + 2;
-    let c = &mut *d.c;
-    c.fill_rect(0, y0, W as i32, LOG_Y - y0, pal::PANEL);
-    for (i, m) in CamMode::ALL.iter().enumerate() {
-        let r = Rect::new(2 + i as i32 * 78, y0 + 1, 76, 17);
-        let label = match m {
-            CamMode::LowLight => "LOW LIGHT".to_string(),
-            CamMode::Thermal => "THERMAL".to_string(),
-            CamMode::Nir => "NEAR IR".to_string(),
-            CamMode::Uv => "UV".to_string(),
-            m => m.label().to_string(),
-        };
-        d.ui.button(c, r, &format!("{} {}", i + 1, label), Act::Key(Key::Char(CAM_MODE_KEYS[i]), Mods::NONE), g.cam.mode == *m);
-    }
-    let bx = 2 + 7 * 78 + 6;
-    for (i, (label, key)) in [("-", '-'), ("+", '+'), ("HOME", 'h'), ("N", 'n')].iter().enumerate() {
-        let w = if *label == "HOME" { 44 } else { 24 };
-        let x = bx + [0, 26, 52, 98][i];
-        d.ui.button(c, Rect::new(x, y0 + 1, w, 17), label, Act::Key(Key::Char(*key), Mods::NONE), false);
-    }
-    let p = g.sim.view_pose();
-    let line1 = format!(
-        "AZ {:05.1}\u{b0} {}  EL {:+.0}\u{b0}  FOV {:.0}\u{b0}   ROVER HDG {:03.0}\u{b0}  PITCH {:+.1}\u{b0}  ROLL {:+.1}\u{b0}  SPEED {}",
-        g.cam.az,
-        compass_point(g.cam.az),
-        g.cam.el,
-        g.cam.fov,
+/// The first line under the camera picture: where the camera and the rover point, how the rover moves (its speed and its
+/// altitude, in the chosen units). The aim has the decimals that the field of view needs: a narrow view moves in tiny steps.
+fn pose_line(cam: &CameraView, p: &Pose, u: &Units) -> String {
+    let dec = cam.aim_decimals();
+    format!(
+        "AZ {:0w$.d$}\u{b0} {}  EL {:+.d$}\u{b0}  FOV {}   ROVER HDG {:03.0}\u{b0}  PITCH {:+.1}\u{b0}  ROLL {:+.1}\u{b0}  SPEED {}  ALT {}",
+        cam.az,
+        compass_point(cam.az),
+        cam.el,
+        cam.fov_text(),
         p.heading,
         p.pitch,
         p.roll,
-        d.prefs.units.fmt(crate::units::Quantity::RoverSpeed, p.speed as f64)
-    );
-    txt(c, 6, y0 + 22, &line1, pal::TEXT);
+        u.fmt(Q::RoverSpeed, p.speed as f64),
+        u.fmt(Q::Length, p.alt as f64),
+        w = 4 + dec,
+        d = dec
+    )
+}
+
+/// The second line: the air, the ground, the light (as lux and as the photographer's light value, LV) and the radiation.
+fn air_line(e: &Env, u: &Units) -> String {
+    format!(
+        "AIR {}  GROUND {}  PRESSURE {}  WIND {}  LIGHT {}  LV {:.1}  UV {}  RADIATION {}",
+        u.fmt(Q::Temperature, e.air_temp_c as f64 + 273.15),
+        u.fmt(Q::Temperature, e.ground_temp_c as f64 + 273.15),
+        u.fmt(Q::Pressure, e.pressure_pa as f64),
+        u.fmt(Q::WindSpeed, e.wind_ms as f64),
+        u.fmt(Q::Illuminance, e.lux as f64),
+        e.lv,
+        u.fmt(Q::Irradiance, e.uv_wm2 as f64),
+        u.fmt(Q::DoseRate, e.dose_usv_h as f64 * 1e-6)
+    )
+}
+
+fn camera_controls(d: &mut Draw, g: &mut Game, reading: &Option<Reading>) {
+    let y0 = CONTENT_Y + CAM_H + 2;
+    let c = &mut *d.c;
+    c.fill_rect(0, y0 - 2, W as i32, LOG_Y - y0 + 2, pal::PANEL);
+    for (i, m) in CamMode::ALL.iter().enumerate() {
+        let r = Rect::new(2 + i as i32 * 72, y0 + 1, 70, 17);
+        let (key, mods) = mode_key(i);
+        d.ui.button(c, r, &format!("{} {}", CAM_MODE_KEYS[i], m.short_label()), Act::Key(Key::Char(key), mods), g.cam.mode == *m);
+    }
+    // Shift and Ctrl held while clicking make the coarse and the finest step, like the keys
+    let mut x = 2;
+    for (label, key, w) in [("-", '-', 24), ("+", '+', 24), ("HOME", 'h', 44), ("N", 'n', 24), ("BACK", 'b', 40), ("E TYPE AIM", 'e', 80)] {
+        d.ui.button(c, Rect::new(x, y0 + 19, w, 16), label, Act::Key(Key::Char(key), Mods::NONE), false);
+        x += w + 2;
+    }
+    txt(c, x + 6, y0 + 22, "arrows turn  +/- zoom  Shift: coarse step  Ctrl: finest  click the AZ/EL/FOV line to type", pal::DIM);
+    let p = g.sim.view_pose();
+    d.ui.add(Rect::new(0, y0 + 38, W as i32, 14), Act::Key(Key::Char('e'), Mods::NONE));
+    txt(c, 6, y0 + 40, &pose_line(&g.cam, &p, &d.prefs.units), pal::TEXT);
     if let Some(r) = reading {
-        let e = &r.env;
-        let u = &d.prefs.units;
-        use crate::units::Quantity as Q;
-        let line2 = format!(
-            "AIR {}  GROUND {}  PRESSURE {}  WIND {}  LIGHT {}  UV {}  RADIATION {}",
-            u.fmt(Q::Temperature, e.air_temp_c as f64 + 273.15),
-            u.fmt(Q::Temperature, e.ground_temp_c as f64 + 273.15),
-            u.fmt(Q::Pressure, e.pressure_pa as f64),
-            u.fmt(Q::WindSpeed, e.wind_ms as f64),
-            u.fmt(Q::Illuminance, e.lux as f64),
-            u.fmt(Q::Irradiance, e.uv_wm2 as f64),
-            u.fmt(Q::DoseRate, e.dose_usv_h as f64 * 1e-6)
-        );
-        txt(c, 6, y0 + 35, &ellipsize(&line2, 132), pal::DIM);
+        txt(c, 6, y0 + 53, &ellipsize(&air_line(&r.env, &d.prefs.units), 132), pal::DIM);
     }
     let ahead = AHEAD_M[g.cam.ahead];
-    let w = 214;
-    d.ui.button(c, Rect::new(2, y0 + 49, w, 16), &format!("W add waypoint {:.0} m ahead", ahead), Act::Key(Key::Char('w'), Mods::NONE), false);
-    d.ui.button(c, Rect::new(2 + w + 4, y0 + 49, 150, 16), &format!("D distance {:.0} m", ahead), Act::Key(Key::Char('d'), Mods::NONE), false);
-    d.ui.button(c, Rect::new(2 + w + 158, y0 + 49, 110, 16), "SEND  (ENTER)", Act::Key(Key::Enter, Mods::NONE), !g.plan.is_empty());
-    d.ui.button(c, Rect::new(2 + w + 272, y0 + 49, 100, 16), "STOP  (S)", Act::Key(Key::Char('s'), Mods::NONE), false);
-    txt(c, 2 + w + 380, y0 + 52, &format!("plan {} / {}", g.plan.len(), crate::sim::MAX_WAYPOINTS), pal::DIM);
+    let (w, wd) = (176, 116);
+    let by = y0 + 67;
+    d.ui.button(c, Rect::new(2, by, w, 16), &format!("W add waypoint {:.0} m ahead", ahead), Act::Key(Key::Char('w'), Mods::NONE), false);
+    d.ui.button(c, Rect::new(2 + w + 4, by, wd, 16), &format!("D distance {:.0} m", ahead), Act::Key(Key::Char('d'), Mods::NONE), false);
+    d.ui.button(c, Rect::new(2 + w + wd + 8, by, 86, 16), "SEND  (ENTER)", Act::Key(Key::Enter, Mods::NONE), !g.plan.is_empty());
+    d.ui.button(c, Rect::new(2 + w + wd + 98, by, 62, 16), "STOP  (S)", Act::Key(Key::Char('s'), Mods::NONE), false);
+    txt(c, 2 + w + wd + 166, by + 3, &format!("plan {} / {}", g.plan.len(), crate::sim::MAX_WAYPOINTS), pal::DIM);
+    // the sky: the previous and the next body, names on the picture, straight up
+    d.ui.button(c, Rect::new(548, by, 34, 16), "PREV", Act::Key(Key::Char('k'), Mods::SHIFT), false);
+    d.ui.button(c, Rect::new(586, by, 74, 16), "K NEXT BODY", Act::Key(Key::Char('k'), Mods::NONE), false);
+    d.ui.button(c, Rect::new(664, by, 56, 16), "L LABELS", Act::Key(Key::Char('l'), Mods::NONE), g.cam.labels);
+    d.ui.button(c, Rect::new(724, by, 62, 16), "U ZENITH", Act::Key(Key::Char('u'), Mods::NONE), g.cam.el >= CameraView::EL_MAX);
 }
 
 pub fn camera_key(g: &mut Game, k: Key, m: Mods) -> bool {
-    let fine = g.cam.fov / 14.0;
-    let step = if m.shift { fine * 4.0 } else { fine };
+    let pace = m.pace();
+    let step = g.cam.turn_step(pace);
     match k {
         Key::Left => g.cam.turn(-step, 0.0),
         Key::Right => g.cam.turn(step, 0.0),
         Key::Up => g.cam.turn(0.0, step),
         Key::Down => g.cam.turn(0.0, -step),
-        Key::PageUp | Key::Char('+') | Key::Char('=') => g.cam.zoom(0.85),
-        Key::PageDown | Key::Char('-') | Key::Char('_') => g.cam.zoom(1.0 / 0.85),
+        Key::PageUp | Key::Char('+') | Key::Char('=') => g.cam.zoom(CameraView::zoom_factor(pace, false)),
+        Key::PageDown | Key::Char('-') | Key::Char('_') => g.cam.zoom(1.0 / CameraView::zoom_factor(pace, false)),
         Key::Tab => g.cam.mode = if m.shift { g.cam.mode.prev() } else { g.cam.mode.next() },
-        Key::Char(c @ '1'..='7') => g.cam.mode = CamMode::ALL[c as usize - '1' as usize],
+        Key::Char(c @ '1'..='9') => g.cam.mode = CamMode::ALL[c as usize - '1' as usize],
+        // 0 goes from the 3D elevation to the 3D slope and back; with Ctrl or Shift it means one of them (the buttons)
+        Key::Char('0') => {
+            g.cam.mode = match (m.shift, m.ctrl, g.cam.mode) {
+                (true, _, _) | (_, false, CamMode::Elevation3d) => CamMode::Slope3d,
+                _ => CamMode::Elevation3d,
+            }
+        }
         Key::Char('h') | Key::Home => {
             g.cam.az = g.sim.view_pose().heading as f64;
             g.cam.el = 0.0;
             g.cam.fov = 70.0;
         }
         Key::Char('n') => g.cam.az = 0.0,
+        Key::Char('u') => g.cam.el = CameraView::EL_MAX,
+        Key::Char('l') => {
+            g.cam.labels = !g.cam.labels;
+            g.say(if g.cam.labels { "sky labels on: names of the Sun, moons, planets and the relay orbiter" } else { "sky labels off" });
+        }
+        Key::Char('k') => match g.point_at_body(if m.shift { -1 } else { 1 }) {
+            Some((name, el, mag)) => g.say(&format!("{}: elevation {:+.0}\u{b0}, magnitude {:+.1} (K next, Shift+K previous)", name, el, mag)),
+            None => g.say("no sky yet"),
+        },
         Key::Char('b') => g.cam.az = wrap360(g.sim.view_pose().heading as f64 + 180.0),
         Key::Char('d') => g.cam.ahead = (g.cam.ahead + 1) % AHEAD_M.len(),
         Key::Char('w') => match g.add_waypoint_ahead() {
@@ -592,6 +821,191 @@ mod tests {
         assert_eq!(state_colour("COMPLETED"), pal::GREEN);
         assert_eq!(state_colour("ABORTED: SLIPPING"), pal::RED);
         assert_eq!(link_colour(LinkKind::None), pal::RED);
+    }
+
+    #[test]
+    fn labels_of_bodies_in_the_same_place_are_written_one_below_the_other() {
+        let (top, bottom) = (60, 480);
+        let first = Rect::new(100, 200, 60, 13);
+        assert_eq!(free_row(&[], 100, 200, 60, top, bottom), 200);
+        assert_eq!(free_row(&[first], 100, 200, 60, top, bottom), 213, "the Moon under the Earth");
+        assert_eq!(free_row(&[first], 130, 205, 40, top, bottom), 218, "partly overlapping counts");
+        assert_eq!(free_row(&[first], 161, 200, 60, top, bottom), 200, "next to it is free");
+        assert_eq!(free_row(&[first], 100, 214, 60, top, bottom), 214, "below it is free");
+        assert_eq!(free_row(&[first, Rect::new(100, 213, 60, 13)], 100, 200, 60, top, bottom), 226);
+        // at the bottom of the picture there is no room below: the label goes above
+        assert_eq!(free_row(&[Rect::new(100, 466, 60, 13)], 100, 466, 60, top, bottom), 453);
+        // and a picture without a free row keeps the label where it wants to be
+        assert_eq!(free_row(&[Rect::new(100, 60, 60, 420)], 100, 200, 60, top, bottom), 200);
+    }
+
+    #[test]
+    fn the_camera_page_reports_the_altitude_after_the_speed_and_the_light_value_after_the_light() {
+        let metric = Units::new();
+        let cam = CameraView::new(144.0);
+        let pose = Pose { t: 0.0, lon: 137.4417, lat: -4.5895, alt: -4469.0, heading: 144.0, pitch: 6.8, roll: 3.3, speed: 0.0, link_up: true };
+        let line = pose_line(&cam, &pose, &metric);
+        eprintln!("{}", line);
+        assert!(line.contains("SPEED 0 km/h  ALT -4.469 km"), "{}", line);
+        let moving = Pose { speed: 2.5, alt: 20_900.0, ..pose };
+        assert!(pose_line(&cam, &moving, &metric).contains("SPEED 9.00 km/h  ALT 20.90 km"), "{}", pose_line(&cam, &moving, &metric));
+
+        // a sunny day at Gale: 21.5 klx is LV 13.1 (the scale of a camera at ISO 100, where full sun on Earth is about 15)
+        let noon = Env { lux: 21_500.0, lv: crate::env::light_value(21_500.0), ..Env::default() };
+        let line = air_line(&noon, &metric);
+        eprintln!("{}", line);
+        assert!(line.contains("LIGHT 21.5 klx  LV 13.1  UV "), "{}", line);
+        let earth_sun = Env { lux: 100_000.0, lv: crate::env::light_value(100_000.0), ..Env::default() };
+        assert!(air_line(&earth_sun, &metric).contains("LIGHT 100 klx  LV 15.3  UV "), "{}", air_line(&earth_sun, &metric));
+        let night = Env { lux: 0.001, lv: crate::env::light_value(0.001), ..Env::default() };
+        assert!(air_line(&night, &metric).contains("LV -11.3  UV "), "{}", air_line(&night, &metric));
+
+        // the units follow the settings, and the longest lines still fit the 132 characters of the page
+        let mut imperial = Units::new();
+        imperial.cycle_system();
+        let worst = Env { air_temp_c: -123.4, ground_temp_c: -123.4, pressure_pa: 1234.5, wind_ms: 99.9, lux: 123_456.0, lv: 15.6, uv_wm2: 99.9, dose_usv_h: 99_999.0, ..Env::default() };
+        let high = Pose { speed: 25.0 / 3.6, alt: -21_999.0, heading: 359.9, pitch: -45.0, roll: -45.0, ..pose };
+        for u in [&metric, &imperial] {
+            assert!(air_line(&worst, u).chars().count() <= 132, "{}", air_line(&worst, u));
+            assert!(pose_line(&cam, &high, u).chars().count() <= 132, "{}", pose_line(&cam, &high, u));
+        }
+        assert!(pose_line(&cam, &pose, &imperial).contains("SPEED 0 mph  ALT -2.777 mi"), "{}", pose_line(&cam, &pose, &imperial));
+    }
+
+    #[test]
+    fn the_field_of_view_is_written_to_a_tenth_of_a_degree_only_when_it_is_narrow() {
+        let mut cam = CameraView::new(0.0);
+        for (fov, text) in [(1.0, "1.0\u{b0}"), (9.94, "9.9\u{b0}"), (10.0, "10\u{b0}"), (70.0, "70\u{b0}"), (180.0, "180\u{b0}")] {
+            cam.fov = fov;
+            assert_eq!(cam.fov_text(), text);
+        }
+        cam.fov = 1.0;
+        let pose = Pose { t: 0.0, lon: 0.0, lat: 0.0, alt: 0.0, heading: 0.0, pitch: 0.0, roll: 0.0, speed: 0.0, link_up: true };
+        assert!(pose_line(&cam, &pose, &Units::new()).contains("FOV 1.0\u{b0}   ROVER"));
+    }
+
+    #[test]
+    fn the_compass_tape_follows_the_lens_and_stays_readable_from_one_degree_to_the_whole_sky() {
+        // the ticks are never crowded nor far apart, and the four compass points always land on a long tick
+        let mut fov = 1.0;
+        while fov <= 180.0 {
+            let step = tape_step(fov);
+            let apart = step * Projector::new(0.0, 0.0, fov * DEG, 800, 1).f * DEG;
+            assert!((30.0..=170.0).contains(&apart), "{} degrees: the ticks are {} pixels apart", fov, apart);
+            let long = 90.0 / (3.0 * step);
+            assert!((long - long.round()).abs() < 1e-9, "{} degrees: step {}", fov, step);
+            fov += 0.37;
+        }
+
+        // 70 degrees, as the game starts: a tick every 10 degrees, a long one every 30, north in the middle
+        let ticks = tape_ticks(0.0, 70.0, 800);
+        let bearings: Vec<f64> = ticks.iter().map(|t| t.bearing).collect();
+        assert_eq!(bearings, [-30.0, -20.0, -10.0, 0.0, 10.0, 20.0, 30.0]);
+        assert_eq!(ticks.iter().filter(|t| t.major).map(|t| t.bearing).collect::<Vec<_>>(), [-30.0, 0.0, 30.0]);
+        assert_eq!(ticks[3].x, 400);
+        assert!(ticks[0].x.abs_diff(70) <= 1 && ticks[6].x.abs_diff(729) <= 1, "{:?}", ticks);
+        assert_eq!(tape_label(0.0, 70.0), ("N".to_string(), true));
+        assert_eq!(tape_label(-30.0, 70.0), ("330".to_string(), false));
+        assert_eq!(tape_label(450.0, 70.0), ("E".to_string(), true));
+
+        // the whole sky: the fish-eye puts the bearings where the horizon is, so the ticks are in order inside the picture
+        let ticks = tape_ticks(350.0, 180.0, 800);
+        assert_eq!(ticks.len(), 12, "{:?}", ticks);
+        assert!(ticks.windows(2).all(|p| p[0].x < p[1].x) && ticks.iter().all(|t| (0..800).contains(&t.x)), "{:?}", ticks);
+        let north = ticks.iter().find(|t| t.bearing == 360.0).expect("north is in view");
+        assert!(north.major && tape_label(north.bearing, 180.0).1);
+        assert!(north.x.abs_diff(430) <= 1, "10 degrees to the right of the middle, squeezed by the lens: {}", north.x);
+
+        // one degree: a tick every tenth, the long ones labelled to a tenth
+        let ticks = tape_ticks(137.44, 1.0, 800);
+        assert_eq!(ticks.len(), 10, "{:?}", ticks);
+        let long: Vec<String> = ticks.iter().filter(|t| t.major).map(|t| tape_label(t.bearing, 1.0).0).collect();
+        assert_eq!(long, ["137.1", "137.4", "137.7"]);
+    }
+
+    #[test]
+    fn waypoint_marks_follow_the_lens() {
+        let pic = Rect::new(0, CONTENT_Y, W as i32, CAM_H);
+        let mut cam = CameraView::new(0.0);
+        let at = |deg: f64| V3::new((deg * DEG).sin(), (deg * DEG).cos(), 0.0) * 100.0;
+        let on_the_horizon = |m: Option<(i32, i32, f64)>, x: i32| m.is_some_and(|(mx, my, d)| mx == x && my == pic.y + pic.h / 2 && (d - 100.0).abs() < 1e-9);
+        // a pinhole: 50 degrees off the axis is 400 tan 50 / tan 55 pixels to the right of the middle; 60 is outside the picture
+        cam.fov = 110.0;
+        assert!(on_the_horizon(mark_at(&cam, at(50.0), pic), 733), "{:?}", mark_at(&cam, at(50.0), pic));
+        assert_eq!(mark_at(&cam, at(60.0), pic), None);
+        // a fish-eye bends its edge in: 80 degrees off the axis is 280 tan 48.9 pixels from the middle; 100 is outside, behind is nowhere
+        cam.fov = 180.0;
+        assert!(on_the_horizon(mark_at(&cam, at(80.0), pic), 720), "{:?}", mark_at(&cam, at(80.0), pic));
+        assert_eq!(mark_at(&cam, at(100.0), pic), None);
+        assert_eq!(mark_at(&cam, at(180.0), pic), None);
+        assert_eq!(mark_at(&cam, V3::new(0.0, 2.0, 0.0), pic), None, "close to the camera there is nothing to mark");
+
+        // whatever the field of view, the point the camera is aimed at is in the middle of the picture
+        for rel in [V3::new(30.0, 80.0, -5.0), V3::new(-50.0, 20.0, 10.0), V3::new(0.0, -40.0, 3.0)] {
+            cam.az = wrap360(rel.x.atan2(rel.y) / DEG);
+            cam.el = (rel.z / rel.norm()).asin() / DEG;
+            for fov in [1.0, 6.0, 70.0, 110.0, 111.0, 150.0, 180.0] {
+                cam.fov = fov;
+                let (x, y, d) = mark_at(&cam, rel, pic).unwrap_or_else(|| panic!("{:?} at {} degrees", rel, fov));
+                assert!((x - 400).abs() <= 1 && (y - (pic.y + pic.h / 2)).abs() <= 1 && (d - rel.norm()).abs() < 1e-9, "{:?} at {} degrees: ({}, {})", rel, fov, x, y);
+            }
+        }
+    }
+
+    #[test]
+    fn a_far_mark_sinks_with_the_curvature_of_the_planet_like_the_ground_it_stands_on() {
+        let pic = Rect::new(0, CONTENT_Y, W as i32, CAM_H);
+        let mut cam = CameraView::new(0.0);
+        (cam.az, cam.el, cam.fov) = (0.0, 0.0, 1.0);
+        // 20 km ahead and 60 m above the eye: the straight line says 0.17 degrees up, 137 pixels at one degree in 800, but
+        // the ground that the renderer draws has sunk 59 m by then, so the mark is at the level of the eye
+        let rel = V3::new(0.0, 20_000.0, 60.0);
+        let (_, y, d) = mark_at(&cam, rel, pic).expect("in the picture");
+        assert!((y - (pic.y + pic.h / 2)).abs() <= 4, "{}", y);
+        assert!((d - rel.norm()).abs() < 1e-9, "the distance is the straight one");
+    }
+
+    #[test]
+    fn the_top_bar_buttons_fit_between_the_light_time_and_the_rtg_readout() {
+        let mut c = Canvas::new(W, H);
+        let mut ui = Ui::default();
+        let prefs = Prefs::default();
+        system_pad(&mut c, &mut ui, &prefs, Some(false));
+        let acts: Vec<Act> = ui.hits.iter().map(|h| h.act).collect();
+        for k in [Key::Escape, Key::Char('p'), Key::Char(','), Key::Char('/'), Key::Char('.'), Key::F(12)] {
+            assert!(acts.contains(&Act::Key(k, Mods::NONE)), "a button for {:?}", k);
+        }
+        // a blackout cannot be paused
+        let mut blackout = Ui::default();
+        system_pad(&mut c, &mut blackout, &prefs, None);
+        assert_eq!(blackout.hits.len(), acts.len() - 1);
+        assert!(!blackout.hits.iter().any(|h| h.act == Act::Key(Key::Char('p'), Mods::NONE)));
+
+        // nothing in the bar covers anything else, with the widest text each part can have
+        let width = |s: &str| SMALL.width_of(s, 1) as i32;
+        assert!(6 + width("EARTH 2021-03-10 20:42:00") < ROVER_CLOCK_X);
+        assert!(ROVER_CLOCK_X + width("ROVER 2021-03-10 20:42:00") < 324);
+        assert!(324 + width("VIA RELAY 100%").max(width("VIA POLAR 100%")) < 414);
+        assert!(414 + width("LIGHT 22m 59s") < PAD_X);
+        let (first, last) = (ui.hits.iter().map(|h| h.rect.x).min().unwrap(), ui.hits.iter().map(|h| h.rect.right()).max().unwrap());
+        assert_eq!(first, PAD_X);
+        assert!(last < W as i32 - 6 - width("RTG 100.0000000%"), "the pad ends at {}", last);
+        assert!(ui.hits.iter().all(|h| h.rect.y >= 0 && h.rect.bottom() <= TOP_H));
+        for (i, a) in ui.hits.iter().enumerate() {
+            assert!(ui.hits.iter().skip(i + 1).all(|b| a.rect.right() <= b.rect.x || b.rect.right() <= a.rect.x), "{:?} overlaps another button", a.act);
+        }
+    }
+
+    #[test]
+    fn the_volume_readout_says_the_volume_the_mute_or_that_there_is_no_sound() {
+        let mut p = Prefs { volume: 0.7, ..Prefs::default() };
+        assert_eq!(volume_readout(&p), ("70%".to_string(), false));
+        p.volume = 1.0;
+        assert_eq!(volume_readout(&p).0, "100%");
+        p.muted = true;
+        assert_eq!(volume_readout(&p), ("MUTE".to_string(), true));
+        p.no_sound = true;
+        assert_eq!(volume_readout(&p), ("OFF".to_string(), false), "no sound at all is not a mute that a click could end");
     }
 
     #[test]

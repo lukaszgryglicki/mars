@@ -4,6 +4,7 @@ use crate::app::App;
 use crate::audio;
 use crate::gfx::{H, W};
 use crate::gl::Gl;
+use crate::prefs::WINDOW_SIZES;
 use crate::ui::{Ev, Key, Mods};
 use sdl2::event::{Event, WindowEvent};
 use sdl2::keyboard::{Keycode, Mod};
@@ -20,6 +21,13 @@ pub struct Options {
     pub data: PathBuf,
     pub saves: PathBuf,
     pub level: Option<f32>,
+    /// The climb ability of the rover in new games, degrees (4 .. 60); 14 without it.
+    pub max_slope: Option<f64>,
+    /// Radio level of new games, 0 .. 2 (1 without it): what the new game form starts with.
+    pub radio: Option<f32>,
+    /// The settings can change the random level of the game, the radio level and the max slope of the rover while it runs.
+    /// Fixed for the run.
+    pub allow_params_edit: bool,
     pub seed: Option<String>,
     pub lon: Option<String>,
     pub lat: Option<String>,
@@ -32,10 +40,21 @@ pub struct Options {
     pub fullscreen: bool,
     /// Do not use OpenGL: copy the picture to the window surface.
     pub software: bool,
+    /// Never open the sound system.
+    pub no_sound: bool,
+    /// Window size: an index into `prefs::WINDOW_SIZES` (remembered like the choice in the settings).
+    pub size: Option<u8>,
+    /// Camera picture size, 0 auto, 1 low, 2 medium, 3 high (remembered like the choice in the settings).
+    pub quality: Option<u8>,
+}
+
+/// The modifier keys of an SDL key state.
+fn mods_of(keymod: Mod) -> Mods {
+    Mods { shift: keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD), ctrl: keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD), alt: keymod.intersects(Mod::LALTMOD | Mod::RALTMOD) }
 }
 
 pub fn translate_key(code: Keycode, keymod: Mod) -> Option<(Key, Mods)> {
-    let mods = Mods { shift: keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD), ctrl: keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD), alt: keymod.intersects(Mod::LALTMOD | Mod::RALTMOD) };
+    let mods = mods_of(keymod);
     let key = match code {
         Keycode::UP => Key::Up,
         Keycode::DOWN => Key::Down,
@@ -101,12 +120,12 @@ enum Output {
     Surface,
 }
 
-fn open_window(video: &sdl2::VideoSubsystem, opts: &Options) -> Result<(sdl2::video::Window, Output), String> {
+fn open_window(video: &sdl2::VideoSubsystem, opts: &Options, size: (u32, u32)) -> Result<(sdl2::video::Window, Output), String> {
     if !opts.software {
         let attr = video.gl_attr();
         attr.set_double_buffer(true);
         attr.set_context_version(2, 1);
-        let mut b = video.window("Mars Rover Operator", W as u32, H as u32);
+        let mut b = video.window("Mars Rover Operator", size.0, size.1);
         b.opengl().resizable().position_centered();
         if opts.fullscreen {
             b.fullscreen_desktop();
@@ -123,13 +142,30 @@ fn open_window(video: &sdl2::VideoSubsystem, opts: &Options) -> Result<(sdl2::vi
             Err(e) => eprintln!("OpenGL is not available ({}): using the software window instead", e),
         }
     }
-    let mut b = video.window("Mars Rover Operator", W as u32, H as u32);
+    let mut b = video.window("Mars Rover Operator", size.0, size.1);
     b.position_centered().resizable();
     if opts.fullscreen {
         b.fullscreen_desktop();
     }
     let window = b.build().map_err(|e| format!("cannot open a window: {}", e))?;
     Ok((window, Output::Surface))
+}
+
+/// What the window must do to follow the settings `(full screen, window size index)`, given what it is now (the size is
+/// the one last given to the window itself): switch full screen, and resize. A window that leaves full screen keeps the
+/// size and place that SDL restores, unless another size was chosen meanwhile.
+fn window_actions(had: (bool, u8), want: (bool, u8)) -> (Option<bool>, bool) {
+    let switch = (want.0 != had.0).then_some(want.0);
+    (switch, !switch.unwrap_or(had.0) && want.1 != had.1)
+}
+
+/// The sound device. With `--no-sound` the audio system is left alone altogether: it is not even initialised.
+fn start_audio(sdl: &sdl2::Sdl, opts: &Options, params: &audio::Shared) -> Option<sdl2::audio::AudioDevice<audio::Device>> {
+    if opts.no_sound {
+        return None;
+    }
+    let subsystem = sdl.audio().ok()?;
+    audio::open(&subsystem, params.clone())
 }
 
 pub fn play(opts: Options) -> Result<(), String> {
@@ -146,6 +182,11 @@ fn run(sdl: &sdl2::Sdl, video: &sdl2::VideoSubsystem, app: &mut App, opts: &Opti
         let level = app.prefs.level;
         app.setup_form().level.set(&crate::prefs::level_text(level));
     }
+    if let Some(s) = opts.max_slope {
+        app.prefs.slope = s.clamp(crate::rover::SLOPE_MIN_DEG, crate::rover::SLOPE_MAX_DEG);
+        let slope = app.prefs.slope;
+        app.setup_form().slope.set(&crate::setup::slope_text(slope));
+    }
     {
         let f = app.setup_form();
         if let Some(v) = &opts.lon {
@@ -161,13 +202,28 @@ fn run(sdl: &sdl2::Sdl, video: &sdl2::VideoSubsystem, app: &mut App, opts: &Opti
             f.seed.set(v);
         }
     }
-    let (mut window, mut output) = open_window(video, opts)?;
-    let audio_sub = sdl.audio().ok();
-    let _audio_device = audio_sub.as_ref().and_then(|a| audio::open(a, app.sound.clone()));
-    if _audio_device.is_none() {
+    if let Some(s) = opts.size {
+        app.prefs.size = s.min(WINDOW_SIZES.len() as u8 - 1);
+    }
+    if let Some(q) = opts.quality {
+        app.prefs.quality = q.min(3);
+    }
+    if let Some(r) = opts.radio {
+        app.prefs.radio = crate::radio::clamp_level(r);
+        let radio = app.prefs.radio;
+        app.setup_form().radio.set(&crate::prefs::level_text(radio));
+    }
+    app.prefs.params_edit = opts.allow_params_edit;
+    app.prefs.fullscreen = opts.fullscreen;
+    let (mut window, mut output) = open_window(video, opts, app.prefs.window_size())?;
+    let _audio_device = start_audio(sdl, opts, &app.sound);
+    if opts.no_sound {
+        app.prefs.no_sound = true;
+    } else if _audio_device.is_none() {
         eprintln!("no sound device: playing silently");
     }
     let mut pump = sdl.event_pump()?;
+    let keyboard = sdl.keyboard();
     let text_input = video.text_input();
     let mut text_on = false;
     if opts.new_game {
@@ -177,26 +233,16 @@ fn run(sdl: &sdl2::Sdl, video: &sdl2::VideoSubsystem, app: &mut App, opts: &Opti
 
     let mut last = Instant::now();
     let mut frames: u64 = 0;
-    let mut fullscreen = opts.fullscreen;
+    let mut window_state = (opts.fullscreen, app.prefs.size);
     let mut surf = Surface::new(W as u32, H as u32, PixelFormatEnum::ABGR8888)?;
     'main: loop {
         let (win_w, win_h) = window.size();
-        let to_picture = |x: i32, y: i32| -> (i32, i32) {
-            match &output {
-                Output::Gl { .. } => Gl::window_to_picture_i(W, H, win_w as i32, win_h as i32, x, y),
-                Output::Surface => ((x as f64 * W as f64 / win_w.max(1) as f64).floor() as i32, (y as f64 * H as f64 / win_h.max(1) as f64).floor() as i32),
-            }
-        };
+        let to_picture = |x: i32, y: i32| Gl::window_to_picture_i(W, H, win_w as i32, win_h as i32, x, y);
         for ev in pump.poll_iter() {
             match ev {
                 Event::Quit { .. } => app.handle(Ev::Quit),
                 Event::KeyDown { keycode: Some(code), keymod, repeat, .. } => {
-                    if code == Keycode::F11 {
-                        if !repeat {
-                            fullscreen = !fullscreen;
-                            let _ = window.set_fullscreen(if fullscreen { sdl2::video::FullscreenType::Desktop } else { sdl2::video::FullscreenType::Off });
-                        }
-                    } else if let Some((k, m)) = translate_key(code, keymod) {
+                    if let Some((k, m)) = translate_key(code, keymod) {
                         // a held key repeats only where that helps (moving, zooming, editing)
                         if !repeat || repeats_when_held(k) {
                             app.handle(Ev::Key(k, m));
@@ -211,6 +257,8 @@ fn run(sdl: &sdl2::Sdl, video: &sdl2::VideoSubsystem, app: &mut App, opts: &Opti
                 Event::MouseButtonDown { mouse_btn, x, y, .. } => {
                     if let Some(b) = button_number(mouse_btn) {
                         let (px, py) = to_picture(x, y);
+                        // a click with Shift held is the coarse step of what it adjusts, with Ctrl the finest
+                        app.handle(Ev::Mods(mods_of(keyboard.mod_state())));
                         app.handle(Ev::Click { x: px, y: py, button: b });
                     }
                 }
@@ -222,6 +270,7 @@ fn run(sdl: &sdl2::Sdl, video: &sdl2::VideoSubsystem, app: &mut App, opts: &Opti
                 }
                 Event::MouseWheel { y: dy, mouse_x, mouse_y, .. } => {
                     let (px, py) = to_picture(mouse_x, mouse_y);
+                    app.handle(Ev::Mods(mods_of(keyboard.mod_state())));
                     app.handle(Ev::Wheel { x: px, y: py, dy });
                 }
                 Event::Window { win_event: WindowEvent::Exposed, .. } => {}
@@ -230,6 +279,22 @@ fn run(sdl: &sdl2::Sdl, video: &sdl2::VideoSubsystem, app: &mut App, opts: &Opti
         }
         if app.quit {
             break 'main;
+        }
+        let want = (app.prefs.fullscreen, app.prefs.size);
+        if want != window_state {
+            if let (Some(on), _) = window_actions(window_state, want) {
+                match window.set_fullscreen(if on { sdl2::video::FullscreenType::Desktop } else { sdl2::video::FullscreenType::Off }) {
+                    Ok(()) => window_state.0 = on,
+                    // it did not happen: the settings must not say that it did
+                    Err(_) => app.prefs.fullscreen = window_state.0,
+                }
+            }
+            if window_actions(window_state, (window_state.0, want.1)).1 {
+                let (w, h) = app.prefs.window_size();
+                let _ = window.set_size(w, h);
+                window.set_position(sdl2::video::WindowPos::Centered, sdl2::video::WindowPos::Centered);
+                window_state.1 = want.1;
+            }
         }
         let want_text = app.wants_text();
         if want_text != text_on {
@@ -253,7 +318,11 @@ fn run(sdl: &sdl2::Sdl, video: &sdl2::VideoSubsystem, app: &mut App, opts: &Opti
             Output::Surface => {
                 surf.with_lock_mut(|px| px.copy_from_slice(app.canvas.bytes()));
                 let mut ws = window.surface(&pump)?;
-                surf.blit_scaled(None, &mut ws, None)?;
+                let (sw, sh) = ws.size();
+                if let Some((x, y, w, h)) = Gl::letterbox(W, H, sw as i32, sh as i32) {
+                    ws.fill_rect(None, sdl2::pixels::Color::RGB(0, 0, 0))?;
+                    surf.blit_scaled(None, &mut ws, sdl2::rect::Rect::new(x, y, w as u32, h as u32))?;
+                }
                 ws.update_window()?;
             }
         }
@@ -276,7 +345,7 @@ fn run(sdl: &sdl2::Sdl, video: &sdl2::VideoSubsystem, app: &mut App, opts: &Opti
 
 /// Keys that act again while they are held down.
 fn repeats_when_held(k: Key) -> bool {
-    matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::PageUp | Key::PageDown | Key::Home | Key::End | Key::Backspace | Key::Delete | Key::Char('+' | '-' | '=' | '_'))
+    matches!(k, Key::Up | Key::Down | Key::Left | Key::Right | Key::PageUp | Key::PageDown | Key::Home | Key::End | Key::Backspace | Key::Delete | Key::Char('+' | '-' | '=' | '_' | ',' | '.' | '[' | ']'))
 }
 
 #[cfg(test)]
@@ -294,7 +363,42 @@ mod tests {
         assert_eq!(translate_key(Keycode::EQUALS, Mod::RSHIFTMOD), Some((Key::Char('='), Mods::SHIFT)));
         assert_eq!(translate_key(Keycode::KP_PLUS, none), Some((Key::Char('+'), Mods::NONE)));
         assert_eq!(translate_key(Keycode::LEFTBRACKET, none), Some((Key::Char('['), Mods::NONE)));
+        // the volume keys, and their shifted forms (< and >) which arrive as the same keys with Shift
+        assert_eq!(translate_key(Keycode::COMMA, none), Some((Key::Char(','), Mods::NONE)));
+        assert_eq!(translate_key(Keycode::PERIOD, Mod::LSHIFTMOD), Some((Key::Char('.'), Mods::SHIFT)));
+        assert_eq!(translate_key(Keycode::SLASH, none), Some((Key::Char('/'), Mods::NONE)));
+        assert!(repeats_when_held(Key::Char(',')) && repeats_when_held(Key::Char('.')), "holding the key turns the volume on");
+        assert!(!repeats_when_held(Key::Char('/')), "the mute is a switch");
         assert_eq!(translate_key(Keycode::LCTRL, none), None);
         assert!(translate_key(Keycode::S, Mod::LCTRLMOD).unwrap().1.ctrl);
+    }
+
+    #[test]
+    fn the_window_follows_full_screen_and_size_changes() {
+        // (switch full screen, resize) for (had) -> (want); the size is the one last given to the window itself
+        assert_eq!(window_actions((false, 3), (false, 3)), (None, false), "nothing changed");
+        assert_eq!(window_actions((false, 3), (false, 1)), (None, true), "a new size in a window");
+        assert_eq!(window_actions((false, 3), (true, 3)), (Some(true), false), "full screen does not resize the window it leaves behind");
+        assert_eq!(window_actions((true, 3), (true, 1)), (None, false), "a size chosen in full screen waits");
+        assert_eq!(window_actions((true, 1), (false, 1)), (Some(false), false), "leaving full screen keeps what SDL restores (a manual resize, the place)");
+        assert_eq!(window_actions((true, 3), (false, 0)), (Some(false), true), "but a size chosen meanwhile applies");
+        // after a refused switch the window is still what it was: it is resized only if it is a window
+        assert!(window_actions((false, 3), (false, 1)).1);
+        assert!(!window_actions((true, 3), (true, 1)).1);
+    }
+
+    #[test]
+    fn no_sound_leaves_the_audio_system_alone() {
+        let sdl = sdl2::init().expect("SDL starts without a window");
+        // a driver that needs no sound card, so that the control below works anywhere (even where the environment names another)
+        assert!(sdl2::hint::set_with_priority("SDL_AUDIODRIVER", "dummy", &sdl2::hint::Hint::Override));
+        let audio_on = || unsafe { sdl2::sys::SDL_WasInit(sdl2::sys::SDL_INIT_AUDIO) != 0 };
+        let params = audio::shared();
+        assert!(!audio_on());
+        let device = start_audio(&sdl, &Options { no_sound: true, ..Default::default() }, &params);
+        assert!(device.is_none() && !audio_on(), "--no-sound must not even initialise the audio system");
+        let device = start_audio(&sdl, &Options::default(), &params);
+        assert!(audio_on(), "without --no-sound the audio system starts");
+        drop(device);
     }
 }

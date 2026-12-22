@@ -3,6 +3,7 @@
 //! randomness settings (`Chaos`): level 0 gives one fixed reproducible world, higher levels re-roll weather and events.
 
 use crate::chaos::Chaos;
+use crate::polar::{self, Water};
 use crate::util::*;
 
 pub const SIGMA: f64 = 5.670_374e-8;
@@ -80,6 +81,23 @@ pub struct Env {
     pub dust_devil: bool,
     pub sep_event: bool,
     pub clouds: Clouds,
+    /// Share of the ground covered by the seasonal slab of dry ice (0..1) and the slab's thickness, metres.
+    pub ice_cover: f32,
+    pub ice_m: f32,
+    /// Dry ice turning to gas (positive) or gas freezing out (negative), kg per m^2 per hour.
+    pub sublimation: f32,
+    /// The extra wind of the thaw, m/s: gas leaving the ice pushes the air outwards.
+    pub thaw_wind_ms: f32,
+    /// A jet of gas and dust erupting from the ice: how far it has come (0..1, 0 = none), its distance (m), its strength
+    /// (0.3..1) and which jet it is.
+    pub outburst: f32,
+    pub outburst_m: f32,
+    pub outburst_strength: f32,
+    pub outburst_id: i64,
+    /// What water on the ground would do now, and the temperature (K) at which it boils at this pressure (0: below the
+    /// triple point, where it does not).
+    pub water: Water,
+    pub boil_k: f32,
 }
 
 pub fn dust_class(tau: f32) -> &'static str {
@@ -140,13 +158,26 @@ fn bump(x: f64, a: f64, peak: f64, b: f64) -> f64 {
     }
 }
 
+/// The climatological dust optical depth of the season at the datum: clear around aphelion, dustier near perihelion.
+pub(crate) fn seasonal_dust(ls: f64) -> f64 {
+    let sig = |x: f64| 1.0 / (1.0 + (-x).exp());
+    0.28 + 0.5 * sig((ls - 170.0) / 12.0) * (1.0 - sig((ls - 340.0) / 8.0))
+}
+
+/// How much of the dust column of the datum there is above a place at altitude `alt_m`: dust is mixed up to a few scale
+/// heights, so the column above a summit is a fraction of it and the column over a deep basin is a multiple. A storm
+/// lofts the dust higher (`tau_datum` is its optical depth at the datum), and then the summits see more of it.
+pub(crate) fn dust_altitude_factor(alt_m: f64, tau_datum: f64) -> f64 {
+    let top = SCALE_HEIGHT_M + 7_000.0 * tau_datum.clamp(0.0, 4.0);
+    (-alt_m / top).exp().clamp(0.02, 2.5)
+}
+
 /// Visible dust optical depth at a place and time.
 pub fn dust_tau(site: &Site, ls: f64, my: i32, unix: f64, ch: &Chaos) -> f32 {
     let year = hash2f(my as i64, 11, ch.feature_seed(my as i64, 77)) as f64;
     let boost = ch.boost() as f64;
-    let sig = |x: f64| 1.0 / (1.0 + (-x).exp());
     // clear aphelion season, dustier perihelion season
-    let seasonal = 0.28 + 0.5 * sig((ls - 170.0) / 12.0) * (1.0 - sig((ls - 340.0) / 8.0));
+    let seasonal = seasonal_dust(ls);
     let mut tau = seasonal * (0.75 + 0.7 * year);
     // documented planet-encircling storms are real history and stay at every randomness level
     for s in GLOBAL_STORMS.iter().filter(|s| s.my == my) {
@@ -172,7 +203,9 @@ pub fn dust_tau(site: &Site, ls: f64, my: i32, unix: f64, ch: &Chaos) -> f32 {
     }
     // local variability over hours and sub-regional scales
     tau *= 1.0 + boost * (0.08 * ch.tnoise(31, unix, 7200.0) as f64 + 0.1 * (ch.noise(site.lon * 1.3, site.lat * 1.3, 9) as f64 - 0.5));
-    tau.clamp(0.1, 12.0) as f32
+    // the column above the site: less on a summit, more in a basin
+    tau *= dust_altitude_factor(site.alt_m, tau);
+    tau.clamp(0.02, 12.0) as f32
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -228,7 +261,7 @@ impl Clouds {
     }
 }
 
-fn sstep(e0: f64, e1: f64, x: f64) -> f64 {
+pub(crate) fn sstep(e0: f64, e1: f64, x: f64) -> f64 {
     let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
@@ -347,7 +380,7 @@ pub fn cloud_state(site: &Site, sky: &SkyState, dust_tau: f32, ch: &Chaos) -> Cl
 // ---------------------------------------------------------------------------------------------
 // pressure, wind
 
-fn pressure_season(ls: f64) -> f64 {
+pub(crate) fn pressure_season(ls: f64) -> f64 {
     1.0 + 0.105 * ((ls - 250.0) * DEG).cos() + 0.07 * (2.0 * (ls - 55.0) * DEG).cos()
 }
 
@@ -411,6 +444,9 @@ pub struct ThermalParams {
     pub pressure: f64,
     /// Hour angle of the Sun now (radians, 0 at local noon).
     pub hour_now: f64,
+    /// Share of the ground that a slab of dry ice covers (0..1). From one half up the surface is held at the frost point
+    /// all day, and what the Sun gives it beyond that turns the ice to gas; the air over it is chilled.
+    pub ice: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -421,6 +457,8 @@ pub struct Thermal {
     pub t_min: f32,
     pub t_max: f32,
     pub frost: bool,
+    /// Heat that turns ice to gas (positive) or gas to frost (negative) at the surface now, W/m^2.
+    pub latent: f32,
 }
 
 pub fn frost_point_k(p_pa: f64) -> f64 {
@@ -458,9 +496,14 @@ pub fn thermal_solve(p: &ThermalParams) -> Thermal {
     let q_mean = SOLAR_CONST / (p.r_au * p.r_au) / std::f64::consts::PI * (h0 * sin_p * sin_d + cos_p * cos_d * h0.sin());
     let t_atm = ((q_mean.max(0.0) * (1.0 - p.albedo) / SIGMA).powf(0.25) * 0.93).clamp(150.0, 235.0);
     let eps_a = 0.13 + 0.1 * p.tau.min(3.0);
+    let t_frost = frost_point_k(p.pressure);
+    // over a slab of dry ice the air is chilled to a few kelvin above the frost point, and the ice emits a little less
+    let cover = p.ice.clamp(0.0, 1.0);
+    let pinned = cover >= 0.5;
+    let t_atm = t_atm + (t_frost + 6.0 - t_atm) * cover;
+    let eps_s = 0.95 + (crate::polar::FROST_EMISSIVITY - 0.95) * cover;
     let l_down = eps_a * SIGMA * t_atm.powi(4);
     let h_c = 0.9 * (p.pressure / 610.0).clamp(0.1, 3.0).powf(0.6);
-    let t_frost = frost_point_k(p.pressure);
     let mut t = [t_atm.max(t_frost); N];
     let tau_rad = cap[0] / (4.0 * 0.95 * SIGMA * 250.0f64.powi(3));
     let dt = (0.45 * tau_rad).clamp(3.0, 60.0);
@@ -473,6 +516,7 @@ pub fn thermal_solve(p: &ThermalParams) -> Thermal {
     let (mut tmin, mut tmax) = (f64::MAX, f64::MIN);
     let mut frost_steps = 0usize;
     let mut hist: Vec<f32> = Vec::with_capacity(steps - last_sol_start);
+    let mut latent_hist: Vec<f32> = Vec::with_capacity(steps - last_sol_start);
     let mut flux = [0.0; N];
     for s in 0..steps {
         let tau_s = (s as f64 - steps as f64) * dt; // time relative to now (negative)
@@ -480,7 +524,7 @@ pub fn thermal_solve(p: &ThermalParams) -> Thermal {
         let mu = sin_p * sin_d + cos_p * cos_d * hour.cos();
         let absorbed = (1.0 - p.albedo) * flux_down(p, mu);
         let ts = t[0];
-        let net = absorbed + l_down - 0.95 * SIGMA * ts.powi(4) - h_c * (ts - t_atm);
+        let net = absorbed + l_down - eps_s * SIGMA * ts.powi(4) - h_c * (ts - t_atm);
         for (i, f) in flux.iter_mut().enumerate().take(N - 1) {
             *f = cond[i] * (t[i + 1] - t[i]);
         }
@@ -490,12 +534,17 @@ pub fn thermal_solve(p: &ThermalParams) -> Thermal {
         }
         t[N - 1] = t[N - 2];
         let mut frosted = false;
-        if t[0] < t_frost {
+        let mut latent = 0.0;
+        // the gas freezes out where the ground would go colder than the frost point, and a slab holds the ground there
+        // as long as it lasts: the heat the surface gains beyond it turns the ice to gas
+        if pinned || t[0] < t_frost {
+            latent = (t[0] - t_frost) * cap[0] / dt;
             t[0] = t_frost;
             frosted = true;
         }
         if s >= last_sol_start {
             hist.push(t[0] as f32);
+            latent_hist.push(latent as f32);
             sum += t[0];
             cnt += 1;
             tmin = tmin.min(t[0]);
@@ -507,6 +556,9 @@ pub fn thermal_solve(p: &ThermalParams) -> Thermal {
     }
     let now = *hist.last().unwrap_or(&150.0);
     let lag = hist[hist.len().saturating_sub(1 + lag_steps)];
+    // the heat of the last ten minutes, so that a step of the solver does not show
+    let window = ((600.0 / dt) as usize).clamp(1, latent_hist.len().max(1));
+    let latent = latent_hist.iter().rev().take(window).sum::<f32>() / window as f32;
     Thermal {
         t_now: now,
         t_lag: lag,
@@ -514,6 +566,7 @@ pub fn thermal_solve(p: &ThermalParams) -> Thermal {
         t_min: tmin as f32,
         t_max: tmax as f32,
         frost: frost_steps as f64 > 0.5 * cnt as f64,
+        latent,
     }
 }
 
@@ -623,6 +676,16 @@ pub fn ice_vapour_pressure(t_k: f64) -> f64 {
     (9.550_426 - 5_723.265 / t_k + 3.530_68 * t_k.ln() - 0.007_283_32 * t_k).exp()
 }
 
+/// How much colder (positive) the air a rover breathes is than at the datum, K: the thin air of a summit holds little
+/// heat, the dense air of a basin keeps more.
+fn lapse_k(alt_m: f64) -> f64 {
+    if alt_m >= 0.0 {
+        1.2 * alt_m / 1000.0
+    } else {
+        alt_m / 1000.0
+    }
+}
+
 /// All sensor values at a site and time (the surface properties come from the map data).
 pub fn sample_env(site: &Site, sky: &SkyState, surf: &Surface, ch: &Chaos) -> Env {
     let tau = dust_tau(site, sky.ls_deg, sky.mars_year, sky.unix, ch);
@@ -631,36 +694,57 @@ pub fn sample_env(site: &Site, sky: &SkyState, surf: &Surface, ch: &Chaos) -> En
     let p = pressure_pa(site, sky.ls_deg, sky.ltst_h, tau, sky.unix, ch);
     let (dp, dwind, dd) = dust_devil(site, sky.unix, sky.sun_el, tau, ch);
     let hour_now = (sky.ltst_h - 12.0) * TAU / 24.0;
+    // the slab of dry ice that the season has put on the ground here, and the brighter ground that it makes
+    let slab = polar::ice(site.lat, site.alt_m, surf.albedo as f64, surf.ti as f64, sky.ls_deg);
     let th = thermal_solve(&ThermalParams {
         lat_deg: site.lat,
         decl: declination(sky.ls_deg),
         r_au: sky.sun_au,
         tau: tau as f64 + 0.5 * cloud_tau,
-        albedo: surf.albedo as f64,
+        albedo: surf.albedo as f64 + (polar::FROST_ALBEDO - surf.albedo as f64) * slab.cover,
         ti: surf.ti as f64,
         pressure: p as f64,
         hour_now,
+        ice: slab.cover,
     });
     let t_ground = th.t_now as f64;
-    let air_k = th.t_mean as f64 + 0.62 * (th.t_lag as f64 - th.t_mean as f64) - 3.0 * (site.alt_m.max(0.0) / 10_000.0);
+    let air_k = th.t_mean as f64 + 0.62 * (th.t_lag as f64 - th.t_mean as f64) - lapse_k(site.alt_m);
     let air_k = air_k.max(frost_point_k(p as f64) - 2.0);
-    let (w, wdir) = wind(site, sky, tau, dwind, ch);
+    // the thaw: gas leaving the sunlit ice blows the air outwards, and now and then bursts through it as a jet of gas and dust
+    let latent = th.latent as f64;
+    let thaw = polar::thaw_wind_ms(latent, slab.cover);
+    let jet = polar::outburst(site, sky.unix, slab.cover, latent, ch);
+    let (jet_wind, jet_dp, jet_tau) = jet.map_or((0.0, 0.0, 0.0), |j| {
+        let k = j.shape * j.reach();
+        ((6.0 + 24.0 * j.strength) * k, (1.0 + 4.0 * j.strength) * k, (0.3 + 1.5 * j.strength) * k)
+    });
+    let (w0, wdir0) = wind(site, sky, tau, dwind, ch);
+    let extra = thaw + jet_wind;
+    let w = w0 + extra as f32;
+    let wdir = if extra > 0.5 {
+        let k = extra / (extra + w0 as f64);
+        wrap360(wdir0 as f64 + wrap180(polar::outflow_dir_deg(site.lat) - wdir0 as f64) * k) as f32
+    } else {
+        wdir0
+    };
     let (dose, sep) = radiation_usv_h(site, p as f64, sky.unix, ch);
-    let lux = illuminance(sky, tau) * (-0.6 * cloud_tau).exp();
-    let (uv, uvbc) = uv_irradiance(sky, tau);
+    // the gale lifts dust
+    let tau_site = tau + (jet_tau + 0.03 * (thaw - 10.0).max(0.0)) as f32;
+    let lux = illuminance(sky, tau_site) * (-0.6 * cloud_tau).exp();
+    let (uv, uvbc) = uv_irradiance(sky, tau_site);
     let uv_t = (-0.8 * cloud_tau).exp() as f32;
     let (uv, uvbc) = (uv * uv_t, uvbc * uv_t);
     let x_h2o = (60.0 + 220.0 * (0.5 + 0.5 * ((sky.ls_deg - 120.0) * DEG).cos()) * (0.4 + 0.6 * (site.lat.abs() / 90.0).powf(0.5))) * (1.0 / (1.0 + tau as f64 * 0.2));
     let e_i = ice_vapour_pressure(air_k);
     let rh = (100.0 * x_h2o * 1e-6 * p as f64 / e_i).clamp(0.0, 100.0);
-    let pressure = (p - dp).max(1.0);
+    let pressure = (p - dp + jet_dp as f32).max(1.0);
     Env {
         pressure_pa: pressure,
         air_temp_c: (air_k - 273.15) as f32,
         ground_temp_c: (t_ground - 273.15) as f32,
         wind_ms: w,
         wind_dir_deg: wdir,
-        tau: tau + if dd { 0.15 } else { 0.0 },
+        tau: tau_site + if dd { 0.15 } else { 0.0 },
         uv_wm2: uv,
         uv_bc_wm2: uvbc,
         dose_usv_h: dose,
@@ -670,10 +754,20 @@ pub fn sample_env(site: &Site, sky: &SkyState, surf: &Surface, ch: &Chaos) -> En
         density: (pressure as f64 / (188.9 * air_k)) as f32,
         sound_speed: (1.289f64 * 188.9 * air_k).sqrt() as f32,
         comp: composition(sky.ls_deg, site.lat, p as f64, x_h2o),
-        frost: th.frost,
+        frost: th.frost || slab.cover > 0.2,
         dust_devil: dd,
         sep_event: sep,
         clouds,
+        ice_cover: slab.cover as f32,
+        ice_m: slab.thick_m as f32,
+        sublimation: (latent / polar::LATENT_J_KG * 3600.0) as f32,
+        thaw_wind_ms: thaw as f32,
+        outburst: jet.map_or(0.0, |j| j.shape as f32),
+        outburst_m: jet.map_or(0.0, |j| j.dist_m as f32),
+        outburst_strength: jet.map_or(0.0, |j| j.strength as f32),
+        outburst_id: jet.map_or(0, |j| j.id),
+        water: polar::water_phase(pressure as f64, t_ground),
+        boil_k: polar::boiling_k(pressure as f64).unwrap_or(0.0) as f32,
     }
 }
 
@@ -730,6 +824,7 @@ mod tests {
             ti,
             pressure: 750.0,
             hour_now: hour,
+            ice: 0.0,
         };
         let noon = thermal_solve(&mk(0.0, 250.0, 0.25));
         let night = thermal_solve(&mk(std::f64::consts::PI, 250.0, 0.25));
@@ -753,11 +848,49 @@ mod tests {
             ti: 250.0,
             pressure: 650.0,
             hour_now: 0.0,
+            ice: 0.0,
         };
         let t = thermal_solve(&p);
         assert!(t.frost);
         assert!((t.t_now as f64 - frost_point_k(650.0)).abs() < 1.0);
         assert!((140.0..155.0).contains(&frost_point_k(650.0)));
+    }
+
+    #[test]
+    #[ignore]
+    fn print_places() {
+        let ch = Chaos::deterministic();
+        let places = [("Gale", -4.6, -4400.0), ("Olympus", 18.65, 21_000.0), ("Hellas", -42.0, -7000.0), ("N cap", 85.0, -3000.0), ("S cap", -86.0, 2500.0), ("N 60", 60.0, -4000.0)];
+        for (name, lat, alt) in places {
+            let site = Site { lon: 0.0, lat, alt_m: alt };
+            for ls in [0.0, 45.0, 90.0, 180.0, 270.0] {
+                for ltst in [3.0, 12.0, 15.0] {
+                    let e = sample_env(&site, &sky(ltst, ls, lat), &Surface::default(), &ch);
+                    println!(
+                        "{:8} Ls {:3.0} LT {:2.0}: p {:6.1} air {:6.1} ground {:6.1} tau {:5.2} lux {:9.1} wind {:5.1} ice {:.2} {:.2} m sub {:6.2} kg/m2/h thaw {:4.1} jet {:.2}@{:3.0} water {:?} boil {:.1} frost {}",
+                        name, ls, ltst, e.pressure_pa, e.air_temp_c, e.ground_temp_c, e.tau, e.lux, e.wind_ms, e.ice_cover, e.ice_m, e.sublimation, e.thaw_wind_ms, e.outburst, e.outburst_m, e.water, e.boil_k, e.frost
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn print_hellas() {
+        let ch = Chaos::deterministic();
+        let site = Site { lon: 70.0, lat: -42.0, alt_m: -7100.0 };
+        for (alb, ti) in [(0.25, 200.0), (0.15, 100.0), (0.12, 60.0)] {
+            for ls in [240.0, 270.0, 300.0] {
+                let row: Vec<String> = (8..19)
+                    .map(|h| {
+                        let e = sample_env(&site, &sky(h as f64, ls, -42.0), &Surface { albedo: alb, ti }, &ch);
+                        format!("{}:{:.0}{}", h, e.ground_temp_c, match e.water { Water::Ice => "i", Water::Vapour => "v", Water::Liquid => "L", Water::Boils => "B" })
+                    })
+                    .collect();
+                println!("alb {:.2} ti {:3.0} Ls {:3.0}: {}", alb, ti, ls, row.join(" "));
+            }
+        }
     }
 
     #[test]

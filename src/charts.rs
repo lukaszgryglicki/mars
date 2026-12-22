@@ -1,17 +1,188 @@
 //! Charts page: a line chart of every telemetry channel against time, scrollable and zoomable, in the operator's units.
+//! A chart can have a logarithmic scale when its readings are never negative (the light level climbs over eight decades).
 
 use crate::game::*;
 use crate::gfx::*;
 use crate::pages::*;
-use crate::telemetry::{CHANNELS, NCH};
+use crate::prefs::Prefs;
+use crate::telemetry::{ch, CHANNELS, NCH};
 use crate::ui::*;
-use crate::units::{fmt_duration, AxisUnit};
+use crate::units::{fmt_duration, AxisUnit, Quantity, Units};
 
 const LIST: Rect = Rect::new(4, CONTENT_Y + 4, 176, 510);
 pub const PLOT: Rect = Rect::new(250, CONTENT_Y + 38, 540, 340);
 
 pub fn window_label(i: usize) -> &'static str {
     ["5 MIN", "15 MIN", "1 HOUR", "3 HOURS", "6 HOURS", "24 HOURS", "ALL"][i.min(6)]
+}
+
+/// Whether a channel can have a log scale: its readings are never negative. Temperatures, the altitude, coordinates and
+/// angles (a wind direction goes round, a pitch or a roll leans both ways) cannot, and neither can the LV, a logarithm already.
+pub fn log_scale_ok(channel: usize) -> bool {
+    channel < NCH && !matches!(channel, ch::AIR_TEMP | ch::GROUND_TEMP | ch::WIND_DIR | ch::LV | ch::ALTITUDE | ch::LON | ch::LAT | ch::PITCH | ch::ROLL | ch::SUN_ELEV)
+}
+
+/// Whether the chart of a channel is drawn with a log scale.
+pub fn log_on(prefs: &Prefs, channel: usize) -> bool {
+    log_scale_ok(channel) && (prefs.chart_log >> channel) & 1 == 1
+}
+
+/// The vertical axis of a chart: linear, or logarithmic.
+#[derive(Clone, Debug)]
+pub struct YAxis {
+    /// The ends: values on a linear axis, their base 10 logarithms on a log axis.
+    lo: f64,
+    hi: f64,
+    log: bool,
+    /// The distance between the grid lines of a linear axis.
+    step: f64,
+    /// A log axis of readings some of which are zero, which has no logarithm: they are drawn on its bottom line.
+    zero_line: bool,
+}
+
+impl YAxis {
+    /// The axis of the readings between `lo` and `hi`, with room around them and round numbers at the ends.
+    pub fn linear(lo: f64, hi: f64) -> YAxis {
+        let (mut lo, mut hi) = (lo, hi);
+        if hi - lo < 1e-12 * lo.abs().max(1.0) || (hi - lo).abs() < 1e-9 {
+            let pad = (lo.abs() * 0.02).max(0.5);
+            lo -= pad;
+            hi += pad;
+        }
+        let pad = (hi - lo) * 0.08;
+        let (lo_p, hi_p) = (lo - pad, hi + pad);
+        let step = nice_step((hi_p - lo_p) / 6.0);
+        YAxis { lo: (lo_p / step).floor() * step, hi: (hi_p / step).ceil() * step, log: false, step, zero_line: false }
+    }
+
+    /// A log axis for the readings, or `None` when none of them is positive.
+    pub fn log(values: &[f64]) -> Option<YAxis> {
+        let (min, max) = values.iter().copied().filter(|v| *v > 0.0).fold((f64::MAX, 0.0f64), |(a, b), v| (a.min(v), b.max(v)));
+        if max <= 0.0 {
+            return None;
+        }
+        let (mut lo, mut hi) = (min.log10(), max.log10());
+        if hi - lo < 0.3 {
+            let mid = (lo + hi) / 2.0;
+            (lo, hi) = (mid - 0.15, mid + 0.15);
+        }
+        let pad = (hi - lo) * 0.08;
+        (lo, hi) = (lo - pad, hi + pad);
+        let zero_line = values.iter().any(|v| *v <= 0.0);
+        if zero_line {
+            lo -= (hi - lo) * 0.12;
+        }
+        Some(YAxis { lo, hi, log: true, step: 0.0, zero_line })
+    }
+
+    pub fn is_log(&self) -> bool {
+        self.log
+    }
+
+    pub fn has_zero_line(&self) -> bool {
+        self.zero_line
+    }
+
+    /// Where a reading is on the axis: 0 at the bottom, 1 at the top. A reading that is not positive is at the bottom of a log axis.
+    pub fn frac(&self, v: f64) -> f64 {
+        if !self.log {
+            (v - self.lo) / (self.hi - self.lo)
+        } else if v > 0.0 {
+            ((v.log10() - self.lo) / (self.hi - self.lo)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// The grid lines, from the bottom up, with their labels. A log axis has a line at every power of ten, with the 2 and 5
+    /// (or every digit) between them when it spans only a few decades, and at every few powers when it spans very many.
+    pub fn ticks(&self) -> Vec<(f64, String)> {
+        if !self.log {
+            let n = (((self.hi - self.lo) / self.step).round() as i64).clamp(0, 64);
+            return (0..=n)
+                .map(|i| {
+                    let v = self.lo + i as f64 * self.step;
+                    (v, fmt_tick(v, self.step))
+                })
+                .collect();
+        }
+        let mut out = Vec::new();
+        let span = self.hi - self.lo;
+        if self.zero_line {
+            out.push((0.0, "0".to_string()));
+        }
+        let (digits, stride): (&[u32], i32) = if span < 1.5 {
+            (&[1, 2, 3, 4, 5, 6, 7, 8, 9], 1)
+        } else if span < 3.5 {
+            (&[1, 2, 5], 1)
+        } else {
+            (&[1], (span / 12.0).ceil() as i32)
+        };
+        // a line this close to the "0" line would hide its label
+        let bottom = if self.zero_line { self.lo + span * 0.05 } else { self.lo - 1e-9 };
+        let first = self.lo.floor() as i32;
+        let mut e = first - first.rem_euclid(stride);
+        while e as f64 <= self.hi {
+            for &m in digits {
+                let v = m as f64 * 10f64.powi(e);
+                let l = v.log10();
+                if l >= bottom && l <= self.hi + 1e-9 {
+                    out.push((v, fmt_log_tick(m, e)));
+                }
+            }
+            e += stride;
+        }
+        out
+    }
+
+    /// A reading as the cursor and the statistics show it.
+    pub fn fmt(&self, v: f64) -> String {
+        if self.log {
+            fmt_log_value(v)
+        } else {
+            fmt_tick(v, self.step / 20.0)
+        }
+    }
+}
+
+/// The label of a grid line of a log axis, `digit` times ten to the power `exp`: 5000, 0.2, 0.0003, or 3e-7 beyond that.
+fn fmt_log_tick(digit: u32, exp: i32) -> String {
+    match exp {
+        0..=6 => format!("{}{}", digit, "0".repeat(exp as usize)),
+        -4..=-1 => format!("{:.*}", (-exp) as usize, digit as f64 * 10f64.powi(exp)),
+        _ => format!("{}e{}", digit, exp),
+    }
+}
+
+/// A reading of a log chart with three significant digits (four from 1000 up), or in the exponent form when it is very small or large.
+fn fmt_log_value(v: f64) -> String {
+    let a = v.abs();
+    if a == 0.0 || !v.is_finite() {
+        return "0".to_string();
+    }
+    if !(1e-4..1e7).contains(&a) {
+        return format!("{:.2e}", v);
+    }
+    format!("{:.*}", (2 - a.log10().floor() as i32).clamp(0, 8) as usize, v)
+}
+
+/// The unit of a log axis: the prefix of the largest reading, as on a linear chart, or a smaller one (down to none)
+/// when the smallest reading would be below 0.0001 in it: the light level reads 0.0003 lx at night, and not 3e-7 klx.
+fn log_axis_unit(units: &Units, q: Quantity, max_si: f64, min_si: f64) -> AxisUnit {
+    let mut axis = units.axis(q, max_si);
+    let mut probe = max_si;
+    for _ in 0..4 {
+        if axis.apply(min_si) >= 1e-4 {
+            break;
+        }
+        probe /= 1000.0;
+        let smaller = units.axis(q, probe);
+        if smaller.symbol == axis.symbol {
+            break;
+        }
+        axis = smaller;
+    }
+    axis
 }
 
 /// A "nice" step (1, 2 or 5 times a power of ten) that is at least `raw`.
@@ -50,11 +221,19 @@ pub fn fmt_tick(v: f64, step: f64) -> String {
 pub fn visible_span(g: &Game) -> Option<(f64, f64, f64, f64)> {
     let h = g.sim.history_visible();
     let (first, last) = (h.first()?.t, h.last()?.t);
-    let w = CHART_WINDOWS_S[g.chart.window.min(CHART_WINDOWS_S.len() - 1)];
-    let w = if w <= 0.0 { (last - first).max(10.0) } else { w };
+    let w = g.chart.window_s(last - first);
     let back = g.chart.back_s.clamp(0.0, (last - first - w).max(0.0));
     let end = last - back;
     Some((end - w, end, first, last))
+}
+
+/// The length of the whole history of the readings Earth has, seconds (0 before the first reading).
+pub fn history_s(g: &Game) -> f64 {
+    let h = g.sim.history_visible();
+    match (h.first(), h.last()) {
+        (Some(a), Some(b)) => b.t - a.t,
+        _ => 0.0,
+    }
 }
 
 /// (time, SI value) pairs of a channel inside a time span.
@@ -93,8 +272,12 @@ pub fn charts(d: &mut Draw, g: &mut Game) {
     };
     g.chart.back_s = (last - t1).max(0.0);
     let pts: Vec<(f64, f64)> = samples(g, sel, t0, t1).into_iter().filter(|p| p.1.is_finite()).collect();
-    let max_abs = pts.iter().fold(0.0f64, |m, p| m.max(p.1.abs()));
-    let axis = def.q.map(|q| d.prefs.units.axis(q, max_abs));
+    let want_log = log_on(d.prefs, sel);
+    let (max_abs, min_pos) = pts.iter().fold((0.0f64, f64::MAX), |(m, p), s| (m.max(s.1.abs()), if s.1 > 0.0 { p.min(s.1) } else { p }));
+    let mut axis = def.q.map(|q| d.prefs.units.axis(q, max_abs));
+    if let (true, Some(q)) = (want_log && min_pos < f64::MAX, def.q) {
+        axis = Some(log_axis_unit(&d.prefs.units, q, max_abs, min_pos));
+    }
     let conv = |v: f64| axis.as_ref().map_or(v, |a| a.apply(v));
     let unit = axis.as_ref().map_or(def.unit.to_string(), |a| a.symbol.clone());
     let vals: Vec<(f64, f64)> = pts.iter().map(|p| (p.0, conv(p.1))).filter(|p| p.1.is_finite()).collect();
@@ -108,27 +291,23 @@ pub fn charts(d: &mut Draw, g: &mut Game) {
         (lo, hi) = (0.0, 1.0);
     }
     let (data_lo, data_hi) = (lo, hi);
-    if hi - lo < 1e-12 * lo.abs().max(1.0) || (hi - lo).abs() < 1e-9 {
-        let pad = (lo.abs() * 0.02).max(0.5);
-        lo -= pad;
-        hi += pad;
+    // a log scale that was asked for and has nothing positive to show is a linear one, and says so
+    let log_axis = if want_log { YAxis::log(&vals.iter().map(|p| p.1).collect::<Vec<_>>()) } else { None };
+    let yax = log_axis.unwrap_or_else(|| YAxis::linear(lo, hi));
+    if want_log {
+        let (note, colour) = if yax.is_log() { (if yax.has_zero_line() { "LOG SCALE, 0 on the bottom line" } else { "LOG SCALE" }, pal::CYAN) } else { ("LOG SCALE: no positive reading here", pal::AMBER) };
+        txt(c, LIST.right() + 14 + def.name.chars().count() as i32 * 10 + 14, CONTENT_Y + 10, note, colour);
     }
-    let pad = (hi - lo) * 0.08;
-    let (lo_p, hi_p) = (lo - pad, hi + pad);
-    let step = nice_step((hi_p - lo_p) / 6.0);
-    let (ylo, yhi) = ((lo_p / step).floor() * step, (hi_p / step).ceil() * step);
 
     panel(c, PLOT, "");
     let (px, py, pw, ph) = (PLOT.x, PLOT.y, PLOT.w, PLOT.h);
-    let ymap = |v: f64| py + ph - 1 - (((v - ylo) / (yhi - ylo)) * (ph - 2) as f64).round() as i32;
+    let ymap = |v: f64| py + ph - 1 - (yax.frac(v) * (ph - 2) as f64).round() as i32;
     let xmap = |t: f64| px + (((t - t0) / (t1 - t0)) * (pw - 1) as f64).round() as i32;
     // grid and labels
-    let ticks = (((yhi - ylo) / step).round() as i64).clamp(0, 64);
-    for i in 0..=ticks {
-        let v = ylo + i as f64 * step;
+    for (v, label) in yax.ticks() {
         let y = ymap(v);
         c.hline(px + 1, y, pw - 2, pal::PANEL2);
-        txt_r(c, px - 4, y - 6, &fmt_tick(v, step), pal::DIM);
+        txt_r(c, px - 4, y - 6, &label, pal::DIM);
     }
     let span = t1 - t0;
     const TSTEPS: [f64; 19] = [10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1800.0, 3600.0, 7200.0, 10_800.0, 21_600.0, 43_200.0, 86_400.0, 172_800.0, 604_800.0, 1_209_600.0, 2_592_000.0, 7_776_000.0];
@@ -193,7 +372,7 @@ pub fn charts(d: &mut Draw, g: &mut Game) {
         let x = xmap(ts);
         c.vline(x, py + 1, ph - 2, pal::AMBER);
         c.disc(x, ymap(vs), 3, pal::AMBER);
-        let label = format!("{}  {} {}", utc(ts), fmt_tick(vs, step / 20.0), unit);
+        let label = format!("{}  {} {}", utc(ts), yax.fmt(vs), unit);
         let w = SMALL.width_of(&label, 1) as i32 + 8;
         let lx = if x + w + 6 > px + pw { x - w - 4 } else { x + 6 };
         c.fill_rect(lx, py + 4, w, 16, pal::PANEL2);
@@ -205,37 +384,63 @@ pub fn charts(d: &mut Draw, g: &mut Game) {
     // window and scroll buttons
     let y = PLOT.bottom() + 22;
     for i in 0..CHART_WINDOWS_S.len() {
-        d.ui.button(c, Rect::new(LIST.right() + 14 + i as i32 * 62, y, 60, 18), window_label(i), Act::Key(Key::Char(char::from(b'1' + i as u8)), Mods::NONE), g.chart.window == i);
+        d.ui.button(c, Rect::new(LIST.right() + 14 + i as i32 * 62, y, 60, 18), window_label(i), Act::Key(Key::Char(char::from(b'1' + i as u8)), Mods::NONE), g.chart.window == i && g.chart.custom_s <= 0.0);
     }
     let bx = LIST.right() + 14;
     for (i, (label, key, m)) in [("<<", Key::Left, Mods::SHIFT), ("<", Key::Left, Mods::NONE), (">", Key::Right, Mods::NONE), (">>", Key::Right, Mods::SHIFT), ("NOW", Key::End, Mods::NONE)].iter().enumerate() {
         d.ui.button(c, Rect::new(bx + i as i32 * 44, y + 24, 40, 18), label, Act::Key(*key, *m), false);
     }
+    d.ui.button(c, Rect::new(bx + 224, y + 24, 52, 18), "OLDEST", Act::Key(Key::Home, Mods::NONE), false);
+    d.ui.button(c, Rect::new(bx + 280, y + 24, 52, 18), "U UNIT", Act::Key(Key::Char('u'), Mods::NONE), false);
+    let log_button = Rect::new(bx + 336, y + 24, 52, 18);
+    if log_scale_ok(sel) {
+        d.ui.button(c, log_button, "L LOG", Act::Key(Key::Char('l'), Mods::NONE), want_log);
+    } else {
+        c.fill_rect(log_button.x, log_button.y, log_button.w, log_button.h, pal::PANEL);
+        c.frame(log_button.x, log_button.y, log_button.w, log_button.h, pal::BORDER);
+        c.text_aligned(log_button.x + log_button.w / 2, log_button.y + (log_button.h - SMALL.h as i32) / 2, "L n/a", pal::DIM, &SMALL, 1, Align::Center);
+        d.ui.add(log_button, Act::Key(Key::Char('l'), Mods::NONE));
+    }
+    // the length of the window: a tenth shorter or longer at a click, Shift for three times, Ctrl for a hundredth
+    d.ui.button(c, Rect::new(bx + 396, y + 24, 24, 18), "-", Act::Key(Key::Char('-'), Mods::NONE), false);
+    d.ui.button(c, Rect::new(bx + 424, y + 24, 24, 18), "+", Act::Key(Key::Char('+'), Mods::NONE), false);
+    d.ui.button(c, Rect::new(bx + 452, y + 24, 68, 18), "E TYPE", Act::Key(Key::Char('e'), Mods::NONE), false);
     // statistics
     if !vals.is_empty() {
         let n = vals.len() as f64;
         let mean = vals.iter().map(|p| p.1).sum::<f64>() / n;
-        let st = format!("min {}  max {}  mean {} {}   {} samples, one every 10 s", fmt_tick(data_lo, step / 20.0), fmt_tick(data_hi, step / 20.0), fmt_tick(mean, step / 20.0), unit, vals.len());
+        let st = format!("min {}  max {}  mean {} {}   {} samples, one every 10 s", yax.fmt(data_lo), yax.fmt(data_hi), yax.fmt(mean), unit, vals.len());
         txt(c, LIST.right() + 14, y + 50, &st, pal::TEXT);
     }
     let back = (last - t1).max(0.0);
-    txt(c, LIST.right() + 14, y + 64, &format!("{} - {}   back {}   history {}", utc(t0), utc(t1), if back < 1.0 { "0 (live)".to_string() } else { fmt_duration(back) }, fmt_duration(last - first)), pal::DIM);
-    txt(c, LIST.right() + 14, y + 78, "Up/Down: channel   1-7: window   Left/Right: scroll (Shift: faster)   End: live   U: unit", pal::DIM);
+    txt(c, LIST.right() + 14, y + 64, &format!("{} - {}   window {}   back {}   history {}", utc(t0), utc(t1), fmt_duration(t1 - t0), if back < 1.0 { "0 (live)".to_string() } else { fmt_duration(back) }, fmt_duration(last - first)), pal::DIM);
+    for (i, line) in KEYS_HELP.iter().enumerate() {
+        txt(c, LIST.right() + 14, y + 77 + i as i32 * 13, line, pal::DIM);
+    }
 }
 
-pub fn charts_key(g: &mut Game, prefs: &mut crate::prefs::Prefs, k: Key, m: Mods) -> bool {
+/// The lines of keys under the chart; the last stays short of the red button that can be on the right of it.
+const KEYS_HELP: [&str; 3] = [
+    "Up/Down: channel   1-7: window   +/-: shorter/longer window   E: type its length",
+    "Left/Right: scroll   End: live   Home: oldest   Shift: big steps   Ctrl: the finest",
+    "U: unit   L: log scale (not for signed readings)",
+];
+
+/// How far the window scrolls on a press of an arrow, as a part of its length.
+fn scroll_part(pace: Pace) -> f64 {
+    pace.pick(0.005, 0.05, 0.5)
+}
+
+pub fn charts_key(g: &mut Game, prefs: &mut Prefs, k: Key, m: Mods) -> bool {
     let span = visible_span(g).map_or(300.0, |s| s.1 - s.0);
     match k {
         Key::Up => g.chart.sel = (g.chart.sel + NCH - 1) % NCH,
         Key::Down => g.chart.sel = (g.chart.sel + 1) % NCH,
         Key::PageUp => g.chart.sel = (g.chart.sel + NCH - 8) % NCH,
         Key::PageDown => g.chart.sel = (g.chart.sel + 8) % NCH,
-        Key::Char(c @ '1'..='7') => {
-            g.chart.window = c as usize - '1' as usize;
-            g.chart.back_s = 0.0;
-        }
-        Key::Left => g.chart.back_s += span * if m.shift { 0.9 } else { 0.25 },
-        Key::Right => g.chart.back_s = (g.chart.back_s - span * if m.shift { 0.9 } else { 0.25 }).max(0.0),
+        Key::Char(c @ '1'..='7') => g.chart.set_preset(c as usize - '1' as usize),
+        Key::Left => g.chart.back_s += span * scroll_part(m.pace()),
+        Key::Right => g.chart.back_s = (g.chart.back_s - span * scroll_part(m.pace())).max(0.0),
         Key::End => g.chart.back_s = 0.0,
         Key::Home => g.chart.back_s = f64::MAX / 4.0,
         Key::Char('u') => {
@@ -243,8 +448,23 @@ pub fn charts_key(g: &mut Game, prefs: &mut crate::prefs::Prefs, k: Key, m: Mods
                 prefs.units.cycle(q);
             }
         }
-        Key::Char('+') | Key::Char('=') => g.chart.window = g.chart.window.saturating_sub(1),
-        Key::Char('-') | Key::Char('_') => g.chart.window = (g.chart.window + 1).min(CHART_WINDOWS_S.len() - 1),
+        Key::Char('l') => {
+            let name = CHANNELS[g.chart.sel].name;
+            if log_scale_ok(g.chart.sel) {
+                prefs.chart_log ^= 1 << g.chart.sel;
+                g.say(&format!("{}: {} scale", name, if log_on(prefs, g.chart.sel) { "log" } else { "linear" }));
+            } else {
+                g.say(&format!("{}: a log scale is for readings that are never negative", name));
+            }
+        }
+        Key::Char('+') | Key::Char('=') => {
+            let all = history_s(g);
+            g.chart.zoom_window(false, m.pace(), all)
+        }
+        Key::Char('-') | Key::Char('_') => {
+            let all = history_s(g);
+            g.chart.zoom_window(true, m.pace(), all)
+        }
         _ => return false,
     }
     true
@@ -285,5 +505,120 @@ mod tests {
         assert_eq!(CHART_WINDOWS_S.len(), 7);
         assert_eq!(window_label(0), "5 MIN");
         assert_eq!(window_label(6), "ALL");
+    }
+
+    fn labels(a: &YAxis) -> Vec<String> {
+        a.ticks().into_iter().map(|t| t.1).collect()
+    }
+
+    #[test]
+    fn only_readings_that_are_never_negative_can_have_a_log_scale() {
+        let no: Vec<usize> = (0..NCH).filter(|c| !log_scale_ok(*c)).collect();
+        assert_eq!(no, [ch::AIR_TEMP, ch::GROUND_TEMP, ch::WIND_DIR, ch::LV, ch::ALTITUDE, ch::LON, ch::LAT, ch::PITCH, ch::ROLL, ch::SUN_ELEV]);
+        assert!(!log_scale_ok(NCH) && !log_scale_ok(usize::MAX));
+        for c in [ch::LIGHT, ch::PRESSURE, ch::DUST, ch::RADIATION, ch::UV, ch::UV_BC, ch::WIND, ch::SPEED, ch::POWER_USE, ch::EARTH_DIST, ch::LINK_Q, ch::CO2] {
+            assert!(log_scale_ok(c), "{}", CHANNELS[c].name);
+        }
+        assert!(NCH - no.len() > NCH / 2, "a log scale is there for most of the charts");
+        // the mask of the preferences is what turns it on, and a mask from a hand-edited file cannot turn it on where it makes no sense
+        let mut p = Prefs::default();
+        assert!((0..NCH).all(|c| !log_on(&p, c)), "every chart is linear at first");
+        p.chart_log = 1 << ch::LIGHT | 1 << ch::AIR_TEMP;
+        assert!(log_on(&p, ch::LIGHT) && !log_on(&p, ch::AIR_TEMP) && !log_on(&p, ch::PRESSURE));
+    }
+
+    #[test]
+    fn a_linear_axis_is_what_the_charts_always_had() {
+        let a = YAxis::linear(0.0, 100.0);
+        assert_eq!(labels(&a), ["-20", "0", "20", "40", "60", "80", "100", "120"]);
+        assert_eq!((a.frac(-20.0), a.frac(120.0), a.frac(50.0)), (0.0, 1.0, 0.5));
+        assert!(!a.is_log() && !a.has_zero_line());
+        assert_eq!(a.fmt(12.3456), "12");
+        // a flat line gets room around it, and an empty chart an axis from 0 to 1
+        let flat = YAxis::linear(5.0, 5.0);
+        assert!(flat.frac(5.0) > 0.3 && flat.frac(5.0) < 0.7 && flat.ticks().len() >= 2);
+        assert!(YAxis::linear(0.0, 1.0).ticks().len() >= 2);
+        // readings below zero are on a linear axis, whatever the log asks for
+        assert_eq!(YAxis::log(&[-3.0, 0.0]).map(|a| a.is_log()), None);
+    }
+
+    #[test]
+    fn a_log_axis_has_the_same_distance_between_decades_and_a_line_at_every_power_of_ten() {
+        let a = YAxis::log(&[0.0003, 0.5, 40.0, 60_000.0]).expect("positive readings");
+        assert!(a.is_log() && !a.has_zero_line());
+        let f = |v: f64| a.frac(v);
+        let (d1, d2, d3) = (f(10.0) - f(1.0), f(1000.0) - f(100.0), f(1.0) - f(0.1));
+        assert!((d1 - d2).abs() < 1e-12 && (d1 - d3).abs() < 1e-12, "{} {} {}", d1, d2, d3);
+        assert!(f(0.0003) > 0.0 && f(60_000.0) < 1.0 && f(0.0003) < f(0.5) && f(0.5) < f(40.0) && f(40.0) < f(60_000.0), "room above and below the readings");
+        assert_eq!((f(0.0), f(-5.0), f(f64::MIN_POSITIVE / 1e300)), (0.0, 0.0, 0.0), "what is not positive is at the bottom");
+        // eight decades: a line and a label at every power of ten, and nothing else
+        assert_eq!(labels(&a), ["0.0001", "0.001", "0.01", "0.1", "1", "10", "100", "1000", "10000", "100000"]);
+        let t = a.ticks();
+        assert!(t.windows(2).all(|w| w[0].0 < w[1].0), "from the bottom up");
+        assert!(t.iter().all(|(v, _)| f(*v) >= 0.0 && f(*v) <= 1.0));
+        assert!(((f(t[1].0) - f(t[0].0)) - d1).abs() < 1e-12, "the lines are a decade apart");
+        assert_eq!((a.fmt(54_321.0), a.fmt(12.3456), a.fmt(0.0003), a.fmt(1.5e-6), a.fmt(2.5e9)), ("54321".to_string(), "12.3".to_string(), "0.000300".to_string(), "1.50e-6".to_string(), "2.50e9".to_string()));
+    }
+
+    #[test]
+    fn a_log_axis_over_a_few_decades_or_less_has_lines_between_the_powers_of_ten() {
+        assert_eq!(labels(&YAxis::log(&[2.0, 300.0]).unwrap()), ["2", "5", "10", "20", "50", "100", "200"]);
+        assert_eq!(labels(&YAxis::log(&[3.0, 9.0]).unwrap()), ["3", "4", "5", "6", "7", "8", "9"]);
+        // a reading that does not change is in the middle with a few lines around it
+        let flat = YAxis::log(&[5.0, 5.0, 5.0]).unwrap();
+        assert!((flat.frac(5.0) - 0.5).abs() < 1e-9);
+        assert_eq!(labels(&flat), ["4", "5", "6", "7"]);
+        // a single positive reading among the zeros still has an axis
+        assert!(YAxis::log(&[0.0, 0.0, 7.0]).is_some());
+        for none in [&[][..], &[0.0, 0.0][..], &[-1.0, 0.0][..]] {
+            assert!(YAxis::log(none).is_none(), "{:?}: a log scale has nothing to show", none);
+        }
+    }
+
+    #[test]
+    fn zero_has_no_logarithm_so_it_is_the_bottom_line_below_the_smallest_reading() {
+        let a = YAxis::log(&[0.0, 0.01, 3.0, 100.0]).unwrap();
+        assert!(a.has_zero_line());
+        let t = a.ticks();
+        assert_eq!((t[0].0, t[0].1.as_str()), (0.0, "0"), "the first line is the zero line");
+        assert_eq!((a.frac(0.0), a.frac(-2.0)), (0.0, 0.0));
+        assert!(a.frac(0.01) > 0.1, "a gap between the zero line and the smallest reading: {}", a.frac(0.01));
+        assert!(t[1..].iter().all(|(v, _)| a.frac(*v) >= 0.05), "no label sits on the label of the zero line");
+        // without zeros the same readings have no such line, and no gap
+        let b = YAxis::log(&[0.01, 3.0, 100.0]).unwrap();
+        assert!(!b.has_zero_line() && b.frac(0.01) < a.frac(0.01));
+        assert!(b.ticks().iter().all(|t| t.1 != "0"));
+    }
+
+    #[test]
+    fn a_log_axis_over_very_many_decades_skips_powers_of_ten_to_keep_its_labels_apart() {
+        let a = YAxis::log(&[1e-12, 1e12]).unwrap();
+        let l = labels(&a);
+        assert!(l.len() <= 13 && l.len() >= 6, "{:?}", l);
+        assert!(l.contains(&"1e-12".to_string()) && l.contains(&"1e12".to_string()) && l.contains(&"1".to_string()), "{:?}", l);
+    }
+
+    #[test]
+    fn the_unit_of_a_log_axis_keeps_the_smallest_reading_readable() {
+        let m = Units::new();
+        let symbol = |max: f64, min: f64| log_axis_unit(&m, Quantity::Illuminance, max, min).symbol;
+        assert_eq!(symbol(5e4, 3e-4), "lx", "a day and a night: 0.0003 lx and not 3e-7 klx");
+        assert_eq!(symbol(779.0, 3e-4), "lx");
+        assert_eq!(symbol(5e4, 100.0), "klx", "the prefix a linear chart has, when the smallest reading reads well in it");
+        assert_eq!(symbol(5e4, 3e-7), "mlx", "and a smaller one when the smallest still would not");
+        assert_eq!(symbol(2e-3, 3e-4), "mlx", "a dark night only");
+        // a unit without prefixes is the same whatever the readings
+        let slope = |max: f64, min: f64| log_axis_unit(&m, Quantity::Slope, max, min).symbol;
+        assert_eq!(slope(0.5, 1e-9), slope(0.5, 0.1));
+    }
+
+    #[test]
+    fn grid_line_labels_and_readings_of_a_log_axis_are_plain_numbers_until_they_get_long() {
+        for (digit, exp, text) in [(1, 0, "1"), (5, 3, "5000"), (2, -1, "0.2"), (3, -4, "0.0003"), (9, -4, "0.0009"), (1, 6, "1000000"), (1, -5, "1e-5"), (2, 7, "2e7"), (7, -12, "7e-12")] {
+            assert_eq!(fmt_log_tick(digit, exp), text);
+        }
+        for (v, text) in [(0.0, "0"), (12.3456, "12.3"), (1.0, "1.00"), (999.9, "1000"), (54_321.0, "54321"), (0.0003, "0.000300"), (1.0e-6, "1.00e-6"), (2.5e9, "2.50e9"), (-5.0, "-5.00"), (f64::NAN, "0")] {
+            assert_eq!(fmt_log_value(v), text);
+        }
     }
 }

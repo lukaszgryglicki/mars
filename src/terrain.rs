@@ -666,6 +666,32 @@ pub fn level_picture(lv: &Level, sun_az_deg: f64, sun_el_deg: f64) -> Vec<u8> {
 }
 
 #[cfg(test)]
+impl Terrain {
+    /// Ground `height(x, y)` metres high, plain regolith, around (lon, lat), with no rasters behind it: for tests of what
+    /// stands on the ground or is seen across it.
+    pub fn from_fn(lon: f64, lat: f64, height: impl Fn(f64, f64) -> f32) -> Terrain {
+        let gen = Arc::new(Generator::new(World::new(lon, lat), Region::flat(lon, lat, 0.0), Arc::new(CtxStore::new(&std::env::temp_dir())), Chaos::deterministic()));
+        let levels: Vec<Level> = (0..LEVELS)
+            .map(|k| {
+                let cell = CELL0 * 2f64.powi(k as i32);
+                let (ix0, iy0) = (origin_for(0.0, cell), origin_for(0.0, cell));
+                let mut lv = Level::empty(cell);
+                (lv.ix0, lv.iy0) = (ix0, iy0);
+                for j in 0..N as i64 {
+                    for i in 0..N as i64 {
+                        let (x, y) = ((ix0 + i) as f64 * cell + 0.5 * cell, (iy0 + j) as f64 * cell + 0.5 * cell);
+                        lv.cells[tidx(ix0 + i, iy0 + j)] = Cell { h: height(x, y), rgb: [130, 100, 80], ti: 50, ..Cell::default() };
+                    }
+                }
+                lv
+            })
+            .collect();
+        let h_ceiling = ceiling_of(&levels[LEVELS - 1]);
+        Terrain { gen, levels, h_ceiling, pending: (0..LEVELS).map(|_| None).collect() }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::geo::Geo;

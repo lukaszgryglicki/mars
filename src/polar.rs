@@ -29,7 +29,11 @@ pub const RHO_ICE: f64 = 1500.0;
 pub const MID_LAT: f64 = 35.0;
 const NLS: usize = 120;
 const LS_STEP: f64 = 360.0 / NLS as f64;
-const YEAR_S: f64 = 686.98 * SOL_S;
+/// The Mars tropical year (equinox to equinox, the cycle of Ls) in Earth days: 668.5921 sols (NASA GISS Mars24 notes). It
+/// becomes seconds with the 86 400 s of an Earth day, not with the longer sol.
+const TROPICAL_YEAR_EARTH_DAYS: f64 = 686.9725;
+const EARTH_DAY_S: f64 = 86_400.0;
+const YEAR_S: f64 = TROPICAL_YEAR_EARTH_DAYS * EARTH_DAY_S;
 const RHO_C: f64 = 1.2e6;
 const NZ: usize = 12;
 /// A slab lighter than the first of these covers nothing, one heavier than the second covers the ground completely (kg/m^2).
@@ -195,12 +199,30 @@ impl Soil {
     }
 }
 
+/// The distance of the Sun (AU) in the middle of each step of Ls = 0, 3, 6 ... degrees.
+fn step_distances() -> [f64; NLS] {
+    std::array::from_fn(|i| orbit_r_au((i as f64 + 0.5) * LS_STEP))
+}
+
+/// How long each of those steps takes (s): a planet sweeps equal angles in times proportional to the square of its
+/// distance, so the fast perihelion season gets fewer days. The steps add up to the year.
+fn step_seconds(dist_au: &[f64; NLS]) -> [f64; NLS] {
+    let sum: f64 = dist_au.iter().map(|r| r * r).sum();
+    dist_au.map(|r| YEAR_S * r * r / sum)
+}
+
+/// How deep (m) the soil follows the seasons: the thermal inertia over the heat capacity of a cubic metre, times the square
+/// root of the year over pi.
+fn skin_depth_m(ti: f64) -> f64 {
+    ti * (YEAR_S / PI).sqrt() / RHO_C
+}
+
 /// Mass of the slab (kg/m^2) at Ls = 0, 3, 6, ... after `years` years of the budget.
 fn run(lat_deg: f64, alt_m: f64, albedo: f64, ti: f64, years: usize) -> [f64; NLS] {
     let ti = ti.clamp(30.0, 900.0);
     let albedo = albedo.clamp(0.05, 0.5);
     let k = ti * ti / RHO_C;
-    let skin = ti * (YEAR_S / PI).sqrt() / RHO_C;
+    let skin = skin_depth_m(ti);
     let (mut cap, mut dz) = ([0.0; NZ], [0.0; NZ]);
     for i in 0..NZ {
         dz[i] = 0.03 * skin * 1.6f64.powi(i as i32);
@@ -213,16 +235,13 @@ fn run(lat_deg: f64, alt_m: f64, albedo: f64, ti: f64, years: usize) -> [f64; NL
 
     let p_site = P_DATUM * (-alt_m / SCALE_HEIGHT_M).exp();
     let h_c = 0.9 * (p_site / P_DATUM).clamp(0.1, 3.0).powf(0.6);
-    let r2: Vec<f64> = (0..NLS).map(|i| orbit_r_au((i as f64 + 0.5) * LS_STEP).powi(2)).collect();
-    let r2_sum: f64 = r2.iter().sum();
-    let mut dts = [0.0; NLS];
+    let dist = step_distances();
+    let dts = step_seconds(&dist);
     let mut force = [Force { s_in: 0.0, eps_a: 0.0, t_atm: 0.0, h_c, t_frost: 0.0 }; NLS];
     let mut mean_in = 0.0;
     for i in 0..NLS {
         let ls = (i as f64 + 0.5) * LS_STEP;
-        dts[i] = YEAR_S * r2[i] / r2_sum;
-        let r_au = r2[i].sqrt();
-        let (q, mu) = daily_mean(lat_deg, declination(ls), r_au);
+        let (q, mu) = daily_mean(lat_deg, declination(ls), dist[i]);
         let tau_datum = seasonal_dust(ls) * 1.1;
         let tau = (tau_datum * dust_altitude_factor(alt_m, tau_datum)).clamp(0.03, 6.0);
         let t_atm = ((q * (1.0 - albedo) / SIGMA).powf(0.25) * 0.93).clamp(150.0, 235.0);
@@ -573,5 +592,45 @@ mod tests {
         assert_eq!(water_phase(1000.0, 290.0), Water::Boils);
         assert_eq!(water_phase(TRIPLE_PA - 1.0, TRIPLE_K + 5.0), Water::Vapour);
         assert_eq!(Water::Liquid.label(), "LIQUID POSSIBLE");
+    }
+
+    #[test]
+    fn the_seasonal_year_is_the_tropical_year_of_mars_in_seconds() {
+        // 668.5921 sols (NASA GISS Mars24) and 686.9725 Earth days are the same duration, whichever way it is counted
+        let by_sols = 668.5921 * SOL_S;
+        assert!((YEAR_S - by_sols).abs() / by_sols < 1e-6, "{} s against {} s", YEAR_S, by_sols);
+        assert!((YEAR_S / EARTH_DAY_S - 686.9725).abs() < 1e-9);
+        // the Earth-day count times the length of a sol (686.98 * 88 775 s) is the mix-up of the first version: 2.75 % too long
+        let mixed_up = 686.98 * SOL_S;
+        assert!((mixed_up / YEAR_S - 1.0275).abs() < 1e-3 && (mixed_up - YEAR_S).abs() > 1.6e6);
+        // the soil follows the seasons down to a depth that goes with the square root of that year
+        let by_sols_depth = 250.0 / RHO_C * (by_sols / PI).sqrt();
+        let depth = skin_depth_m(250.0);
+        assert!((depth - by_sols_depth).abs() / by_sols_depth < 1e-6 && (0.90..0.91).contains(&depth), "{} m", depth);
+    }
+
+    #[test]
+    fn the_steps_of_the_year_add_up_to_the_year_and_the_sun_is_slowest_at_aphelion() {
+        let steps = step_seconds(&step_distances());
+        let total: f64 = steps.iter().sum();
+        assert!((total - YEAR_S).abs() < 1e-3, "the steps add up to {} s, the year is {} s", total, YEAR_S);
+        assert!((total / SOL_S - 668.5921).abs() < 1e-3, "{} sols", total / SOL_S);
+        assert!(steps.iter().all(|s| s.is_finite() && *s > 0.0));
+        // the time of a step goes with the square of the distance of the Sun: Ls 71 (aphelion) against Ls 251 (perihelion)
+        let (aphelion, perihelion) = (steps[(71.0 / LS_STEP) as usize], steps[(251.0 / LS_STEP) as usize]);
+        let (e, longer) = (0.0934f64, perihelion / aphelion);
+        assert!((longer - ((1.0 - e) / (1.0 + e)).powi(2)).abs() < 0.01, "perihelion step over aphelion step: {}", longer);
+        assert!(steps.iter().all(|s| (YEAR_S / NLS as f64 * 0.6..YEAR_S / NLS as f64 * 1.5).contains(s)));
+    }
+
+    #[test]
+    fn the_seasonal_budget_is_finite_and_the_same_every_time_up_to_the_poles() {
+        for (lat, alt, albedo, ti) in [(85.0, 0.0, 0.25, 250.0), (-85.0, 1500.0, 0.35, 150.0), (65.0, -2000.0, 0.2, 400.0), (-70.0, 0.0, 0.25, 250.0), (89.9, 0.0, 0.25, 250.0), (90.0, 0.0, 0.25, 250.0), (-90.0, 0.0, 0.25, 250.0)] {
+            let (a, b) = (annual(lat, alt, albedo, ti), annual(lat, alt, albedo, ti));
+            assert_eq!(a.mass, b.mass, "lat {} is not repeatable", lat);
+            assert!(a.mass.iter().all(|m| m.is_finite() && (0.0..=MASS_MAX_KG as f32).contains(m)), "lat {}: {:?}", lat, a.mass);
+            assert!(a.peak() > 0.0, "a cap forms at {} degrees", lat);
+            assert!(ice(lat, alt, albedo, ti, 200.0).thick_m.is_finite());
+        }
     }
 }

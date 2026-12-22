@@ -18,15 +18,92 @@ fn grid_step(deg_per_px: f64) -> f64 {
     [0.0001, 0.0002, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0].iter().copied().find(|s| *s >= raw).unwrap_or(30.0)
 }
 
-/// Whether a segment can touch the rectangle (both ends outside on the same side means it cannot).
-fn near_rect(a: (f64, f64), b: (f64, f64), r: Rect) -> bool {
-    let (x0, y0, x1, y1) = (r.x as f64, r.y as f64, r.right() as f64, r.bottom() as f64);
-    !((a.0 < x0 && b.0 < x0) || (a.0 > x1 && b.0 > x1) || (a.1 < y0 && b.1 < y0) || (a.1 > y1 && b.1 > y1))
+/// The numbers of a graticule. One is kept inside the map and dropped when it would cover another (or the scale bar or the
+/// north arrow), so that lines that lie close together never pile their numbers up.
+struct Labels {
+    taken: Vec<Rect>,
+    texts: Vec<(i32, i32, String)>,
+}
+
+impl Labels {
+    fn new(covered: Vec<Rect>) -> Labels {
+        Labels { taken: covered, texts: Vec::new() }
+    }
+
+    fn put(&mut self, x: i32, y: i32, text: &str) {
+        let (w, h) = (SMALL.width_of(text, 1) as i32 + 1, SMALL.h as i32 + 1);
+        let x = x.clamp(MAP.x + 1, (MAP.right() - 1 - w).max(MAP.x + 1));
+        let y = y.clamp(MAP.y + 1, (MAP.bottom() - 1 - h).max(MAP.y + 1));
+        let r = Rect::new(x - 2, y - 1, w + 4, h + 2);
+        if self.taken.iter().any(|t| t.x < r.right() && r.x < t.right() && t.y < r.bottom() && r.y < t.bottom()) {
+            return;
+        }
+        self.taken.push(r);
+        self.texts.push((x, y, text.to_string()));
+    }
+
+    fn draw(&self, c: &mut Canvas) {
+        for (x, y, t) in &self.texts {
+            c.text_shadow(*x, *y, t, pal::WHITE, &SMALL);
+        }
+    }
+}
+
+/// The scale bar: its length in metres and in pixels.
+fn scale_bar(view: &Geom) -> (f64, i32) {
+    let mpp = view.m_per_px();
+    let len = crate::charts::nice_step(110.0 * mpp);
+    (len, (len / mpp) as i32)
+}
+
+/// What the scale bar and the north arrow cover of the map.
+fn covered(view: &Geom, global: bool) -> Vec<Rect> {
+    let mut r = vec![Rect::new(MAP.right() - 36, MAP.bottom() - 18, 34, 15)];
+    if !global {
+        r.push(Rect::new(MAP.x + 6, MAP.bottom() - 26, scale_bar(view).1 + 8, 22));
+    }
+    r
+}
+
+/// The part of the segment a-b inside the rectangle (and the pixel round it), or `None` when it misses it. It is done in
+/// floating point, before the pixel arithmetic: close to the ground a waypoint 10 km away is 150 000 pixels from the middle
+/// of the map, and the drawing of a line walks all the pixels between its ends.
+fn clip_segment(a: (f64, f64), b: (f64, f64), r: Rect) -> Option<((f64, f64), (f64, f64))> {
+    if ![a.0, a.1, b.0, b.1].iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let (x0, y0, x1, y1) = (r.x as f64 - 1.0, r.y as f64 - 1.0, r.right() as f64, r.bottom() as f64);
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let (mut t0, mut t1) = (0.0f64, 1.0f64);
+    for (p, q) in [(-dx, a.0 - x0), (dx, x1 - a.0), (-dy, a.1 - y0), (dy, y1 - a.1)] {
+        if p == 0.0 {
+            // parallel to this edge: outside it, the whole segment is
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let t = q / p;
+            if p < 0.0 {
+                if t > t1 {
+                    return None;
+                }
+                t0 = t0.max(t);
+            } else {
+                if t < t0 {
+                    return None;
+                }
+                t1 = t1.min(t);
+            }
+        }
+    }
+    // whatever the precision left of far-away coordinates, the cut lies on the map
+    let cut = |t: f64| ((a.0 + t * dx).clamp(x0, x1), (a.1 + t * dy).clamp(y0, y1));
+    Some((cut(t0), cut(t1)))
 }
 
 fn draw_line(c: &mut Canvas, a: (f64, f64), b: (f64, f64), col: Color, r: Rect) {
-    if near_rect(a, b, r) && a.0.abs() < 1e5 && a.1.abs() < 1e5 && b.0.abs() < 1e5 && b.1.abs() < 1e5 {
-        c.line(a.0.round() as i32, a.1.round() as i32, b.0.round() as i32, b.1.round() as i32, col);
+    if let Some((p, q)) = clip_segment(a, b, r) {
+        c.line(p.0.round() as i32, p.1.round() as i32, q.0.round() as i32, q.1.round() as i32, col);
     }
 }
 
@@ -70,31 +147,13 @@ pub fn map(d: &mut Draw, g: &mut Game) {
         (x + MAP.x as f64, y + MAP.y as f64)
     };
     // graticule
-    let step = grid_step(1.0 / view.ppd);
+    let mut labels = Labels::new(covered(&view, g.map.is_global()));
     if view.pole != 0.0 {
-        polar_graticule(c, &view, step);
+        polar_graticule(c, &view, grid_step(1.0 / view.ppd), &mut labels);
     } else {
-        let lon_half = MAP.w as f64 / 2.0 / (view.cos_c * view.ppd);
-        let mut l = ((view.lon_c - lon_half) / step).floor() * step;
-        while l <= view.lon_c + lon_half + step {
-            let (x, _) = to_screen(l, view.lat_c);
-            if x >= MAP.x as f64 && x < MAP.right() as f64 {
-                c.fill_rect_alpha(x as i32, MAP.y, 1, MAP.h, pal::WHITE, 0.18);
-                c.text_shadow(x as i32 + 2, MAP.y + 2, &trim_deg(wrap180(l)), pal::WHITE, &SMALL);
-            }
-            l += step;
-        }
-        let lat_half = MAP.h as f64 / 2.0 / view.ppd;
-        let mut a = ((view.lat_c - lat_half) / step).floor() * step;
-        while a <= view.lat_c + lat_half + step {
-            let (_, y) = to_screen(view.lon_c, a);
-            if y >= MAP.y as f64 && y < MAP.bottom() as f64 && a.abs() <= 90.0 {
-                c.fill_rect_alpha(MAP.x, y as i32, MAP.w, 1, pal::WHITE, 0.18);
-                c.text_shadow(MAP.x + 2, y as i32 - 14, &trim_deg(a), pal::WHITE, &SMALL);
-            }
-            a += step;
-        }
+        plain_graticule(c, &view, &mut labels);
     }
+    labels.draw(c);
     // the path driven so far (a map round a pole has no antimeridian to wrap around)
     let half_world = if view.pole != 0.0 { f64::MAX } else { 180.0 * view.cos_c * view.ppd };
     let mut prev: Option<(f64, f64)> = None;
@@ -185,10 +244,8 @@ pub fn map(d: &mut Draw, g: &mut Game) {
         c.vline(x as i32, y as i32 + 5, 8, pal::CYAN);
     }
     // scale bar and north
-    let mpp = view.m_per_px();
     if !g.map.is_global() {
-        let len = crate::charts::nice_step(110.0 * mpp);
-        let px = (len / mpp) as i32;
+        let (len, px) = scale_bar(&view);
         let (bx, by) = (MAP.x + 10, MAP.bottom() - 14);
         c.fill_rect(bx - 4, by - 12, px + 8, 22, pal::BLACK);
         c.hline(bx, by, px, pal::WHITE);
@@ -232,9 +289,7 @@ fn trim_deg(v: f64) -> String {
 
 /// A faint one-pixel line over the map (light over dark ground, dark over bright ground such as a polar cap).
 fn faint_line(c: &mut Canvas, a: (f64, f64), b: (f64, f64)) {
-    if !near_rect(a, b, MAP) || a.0.abs() > 1e5 || a.1.abs() > 1e5 || b.0.abs() > 1e5 || b.1.abs() > 1e5 {
-        return;
-    }
+    let Some((a, b)) = clip_segment(a, b, MAP) else { return };
     let (mut x, mut y, x1, y1) = (a.0.round() as i32, a.1.round() as i32, b.0.round() as i32, b.1.round() as i32);
     let (dx, dy) = ((x1 - x).abs(), -(y1 - y).abs());
     let (sx, sy) = (if x < x1 { 1 } else { -1 }, if y < y1 { 1 } else { -1 });
@@ -293,8 +348,45 @@ fn cone_to_rect(o: (f64, f64), r: Rect) -> (f64, f64) {
     (base, spread)
 }
 
+/// The step of the meridians of the usual map. A degree of longitude is only `cos_c` as wide on it as one of latitude, so
+/// the meridians have a step of their own: with the step of the parallels their numbers would lie on each other at high
+/// latitudes.
+fn meridian_step(view: &Geom) -> f64 {
+    grid_step(1.0 / (view.ppd * view.cos_c))
+}
+
+/// The graticule of the usual map.
+fn plain_graticule(c: &mut Canvas, view: &Geom, labels: &mut Labels) {
+    let to_screen = |lon: f64, lat: f64| {
+        let (x, y) = view.to_px(lon, lat);
+        (x + MAP.x as f64, y + MAP.y as f64)
+    };
+    let lon_step = meridian_step(view);
+    let lon_half = MAP.w as f64 / 2.0 / (view.cos_c * view.ppd);
+    let mut l = ((view.lon_c - lon_half) / lon_step).floor() * lon_step;
+    while l <= view.lon_c + lon_half + lon_step {
+        let (x, _) = to_screen(l, view.lat_c);
+        if x >= MAP.x as f64 && x < MAP.right() as f64 {
+            c.fill_rect_alpha(x as i32, MAP.y, 1, MAP.h, pal::WHITE, 0.18);
+            labels.put(x as i32 + 2, MAP.y + 2, &trim_deg(wrap180(l)));
+        }
+        l += lon_step;
+    }
+    let lat_step = grid_step(1.0 / view.ppd);
+    let lat_half = MAP.h as f64 / 2.0 / view.ppd;
+    let mut a = ((view.lat_c - lat_half) / lat_step).floor() * lat_step;
+    while a <= view.lat_c + lat_half + lat_step {
+        let (_, y) = to_screen(view.lon_c, a);
+        if y >= MAP.y as f64 && y < MAP.bottom() as f64 && a.abs() <= 90.0 {
+            c.fill_rect_alpha(MAP.x, y as i32, MAP.w, 1, pal::WHITE, 0.18);
+            labels.put(MAP.x + 2, y as i32 - 14, &trim_deg(a));
+        }
+        a += lat_step;
+    }
+}
+
 /// The graticule of a map round a pole: circles of latitude every `step` degrees and rays of longitude.
-fn polar_graticule(c: &mut Canvas, view: &Geom, step: f64) {
+fn polar_graticule(c: &mut Canvas, view: &Geom, step: f64, labels: &mut Labels) {
     let pole = view.to_px(view.lon_up, 90.0 * view.pole);
     let o = (pole.0 + MAP.x as f64, pole.1 + MAP.y as f64);
     let (x0, y0, x1, y1) = (MAP.x as f64, MAP.y as f64, MAP.right() as f64, MAP.bottom() as f64);
@@ -312,7 +404,7 @@ fn polar_graticule(c: &mut Canvas, view: &Geom, step: f64) {
         }
         // named where it is nearest to the left edge of the map
         if let Some(p) = pts.iter().filter(|p| p.0 >= x0 && p.0 < x1 && p.1 >= y0 && p.1 < y1).min_by(|a, b| a.0.total_cmp(&b.0)) {
-            c.text_shadow(p.0 as i32 + 2, p.1 as i32 + 2, &trim_deg(view.pole * (90.0 - k * step)), pal::WHITE, &SMALL);
+            labels.put(p.0 as i32 + 2, p.1 as i32 + 2, &trim_deg(view.pole * (90.0 - k * step)));
         }
         k += 1.0;
     }
@@ -337,7 +429,7 @@ fn polar_graticule(c: &mut Canvas, view: &Geom, step: f64) {
             // named at the far end of the part that is on the map
             let at = t1 - 16.0;
             if at > t0 + 4.0 {
-                c.text_shadow((o.0 + d.0 * at) as i32 + 2, (o.1 + d.1 * at) as i32 - 5, &trim_deg(wrap180(lon)), pal::WHITE, &SMALL);
+                labels.put((o.0 + d.0 * at) as i32 + 2, (o.1 + d.1 * at) as i32 - 5, &trim_deg(wrap180(lon)));
             }
         }
         k += 1.0;
@@ -522,7 +614,7 @@ pub fn map_key(g: &mut Game, k: Key, m: Mods) -> bool {
         // the keyboard's way to what a click does: the arrow keys move the map, W puts a waypoint at its middle
         Key::Char('w') => match g.map.centre {
             _ if g.map.is_global() => g.say("zoom in first: W adds a waypoint at the cross in the middle of a map that is not global"),
-            // the middle as drawn (near a pole it is kept 2 degrees short of it), where the cross is
+            // the middle as drawn (a map round a pole keeps the exact centre, the pole itself included), where the cross is
             Some(_) => match g.add_waypoint(view.lon_c, view.lat_c) {
                 Ok(()) => {
                     let n = g.plan.len();
@@ -635,6 +727,73 @@ mod tests {
     }
 
     #[test]
+    fn meridians_keep_their_numbers_clear_of_each_other_at_every_latitude() {
+        for lat in [0.0, 30.0, 60.0, 70.0, 74.9, -74.9] {
+            for km in [0.03, 0.3, 3.0, 12.0, 100.0, 1000.0, 4000.0] {
+                let view = Geom::local(20.0, lat, km, MAP.w, MAP.h);
+                let step = meridian_step(&view);
+                assert!(step >= grid_step(1.0 / view.ppd), "never finer than the parallels");
+                let gap = step * view.cos_c * view.ppd;
+                let half = MAP.w as f64 / 2.0 / (view.cos_c * view.ppd);
+                let (k0, k1) = (((view.lon_c - half) / step).floor() as i64, ((view.lon_c + half) / step).ceil() as i64);
+                for k in k0..=k1 {
+                    let width = SMALL.width_of(&trim_deg(wrap180(k as f64 * step)), 1) as f64;
+                    assert!(gap >= width + 4.0, "lat {} extent {} km: meridians {:.1} px apart, number {:.0} px wide", lat, km, gap, width);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_meridian_numbers_of_a_map_near_a_pole_are_all_there() {
+        // 12 km across at 74 degrees: a meridian every 0.2 degrees (the parallels have 0.05), not every 0.05 with the numbers
+        // lying on each other
+        let view = Geom::local(20.0, 74.0, 12.0, MAP.w, MAP.h);
+        assert!(meridian_step(&view) >= 3.0 * grid_step(1.0 / view.ppd), "{} {}", meridian_step(&view), grid_step(1.0 / view.ppd));
+        let mut labels = Labels::new(covered(&view, false));
+        plain_graticule(&mut Canvas::new(800, 600), &view, &mut labels);
+        let top: Vec<_> = labels.texts.iter().filter(|t| t.1 == MAP.y + 2).collect();
+        assert!(top.len() >= 3, "{:?}", labels.texts);
+        for w in top.windows(2) {
+            assert!(w[1].0 - w[0].0 >= SMALL.width_of(&w[0].2, 1) as i32 + 4, "{:?} {:?}", w[0], w[1]);
+        }
+    }
+
+    #[test]
+    fn a_number_is_moved_into_the_map_and_dropped_when_it_would_cover_another() {
+        let mut labels = Labels::new(vec![Rect::new(100, 100, 50, 20)]);
+        labels.put(MAP.right() - 3, 200, "135\u{b0}");
+        let (x, _, t) = labels.texts[0].clone();
+        assert!(x + SMALL.width_of(&t, 1) as i32 <= MAP.right(), "cut by the edge of the map");
+        labels.put(x + 8, 200, "136\u{b0}");
+        labels.put(110, 105, "on the scale bar");
+        assert_eq!(labels.texts.len(), 1, "{:?}", labels.texts);
+        labels.put(300, 300, "far away");
+        assert_eq!(labels.texts.len(), 2);
+    }
+
+    #[test]
+    fn the_numbers_of_a_polar_graticule_stay_on_the_map_and_apart() {
+        for lat in [75.0, 80.0, 85.0, 88.0, 89.5, 89.99, 90.0, -75.0, -89.9, -90.0] {
+            for km in [0.03, 1.0, 12.0, 100.0, 1000.0, 4000.0] {
+                let view = Geom::polar(20.0, 20.0, lat, km, MAP.w, MAP.h);
+                let mut labels = Labels::new(covered(&view, false));
+                polar_graticule(&mut Canvas::new(800, 600), &view, grid_step(1.0 / view.ppd), &mut labels);
+                assert!(!labels.texts.is_empty(), "lat {} extent {} km: nothing is numbered", lat, km);
+                let size = |t: &(i32, i32, String)| (t.0, t.1, t.0 + SMALL.width_of(&t.2, 1) as i32, t.1 + SMALL.h as i32);
+                for (i, a) in labels.texts.iter().enumerate() {
+                    let (ax, ay, ar, ab) = size(a);
+                    assert!(ax >= MAP.x && ay >= MAP.y && ar <= MAP.right() && ab <= MAP.bottom(), "lat {} extent {} km: {:?} is cut", lat, km, a);
+                    for b in &labels.texts[i + 1..] {
+                        let (bx, by, br, bb) = size(b);
+                        assert!(ar <= bx || br <= ax || ab <= by || bb <= ay, "lat {} extent {} km: {:?} on {:?}", lat, km, a, b);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn route_lengths_add_up() {
         let (d, n) = route_length(0.0, 0.0, &[(0.0, 1.0), (1.0, 1.0)]);
         assert_eq!(n, 2);
@@ -644,14 +803,136 @@ mod tests {
     }
 
     #[test]
-    fn segments_far_outside_the_map_are_skipped() {
-        let r = MAP;
-        assert!(!near_rect((-100.0, 100.0), (-50.0, 300.0), r));
-        assert!(near_rect((-100.0, 100.0), (50.0, 100.0), r));
-        assert!(near_rect((-1e6, 200.0), (1e6, 200.0), r));
+    fn a_segment_is_cut_to_the_map_before_any_pixel_is_drawn() {
+        // the map is the pixels 10..=109 across and 20..=99 down, and the cut keeps a pixel more all round
+        let r = Rect::new(10, 20, 100, 80);
+        let on_line = |p: (f64, f64), a: (f64, f64), b: (f64, f64)| ((b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0)).abs() <= 1e-6 * (1.0 + (b.0 - a.0).abs() + (b.1 - a.1).abs());
+        // wholly on the map: as it is
+        assert_eq!(clip_segment((20.0, 30.0), (90.0, 70.0), r), Some(((20.0, 30.0), (90.0, 70.0))));
+        // one end on the map: the other is cut where the line leaves it, wherever that end is
+        for far in [5_000_060.0, 146_947.0, 1e9] {
+            let (a, b) = ((60.0, 50.0), (far, 50.0));
+            let (p, q) = clip_segment(a, b, r).unwrap();
+            assert_eq!(p, a);
+            assert!((q.0 - 110.0).abs() < 1e-6 && q.1 == 50.0, "{:?}", q);
+            let (p, q) = clip_segment(b, a, r).unwrap();
+            assert!((p.0 - 110.0).abs() < 1e-6 && q == a, "{:?} {:?}", p, q);
+        }
+        let (p, q) = clip_segment((60.0, 50.0), (-1e6, -1e6), r).unwrap();
+        assert!(p == (60.0, 50.0) && q.0 >= 9.0 && q.1 >= 19.0 && (q.0 - 9.0 < 1e-6 || q.1 - 19.0 < 1e-6) && on_line(q, (60.0, 50.0), (-1e6, -1e6)), "{:?}", q);
+        // both ends outside, on opposite sides: the part across the map
+        for (a, b) in [((-1e6, 50.0), (1e6, 50.0)), ((60.0, -1e7), (60.0, 1e7)), ((-1e6, -1e6), (1e6, 1e6)), ((1e5, 70.0), (-1e5, 30.0))] {
+            let (p, q) = clip_segment(a, b, r).unwrap();
+            assert!([p, q].iter().all(|v| v.0 >= 9.0 && v.0 <= 110.0 && v.1 >= 19.0 && v.1 <= 100.0 && on_line(*v, a, b)), "{:?} to {:?} gives {:?} {:?}", a, b, p, q);
+            assert!((q.0 - p.0).abs() + (q.1 - p.1).abs() > 50.0, "{:?} {:?}", p, q);
+        }
+        // both ends outside, no part on the map: beside it, beyond a corner, parallel to an edge, or a point
+        for (a, b) in [((-100.0, 0.0), (-50.0, 300.0)), ((0.0, 20.0), (20.0, 0.0)), ((-1e6, 10.0), (1e6, 10.0)), ((200.0, -1e6), (200.0, 1e6)), ((300.0, 300.0), (300.0, 300.0)), ((120.0, 40.0), (5.0e6, 40.0))] {
+            assert_eq!(clip_segment(a, b, r), None, "{:?} to {:?}", a, b);
+        }
+        assert_eq!(clip_segment((50.0, 50.0), (50.0, 50.0), r), Some(((50.0, 50.0), (50.0, 50.0))));
+        // no number, no line; and the far-away ends of an astronomical segment do not carry the cut off the map
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(clip_segment((bad, 5.0), (50.0, 50.0), r), None);
+            assert_eq!(clip_segment((5.0, 5.0), (50.0, bad), r), None);
+        }
+        let (p, q) = clip_segment((-1e300, 50.0), (1e300, 50.0), r).unwrap();
+        assert!([p, q].iter().all(|v| v.0 >= 9.0 && v.0 <= 110.0 && v.1 == 50.0), "{:?} {:?}", p, q);
         assert_eq!(trim_deg(137.5), "137.5\u{b0}");
         assert_eq!(trim_deg(10.0), "10\u{b0}");
         assert_eq!(trim_deg(0.0), "0\u{b0}");
+    }
+
+    #[test]
+    fn the_cut_of_a_segment_is_the_part_of_it_that_is_on_the_map() {
+        let r = Rect::new(10, 20, 100, 80);
+        let on = |p: (f64, f64)| p.0 >= 9.0 && p.0 <= 110.0 && p.1 >= 19.0 && p.1 <= 100.0;
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut across, mut missed) = (0, 0);
+        for _ in 0..3000 {
+            let a = (rnd() * 600.0 - 250.0, rnd() * 500.0 - 200.0);
+            let b = (rnd() * 600.0 - 250.0, rnd() * 500.0 - 200.0);
+            // the same found by walking along the segment in steps of at most a fifth of a pixel
+            let steps = ((b.0 - a.0).hypot(b.1 - a.1) * 5.0).ceil().max(1.0) as usize;
+            let at = |k: usize| (a.0 + (b.0 - a.0) * k as f64 / steps as f64, a.1 + (b.1 - a.1) * k as f64 / steps as f64);
+            let (first, last) = ((0..=steps).find(|k| on(at(*k))), (0..=steps).rev().find(|k| on(at(*k))));
+            let step = (b.0 - a.0).hypot(b.1 - a.1) / steps as f64;
+            match (clip_segment(a, b, r), first, last) {
+                (Some((p, q)), Some(f), Some(l)) => {
+                    across += 1;
+                    let d = |u: (f64, f64), v: (f64, f64)| (u.0 - v.0).hypot(u.1 - v.1);
+                    assert!(d(p, at(f)) <= 2.0 * step + 1e-6 && d(q, at(l)) <= 2.0 * step + 1e-6, "{:?} to {:?}: cut {:?} {:?}, walked {:?} {:?}", a, b, p, q, at(f), at(l));
+                }
+                (None, None, _) => {}
+                // a corner that the line only grazes is seen by the cut and can fall between two steps of the walk
+                (Some((p, q)), None, _) => {
+                    missed += 1;
+                    assert!((q.0 - p.0).hypot(q.1 - p.1) <= 2.0 * step + 1e-6, "{:?} to {:?}: {:?} {:?}", a, b, p, q);
+                }
+                (None, Some(f), _) => panic!("{:?} to {:?} has {:?} on the map and no cut", a, b, at(f)),
+                (Some(_), Some(_), None) => unreachable!(),
+            }
+        }
+        assert!(across > 500 && missed < 20, "{} across, {} grazing", across, missed);
+    }
+
+    /// The pixels of a colour that a canvas has in a rectangle.
+    fn count(c: &Canvas, col: Color, x: std::ops::Range<i32>, y: std::ops::Range<i32>) -> usize {
+        y.flat_map(|y| x.clone().map(move |x| (x, y))).filter(|(x, y)| c.get(*x, *y) == col).count()
+    }
+
+    #[test]
+    fn a_route_stays_on_the_map_at_every_zoom_however_far_its_end_is() {
+        // the evidence of the audit: a waypoint 10 km east of the rover at 18 degrees north, the same plan at three scales
+        let (lon, lat) = (10.0, 18.0);
+        let wp = destination(lon, lat, 90.0, 10_000.0);
+        let (cx, cy) = (MAP.x + MAP.w / 2, MAP.y + MAP.h / 2);
+        for km in [12.0, 0.12, 0.03] {
+            let view = Geom::for_extent(km, lon, lat, MAP.w, MAP.h);
+            let to_screen = |lo: f64, la: f64| {
+                let (x, y) = view.to_px(lo, la);
+                (x + MAP.x as f64, y + MAP.y as f64)
+            };
+            let half_world = 180.0 * view.cos_c * view.ppd;
+            let (a, b) = (to_screen(lon, lat), to_screen(wp.0, wp.1));
+            assert!(km > 1.0 || b.0 > 3e4, "at {} km the far end is {} pixels away", km, b.0);
+            assert!(km != 0.03 || b.0 > 1e5, "at 30 m the far end is {} pixels away, beyond what the old guard allowed", b.0);
+            let mut c = Canvas::new(W, H);
+            c.set_clip(MAP.x, MAP.y, MAP.w, MAP.h);
+            // the plan is drawn as two lines side by side, a sent route and the track as one
+            draw_seg(&mut c, a, b, pal::AMBER, MAP, half_world);
+            draw_seg(&mut c, (a.0 + 1.0, a.1), (b.0 + 1.0, b.1), pal::AMBER, MAP, half_world);
+            // it runs east from the middle of the map to the edge of it, or to the waypoint when that is on the map
+            let seen = count(&c, pal::AMBER, cx + 10..MAP.right(), cy - 2..cy + 3);
+            let want = (b.0.min(MAP.right() as f64) - (cx + 10) as f64).max(0.0) as usize;
+            assert!(want > 250 && seen + 4 >= want && seen <= want + 8, "{} km: {} route pixels to the right of the rover, {} expected", km, seen, want);
+            // nothing outside the map is touched
+            assert_eq!(c.px.iter().filter(|p| **p == pal::AMBER).count(), count(&c, pal::AMBER, MAP.x..MAP.right(), MAP.y..MAP.bottom()), "{} km", km);
+            // a track or a sent route that runs the other way, or from far outside to far outside (across the map, or beside it)
+            let s = 0.45 * half_world;
+            for (from, to, col, across) in
+                [(b, a, pal::CYAN, true), ((a.0 - s, a.1), (a.0 + s, a.1), pal::MAGENTA, true), ((a.0 - s, a.1 + 0.6 * s), (a.0 + s, a.1 - 0.6 * s), pal::GREEN, true), ((a.0 - s, a.1 + 5000.0), (a.0 + s, a.1 + 5000.0), pal::RED, false)]
+            {
+                let mut c = Canvas::new(W, H);
+                c.set_clip(MAP.x, MAP.y, MAP.w, MAP.h);
+                draw_seg(&mut c, from, to, col, MAP, half_world);
+                let seen = count(&c, col, MAP.x..MAP.right(), MAP.y..MAP.bottom());
+                assert!(if across { seen > 100 } else { seen == 0 }, "{} km {:?}: {}", km, col, seen);
+            }
+        }
+        // the work is bounded by the map: the cut of any segment is no longer than the map is wide and tall
+        let (p, q) = clip_segment((-1e9, -1e9), (1e9, 1e9), MAP).unwrap();
+        assert!((q.0 - p.0).abs() <= MAP.w as f64 + 2.0 && (q.1 - p.1).abs() <= MAP.h as f64 + 2.0, "{:?} {:?}", p, q);
+        // a segment that wraps round the antimeridian is still not drawn
+        let mut c = Canvas::new(W, H);
+        draw_seg(&mut c, (MAP.x as f64 + 10.0, MAP.y as f64 + 50.0), (MAP.x as f64 + 500.0, MAP.y as f64 + 50.0), pal::AMBER, MAP, 300.0);
+        assert_eq!(count(&c, pal::AMBER, 0..W as i32, 0..H as i32), 0);
     }
 
     #[test]

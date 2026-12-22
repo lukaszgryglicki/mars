@@ -1,0 +1,172 @@
+//! `marsrover check-data`: what the data folder holds, what the game does without what is missing, which tools are on this
+//! computer, and how much is still to download.
+
+use crate::geo::{DEM_FILE, MDIM_FILE, THEMIS_DAY_FILE, THEMIS_NIGHT_FILE};
+use crate::stars::{CATALOG_CSV, MILKYWAY_EXR, MILKYWAY_FILE, STARS_FILE};
+use std::fmt::Write;
+use std::path::{Path, PathBuf};
+
+/// A file of the data set, or one of several files that do the same.
+struct Item {
+    what: &'static str,
+    /// Any one of these is enough; the first is what `make data` fetches.
+    files: &'static [&'static str],
+    /// The size of that download in gigabytes.
+    gb: f64,
+    /// What the game does without it; `None`: it cannot start.
+    without: Option<&'static str>,
+}
+
+const ITEMS: &[Item] = &[
+    Item { what: "planet positions", files: &["spice/de440s.bsp"], gb: 0.033, without: None },
+    Item { what: "Phobos and Deimos", files: &["spice/mar099s.bsp"], gb: 0.068, without: None },
+    Item { what: "elevation model", files: &[DEM_FILE], gb: 11.4, without: None },
+    Item { what: "colour of the ground", files: &[MDIM_FILE], gb: 12.7, without: Some("the ground and the map have no colour from orbit") },
+    Item { what: "infrared by day", files: &[THEMIS_DAY_FILE], gb: 22.8, without: Some("no daytime infrared map, and no thermal correction from it") },
+    Item { what: "infrared by night", files: &[THEMIS_NIGHT_FILE], gb: 15.2, without: Some("no night infrared map, and no thermal correction from it") },
+    Item { what: "stars", files: &[STARS_FILE, CATALOG_CSV], gb: 0.2, without: Some("the night sky is plain") },
+    Item { what: "Milky Way", files: &[MILKYWAY_FILE, MILKYWAY_EXR], gb: 0.4, without: Some("the night sky has no Milky Way") },
+    Item { what: "human objects", files: &["objects/mars-sites.json"], gb: 0.004, without: Some("no landers, rovers or traverses to see and drive to (F7)") },
+];
+
+/// What the check found.
+pub struct Report {
+    pub text: String,
+    /// The game can start: everything it cannot do without is there.
+    pub can_start: bool,
+    /// Nothing at all is missing, tools included.
+    pub complete: bool,
+}
+
+fn size(bytes: u64) -> String {
+    if bytes >= 1_000_000_000 {
+        format!("{:.1} GB", bytes as f64 / 1e9)
+    } else if bytes >= 1_000_000 {
+        format!("{:.0} MB", bytes as f64 / 1e6)
+    } else {
+        format!("{:.0} KB", (bytes as f64 / 1e3).max(1.0))
+    }
+}
+
+/// Checks the data folder; `find` says where a tool is (`jxl::find_tool` in the program).
+pub fn check(data: &Path, find: &dyn Fn(&str) -> Option<PathBuf>) -> Report {
+    let mut text = format!("marsrover check-data: the data folder is {}\n", data.display());
+    let (mut can_start, mut complete, mut to_download) = (true, true, 0.0);
+    for required in [true, false] {
+        text += if required { "\nrequired: without these the game cannot start\n" } else { "\noptional: the game starts without them\n" };
+        for item in ITEMS.iter().filter(|i| i.without.is_none() == required) {
+            let found = item.files.iter().find_map(|f| std::fs::metadata(data.join(f)).ok().filter(|m| m.len() > 0).map(|m| (*f, m.len())));
+            match found {
+                Some((file, bytes)) => {
+                    let _ = writeln!(text, "  ok       {:<22} {} ({})", item.what, file, size(bytes));
+                }
+                None => {
+                    complete = false;
+                    can_start &= !required;
+                    to_download += item.gb;
+                    let _ = writeln!(text, "  MISSING  {:<22} {} ({:.1} GB)", item.what, item.files[0], item.gb);
+                    let _ = writeln!(text, "           without it: {}", item.without.unwrap_or("the game cannot start"));
+                }
+            }
+        }
+    }
+    text += "\ntools\n";
+    let jxl = find("cjxl").zip(find("djxl"));
+    match &jxl {
+        Some((c, _)) => {
+            let _ = writeln!(text, "  ok       cjxl, djxl             {}: 5 m CTX tiles are converted and read", c.display());
+        }
+        None => {
+            complete = false;
+            text += "  MISSING  cjxl, djxl             (libjxl: libjxl-tools, libjxl or jpeg-xl): no 5 m CTX imagery, the 232 m colour map is used\n";
+        }
+    }
+    match find("curl") {
+        Some(c) => {
+            let _ = writeln!(text, "  ok       curl                   {}: 5 m CTX tiles are downloaded when you play in them", c.display());
+        }
+        None => {
+            complete = false;
+            text += "  MISSING  curl                   no downloads: 5 m CTX tiles only from `marsrover ctx-import`, else the 232 m colour map\n";
+        }
+    }
+    let store = crate::ctx::CtxStore::new(data);
+    let tiles = std::fs::read_dir(data.join("ctx")).into_iter().flatten().flatten().filter_map(|e| crate::ctx::TileId::parse(&e.file_name().to_string_lossy())).filter(|t| store.is_ready(*t)).count();
+    let _ = writeln!(text, "\n5 m CTX imagery: {} tiles of 4 x 4 degrees on this computer; a tile you play in is downloaded then (about 1.8 GB, 4 to 30 minutes)", tiles);
+    let cache = crate::overview::path(data);
+    let _ = match std::fs::metadata(&cache) {
+        Ok(m) => writeln!(text, "global map cache: {} ({}); it is made again by itself when a raster changes", cache.display(), size(m.len())),
+        Err(_) => writeln!(text, "global map cache: not made yet; the first start builds it in the background (about 95 s), or `marsrover prepare-overview`"),
+    };
+    let _ = if !can_start {
+        writeln!(text, "\nstate: the game cannot start; `make data` downloads what is missing ({:.1} GB still to download)", to_download)
+    } else if !complete {
+        writeln!(text, "\nstate: the game starts; what is missing is listed above (`make data` downloads {:.1} GB, the tools are packages of this system)", to_download)
+    } else {
+        writeln!(text, "\nstate: complete")
+    };
+    Report { text, can_start, complete }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("marsrover_ready_{}_{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn put(dir: &Path, rel: &str) {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"x").unwrap();
+    }
+
+    #[test]
+    fn a_folder_says_what_it_lacks_what_the_game_does_without_it_and_when_it_cannot_start() {
+        let tools = |_: &str| Some(PathBuf::from("/usr/bin/tool"));
+        let dir = folder("states");
+        // nothing there: no start, and everything is still to download
+        let r = check(&dir, &tools);
+        assert!(!r.can_start && !r.complete, "{}", r.text);
+        assert!(r.text.contains("MISSING  elevation model") && r.text.contains("state: the game cannot start"), "{}", r.text);
+        // what the game cannot do without, and nothing else: it starts, and says what each missing file costs
+        for f in ["spice/de440s.bsp", "spice/mar099s.bsp", DEM_FILE] {
+            put(&dir, f);
+        }
+        let r = check(&dir, &tools);
+        assert!(r.can_start && !r.complete, "{}", r.text);
+        assert!(r.text.contains("without it: the ground and the map have no colour from orbit") && r.text.contains("without it: the night sky is plain"), "{}", r.text);
+        assert!(r.text.contains("ok       elevation model") && r.text.contains("the game starts"), "{}", r.text);
+        // either of the two files of the stars is enough (the cache is made from the catalogue and lasts without it)
+        put(&dir, STARS_FILE);
+        assert!(check(&dir, &tools).text.contains("ok       stars"));
+        // everything, and then a tool that is not there
+        for f in [MDIM_FILE, THEMIS_DAY_FILE, THEMIS_NIGHT_FILE, MILKYWAY_FILE, "objects/mars-sites.json"] {
+            put(&dir, f);
+        }
+        let r = check(&dir, &tools);
+        assert!(r.can_start && r.complete && r.text.contains("state: complete"), "{}", r.text);
+        let r = check(&dir, &|name: &str| (name != "curl").then(|| PathBuf::from("/usr/bin/tool")));
+        assert!(r.can_start && !r.complete && r.text.contains("MISSING  curl"), "{}", r.text);
+        let r = check(&dir, &|_: &str| None);
+        assert!(r.text.contains("MISSING  cjxl, djxl") && r.text.contains("the 232 m colour map is used"), "{}", r.text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_empty_file_is_not_a_file_of_the_data_set_and_the_downloads_add_up() {
+        let dir = folder("empty");
+        std::fs::create_dir_all(dir.join("dem")).unwrap();
+        std::fs::write(dir.join(DEM_FILE), b"").unwrap();
+        let r = check(&dir, &|_: &str| None);
+        assert!(r.text.contains("MISSING  elevation model"), "{}", r.text);
+        // the whole data set that the program reads is about 63 GB, as the README says
+        let all: f64 = ITEMS.iter().map(|i| i.gb).sum();
+        assert!((62.0..64.0).contains(&all), "{}", all);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

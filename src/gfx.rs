@@ -316,6 +316,56 @@ mod tests {
     }
 
     #[test]
+    fn every_baked_glyph_is_found_by_its_own_code_and_what_is_not_baked_is_a_question_mark() {
+        for (name, f) in [("small", &SMALL), ("large", &LARGE)] {
+            // the lookup is a binary search: the codes have to be in strictly increasing order, and a glyph is a cell of rows
+            assert!(f.codes.windows(2).all(|w| w[0] < w[1]), "{}: the codes are not strictly increasing", name);
+            assert_eq!(f.rows.len(), f.codes.len() * f.h, "{}: rows and codes do not fit", name);
+            assert!(f.rows.iter().all(|&r| (r as u32) < (1u32 << f.w)), "{}: a row is wider than the cell", name);
+            for (i, &code) in f.codes.iter().enumerate() {
+                let c = char::from_u32(code).expect("a character");
+                assert!(f.has(c), "{}: {:?} is baked but not found", name, c);
+                assert_eq!(f.glyph(c), &f.rows[i * f.h..(i + 1) * f.h], "{}: {:?} shows the bitmap of another", name, c);
+            }
+            // anything else is a question mark, near the baked ones as well as far from them
+            for c in ['\u{0}', '\u{7F}', '\u{9F}', '\u{2027}', '\u{2263}', '\u{4E2D}', '\u{1F600}'] {
+                assert!(!f.has(c), "{}: {:?}", name, c);
+                assert_eq!(f.glyph(c), f.glyph('?'), "{}: {:?}", name, c);
+            }
+        }
+    }
+
+    #[test]
+    fn the_symbols_that_a_binary_search_of_unsorted_codes_used_to_lose_show_their_own_pictures() {
+        let rows = |f: &Font, c: char| f.glyph(c).iter().map(|&r| r as u32).collect::<Vec<u32>>();
+        let ink = |f: &Font, c: char| -> (usize, usize) {
+            let r = rows(f, c);
+            (r.iter().position(|&v| v != 0).expect("ink"), r.iter().rposition(|&v| v != 0).unwrap())
+        };
+        for f in [&SMALL, &LARGE] {
+            let all = ['≈', '≤', '≥', '∞', '•', '…'];
+            for (i, &a) in all.iter().enumerate() {
+                assert!(f.has(a), "{:?}", a);
+                assert_ne!(f.glyph(a), f.glyph('?'), "{:?} is the question mark", a);
+                for &b in &all[i + 1..] {
+                    assert_ne!(f.glyph(a), f.glyph(b), "{:?} and {:?} look the same", a, b);
+                }
+            }
+            // >= is <= seen in a mirror, the arms of the first open to the right, those of the second to the left
+            let mirror = |v: u32| (0..f.w - 1).fold(0u32, |m, x| m | (((v >> x) & 1) << (f.w - 2 - x)));
+            let (le, ge) = (rows(f, '≤'), rows(f, '≥'));
+            assert!(le.iter().zip(&ge).all(|(&l, &g)| mirror(l) == g), "{}x{}: the two are not each other's mirror image", f.w, f.h);
+            assert!(le.iter().enumerate().any(|(y, &l)| l & 1 != 0 && ge[y] & 1 == 0), "<= points to the left");
+            // the dots of the ellipsis are in the lower third of the cell, the bullet and the infinity in the middle of it
+            assert!(ink(f, '…').0 >= f.h * 2 / 3, "{}: the ellipsis rises to row {}", f.h, ink(f, '…').0);
+            for c in ['•', '∞'] {
+                let (top, bottom) = ink(f, c);
+                assert!(top >= f.h / 4 && bottom < f.h * 3 / 4, "{}: {:?} is on the rows {}..{}", f.h, c, top, bottom);
+            }
+        }
+    }
+
+    #[test]
     fn text_lines_and_clipping_draw_where_expected() {
         let mut c = Canvas::new(64, 40);
         c.clear(pal::BLACK);

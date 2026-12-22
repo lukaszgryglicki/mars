@@ -270,6 +270,18 @@ mod tests {
     }
 
     #[test]
+    fn the_rover_draws_about_the_20_kw_of_the_task_at_its_top_speed_on_firm_ground_and_the_rtgs_have_room_for_it() {
+        use crate::rover::{rolling_resistance, MASS_KG};
+        use crate::terrain::{MAT_REGOLITH, MAT_ROCK};
+        // "rover 20 kW, max speed 25 km/h, RTGs at least 50 kW": the 3.6 kW of electronics is only the base load under the drive
+        let total = |mat| BASE_LOAD_W + drive_power_w(MASS_KG, MAX_SPEED_MS, 0.0, rolling_resistance(mat));
+        let (regolith, rock) = (total(MAT_REGOLITH), total(MAT_ROCK));
+        assert!((19_000.0..24_000.0).contains(&regolith), "{}", regolith);
+        assert!(rock > BASE_LOAD_W && rock < regolith, "{} {}", rock, regolith);
+        assert!(regolith < RTG_ELECTRIC_W / 2.0, "the RTGs have twice the room that firm ground needs: {}", regolith);
+    }
+
+    #[test]
     fn pose_interpolation_takes_the_short_way_round() {
         let a = Pose { t: 0.0, lon: 179.0, lat: 0.0, alt: 0.0, heading: 350.0, pitch: 0.0, roll: 0.0, speed: 0.0, link_up: true };
         let b = Pose { t: 10.0, lon: -179.0, lat: 2.0, alt: 10.0, heading: 10.0, pitch: 4.0, roll: 0.0, speed: 2.0, link_up: false };

@@ -34,6 +34,7 @@ pub mod polar;
 pub mod prefs;
 pub mod radio;
 pub mod rayobj;
+pub mod readiness;
 pub mod recover;
 pub mod region;
 pub mod rover;
@@ -80,7 +81,7 @@ pub fn run_cli() {
         return;
     }
     let mut data = std::env::var("MARS_DATA").unwrap_or_else(|_| "data".to_string());
-    if matches!(args.first().map(|s| s.as_str()), Some("prepare-sky" | "ctx-import" | "ctx-fetch" | "prepare-overview" | "terrain-map" | "render-test")) {
+    if matches!(args.first().map(|s| s.as_str()), Some("prepare-sky" | "ctx-import" | "ctx-fetch" | "prepare-overview" | "check-data" | "terrain-map" | "render-test")) {
         match take_data_option(&mut args) {
             Ok(d) => data = d,
             Err(e) => {
@@ -168,6 +169,11 @@ pub fn run_cli() {
             }
         }
         Some("prepare-overview") => {
+            let rebuild = args[1..].iter().any(|a| a == "--rebuild");
+            if let Some(other) = args[1..].iter().find(|a| *a != "--rebuild") {
+                eprintln!("prepare-overview: unknown option {}\n\n{}", other, cli::USAGE);
+                std::process::exit(2);
+            }
             let assets = match session::Assets::open(std::path::Path::new(&data)) {
                 Ok(a) => std::sync::Arc::new(a),
                 Err(e) => {
@@ -176,12 +182,23 @@ pub fn run_cli() {
                 }
             };
             let t0 = std::time::Instant::now();
-            assets.start_overview();
+            if rebuild {
+                assets.rebuild_overview();
+            } else {
+                assets.start_overview();
+            }
             let mut last = String::new();
             loop {
                 match assets.overview_status() {
                     None => {
-                        println!("global map ready in {:.0} s", t0.elapsed().as_secs_f64());
+                        match assets.overview_origin() {
+                            Some(overview::Origin::Kept(why)) => {
+                                eprintln!("prepare-overview failed: {}; the cache of an earlier run is kept, it is out of date", why);
+                                std::process::exit(1);
+                            }
+                            Some(overview::Origin::Cached) => println!("global map is current: the cache was made from the rasters that are here (--rebuild makes it again)"),
+                            _ => println!("global map ready in {:.0} s", t0.elapsed().as_secs_f64()),
+                        }
                         break;
                     }
                     Some(s) if s.contains("unavailable") => {
@@ -196,6 +213,18 @@ pub fn run_cli() {
                     }
                 }
                 std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        }
+        Some("check-data") => {
+            let all = args[1..].iter().any(|a| a == "--all");
+            if let Some(other) = args[1..].iter().find(|a| *a != "--all") {
+                eprintln!("check-data: unknown option {}\n\n{}", other, cli::USAGE);
+                std::process::exit(2);
+            }
+            let report = readiness::check(std::path::Path::new(&data), &jxl::find_tool);
+            print!("{}", report.text);
+            if !report.can_start || (all && !report.complete) {
+                std::process::exit(1);
             }
         }
         Some("terrain-map") => dev::terrain_map(&args[1..], std::path::Path::new(&data)),

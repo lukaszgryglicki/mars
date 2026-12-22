@@ -7,7 +7,7 @@ use crate::ctx::{self, TileId};
 use crate::geo::Geo;
 use crate::ground::{Ground, PlanetGround};
 use crate::objects::Catalog;
-use crate::overview::Overview;
+use crate::overview::{Origin, Overview};
 use crate::region::Region;
 use crate::save::SimState;
 use crate::sim::{GroundFactory, Sim, StartSpec};
@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 enum OverviewState {
     Missing,
     Building(Arc<AtomicU32>),
-    Ready(Arc<Overview>),
+    Ready(Arc<Overview>, Origin),
     Failed(String),
 }
 
@@ -39,7 +39,7 @@ pub struct Assets {
 
 impl Assets {
     pub fn open(data: &Path) -> Result<Assets, String> {
-        let astro = Astro::open(&data.join("spice")).map_err(|e| format!("planetary ephemeris missing in {}: {}; {}", data.join("spice").display(), e, GET_THE_DATA))?;
+        let astro = Astro::open(&data.join("spice")).map_err(|e| format!("planetary ephemeris {} in {}: {}; {}", if crate::spk::damaged(&e) { "damaged" } else { "missing" }, data.join("spice").display(), e, GET_THE_DATA))?;
         let geo = Geo::open(data);
         if geo.dem.is_none() {
             return Err(format!("elevation model missing in {}; {}", data.display(), GET_THE_DATA));
@@ -57,7 +57,15 @@ impl Assets {
     /// The whole-planet picture if it is ready.
     pub fn overview(&self) -> Option<Arc<Overview>> {
         match &*self.overview.lock().ok()? {
-            OverviewState::Ready(o) => Some(o.clone()),
+            OverviewState::Ready(o, _) => Some(o.clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether the whole-planet picture came from the cache or was made just now, once it is ready.
+    pub fn overview_origin(&self) -> Option<Origin> {
+        match &*self.overview.lock().ok()? {
+            OverviewState::Ready(_, origin) => Some(origin.clone()),
             _ => None,
         }
     }
@@ -67,13 +75,23 @@ impl Assets {
         match &*self.overview.lock().ok()? {
             OverviewState::Missing => Some("global map not started".to_string()),
             OverviewState::Building(n) => Some(format!("building the global map {}/4", n.load(Ordering::Relaxed))),
-            OverviewState::Ready(_) => None,
+            OverviewState::Ready(..) => None,
             OverviewState::Failed(e) => Some(format!("global map unavailable: {}", e)),
         }
     }
 
-    /// Loads or builds the whole-planet picture in the background (once).
+    /// Loads or builds the whole-planet picture in the background (once): the cache while it was made from the rasters
+    /// that are here, else a new one.
     pub fn start_overview(self: &Arc<Self>) {
+        self.start_overview_with(false);
+    }
+
+    /// The same, but a new picture even when the cache looks current (`marsrover prepare-overview --rebuild`).
+    pub fn rebuild_overview(self: &Arc<Self>) {
+        self.start_overview_with(true);
+    }
+
+    fn start_overview_with(self: &Arc<Self>, rebuild: bool) {
         let counter = Arc::new(AtomicU32::new(0));
         {
             let Ok(mut st) = self.overview.lock() else { return };
@@ -84,17 +102,10 @@ impl Assets {
         }
         let me = self.clone();
         std::thread::spawn(move || {
-            let file = crate::overview::path(&me.data);
-            let result = Overview::load(&file).or_else(|_| {
-                let o = Overview::build(&me.geo, &counter)?;
-                if let Err(e) = o.save(&file) {
-                    eprintln!("note: cannot cache the global map: {}", e);
-                }
-                Ok::<Overview, std::io::Error>(o)
-            });
+            let result = crate::overview::prepare(&me.geo, &crate::overview::path(&me.data), rebuild, &counter);
             if let Ok(mut st) = me.overview.lock() {
                 *st = match result {
-                    Ok(o) => OverviewState::Ready(Arc::new(o)),
+                    Ok((o, origin)) => OverviewState::Ready(Arc::new(o), origin),
                     Err(e) => OverviewState::Failed(e.to_string()),
                 };
             }
@@ -187,7 +198,9 @@ fn run(assets: &Assets, req: Request, job: &Job) -> Result<Loaded, String> {
     if let Some(tile) = TileId::containing(lon, lat) {
         if !assets.geo.ctx.is_ready(tile) {
             job.say("downloading data...");
-            let p = assets.geo.ctx.ensure(tile);
+            // the download is needed only while this loading goes on: cancelling it stops the transfer (see `Claim`)
+            let claim = assets.geo.ctx.claim(tile);
+            let p = claim.progress().clone();
             if let Ok(mut g) = job.ctx.lock() {
                 *g = Some((tile, p.clone()));
             }
@@ -273,6 +286,30 @@ mod tests {
         let nowhere = std::env::temp_dir().join(format!("marsrover_no_data_{}", std::process::id()));
         let e = Assets::open(&nowhere).err().expect("there is no data");
         assert!(e.contains("planetary ephemeris missing") && e.contains("make data") && e.contains("tools/fetch_data.py"), "{}", e);
+        assert!(!e.contains("damaged"), "{}", e);
+    }
+
+    #[test]
+    fn a_damaged_ephemeris_names_the_file_and_says_to_download_it_again() {
+        let data = std::env::temp_dir().join(format!("marsrover_bad_spice_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(data.join("spice")).unwrap();
+        // a file of the right kind whose first summary record claims 26 summaries, and another that is cut short
+        let mut kernel = vec![0u8; 2048];
+        kernel[0..8].copy_from_slice(b"DAF/SPK ");
+        kernel[8..12].copy_from_slice(&2i32.to_le_bytes());
+        kernel[12..16].copy_from_slice(&6i32.to_le_bytes());
+        kernel[76..80].copy_from_slice(&2i32.to_le_bytes());
+        kernel[88..96].copy_from_slice(b"LTL-IEEE");
+        kernel[1040..1048].copy_from_slice(&26.0f64.to_le_bytes());
+        for (bytes, file) in [(&kernel[..], "de440s.bsp"), (&kernel[..100], "de440s.bsp")] {
+            std::fs::write(data.join("spice").join(file), bytes).unwrap();
+            std::fs::write(data.join("spice").join("mar099s.bsp"), bytes).unwrap();
+            let e = Assets::open(&data).err().expect("the ephemeris is damaged");
+            assert!(e.contains("planetary ephemeris damaged") && e.contains("de440s.bsp") && e.contains("download it again") && e.contains("make data"), "{}", e);
+            assert!(!e.contains("missing"), "{}", e);
+        }
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]

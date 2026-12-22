@@ -16,6 +16,9 @@ FONTS = [("SMALL", "6x13.pcf.gz"), ("LARGE", "10x20.pcf.gz")]
 RANGES = [(0x20, 0x7E), (0xA0, 0xFF), (0x391, 0x3C9), (0x2190, 0x2199), (0x2212, 0x2212), (0x2248, 0x2248), (0x2264, 0x2265),
           (0x221E, 0x221E), (0x2022, 0x2022), (0x2026, 0x2026), (0x2500, 0x257F), (0x2580, 0x259F), (0x25A0, 0x25FF), (0x2713, 0x2714)]
 
+# the program finds a glyph by binary search: the code points are baked in increasing order, whatever the order of RANGES
+WANTED = sorted({code for lo, hi in RANGES for code in range(lo, hi + 1)})
+
 
 def read_pcf(path):
     with gzip.open(path, "rb") as f:
@@ -112,28 +115,29 @@ def main():
         width = max(m[2] for m in font[0] if m[2] > 0)
         # a cell is `width` x `cell_h`; rows are stored top to bottom, bit x = pixel x
         codes, flat = [], []
-        for lo, hi in RANGES:
-            for code in range(lo, hi + 1):
-                g = glyph_rows(font, code)
-                if g is None:
-                    continue
-                l, a, gw, gh, rows, adv = g
-                if adv != width:
-                    continue
-                cell = [0] * cell_h
-                top = ascent - a
-                ok = True
-                for y, bits in enumerate(rows):
-                    cy = top + y
-                    if cy < 0 or cy >= cell_h:
-                        ok = False
-                        break
-                    shifted = bits << l if l >= 0 else bits >> -l
-                    cell[cy] |= shifted & ((1 << width) - 1)
-                if not ok:
-                    continue
-                codes.append(code)
-                flat.extend(cell)
+        for code in WANTED:
+            g = glyph_rows(font, code)
+            if g is None:
+                continue
+            l, a, gw, gh, rows, adv = g
+            if adv != width:
+                continue
+            cell = [0] * cell_h
+            top = ascent - a
+            ok = True
+            for y, bits in enumerate(rows):
+                cy = top + y
+                if cy < 0 or cy >= cell_h:
+                    ok = False
+                    break
+                shifted = bits << l if l >= 0 else bits >> -l
+                cell[cy] |= shifted & ((1 << width) - 1)
+            if not ok:
+                continue
+            codes.append(code)
+            flat.extend(cell)
+        assert all(a < b for a, b in zip(codes, codes[1:])), "the code points must be strictly increasing"
+        assert len(flat) == len(codes) * cell_h
         out.append("pub const %s_W: usize = %d;" % (name, width))
         out.append("pub const %s_H: usize = %d;" % (name, cell_h))
         out.append("pub static %s_CODES: [u32; %d] = [" % (name, len(codes)))

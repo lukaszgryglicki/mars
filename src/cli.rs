@@ -26,8 +26,13 @@ USAGE
   marsrover selftest [--out DIR]   walk through the main screens and a blackout, check them and time them
   marsrover ctx-fetch TILE...|presets   download 5 m CTX tiles now (E136_N-08 ...) instead of on demand
   marsrover ctx-import ZIP...      import tile zips that were downloaded by hand
-  marsrover prepare-overview       build the global map cache (done automatically when needed)
+  marsrover prepare-overview [--rebuild]
+                                   build the global map cache now; it is also built when needed (missing, or made from
+                                   other rasters than are here now); --rebuild makes it again even when it looks current
   marsrover prepare-sky            build the star cache
+  marsrover check-data [--all]     say which data files and tools are there, what the game does without the missing ones and
+                                   how much is still to download; exit status 1 when the game cannot start (--all: when
+                                   anything at all is missing)
   marsrover help
 
 PLAY OPTIONS
@@ -213,7 +218,7 @@ fn parse_size(text: &str) -> Result<u8, String> {
         .ok_or_else(|| format!("--size {}: the window sizes are {}", text, WINDOW_SIZES.iter().map(name).collect::<Vec<_>>().join(", ")))
 }
 
-/// A camera picture size: `auto`, `low`, `medium`, `high`, or the pixels of one of them (640x352): its number in the settings.
+/// A camera picture size: `auto`, `low`, `medium`, `high`, or the pixels of one of them (640x336): its number in the settings.
 fn parse_resolution(text: &str) -> Result<u8, String> {
     let wanted = text.trim().to_ascii_lowercase();
     QUALITY_NAMES

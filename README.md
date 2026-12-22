@@ -59,6 +59,42 @@ OpenGL 1.x/2.1 compatibility; a plain software window is the fallback).
 * **A machine that can fail.** Maximum 25 km/h on a 52 kW RTG supply, speed limited by terrain, slope, loose
   sand and rock fields; it aborts steep climbs (recoverable), tries to avoid cliffs, and rarely falls (game over).
   The RTG fades with the half-life of plutonium-238.
+* **The poles.** Latitude goes all the way to 90 degrees: `--lat 90` and `--lat -90` are the poles themselves, and you can drive
+  across them (the way on leads along the opposite meridian). The terrain around a pole is conditioned: the elevation there is a
+  function of longitude only, so it is tapered to a smooth plain within ten kilometres, and the colour and the infrared maps (which
+  stop a degree or two short of a pole) are filled in from the ring around it. The local map is a plane tangent at the start, and
+  its north (the camera's, the F3 map's and the waypoints') is the grid north, which turns against the meridians the farther you go
+  from the start and the closer you are to a pole: every bearing that the game shows, and every sky position, is the true one (at
+  the north pole every direction is south, and the grid north there is the meridian of longitude start + 180). Above 75 degrees the F3
+  map becomes a polar one (north up, the pole in the middle of the map, latitude circles and meridian rays, the heading arrow and the
+  distance from the rover on the true bearing) and goes back to the plain map below 70 degrees. Earth is never more than 25 degrees
+  above or below the equator of Mars, so at a pole the direct link works only while the declination of Earth has the sign of that
+  pole, with Earth low in the sky (the horizon of the terrain matters), and the polar relay orbiter is what keeps the link otherwise;
+  `--date best` therefore looks back for a whole Mars year for a moment with the Sun and a link. A pole has a polar night of half the
+  year (the Sun is below the horizon from Ls 180 to 360 at the north pole and from 0 to 180 at the south pole; at 85 degrees from about 190 to 350
+  in the north): the sky is dark, with stars and moons, and the low light and thermal cameras are the ones to use.
+* **Polar caps, thin air and deep basins.** Poleward of about 35 degrees the ground cools below the frost point of carbon dioxide
+  (about 148 K at the Martian pressure) in the autumn, and a slab of dry ice freezes out; it holds the ground at the frost point (about
+  -124 C) until the Sun has turned all of it back to gas. The game runs a slow soil model through a Mars year for the place and the ground
+  you stand on (its albedo and thermal inertia), so the slab has a mass (kg/m2), a thickness (about a third of a metre at 85 N in the early
+  spring, two thirds of a metre at 85 S in the southern winter) and a share of the ground that it covers: the camera paints the ground
+  whitish with it (first lost where the Sun faces the ground, on rock and on the darkest ground, last on flat, shaded, fine ground). The
+  northern slab is gone by about Ls 90 and comes back from Ls 180; the southern cap never goes away near the pole (a residual slab all
+  year) and is the heavier one. A sunlit slab sublimates: the gas pushes the air outwards, a **thaw wind** of up to about 36 m/s,
+  the pressure and the dust opacity at the rover change with it, and now and then a **gas jet** of gas and dust bursts through
+  the ice somewhere within about 800 m (they come in five-minute slots, as often as the sun on the ice is strong, and the same ones every time at randomness 0).
+  A jet that breaks out within 400 m is reported in the log; within 150 m its blast hurts the rover (up to 30 per cent of its health for a strong jet at
+  its mouth, falling with the square of the distance), stops the drive and drops the queue (safe mode), and a strong
+  jet right under the wheels (within 30 m) bursts the ground and ends the game. The slab also changes the driving: ice on the ground takes up to
+  4 degrees off the climb ability (never below the 4 of the hardest game), and the crust of a slab that is thawing breaks under the wheels
+  in weak spots, a fixed pattern of the ground (about one in 2.5 km where the slab is complete and the thaw is at its fastest, rarer
+  with less ice and less sun, more often in a world with more randomness): the drive aborts with `ICE CRUST GAVE WAY`, the rover
+  loses 3 per cent of its health, and the next try goes through the spot. At the other end, the top of Olympus Mons (21 km) has
+  about 90 Pa of air and a density of 0.002 kg/m3 (a basin such as Hellas, 7 km below the datum, more than 1000 Pa), and the SENSORS page (F2,
+  KEYS AND ALERTS) says in one line what water would do on the ground there: `ICE`, `VAPOUR ONLY`
+  (below the triple point of 612 Pa a liquid cannot stay: the summits and every high place), `LIQUID POSSIBLE` (between the triple point and the
+  boiling point at that pressure, which is a few degrees above freezing in the deepest basins: dark, dusty ground of a basin on a
+  southern summer afternoon) and `BOILS`. The same panel shows the CO2 slab (`CO2 ICE: slab 37 cm, covers 100 %, freezing out 0.02 mm/h`), the thaw wind and a jet (`THAW WIND 12 m/s   GAS JET 215 m away`).
 * **How steep it climbs (max slope, 4 to 60 degrees).** The steepest slope the rover climbs on loose sand is 14 degrees by default;
   choose 4 (a hard game) to 60 (an extreme climber) with `--max-slope`, the Max slope field of the New game form (type it, or F9 / F10
   and the buttons step it by a tenth of a degree, Shift by a degree, Ctrl by a hundredth) or the preferences. Other ground follows: regolith holds 10 degrees more, rock 14, ice 2
@@ -135,12 +171,30 @@ OpenGL 1.x/2.1 compatibility; a plain software window is the fallback).
 
 ## Requirements
 
-* Rust (edition 2021, stable) and SDL2 (found through `pkg-config`; FreeBSD, Linux and macOS are supported).
+* Rust (edition 2021, stable; built and tested with 1.98.1) and SDL2 (found through `pkg-config`). **FreeBSD 15 and Linux
+  (x86-64) are the platforms this is made for**: it is written, played and tested with the real data on FreeBSD; on Linux it builds,
+  passes the tests and plays (an independent review did that on Debian), and `.github/workflows/ci.yml` builds, tests and lints
+  it on every push without the big data. macOS has not been tried.
 * The libjxl command line tools `cjxl` and `djxl` (packages `libjxl-tools`, `libjxl`, `jpeg-xl`): they turn the
   5 m CTX imagery into small lossy JPEG XL files and read them back. Without them the game still works with the
   coarser 232 m colour map.
 * `python3` (3.7 or newer) and `curl` to download the data, and room for it: about 63 GB, plus about 250 MB for every 5 m
   tile you play on (see Data below).
+
+From a bare machine to a first start:
+
+```bash
+pkg install rust sdl2 pkgconf libjxl curl python3 git                                     # FreeBSD (or Rust from rustup)
+sudo apt install build-essential pkg-config libsdl2-dev libjxl-tools curl python3 git     # Debian, Ubuntu (Rust from rustup.rs)
+
+git clone https://github.com/lukaszgryglicki/mars && cd mars
+make data           # downloads the planetary data, see Data below; resumable, run it again after an interruption
+make check-data     # what is on this computer, what the game does without the rest, what is still to download
+make run            # builds the optimized binary, then plays
+```
+
+`make data ARGS="naif0012 pck00011 de440s mar099s dem"` (11.5 GB) fetches the least that starts the game, the planet kernels and the
+elevation model; `make check-data` says what each file that is still missing would add.
 
 ## Build and run
 
@@ -152,6 +206,10 @@ make run        # build if needed, then play: target/release/marsrover play
 make run ARGS="--new --lon 137.4417 --lat -4.5895 --date best --random-level 0.755"
 make selftest   # walk through the menus, console pages, camera modes, map layers and a blackout without a window; check and time them, pictures in shots/selftest
 make lint       # cargo clippy --all-targets
+make check-data # which data files and tools are on this computer, what the game does without the missing ones, what is still to download
+make test       # all the tests, with a summary of how many really checked something and which were skipped for a missing prerequisite
+make test-real-data   # the same on a computer that has the whole data set and the libjxl tools: fails when a test had to skip
+make test-tools # the tests of the Python tools (the body-map converter's skip themselves without numpy, OpenCV, Pillow and SciPy)
 ```
 
 `marsrover help` lists everything. The most useful options:
@@ -168,10 +226,10 @@ make lint       # cargo clippy --all-targets
 | `--new` | skip the menu and start with these values |
 | `--fullscreen`, `--software` | full screen (F11 toggles it while playing); no OpenGL, copy the picture to the window |
 | `--size WxH` | window: 400x300, 512x384, 640x480, 800x600 (the default) or 1024x768 (the largest); remembered |
-| `--resolution R` | camera picture: `auto`, `low` 320x176, `medium` 480x264 or `high` 640x352 (the largest); remembered |
+| `--resolution R` | camera picture: `auto`, `low` 320x168, `medium` 480x252 or `high` 640x336 (the largest); remembered |
 | `--no-sound` | silent: the sound system is never opened (no sound card needed) |
 | `--frames N --screenshot F.png` | leave after N frames and save the last picture |
-| `--data DIR`, `--saves DIR` | data and save folders (`$MARS_DATA`, `$MARS_SAVES`; default `./data` and `./saves`); `--data` also goes with `prepare-sky`, `prepare-overview`, `ctx-fetch` and `ctx-import` |
+| `--data DIR`, `--saves DIR` | data and save folders (`$MARS_DATA`, `$MARS_SAVES`; default `./data` and `./saves`); `--data` also goes with `prepare-sky`, `prepare-overview`, `ctx-fetch`, `ctx-import` and `check-data` |
 
 Environment: `MARS_DATA` and `MARS_SAVES` (folders), `MARS_OFFLINE=1` (never download a CTX tile; the 232 m maps are used
 where a tile is missing), `MARS_SHOTS` (where F12 saves pictures), `MARS_TRACE=1` (timings of loading and tile decoding), `MARS_JXL_DISTANCE` (JPEG XL quality of newly converted tiles, default 1.5; lower is better and bigger).
@@ -181,6 +239,27 @@ renders one console page (`--screen menu|setup|help`, `--overlay pause|help|save
 the zenith and `--fov` from 0.01 to 180 degrees, `--labels` to name the sky bodies, `--map-layer`, `--map-zoom 0..11` or `--map-km 0.03..4000`,
 `--chart`, `--chart-window 1..7`, `--radio-level`, `--allow-params-edit`); `marsrover selftest` walks through the menus, the eight console pages, every camera mode and map
 layer, the pause and save screens and a blackout.
+
+## A first mission
+
+Nothing waits for you and nothing is faster than light: the clock runs one second per second, and a command takes minutes to
+reach the rover and its news as long to come back. A first drive, in about a quarter of an hour:
+
+1. **Start.** `make run`, then New game: F7 / F8 pick a place (Gale is a fine first one), F4 a good date (a working radio link
+   and an afternoon sun), Enter starts. Or at once: `./target/release/marsrover play --new --lon 137.4417 --lat -4.5895 --date best`.
+2. **Look** (F1). Arrows turn the camera, + / - or the wheel zoom, Tab changes the picture (visible, night, infrared ...). It is the
+   rover as it was one light time ago.
+3. **Plan** (F3, the map). Zoom in with the wheel to a few hundred metres across and click where the rover should drive: every click
+   is a waypoint (up to ten), Backspace takes the last one back and Delete clears the plan.
+4. **Send** (F5: Enter or the SEND PLAN button). The RADIO TIMING panel says when a command sent now reaches the rover and when its
+   first news is back with you, and the COMMANDS SENT table counts both down for every command: **AT ROVER** is its arrival and
+   **BACK TO OP** the moment its effect is first live on your screens.
+5. **Wait.** The state of the command moves on as the news comes back: in flight, received, executing, completed, or aborted with its
+   reason (a slope too steep, a ledge). Nothing on the screens changes before BACK TO OP; that is the game.
+6. **If a slope stops the rover** a red R RECOVER button shows on every page: R sends the recover command (it travels like any other)
+   and the rover finds firm ground within 1 km by itself. T is the reductor, the low range for steep ground (5 km/h, one waypoint at
+   most 1 km away).
+7. **Save** with F9 at any time; Esc then L loads a game again (see Saving and loading).
 
 ## Controls
 
@@ -252,6 +331,15 @@ time, size, SHA-256 and URL of every file in `data/MANIFEST.tsv`. Options go thr
 The game makes the rest of `data/` itself: `ctx/` (the 5 m tiles as lossy JPEG XL, fetched on demand, see below),
 `overview/` (the global map cache), `_work/` (scratch files of downloads and conversions) and the star caches in `sky/`.
 
+`marsrover check-data` (or `make check-data`) says which of this is on the computer, in three groups: **required**, without which
+the game cannot start (`de440s`, `mar099s` and the elevation model); **optional**, each with what the game does without it (no colour
+from orbit, no infrared map, a plain night sky ...); and the **tools** `cjxl` / `djxl` and `curl`, followed by the 5 m CTX tiles that are already
+here and the state of the global map cache. The last line is the state: `complete`, `the game starts` (what is missing is listed
+above, with the gigabytes `make data` still has to fetch) or `the game cannot start`. The exit code is 0 when the game can start, 1 when it
+cannot and 2 for an unknown option; `--all` also wants every optional file and both tools (exit 1 otherwise), the gate that `make test-real-data` begins with.
+It honours `--data DIR` and `MARS_DATA` like the game. A place whose 5 m tile is not here is played with the 232 m colour map, and
+with `MARS_OFFLINE=1` it is never fetched.
+
 The core set that `make data` downloads, about 63 GB:
 
 | Data | Size | Use | Source and credit |
@@ -284,8 +372,15 @@ tiles downloaded by hand are imported with `marsrover ctx-import ZIP...`.
 Below the resolution of the maps (a few metres) the terrain is invented: rocks, sand ripples, pebbles and small craters
 follow the surface class and the randomness level, and are the same everywhere you look at the same place.
 
-The first start builds a global map cache (`data/overview/overview_v1.bin`, 29 MB, about 95 s) in the background;
-the star cache is built the same way (`marsrover prepare-sky`).
+The first start builds a global map cache (`data/overview/overview_v1.bin`, 29 MB, about 95 s) in the background. The cache
+records the size and modification time of the four rasters it was made from (elevation, colour, infrared day and night):
+when one of them is installed later (the colour and infrared mosaics after a first run with the elevation model only),
+replaced or removed, the next start builds the cache again by itself, and the map page says "building the global map" while
+it does. The old file stays in use until the new one is complete (a file is only ever replaced whole), and when a new one
+cannot be built the old one is kept. A cache of the first version, which recorded nothing, is kept while it has the layers
+there are rasters for and is newer than all of them. `marsrover prepare-overview` makes the cache now (it says when it is
+current already), `marsrover prepare-overview --rebuild` makes it again even then. The star cache is built the same way
+(`marsrover prepare-sky`).
 
 ## How it works
 
@@ -336,7 +431,11 @@ the star cache is built the same way (`marsrover prepare-sky`).
 | `render`, `terrain`, `ground`, `region`, `rayobj`, `fx`, `dev` | 3D renderer, terrain clipmap, ground model, map windows, object ray casting, TV effect, development pictures |
 | `geo`, `tiff`, `ctx`, `jxl`, `overview` | reading the big GeoTIFFs, the on-demand CTX store, JPEG XL tools, global map cache |
 
-`cargo test` runs 374 unit and integration tests (tests that need the downloaded data skip themselves when it is missing);
+`make test` runs the unit and integration tests through `tools/test_report.py`, which ends with a summary: how many passed, failed,
+were ignored or filtered out, how many of the passes really checked something, and how many skipped themselves (a `SKIP` line) because a
+prerequisite is missing (the data, `cjxl` / `djxl`, `curl`), counted by reason. Plain `cargo test` hides that, a test that skips still
+passes. A computer without the 63 GB, and the CI workflow, run everything that needs no data; `make test-real-data` is the gate for a
+computer that has everything (`check-data --all`, then the same run with `--strict`, which fails when any test had to skip).
 `make selftest` drives the real data through the screens listed above (not the loading and rover-lost screens).
 
 ## License

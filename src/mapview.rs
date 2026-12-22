@@ -77,6 +77,8 @@ pub struct Geom {
 }
 
 impl Geom {
+    /// The usual north-up map. In play it is only made for a centre below `POLAR_MAP_LAT` (nearer a pole the map is `polar`), so
+    /// the clamp of the centre is never reached there.
     pub fn local(lon_c: f64, lat_c: f64, extent_km: f64, w: i32, h: i32) -> Geom {
         let lat_c = lat_c.clamp(-88.0, 88.0);
         let ppd = h as f64 / (extent_km * 1000.0 / M_PER_DEG);
@@ -106,7 +108,7 @@ impl Geom {
 
     /// Where a place is on a map round a pole, in pixels from the pole (right, down). Seen from above a pole the longitudes
     /// run against the clock at the north pole and with it at the south pole.
-    fn from_pole(&self, lon: f64, lat: f64) -> (f64, f64) {
+    fn polar_px(&self, lon: f64, lat: f64) -> (f64, f64) {
         let r = (90.0 - self.pole * lat).clamp(0.0, 180.0) * self.ppd;
         let t = wrap180(lon - self.lon_up) * DEG;
         (-self.pole * r * t.sin(), -r * t.cos())
@@ -114,7 +116,7 @@ impl Geom {
 
     pub fn to_px(&self, lon: f64, lat: f64) -> (f64, f64) {
         if self.pole != 0.0 {
-            let ((x, y), (cx, cy)) = (self.from_pole(lon, lat), self.from_pole(self.lon_c, self.lat_c));
+            let ((x, y), (cx, cy)) = (self.polar_px(lon, lat), self.polar_px(self.lon_c, self.lat_c));
             return (self.w as f64 / 2.0 + x - cx, self.h as f64 / 2.0 + y - cy);
         }
         (self.w as f64 / 2.0 + wrap180(lon - self.lon_c) * self.cos_c * self.ppd, self.h as f64 / 2.0 - (lat - self.lat_c) * self.ppd)
@@ -122,7 +124,7 @@ impl Geom {
 
     pub fn to_lonlat(&self, px: f64, py: f64) -> (f64, f64) {
         if self.pole != 0.0 {
-            let (cx, cy) = self.from_pole(self.lon_c, self.lat_c);
+            let (cx, cy) = self.polar_px(self.lon_c, self.lat_c);
             let (x, y) = (px - self.w as f64 / 2.0 + cx, py - self.h as f64 / 2.0 + cy);
             let r = x.hypot(y);
             let t = if r < 1e-9 { 0.0 } else { (-self.pole * x).atan2(-y) };
@@ -134,7 +136,7 @@ impl Geom {
     /// Whether a pixel is on the planet: the usual map has a black margin beyond the poles.
     pub fn on_planet(&self, px: f64, py: f64) -> bool {
         if self.pole != 0.0 {
-            let (cx, cy) = self.from_pole(self.lon_c, self.lat_c);
+            let (cx, cy) = self.polar_px(self.lon_c, self.lat_c);
             return (px - self.w as f64 / 2.0 + cx).hypot(py - self.h as f64 / 2.0 + cy) <= 180.0 * self.ppd;
         }
         (self.lat_c - (py - self.h as f64 / 2.0) / self.ppd).abs() <= 90.0
@@ -729,6 +731,161 @@ mod tests {
         assert_eq!(m.geom(10.0, 90.0, 560, 440).lon_up, -170.0, "at the north pole the camera's north is the meridian 180 degrees away");
         m.extent_km = 0.0;
         assert_eq!(m.geom(0.0, 89.0, 800, 400).pole, 0.0, "the whole planet is the usual map");
+    }
+
+    #[test]
+    fn follow_mode_centres_the_rover_from_the_border_of_the_polar_map_to_the_exact_poles() {
+        let hemispheres = [1.0, -1.0];
+        for pole in hemispheres {
+            for lat in [74.9, 75.0, 85.0, 88.0, 89.9, 89.999, 90.0] {
+                for lon in [-180.0, -137.4, 0.0, 10.0, 179.99] {
+                    for km in [0.03, 0.5, 12.0, 500.0, 4000.0] {
+                        let (lat, mut m) = (pole * lat, MapState::default());
+                        m.extent_km = km;
+                        let g = m.geom(lon, lat, 560, 440);
+                        let (x, y) = g.to_px(lon, lat);
+                        assert!((x - 280.0).abs() < 1e-6 && (y - 220.0).abs() < 1e-6, "({}, {}) at {} km is at pixel ({}, {})", lon, lat, km, x, y);
+                        // and the pixel in the middle names the place back (at a pole itself every longitude is the place)
+                        let (lo, la) = g.to_lonlat(280.0, 220.0);
+                        assert!((la - lat).abs() < 1e-9 && (lat.abs() == 90.0 || wrap180(lo - lon).abs() < 1e-6), "({}, {}) at {} km is named ({}, {})", lon, lat, km, lo, la);
+                        assert_eq!(g.pole, if lat.abs() >= POLAR_MAP_LAT { pole } else { 0.0 }, "{} at {} km", lat, km);
+                        // the ground close round the rover is drawn true to scale: 25 m is 25 / m_per_px pixels in every direction
+                        if km <= 12.0 {
+                            for bearing in [0.0, 45.0, 90.0, 180.0, 270.0] {
+                                let (lo, la) = destination(lon, lat, bearing, 25.0);
+                                let (bx, by) = g.to_px(lo, la);
+                                let px = (bx - 280.0).hypot(by - 220.0);
+                                assert!((px * g.m_per_px() - 25.0).abs() < 0.05 * 25.0 + g.m_per_px(), "{:?} bearing {}: {} px of {} m each", (lon, lat), bearing, px, g.m_per_px());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// What the map page does to the centre of the map when an arrow key is pressed or the mouse drags it: the place that is
+    /// `(dx, dy)` pixels from the middle of the view becomes the middle (the map is then asked for again, as it is drawn).
+    fn panned(m: &mut MapState, from: (f64, f64), dx: f64, dy: f64) -> ((f64, f64), Geom, Geom) {
+        let before = m.geom(from.0, from.1, 560, 440);
+        let to = before.to_lonlat(before.w as f64 / 2.0 + dx, before.h as f64 / 2.0 + dy);
+        let after = m.geom(to.0, to.1, 560, 440);
+        (to, before, after)
+    }
+
+    /// The pans of a run of the same step, while the map stays one round the pole: the centres, and the views before and after.
+    fn polar_run(km: f64, start: (f64, f64), (dx, dy): (f64, f64), steps: usize) -> Vec<((f64, f64), Geom, Geom)> {
+        let mut m = MapState { extent_km: km, ..MapState::default() };
+        let (mut centre, mut run) = (start, Vec::new());
+        for _ in 0..steps {
+            let step = panned(&mut m, centre, dx, dy);
+            centre = step.0;
+            let left = step.2.pole == 0.0;
+            run.push(step);
+            if left {
+                break;
+            }
+        }
+        run
+    }
+
+    #[test]
+    fn panning_slides_the_map_rigidly_across_the_antimeridian_and_over_the_poles() {
+        // (km across, start, pixels per step, steps, over the pole, over the antimeridian): over the north pole and out the other
+        // side, over the south pole, very close to a pole, along a circle round a pole across the antimeridian, and diagonally
+        let runs: [(f64, (f64, f64), (f64, f64), usize, bool, bool); 6] = [
+            (4000.0, (10.0, 80.0), (0.0, -11.0), 30, true, false),
+            (4000.0, (-100.0, -84.0), (0.0, 11.0), 30, true, false),
+            (12.0, (10.0, 89.9), (0.0, -11.0), 80, true, false),
+            (500.0, (179.5, 80.0), (11.0, 0.0), 120, false, true),
+            (30.0, (-179.9999, 89.99), (-11.0, 0.0), 120, false, true),
+            (80.0, (60.0, 88.0), (11.0, -11.0), 200, true, false),
+        ];
+        let places = [(0.0, 90.0), (0.0, 89.99), (90.0, 85.0), (180.0, 80.0), (-90.0, 82.0), (0.0, -90.0), (45.0, -85.0), (-120.0, -80.0)];
+        for (km, start, (dx, dy), steps, over_pole, over_seam) in runs {
+            let run = polar_run(km, start, (dx, dy), steps);
+            assert!(run.len() > 5, "run {:?}: only {} steps", start, run.len());
+            let (mut dists, mut lons) = (Vec::new(), vec![start.0]);
+            for (n, (to, before, after)) in run.iter().enumerate() {
+                assert!(to.1.abs() <= 90.0 && (-180.0..=180.0).contains(&to.0), "run {:?} step {}: the centre {:?} is not a place", start, n, to);
+                dists.push(90.0 - to.1.abs());
+                lons.push(to.0);
+                if after.pole == 0.0 {
+                    // only where the polar map ends, at 70 degrees from the equator: the pan is then the one of the usual map
+                    assert!(to.1.abs() < POLAR_MAP_LEAVE_LAT && n + 1 == run.len(), "run {:?} step {}: a polar map ended at {:?}", start, n, to);
+                    continue;
+                }
+                // a polar map: the map is not turned and every place slides by exactly the pixels the map was moved by, so that
+                // nothing jumps, on this side of the pole and beyond it
+                assert_eq!((before.pole, before.lon_up), (after.pole, after.lon_up), "run {:?} step {}: the map turned", start, n);
+                assert_eq!(before.lon_up, run[0].1.lon_up);
+                for (lon, lat) in places.into_iter().filter(|p| p.1 * before.pole > 0.0) {
+                    let (a, b) = (before.to_px(lon, lat), after.to_px(lon, lat));
+                    let err = (b.0 - a.0 + dx).hypot(b.1 - a.1 + dy);
+                    assert!(err < 1e-6 * (1.0 + a.0.abs().max(a.1.abs())), "run {:?} step {}: ({}, {}) slid by ({}, {}) instead of ({}, {})", start, n, lon, lat, b.0 - a.0, b.1 - a.1, -dx, -dy);
+                }
+                // the middle of the new view is the place that was named: the arrow key moved the map by what was asked
+                let (x, y) = after.to_px(to.0, to.1);
+                assert!((x - 280.0).abs() < 1e-6 && (y - 220.0).abs() < 1e-6, "run {:?} step {}: {:?}", start, n, (x, y));
+            }
+            // the pole was passed: the centre came closest to it somewhere in the middle of the run
+            let closest = (0..dists.len()).min_by(|a, b| dists[*a].total_cmp(&dists[*b])).unwrap();
+            assert!(!over_pole || (closest > 0 && closest + 1 < dists.len()), "run {:?} did not pass the pole: {:?}", start, dists);
+            let seam_crossed = lons.windows(2).any(|w| (w[1] - w[0]).abs() > 180.0 && (w[0].abs() + w[1].abs()) > 300.0);
+            assert!(!over_seam || seam_crossed, "run {:?} was meant to cross the antimeridian: {:?}", start, lons);
+        }
+    }
+
+    #[test]
+    fn a_pan_over_the_pole_comes_out_on_the_opposite_meridian_and_keeps_going() {
+        let run = polar_run(4000.0, (10.0, 80.0), (0.0, -11.0), 40);
+        let per_step = 11.0 / run[0].1.ppd;
+        let centres: Vec<(f64, f64)> = std::iter::once((10.0, 80.0)).chain(run.iter().map(|s| s.0)).collect();
+        // the first centre on another meridian: the pole was passed in the step that led to it
+        let over = centres.iter().position(|c| wrap180(c.0 - 10.0).abs() > 1.0).expect("the pan crosses the pole");
+        assert!(over >= 3 && over + 3 < centres.len(), "{:?}", centres);
+        for w in centres[..over].windows(2) {
+            assert!((w[1].1 - w[0].1 - per_step).abs() < 1e-6 && wrap180(w[1].0 - 10.0).abs() < 1e-6, "up the meridian, a step at a time: {:?}", w);
+        }
+        // the step over the pole goes the same distance along the same line, so it ends as far beyond the pole as it started short
+        let (short, beyond) = (centres[over - 1], centres[over]);
+        assert!(wrap180(beyond.0 - 190.0).abs() < 1e-6 && (beyond.1 - (180.0 - short.1 - per_step)).abs() < 1e-6, "{:?} -> {:?}", short, beyond);
+        for w in centres[over..].windows(2) {
+            assert!((w[0].1 - w[1].1 - per_step).abs() < 1e-6 && wrap180(w[1].0 - 190.0).abs() < 1e-6, "down the opposite meridian, a step at a time: {:?}", w);
+        }
+    }
+
+    #[test]
+    fn a_click_names_the_place_it_hits_and_a_named_place_is_where_the_click_was_at_every_latitude_and_seam() {
+        let hit = |g: &Geom, lon: f64, lat: f64| {
+            let (x, y) = g.to_px(lon, lat);
+            (x, y, g.to_lonlat(x, y))
+        };
+        for (lon_c, lat_c) in [(0.0, 90.0), (0.0, -90.0), (10.0, 89.9999), (180.0, 88.0), (-180.0, -88.0), (179.99, 85.0), (-179.99, -75.0), (137.4, -4.6), (0.0, 74.9)] {
+            for km in [0.03, 12.0, 500.0, 4000.0] {
+                let mut m = MapState { extent_km: km, ..MapState::default() };
+                let g = m.geom(lon_c, lat_c, 560, 440);
+                for py in (3..440).step_by(61) {
+                    for px in (3..560).step_by(53) {
+                        let (px, py) = (px as f64 + 0.5, py as f64 + 0.5);
+                        if !g.on_planet(px, py) {
+                            continue;
+                        }
+                        let (lo, la) = g.to_lonlat(px, py);
+                        assert!(la.abs() <= 90.0 && (-180.0..=180.0).contains(&lo), "{:?} at {} km: pixel ({}, {}) names ({}, {})", (lon_c, lat_c), km, px, py, lo, la);
+                        let (bx, by) = g.to_px(lo, la);
+                        assert!((bx - px).hypot(by - py) < 1e-3, "{:?} at {} km: pixel ({}, {}) -> ({}, {}) -> ({}, {})", (lon_c, lat_c), km, px, py, lo, la, bx, by);
+                    }
+                }
+                // a waypoint right at the centre of the map and one across the seam of the longitudes are drawn where they are
+                for (lon, lat) in [(lon_c, lat_c), (lon_c + 0.0001, lat_c * 0.999999), (180.0, lat_c), (-180.0, lat_c), (lon_c + 180.0, lat_c.signum() * 89.9999)] {
+                    let (x, y, (lo, la)) = hit(&g, lon, lat);
+                    if g.on_planet(x, y) && x >= 0.0 && y >= 0.0 && x < 560.0 && y < 440.0 && lat.abs() < 90.0 {
+                        assert!(wrap180(lo - lon).abs() * lat.to_radians().cos().abs() * M_PER_DEG < 0.05 && (la - lat).abs() * M_PER_DEG < 0.05, "{:?} at {} km: ({}, {}) comes back as ({}, {})", (lon_c, lat_c), km, lon, lat, lo, la);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

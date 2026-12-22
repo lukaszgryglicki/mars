@@ -36,6 +36,8 @@ pub const PRE_HISTORY_S: f64 = 2.0 * 3600.0;
 /// How long the black screen of a blackout lasts at most, real seconds.
 pub const BLACKOUT_SHOW_S: f64 = 60.0;
 const LINK_PERIOD_S: f64 = 2.0;
+/// What a command says that a fault dropped from the queue (the command that failed is the one before it).
+const DROPPED_AFTER_FAULT: &str = "DROPPED AFTER A FAULT";
 const POSE_PERIOD_S: f64 = 0.25;
 const RING_KEEP_S: f64 = 3600.0;
 const REBASE_M: f64 = 25_000.0;
@@ -876,10 +878,16 @@ impl Sim {
             .unwrap_or(false)
     }
 
-    /// The rover waits for the operator after a drive that a slope ended, and Earth knows it: time for the recovery.
+    /// The rover waits for the operator after a drive that a slope ended, and Earth knows it: time for the recovery. What a
+    /// fault dropped from the queue comes after the command that failed, and does not hide it.
     pub fn slope_fault_known(&self) -> bool {
         self.game_over().is_none()
-            && self.cmds.last().is_some_and(|c| matches!(c.kind, CmdKind::Drive { .. } | CmdKind::Recover { .. }) && matches!(c.state_at(self.earth), CmdState::Aborted(m) if is_slope_fault(m)))
+            && self
+                .cmds
+                .iter()
+                .rev()
+                .find(|c| !matches!(c.truth_state(), CmdState::Aborted(m) if m == DROPPED_AFTER_FAULT))
+                .is_some_and(|c| matches!(c.kind, CmdKind::Drive { .. } | CmdKind::Recover { .. }) && matches!(c.state_at(self.earth), CmdState::Aborted(m) if is_slope_fault(m)))
     }
 
     /// The climb ability of the rover: the steepest slope it climbs on loose sand, degrees.
@@ -1127,7 +1135,7 @@ impl Sim {
         }
         for q in std::mem::take(&mut self.queue) {
             let id = self.cmds[q].id;
-            self.event(q, t, CmdEvent::State(CmdState::Aborted("DROPPED AFTER A FAULT".to_string())));
+            self.event(q, t, CmdEvent::State(CmdState::Aborted(DROPPED_AFTER_FAULT.to_string())));
             self.say(t, Level::Warn, format!("CMD #{} DROPPED: ROVER IN SAFE MODE AFTER A FAULT", id));
         }
     }
@@ -1557,7 +1565,7 @@ pub(crate) mod tests {
     }
 
     /// The first moment (UTC, in 30 s steps over three sols from 2021-03-10) at which the link of a place passes from one way to another.
-    fn link_passes(a: &Astro, lon: f64, lat: f64, from: LinkKind, to: LinkKind) -> Option<f64> {
+    pub fn link_passes(a: &Astro, lon: f64, lat: f64, from: LinkKind, to: LinkKind) -> Option<f64> {
         let flat = |_az: f64| 0.0;
         let kind = |t: f64| link_state(a, et_from_unix(t), lon, lat, 0.0, 0.5, &flat).unwrap().kind;
         let t0 = unix_from_ymdhms(2021, 3, 10, 0, 0, 0.0);
@@ -1983,6 +1991,82 @@ pub(crate) mod tests {
         run_for(&mut other, 2.0 * owlt + 200.0);
         assert!(matches!(other.cmds[0].state_at(other.earth_time()), CmdState::Aborted(_)), "{:?}", other.cmds[0].state_at(other.earth_time()));
         assert!(!other.slope_fault_known());
+    }
+
+    #[test]
+    fn what_a_slope_fault_dropped_from_the_queue_does_not_hide_the_recover_button() {
+        let Some(a) = astro() else { return };
+        let (lon, lat) = (77.0, 0.0);
+        let t = 30.0f64.to_radians().tan();
+        let slope = move || FnGround::new(lon, lat, move |_, y| ((y - 30.0).max(0.0) * t) as f32).with_sand(|_, _| true);
+        let start = linked_start_on(&a, &slope(), lon, lat, unix_from_ymdhms(2021, 3, 10, 0, 0, 0.0), 150);
+        // a drive into the wall, then what the operator queued behind it: one drive; two drives and a gear change
+        for (behind, lost) in [(1usize, false), (3, false), (1, true)] {
+            let mut sim = sim_on(&a, slope(), lon, lat, start, 14.0);
+            let owlt = sim.owlt();
+            sim.send_drive(vec![destination(lon, lat, 0.0, 200.0)], 4.0).unwrap();
+            for k in 0..behind {
+                if k == 1 {
+                    sim.send_gear(true).unwrap();
+                } else {
+                    sim.send_drive(vec![destination(lon, lat, 90.0, 100.0 + 50.0 * k as f64)], 4.0).unwrap();
+                }
+            }
+            assert!(!sim.slope_fault_known(), "everything is still on its way");
+            let mut truth_before_news = false;
+            let end = sim.earth_time() + 2.0 * owlt + 200.0;
+            while sim.earth_time() < end {
+                sim.update(0.5);
+                if matches!(sim.cmds[0].truth_state(), CmdState::Aborted(_)) && !matches!(sim.cmds[0].state_at(sim.earth_time()), CmdState::Aborted(_)) {
+                    truth_before_news = true;
+                    assert!(!sim.slope_fault_known(), "the rover knows, Earth does not yet");
+                }
+            }
+            assert!(truth_before_news);
+            assert!(matches!(sim.cmds[0].truth_state(), CmdState::Aborted(m) if is_slope_fault(m)), "{:?}", sim.cmds[0].truth_state());
+            for c in &sim.cmds[1..] {
+                assert!(matches!(c.truth_state(), CmdState::Aborted(m) if m == DROPPED_AFTER_FAULT), "{:?}", c.truth_state());
+            }
+            assert_eq!(sim.cmds.len(), 1 + behind);
+            assert!(sim.slope_fault_known(), "{} queued behind the drive that failed", behind);
+            if lost {
+                // a rover that is lost is beyond any recovery
+                let now = sim.earth_time();
+                sim.lose_rover(now, "TEST LOSS".to_string());
+                run_for(&mut sim, 2.0 * owlt + 5.0);
+                assert!(sim.game_over().is_some() && !sim.slope_fault_known());
+                continue;
+            }
+            // whatever the operator sends next, the question is answered, and the commands that were dropped do not bring it back:
+            // with two drives and a gear change dropped it is R itself, which must still work, and the rover gets out
+            if behind == 3 {
+                let r = sim.send_recover().expect("R is usable after a fault that dropped the queue");
+                assert!(!sim.slope_fault_known());
+                run_for(&mut sim, owlt + 5.0);
+                let c = sim.cmds.iter().find(|c| c.id == r).unwrap();
+                assert!(matches!(c.kind, CmdKind::Recover { plan: Some(_) }), "the rover made a plan to get out: {:?}", c.kind);
+                run_for(&mut sim, owlt + 240.0);
+                let c = sim.cmds.iter().find(|c| c.id == r).unwrap();
+                assert!(matches!(c.truth_state(), CmdState::Completed) && sim.rover().dead.is_none(), "{:?}", c.truth_state());
+            } else {
+                sim.send_speed(2.0).unwrap();
+            }
+            assert!(!sim.slope_fault_known());
+            run_for(&mut sim, 2.0 * owlt + 10.0);
+            assert!(!sim.slope_fault_known(), "an old fault is no new one");
+        }
+        // an ordinary obstacle is no reason for the recovery either, with a command dropped behind it
+        let trench = || FnGround::new(lon, lat, |_, y| if y > 100.0 && y < 140.0 { -30.0 } else { 0.0 });
+        let start = linked_start_on(&a, &trench(), lon, lat, unix_from_ymdhms(2021, 3, 10, 0, 0, 0.0), 150);
+        let mut other = sim_on(&a, trench(), lon, lat, start, 14.0);
+        let owlt = other.owlt();
+        other.send_drive(vec![destination(lon, lat, 0.0, 300.0)], 4.0).unwrap();
+        other.send_drive(vec![destination(lon, lat, 90.0, 100.0)], 4.0).unwrap();
+        run_for(&mut other, 2.0 * owlt + 250.0);
+        assert!(matches!(other.cmds[0].state_at(other.earth_time()), CmdState::Aborted(m) if !is_slope_fault(m)), "{:?}", other.cmds[0].state_at(other.earth_time()));
+        assert!(matches!(other.cmds[1].state_at(other.earth_time()), CmdState::Aborted(m) if m == DROPPED_AFTER_FAULT), "{:?}", other.cmds[1].state_at(other.earth_time()));
+        assert!(!other.slope_fault_known());
+        assert!(other.send_recover().is_ok(), "R is there whether or not the prompt is");
     }
 
     #[test]

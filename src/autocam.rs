@@ -295,9 +295,9 @@ impl AutoCam {
         let deg_px = fov / PICTURE_W;
         let half_v = half_vfov(fov);
         let turn_cap = (TURN_CAP_PX_S * deg_px).min(TURN_CAP_DEG_S);
-        let turn_acc = (TURN_ACC_PX_S2 * deg_px).min(TURN_ACC_DEG_S2).max(1e-9);
+        let turn_acc = (TURN_ACC_PX_S2 * deg_px).clamp(1e-9, TURN_ACC_DEG_S2);
         let tilt_cap = (TILT_CAP_PX_S * deg_px).min(TILT_CAP_DEG_S);
-        let tilt_acc = (TILT_ACC_PX_S2 * deg_px).min(TILT_ACC_DEG_S2).max(1e-9);
+        let tilt_acc = (TILT_ACC_PX_S2 * deg_px).clamp(1e-9, TILT_ACC_DEG_S2);
         // a slow sway keeps a view that stays on one thing from being quite still
         let sway = |f: f64| (0.05 * f * (self.age * 0.37 + self.sway).sin(), 0.04 * f * (self.age * 0.29 + 2.0 * self.sway).sin());
         let mut az = cam.az;
@@ -772,7 +772,8 @@ mod tests {
         assert_ne!(key(&a), key(&c));
         // one frame of a tenth of a second is two steps of a twentieth
         let (mut one, mut two) = (AutoCam::new(9), AutoCam::new(9));
-        (one.set_on(true), two.set_on(true));
+        one.set_on(true);
+        two.set_on(true);
         let (mut c1, mut c2) = (CameraView::new(10.0), CameraView::new(10.0));
         for _ in 0..4000 {
             one.tick(0.1, &mut c1, &sur);

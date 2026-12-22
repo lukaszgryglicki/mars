@@ -640,16 +640,15 @@ pub fn light_value(lux: f64) -> f32 {
     (lux.max(1e-6) / 2.5).log2() as f32
 }
 
-/// UV irradiance 200-400 nm and 200-315 nm (W/m^2).
+/// UV irradiance 200-400 nm and 200-315 nm (W/m^2): the beam of the Sun and the glow of the sky around it. The glow is
+/// the same function on both sides of the horizon (it fades with how deep the Sun is below it and is all there is in the
+/// twilight), so the sensor does not jump at sunrise and sunset.
 pub fn uv_irradiance(sky: &SkyState, tau: f32) -> (f32, f32) {
-    let mu = sky.sun_el.sin();
-    if mu <= 0.0 {
-        let tw = (-(-sky.sun_el).to_degrees() / 2.2).exp() * 0.6;
-        return (tw as f32, (tw * 0.1) as f32);
-    }
+    let glow = 0.6 * (-(-sky.sun_el).max(0.0).to_degrees() / 2.2).exp();
+    let mu = sky.sun_el.sin().max(0.0);
     let mu_c = mu.max(0.04);
-    let f = |toa: f64, k: f64| toa / (sky.sun_au * sky.sun_au) * mu * (-(0.15 + k * tau as f64) / mu_c).exp();
-    (f(110.0, 0.35) as f32, f(24.4, 0.45) as f32)
+    let beam = |toa: f64, k: f64| toa / (sky.sun_au * sky.sun_au) * mu * (-(0.15 + k * tau as f64) / mu_c).exp();
+    ((beam(110.0, 0.35) + glow) as f32, (beam(24.4, 0.45) + glow * 0.1) as f32)
 }
 
 pub fn composition(ls: f64, lat: f64, pressure_pa: f64, humidity_ppm: f64) -> Composition {
@@ -938,6 +937,38 @@ mod tests {
                 assert_eq!((e.ice_cover, e.sublimation, e.thaw_wind_ms, e.outburst), (0.0, 0.0, 0.0, 0.0), "lat {} Ls {}", lat, ls);
             }
         }
+    }
+
+    #[test]
+    fn the_uv_does_not_jump_when_the_sun_crosses_the_horizon() {
+        let at = |el_deg: f64, au: f64| SkyState { sun_el: el_deg.to_radians(), sun_au: au, ..sky(12.0, 150.0, 0.0) };
+        for au in [1.38, 1.52, 1.67] {
+            for tau in [0.0f32, 0.5, 3.0, 10.0] {
+                let (limit, limit_bc) = uv_irradiance(&at(0.0, au), tau);
+                assert!(limit.is_finite() && limit > 0.0 && limit_bc.is_finite() && limit_bc > 0.0, "{} {}", au, tau);
+                // from both sides with a shrinking step, both channels come to the same value and the gap goes with the step
+                for eps in [0.1, 0.01, 0.001, 1e-4, 1e-5] {
+                    let (up, up_bc) = uv_irradiance(&at(eps, au), tau);
+                    let (down, down_bc) = uv_irradiance(&at(-eps, au), tau);
+                    for (a, b, scale, what) in [(up, down, 0.5, "UV"), (up_bc, down_bc, 0.05, "UV-B/C")] {
+                        assert!(a.is_finite() && b.is_finite() && a >= 0.0 && b >= 0.0, "{} au {} tau {} eps {}", what, au, tau, eps);
+                        assert!((a - b).abs() as f64 <= scale * eps, "{} jumps by {} across the horizon (au {}, tau {}, step {} deg)", what, (a - b).abs(), au, tau, eps);
+                    }
+                    assert!((up - limit).abs() as f64 <= 0.5 * eps && (down_bc - limit_bc).abs() as f64 <= 0.05 * eps);
+                }
+                // and the sensor never reads less when the Sun is higher, from the darkest night to the zenith
+                let (mut last, mut last_bc) = (0.0f32, 0.0f32);
+                for k in 0..=2600 {
+                    let (uv, uv_bc) = uv_irradiance(&at(-40.0 + 0.05 * k as f64, au), tau);
+                    assert!(uv >= last - 1e-6 && uv_bc >= last_bc - 1e-6, "falls at {} deg (au {}, tau {}): {} after {}", -40.0 + 0.05 * k as f64, au, tau, uv, last);
+                    (last, last_bc) = (uv, uv_bc);
+                }
+            }
+        }
+        // the day and the night are as bright as before
+        let (noon, _) = uv_irradiance(&sky(12.0, 150.0, 0.0), 0.5);
+        let (night, _) = uv_irradiance(&sky(0.0, 150.0, 0.0), 0.5);
+        assert!(noon > 20.0 && noon < 60.0 && night < 1e-4, "{} {}", noon, night);
     }
 
     #[test]

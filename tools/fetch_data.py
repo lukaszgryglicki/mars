@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Download the Mars data set (about 68 GB) into ./data (resumable, several connections per file).
+"""Download the Mars data set (about 67 GB) into ./data (resumable, several connections per file).
+
+The game itself needs about 63 GB of it (the files of spice/de440s, spice/mar099s, dem, imagery, sky and objects):
+  tools/fetch_data.py dem imagery de440s mar099s naif0012 pck00011 sky objects
+The other 4 GB are the pictures of the Sun, the planets and their moons (data/bodies) and the kernels jup365 and sat441, for the
+sky bodies at the highest zoom (see below); without them the game works as before and the bodies are plain discs.
 
 usage: tools/fetch_data.py [--data DIR] [--conns N] [--list] [name-substring ...]
   --data DIR       where the data goes (default: $MARS_DATA, else ./data in this repository)

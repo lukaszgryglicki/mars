@@ -99,23 +99,49 @@ def gdal_small(path, w, h, bands=(1,), float_data=False):
     return np.stack(out), mask
 
 
+FITS_BLOCK = 2880
+# the files this tool reads have a header of one block and an image of a few thousand pixels a side
+FITS_MAX_HEADER_BLOCKS = 64
+FITS_MAX_SIDE = 1 << 16
+FITS_MAX_PIXELS = 1 << 28
+
+
 def read_fits(path):
-    """The image of a FITS file written by IDL (BITPIX -32), and its header."""
+    """The image of a FITS file written by IDL (BITPIX -32), and its header.
+
+    A file that is cut short, has no END card, is not an image of that kind, or claims more pixels than this tool reads is
+    refused at once with a ValueError that names it."""
     hdr = {}
     with open(path, "rb") as f:
         done = False
-        while not done:
-            block = f.read(2880)
-            for i in range(0, 2880, 80):
+        for _ in range(FITS_MAX_HEADER_BLOCKS):
+            block = f.read(FITS_BLOCK)
+            if len(block) < FITS_BLOCK:
+                raise ValueError("%s: the FITS file ends before the END card of its header" % path)
+            for i in range(0, FITS_BLOCK, 80):
                 card = block[i:i + 80].decode("ascii", "replace")
-                if card.startswith("END"):
+                if card[:8].rstrip() == "END":
                     done = True
                     break
                 if "=" in card[:10]:
                     k, v = card.split("=", 1)
                     hdr[k.strip()] = v.split("/")[0].strip().strip("'").strip()
-        n1, n2 = int(hdr["NAXIS1"]), int(hdr["NAXIS2"])
-        a = np.frombuffer(f.read(n1 * n2 * 4), dtype=">f4").reshape(n2, n1).astype(np.float32)
+            if done:
+                break
+        if not done:
+            raise ValueError("%s: no END card in the first %d blocks of the FITS header" % (path, FITS_MAX_HEADER_BLOCKS))
+        try:
+            bitpix, naxis, n1, n2 = (int(hdr[k]) for k in ("BITPIX", "NAXIS", "NAXIS1", "NAXIS2"))
+        except (KeyError, ValueError) as e:
+            raise ValueError("%s: the FITS header has no usable BITPIX, NAXIS, NAXIS1 and NAXIS2 (%s)" % (path, e)) from None
+        if bitpix != -32 or naxis != 2:
+            raise ValueError("%s: only images of two axes of 32 bit floats are read (BITPIX %d, NAXIS %d)" % (path, bitpix, naxis))
+        if not (0 < n1 <= FITS_MAX_SIDE and 0 < n2 <= FITS_MAX_SIDE and n1 * n2 <= FITS_MAX_PIXELS):
+            raise ValueError("%s: a FITS image of %d x %d pixels is not one that is read" % (path, n1, n2))
+        data = f.read(n1 * n2 * 4)
+        if len(data) != n1 * n2 * 4:
+            raise ValueError("%s: the FITS data is cut short, %d bytes of the %d that %d x %d pixels need" % (path, len(data), n1 * n2 * 4, n1, n2))
+        a = np.frombuffer(data, dtype=">f4").reshape(n2, n1).astype(np.float32)
     return a, hdr
 
 

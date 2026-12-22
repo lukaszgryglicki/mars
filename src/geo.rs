@@ -53,6 +53,10 @@ impl GeoRaster {
     /// `clon` is the central meridian of metre-based (equirectangular) rasters, ignored for degree-based ones.
     pub fn open(path: &Path, clon: f64) -> io::Result<GeoRaster> {
         let tiff = Tiff::open(path)?;
+        // what `value` decodes; any other layout would read as no data, or as numbers that look right and are not
+        if !matches!((tiff.bits, tiff.sample_format), (8, 1) | (16, 1) | (16, 2) | (32, 3)) {
+            return Err(bad(format!("unsupported raster samples ({} bits, sample format {}): 8 and 16 bit unsigned, 16 bit signed and 32 bit float are read", tiff.bits, tiff.sample_format)));
+        }
         let scale = tiff.pixel_scale.ok_or_else(|| bad("raster is not georeferenced (no pixel scale)"))?;
         let tie = tiff.tiepoint.ok_or_else(|| bad("raster is not georeferenced (no tiepoint)"))?;
         let metres = scale[0] > 20.0;
@@ -129,11 +133,22 @@ impl GeoRaster {
         let t = &self.tiff;
         let bps = t.bits as usize / 8;
         let o = (idx * self.planes + plane) * bps;
+        // the samples are in the byte order of the file
+        let le = t.is_little_endian();
         let v = match (t.bits, t.sample_format) {
             (8, _) => bytes[o] as f32,
-            (16, 2) => i16::from_le_bytes([bytes[o], bytes[o + 1]]) as f32,
-            (16, _) => u16::from_le_bytes([bytes[o], bytes[o + 1]]) as f32,
-            (32, 3) => f32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]),
+            (16, 2) => {
+                let b = [bytes[o], bytes[o + 1]];
+                (if le { i16::from_le_bytes(b) } else { i16::from_be_bytes(b) }) as f32
+            }
+            (16, _) => {
+                let b = [bytes[o], bytes[o + 1]];
+                (if le { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) }) as f32
+            }
+            (32, 3) => {
+                let b = [bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]];
+                if le { f32::from_le_bytes(b) } else { f32::from_be_bytes(b) }
+            }
             _ => f32::NAN,
         };
         match self.nodata {
@@ -407,6 +422,125 @@ pub(crate) mod tests {
         }
         t.extend_from_slice(&0u32.to_le_bytes());
         t
+    }
+
+    /// A GeoTIFF of `w` by `h` pixels of `samples` samples of `bits` bits that covers the globe, written to `path` (the
+    /// folders above it are made); `data` holds the pixels one after another, little-endian.
+    pub(crate) fn write_global_raster(path: &Path, (w, h): (usize, usize), bits: u16, samples: u16, data: &[u8]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, add_geo_tags(make_tiff(w, h, bits, samples, data), 360.0 / w as f64, 180.0 / h as f64, (-180.0, 90.0))).unwrap();
+    }
+
+    /// A classic GeoTIFF of one strip that covers the globe (the pixel scale is 360/w by 180/h degrees), in the byte order
+    /// asked for, of samples of `bits` bits in the sample format `format`; `data` already holds them in that byte order.
+    fn geotiff(little: bool, (w, h): (usize, usize), (bits, format): (u16, u16), data: &[u8]) -> Vec<u8> {
+        let s16 = |v: u16| if little { v.to_le_bytes() } else { v.to_be_bytes() };
+        let s32 = |v: u32| if little { v.to_le_bytes() } else { v.to_be_bytes() };
+        let s64 = |v: f64| if little { v.to_le_bytes() } else { v.to_be_bytes() };
+        let mut t = vec![if little { b'I' } else { b'M' }; 2];
+        t.extend_from_slice(&s16(42));
+        t.extend_from_slice(&[0; 4]);
+        t.extend_from_slice(data);
+        let scale = t.len() as u32;
+        for v in [360.0 / w as f64, 180.0 / h as f64, 0.0] {
+            t.extend_from_slice(&s64(v));
+        }
+        let tie = t.len() as u32;
+        for v in [0.0, 0.0, 0.0, -180.0, 90.0, 0.0] {
+            t.extend_from_slice(&s64(v));
+        }
+        let ifd = t.len() as u32;
+        t[4..8].copy_from_slice(&s32(ifd));
+        // a SHORT lies at the start of the four bytes of a value, a LONG fills them
+        let short = |v: u16| [s16(v)[0], s16(v)[1], 0, 0];
+        let long = |v: u32| s32(v);
+        let entries: [(u16, u16, u32, [u8; 4]); 12] = [
+            (256, 4, 1, long(w as u32)),
+            (257, 4, 1, long(h as u32)),
+            (258, 3, 1, short(bits)),
+            (259, 3, 1, short(1)),
+            (273, 4, 1, long(8)),
+            (277, 3, 1, short(1)),
+            (278, 4, 1, long(h as u32)),
+            (279, 4, 1, long(data.len() as u32)),
+            (284, 3, 1, short(1)),
+            (339, 3, 1, short(format)),
+            (33550, 12, 3, long(scale)),
+            (33922, 12, 6, long(tie)),
+        ];
+        t.extend_from_slice(&s16(entries.len() as u16));
+        for (tag, typ, cnt, val) in entries {
+            t.extend_from_slice(&s16(tag));
+            t.extend_from_slice(&s16(typ));
+            t.extend_from_slice(&s32(cnt));
+            t.extend_from_slice(&val);
+        }
+        t.extend_from_slice(&[0; 4]);
+        t
+    }
+
+    fn open_geotiff(tif: Vec<u8>) -> (io::Result<GeoRaster>, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!("marsrover_geo_{}_{}_order.tif", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        std::fs::write(&path, tif).unwrap();
+        (GeoRaster::open(&path, 0.0), path)
+    }
+
+    #[test]
+    fn equal_rasters_in_either_byte_order_give_the_same_heights() {
+        let (w, h) = (72usize, 36usize);
+        // values with both bytes in use (a byte order read wrong gives 100 as 25600), negative ones among them
+        let heights: [(&str, (u16, u16), Box<dyn Fn(usize, usize) -> f32>); 3] = [
+            ("unsigned 16 bit", (16, 1), Box::new(|c, r| (25 + 100 * c + r) as f32)),
+            ("signed 16 bit", (16, 2), Box::new(|c, r| (100 * c + r) as f32 - 3000.0)),
+            ("32 bit float", (32, 3), Box::new(|c, r| 0.25 * (100 * c + r) as f32 + 1000.5)),
+        ];
+        for (name, layout, value) in &heights {
+            let mut grids = Vec::new();
+            for little in [true, false] {
+                let mut data = Vec::new();
+                for r in 0..h {
+                    for c in 0..w {
+                        let v = value(c, r);
+                        let bytes: Vec<u8> = match *layout {
+                            (16, 1) => if little { (v as u16).to_le_bytes() } else { (v as u16).to_be_bytes() }.to_vec(),
+                            (16, _) => if little { (v as i16).to_le_bytes() } else { (v as i16).to_be_bytes() }.to_vec(),
+                            _ => if little { v.to_le_bytes() } else { v.to_be_bytes() }.to_vec(),
+                        };
+                        data.extend_from_slice(&bytes);
+                    }
+                }
+                let (raster, path) = open_geotiff(geotiff(little, (w, h), *layout, &data));
+                let raster = raster.unwrap_or_else(|e| panic!("{} ({}): {}", name, if little { "II" } else { "MM" }, e));
+                // the centre of the pixel (c, r) is the value of it, between two pixels it is their mean
+                for (c, r) in [(0usize, 0usize), (10, 5), (35, 17), (71, 35), (40, 2)] {
+                    let (lon, lat) = (-180.0 + (c as f64 + 0.5) * 5.0, 90.0 - (r as f64 + 0.5) * 5.0);
+                    let got = raster.sample(lon, lat).unwrap()[0];
+                    assert_eq!(got, value(c, r), "{} ({}): pixel ({}, {})", name, if little { "II" } else { "MM" }, c, r);
+                }
+                let half = raster.sample(-180.0 + 11.0 * 5.0, 90.0 - 5.5 * 5.0).unwrap()[0];
+                assert!((half - 0.5 * (value(10, 5) + value(11, 5))).abs() < 1e-3, "{}: {}", name, half);
+                grids.push(raster.resample(-180.0, 20.0, -90.0, 20.0, 18, 9).unwrap());
+                std::fs::remove_file(path).ok();
+            }
+            assert_eq!(grids[0], grids[1], "{}: a downsampled grid differs between the byte orders", name);
+        }
+    }
+
+    #[test]
+    fn a_raster_layout_that_is_not_read_is_refused_rather_than_misread() {
+        for little in [true, false] {
+            for (bits, format) in [(32u16, 1u16), (32, 2), (64, 3), (8, 2), (8, 4), (16, 3)] {
+                let data = vec![0u8; 72 * 36 * (bits as usize / 8)];
+                let (raster, path) = open_geotiff(geotiff(little, (72, 36), (bits, format), &data));
+                let e = raster.err().unwrap_or_else(|| panic!("{} bits, format {} ({}) was accepted", bits, format, if little { "II" } else { "MM" }));
+                assert!(e.to_string().contains("unsupported raster samples"), "{}", e);
+                std::fs::remove_file(path).ok();
+            }
+            // the 8 bit layout of the colour and infrared mosaics is read in both byte orders
+            let (raster, path) = open_geotiff(geotiff(little, (72, 36), (8, 1), &vec![200u8; 72 * 36]));
+            assert_eq!(raster.unwrap().sample(0.0, 0.0).unwrap()[0], 200.0);
+            std::fs::remove_file(path).ok();
+        }
     }
 
     #[test]

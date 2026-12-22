@@ -9,7 +9,7 @@ use crate::game::*;
 use crate::gfx::*;
 use crate::polar;
 use crate::prefs::Prefs;
-use crate::render::{CamMode, PLANET_R};
+use crate::render::{sag, CamMode};
 use crate::sim::Level;
 use crate::sky::{Projector, RELAY2_NAME, RELAY_NAME};
 use crate::telemetry::{ch, Pose, Reading, CHANNELS, NCH};
@@ -505,7 +505,7 @@ fn mark_at(cam: &CameraView, rel: V3, pic: Rect) -> Option<(i32, i32, f64)> {
         return None;
     }
     // the picture is drawn on a round planet: far ground, and a mark on it, sinks below the straight line
-    let seen = V3::new(rel.x, rel.y, rel.z - (rel.x * rel.x + rel.y * rel.y) / (2.0 * PLANET_R));
+    let seen = V3::new(rel.x, rel.y, rel.z - sag(rel.x.hypot(rel.y)));
     let proj = Projector::new(cam.az * DEG, cam.el * DEG, cam.fov * DEG, pic.w as usize, pic.h as usize);
     let (x, y) = proj.project(seen.unit())?;
     let (sx, sy) = (pic.x as f64 + x, pic.y as f64 + y);
@@ -1014,6 +1014,38 @@ mod tests {
         let (_, y, d) = mark_at(&cam, rel, pic).expect("in the picture");
         assert!((y - (pic.y + pic.h / 2)).abs() <= 4, "{}", y);
         assert!((d - rel.norm()).abs() < 1e-9, "the distance is the straight one");
+    }
+
+    #[test]
+    fn a_far_object_stands_on_its_mark_and_on_the_ground_that_is_drawn() {
+        use crate::render::tests::{changed, look_at, wall, Lookout};
+        let world = Lookout::new(|_, _| 0.0);
+        let parts = wall(2.0);
+        let pic = Rect::new(0, 0, 640, 336);
+        // near from the ground and far from a mast that sees the ground there (the horizon from the ground is at 3.7 km)
+        for (eye, north) in [(2.0, 30.0), (2.0, 300.0), (2.0, 1000.0), (150.0, 5000.0), (150.0, 10_000.0), (150.0, 19_000.0)] {
+            // the camera looks at the foot of the wall, and a field of view that makes the wall a fortieth of the picture wide
+            let pitch = look_at(0.0, eye, north);
+            let fov = (2.0 / north / DEG * 40.0).min(30.0);
+            let empty = world.picture(&[], eye, pitch, fov);
+            let with = world.picture(&[(&parts, north)], eye, pitch, fov);
+            let seen = changed(&with, &empty);
+            assert!(seen.len() > 50, "{} m away from {} m: {} pixels of the wall", north, eye, seen.len());
+            let (foot_x, foot_y) = *seen.iter().max_by_key(|p| p.1).unwrap();
+            let (left, right) = (seen.iter().map(|p| p.0).min().unwrap() as i32, seen.iter().map(|p| p.0).max().unwrap() as i32);
+            // the mark of the foot of the wall is where the foot is
+            let mut cam = CameraView::new(0.0);
+            (cam.az, cam.el, cam.fov) = (0.0, pitch, fov);
+            let (mx, my, _) = mark_at(&cam, V3::new(0.0, north, -eye), pic).expect("the mark is in the picture");
+            assert!((foot_y as i32 - my).abs() <= 2, "{} m away from {} m: the wall ends on the row {}, its mark is on {}", north, eye, foot_y, my);
+            assert!(mx >= left && mx <= right, "{} m away from {} m: the mark is at {}, the wall spans {}..{}", north, eye, mx, left, right);
+            // and the wall stands on the ground that is drawn: behind its foot the ground is at the distance of the wall, to the
+            // pixel (a pixel of ground is d^2 * pixel angle / height of the eye above the ground long, a lot at grazing views)
+            let behind = empty.depth[foot_y * with.w + foot_x] as f64;
+            let wall_at = with.depth[foot_y * with.w + foot_x] as f64;
+            let pixel_of_ground = north * north * (fov * DEG / 640.0) / (eye + crate::render::sag(north));
+            assert!((behind - wall_at).abs() < 2.0 * pixel_of_ground + 0.5, "{} m away from {} m: the ground behind the foot of the wall is {} m away, the wall {} m (a pixel of ground is {} m)", north, eye, behind, wall_at, pixel_of_ground);
+        }
     }
 
     #[test]

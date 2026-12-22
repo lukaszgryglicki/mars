@@ -11,7 +11,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -122,10 +122,14 @@ pub struct Progress {
     pub done: AtomicU64,
     pub total: AtomicU64,
     msg: Mutex<String>,
-    /// Set when the job is to stop as soon as it can (the program is closing).
+    /// Set when the job is to stop as soon as it can (the program is closing, or nobody needs the tile any more).
     cancel: AtomicBool,
     /// Set when the worker thread of the job has let go of its processes, locks and scratch files.
     ended: AtomicBool,
+    /// How many requesters need the job only while they wait for it (see `CtxStore::claim`).
+    claims: AtomicUsize,
+    /// Set when the tile is wanted whatever becomes of those requesters (the running game fetching its surroundings).
+    kept: AtomicBool,
 }
 
 impl Progress {
@@ -137,6 +141,8 @@ impl Progress {
             msg: Mutex::new(String::new()),
             cancel: AtomicBool::new(false),
             ended: AtomicBool::new(false),
+            claims: AtomicUsize::new(0),
+            kept: AtomicBool::new(false),
         }
     }
     /// Fails with `Interrupted` once the job has been cancelled.
@@ -382,7 +388,7 @@ pub fn convert_tiff(tif: &Path, out_dir: &Path, work: &Path, p: &ConvertParams, 
     pool.drain(progress)?;
     let ov_pgm = work.join(format!("{}_ov.pgm", stem));
     let tmp = out_dir.join("tmp_ov.jxl");
-    let encoded = start_overview_encoder(p, &ov_pgm, &tmp, ovw, ovh, &ov).and_then(|mut c| c.wait());
+    let encoded = start_overview_encoder(p, &ov_pgm, &tmp, ovw, ovh, &ov).and_then(|c| wait_unless_cancelled(c, progress));
     let _ = fs::remove_file(&ov_pgm);
     if !matches!(&encoded, Ok(st) if st.success()) {
         let _ = fs::remove_file(&tmp);
@@ -398,13 +404,48 @@ fn start_overview_encoder(p: &ConvertParams, pgm: &Path, jxl: &Path, w: usize, h
     jxl::write_pgm(pgm, w, h, data).and_then(|_| p.encoder_stdin()).and_then(|stdin| jxl::spawn_encode(pgm, jxl, 1.0, p.effort, 2, stdin))
 }
 
-fn curl_size(url: &str) -> Option<u64> {
-    // -f: when the last request fails, a redirect before it must not be taken for the file
-    let out = Command::new("curl").args(["-sfIL", "--max-time", "60", url]).output().ok()?;
-    if !out.status.success() {
-        return None;
+/// Waits for an encoder; once the job is cancelled the encoder is killed and reaped at once.
+fn wait_unless_cancelled(mut child: Child, progress: &Progress) -> io::Result<std::process::ExitStatus> {
+    loop {
+        let stop = match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => progress.check(),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = stop {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+        std::thread::sleep(Duration::from_millis(15));
     }
-    last_content_length(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The size of the file at `url` from a HEAD request. The request ends as soon as the job is cancelled, and a failed or
+/// silent server is no size (0).
+fn curl_size(url: &str, progress: &Progress) -> io::Result<Option<u64>> {
+    // -f: when the last request fails, a redirect before it must not be taken for the file
+    let Ok(child) = Command::new("curl").args(["-sfIL", "--max-time", "60", url]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else {
+        return Ok(None);
+    };
+    let mut child = KillOnDrop(child);
+    let mut stdout = child.0.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(s) = stdout.as_mut() {
+            let _ = s.read_to_string(&mut text);
+        }
+        text
+    });
+    let ok = loop {
+        if let Some(st) = child.0.try_wait()? {
+            break st.success();
+        }
+        progress.check()?;
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let headers = reader.join().unwrap_or_default();
+    Ok(if ok { last_content_length(&headers) } else { None })
 }
 
 /// The Content-Length of the last response in a header dump (curl -L prints a block of headers per redirect).
@@ -446,7 +487,7 @@ fn start_curl(url: &str, part: &Path, hold: Stdio) -> io::Result<KillOnDrop> {
 /// Resumable download of `url` to `dest` with progress. The caller holds the tile's lock, which curl inherits as its
 /// standard input: a curl that outlives a program that was killed keeps the tile locked until it has finished writing.
 fn download(url: &str, dest: &Path, progress: &Progress, lock: &TileLock) -> io::Result<()> {
-    let total = curl_size(url).unwrap_or(0);
+    let total = curl_size(url, progress)?.unwrap_or(0);
     progress.set_stage(Stage::Download, total);
     if dest.exists() && fs::metadata(dest)?.len() == total && total > 0 {
         progress.done.store(total, Ordering::Relaxed);
@@ -677,6 +718,8 @@ pub struct CtxStore {
     cache: Mutex<Cache>,
     meta: Mutex<HashMap<TileId, Option<TileMeta>>>,
     jobs: Mutex<HashMap<TileId, Arc<Progress>>>,
+    /// Jobs that were cancelled and replaced by a new one for the same tile while their workers were still stopping.
+    retired: Mutex<Vec<Arc<Progress>>>,
     /// Held while a chunk is being decoded, so threads that need the same chunk wait for it instead of decoding it again.
     decoding: Mutex<()>,
     /// Chunks that could not be decoded, and when: they are not tried again at once (every try starts a process).
@@ -706,6 +749,30 @@ impl Drop for ShutdownOnDrop {
     }
 }
 
+/// A requester's hold on the job of a tile (see `CtxStore::claim`): letting go of the last one stops a job that nobody
+/// else needs.
+pub struct Claim {
+    store: Arc<CtxStore>,
+    progress: Arc<Progress>,
+}
+
+impl Claim {
+    pub fn progress(&self) -> &Arc<Progress> {
+        &self.progress
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        // under the lock that joins requesters to jobs, so that one that joins at this moment is not cut off
+        let _joining = self.store.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let p = &self.progress;
+        if p.claims.fetch_sub(1, Ordering::AcqRel) == 1 && !p.kept.load(Ordering::Acquire) && !matches!(p.stage(), Stage::Done | Stage::Failed) {
+            p.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 impl CtxStore {
     /// `data` is the game data directory; tiles live in `data/ctx`, scratch in `data/_work`.
     pub fn new(data: &Path) -> CtxStore {
@@ -715,6 +782,7 @@ impl CtxStore {
             cache: Mutex::new(Cache::default()),
             meta: Mutex::new(HashMap::new()),
             jobs: Mutex::new(HashMap::new()),
+            retired: Mutex::new(Vec::new()),
             decoding: Mutex::new(()),
             failed: Mutex::new(HashMap::new()),
             epoch: AtomicU64::new(0),
@@ -785,18 +853,63 @@ impl CtxStore {
         self.jobs.lock().ok()?.get(&t).cloned()
     }
 
-    /// Starts (once) the background job that makes the tile available and returns its progress.
+    /// Starts (once) the background job that makes the tile available and returns its progress. The job runs to its end,
+    /// whoever waits for it.
     pub fn ensure(self: &Arc<Self>, t: TileId) -> Arc<Progress> {
         self.ensure_from(t, &t.url())
     }
 
+    /// Starts (once) the job that makes the tile available for a requester that needs it only for as long as it waits,
+    /// such as a game that is being loaded: when the last of such requesters lets go of its claim (the loading was
+    /// cancelled) the download stops and its locks are released, unless the tile is wanted otherwise too (`ensure`).
+    pub fn claim(self: &Arc<Self>, t: TileId) -> Claim {
+        self.claim_from(t, &t.url())
+    }
+
+    fn claim_from(self: &Arc<Self>, t: TileId, url: &str) -> Claim {
+        Claim { store: self.clone(), progress: self.job_from(t, url, true) }
+    }
+
     fn ensure_from(self: &Arc<Self>, t: TileId, url: &str) -> Arc<Progress> {
+        self.job_from(t, url, false)
+    }
+
+    /// The job of the tile, started if there is none that can be joined: a job that failed, and one that has been
+    /// cancelled and is only letting go of its processes and locks, are not joined (the new job waits for those locks).
+    /// `claim` tells that the requester needs the tile only while it holds a `Claim`.
+    fn job_from(self: &Arc<Self>, t: TileId, url: &str, claim: bool) -> Arc<Progress> {
         let mut jobs = self.jobs.lock().unwrap();
-        if let Some(p) = jobs.get(&t) {
-            if p.stage() != Stage::Failed {
-                return p.clone();
+        let closing = self.closing.load(Ordering::Relaxed);
+        let joinable = jobs.get(&t).filter(|p| p.stage() != Stage::Failed && (closing || !p.cancel.load(Ordering::Relaxed))).cloned();
+        let p = match joinable {
+            Some(p) => p,
+            None => {
+                if let Some(old) = jobs.get(&t) {
+                    self.retire(old);
+                }
+                self.start_job(&mut jobs, t, url)
+            }
+        };
+        if claim {
+            p.claims.fetch_add(1, Ordering::AcqRel);
+        } else {
+            p.kept.store(true, Ordering::Release);
+        }
+        p
+    }
+
+    /// A job that is replaced while its worker is still letting go of its processes and locks is remembered, so that
+    /// closing the program waits for it too.
+    fn retire(&self, old: &Arc<Progress>) {
+        if let Ok(mut r) = self.retired.lock() {
+            r.retain(|p| !p.ended.load(Ordering::Relaxed));
+            if !old.ended.load(Ordering::Relaxed) {
+                r.push(old.clone());
             }
         }
+    }
+
+    fn start_job(self: &Arc<Self>, jobs: &mut HashMap<TileId, Arc<Progress>>, t: TileId, url: &str) -> Arc<Progress> {
         let p = Arc::new(Progress::new());
         if self.is_ready(t) {
             p.set_stage(Stage::Done, 1);
@@ -829,7 +942,8 @@ impl CtxStore {
     /// their downloads and encoders and removed their scratch files, which a quitting program would leave running.
     pub fn shutdown(&self, wait: Duration) {
         self.closing.store(true, Ordering::Relaxed);
-        let jobs: Vec<Arc<Progress>> = self.jobs.lock().map(|j| j.values().cloned().collect()).unwrap_or_default();
+        let mut jobs: Vec<Arc<Progress>> = self.jobs.lock().map(|j| j.values().cloned().collect()).unwrap_or_default();
+        jobs.extend(self.retired.lock().map(|r| r.clone()).unwrap_or_default());
         for p in &jobs {
             p.cancel.store(true, Ordering::Relaxed);
         }
@@ -1066,11 +1180,7 @@ impl CtxStore {
         if !self.is_ready(t) {
             return None;
         }
-        let fx = (wrap180(lon) - t.lon0 as f64) / 4.0;
-        let fy = (t.lat0 as f64 + 4.0 - lat) / 4.0;
-        if !(0.0..1.0).contains(&fx) || !(0.0..1.0).contains(&fy) {
-            return None;
-        }
+        let (fx, fy) = tile_fractions(t, lon, lat)?;
         if footprint_m >= 3.0 * PIXEL_M * 4.0 {
             let ov = self.load(t, OV_KEY, 0)?;
             return overview_value(&ov, fx, fy, self.tile_meta(t));
@@ -1097,6 +1207,15 @@ impl CtxStore {
             Some(sum as f32 / cnt as f32)
         }
     }
+}
+
+/// Where a position lies in its tile: the fractions of the tile from its west edge and from its north edge. A tile owns its
+/// south edge as well (a latitude that is a multiple of 4 degrees belongs to the tile that begins at it, as its last row),
+/// so the fraction from the north reaches 1; the east edge belongs to the next tile.
+fn tile_fractions(t: TileId, lon: f64, lat: f64) -> Option<(f64, f64)> {
+    let fx = (wrap180(lon) - t.lon0 as f64) / 4.0;
+    let fy = (t.lat0 as f64 + 4.0 - lat) / 4.0;
+    ((0.0..1.0).contains(&fx) && (0.0..=1.0).contains(&fy)).then_some((fx, fy))
 }
 
 /// Bilinear brightness on the tile's overview at the tile fractions (fx, fy); None over nodata. An overview pixel covers
@@ -1194,11 +1313,7 @@ impl Sampler<'_> {
         if !ready {
             return None;
         }
-        let fx = (wrap180(lon) - t.lon0 as f64) / 4.0;
-        let fy = (t.lat0 as f64 + 4.0 - lat) / 4.0;
-        if !(0.0..1.0).contains(&fx) || !(0.0..1.0).contains(&fy) {
-            return None;
-        }
+        let (fx, fy) = tile_fractions(t, lon, lat)?;
         if footprint_m >= 20.0 {
             return overview_value(self.chunk_of(t, OV_KEY, 0)?, fx, fy, meta);
         }
@@ -1208,9 +1323,9 @@ impl Sampler<'_> {
         let (mut acc, mut n) = (0.0f32, 0.0f32);
         for &oy in offsets {
             for &ox in offsets {
-                let px = fx * meta.w as f64 + ox * taps - 0.5;
-                let py = fy * meta.h as f64 + oy * taps - 0.5;
-                let (x0, y0) = (px.floor().max(0.0), py.floor().max(0.0));
+                let px = (fx * meta.w as f64 + ox * taps - 0.5).clamp(0.0, (meta.w - 1) as f64);
+                let py = (fy * meta.h as f64 + oy * taps - 0.5).clamp(0.0, (meta.h - 1) as f64);
+                let (x0, y0) = (px.floor(), py.floor());
                 let (tx, ty) = (((px - x0).clamp(0.0, 1.0)) as f32, ((py - y0).clamp(0.0, 1.0)) as f32);
                 let (x0, y0) = (x0 as usize, y0 as usize);
                 let (x1, y1) = ((x0 + 1).min(meta.w - 1), (y0 + 1).min(meta.h - 1));
@@ -1282,6 +1397,55 @@ mod tests {
         assert_eq!(TileId::containing(190.0, 0.0).unwrap().lon0, -172);
         assert!(TileId::containing(10.0, 89.0).is_none());
         assert_eq!(TileId::containing(10.0, 87.9).unwrap().lat0, 84);
+    }
+
+    /// A tile of w x h pixels of one brightness, converted and put into the store under `data_dir`.
+    fn flat_tile(data_dir: &Path, t: TileId, w: usize, h: usize, value: u8) {
+        let name = t.name();
+        let tif = data_dir.join("_work").join(format!("{}.tif", name));
+        fs::write(&tif, crate::tiff::tests::make_tiff(w, h, 8, 1, &vec![value; w * h])).unwrap();
+        let part = data_dir.join("ctx").join(format!("{}.partial", name));
+        convert_tiff(&tif, &part, &data_dir.join("_work"), &ConvertParams::default(), &Progress::new()).unwrap();
+        fs::rename(&part, data_dir.join("ctx").join(&name)).unwrap();
+        let _ = fs::remove_file(&tif);
+    }
+
+    #[test]
+    fn a_position_on_the_edge_between_two_tiles_is_sampled_not_skipped() {
+        if !jxl::tools_available() {
+            eprintln!("skipped: cjxl/djxl missing");
+            return;
+        }
+        let dir = scratch("tile_edges");
+        // tiles one above the other from -12 to 12 degrees of latitude, so that the edges at -8, -4, 0, 4 and 8 lie between
+        // two tiles, each tile of its own brightness and of a size that is no multiple of a chunk
+        let lats = [-12, -8, -4, 0, 4, 8];
+        let value = |lat0: i32| (60 + 30 * lats.iter().position(|l| *l == lat0).unwrap()) as u8;
+        for (i, lat0) in lats.iter().enumerate() {
+            flat_tile(&dir, TileId { lon0: 8, lat0: *lat0 }, 70 + 3 * i, 50 + 2 * i, value(*lat0));
+        }
+        let store = CtxStore::new(&dir);
+        let mut dense = store.sampler();
+        for edge in [-8, -4, 0, 4, 8] {
+            // a hair south of the edge is the tile below it; the edge itself and what is north of it belong to the tile that begins there
+            for (lat, tile) in [(edge as f64 - 1e-6, edge - 4), (edge as f64, edge), (edge as f64 + 1e-6, edge)] {
+                for lon in [8.0, 10.0, 11.999_999] {
+                    for footprint in [0.5, 5.0, 10.0, 30.0, 100.0] {
+                        let want = value(tile) as f32;
+                        let direct = store.sample(lon, lat, footprint);
+                        let near = dense.sample(lon, lat, footprint);
+                        assert!(direct.is_some_and(|v| (v - want).abs() < 3.0), "direct sampling at {} {} (footprint {} m): {:?}, wanted {}", lon, lat, footprint, direct, want);
+                        assert!(near.is_some_and(|v| (v - want).abs() < 3.0), "dense sampling at {} {} (footprint {} m): {:?}, wanted {}", lon, lat, footprint, near, want);
+                    }
+                }
+            }
+        }
+        // the south edge of the southernmost tile is its last row, and a position that is outside every tile has nothing
+        assert!(store.sample(10.0, -12.0, 5.0).is_some() && dense.sample(10.0, -12.0, 5.0).is_some());
+        assert!(store.sample(10.0, 11.999_999, 5.0).is_some() && dense.sample(10.0, 11.999_999, 5.0).is_some());
+        assert!(store.sample(10.0, 12.0, 5.0).is_none() && dense.sample(10.0, 12.0, 5.0).is_none());
+        assert!(store.sample(10.0, -12.000_001, 5.0).is_none() && dense.sample(10.0, -12.000_001, 5.0).is_none());
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1796,6 +1960,162 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
+    /// A server that accepts connections and never answers.
+    fn serve_silently(stop: Arc<AtomicBool>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            while !stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((s, _)) => held.push(s),
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        format!("http://127.0.0.1:{}/tile.zip", port)
+    }
+
+    fn wait_until(what: &str, secs: u64, mut ready: impl FnMut() -> bool) {
+        let t0 = Instant::now();
+        while !ready() {
+            assert!(t0.elapsed() < Duration::from_secs(secs), "gave up waiting for {}", what);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn can_download() -> bool {
+        jxl::tools_available() && Command::new("curl").arg("--version").output().is_ok()
+    }
+
+    #[test]
+    fn a_loading_that_is_given_up_stops_its_download_and_does_not_hold_up_the_next_one() {
+        if !can_download() {
+            eprintln!("skipped: cjxl/djxl or curl missing");
+            return;
+        }
+        let dir = scratch("claim_given_up");
+        let stop = Arc::new(AtomicBool::new(false));
+        let url = serve_slowly(stop.clone());
+        let store = Arc::new(CtxStore::new(&dir));
+        store.set_offline(false);
+        let (first, second) = (TileId { lon0: 8, lat0: 16 }, TileId { lon0: 12, lat0: 16 });
+        let claim = store.claim_from(first, &url);
+        let prog = claim.progress().clone();
+        wait_until("the first download to start", 90, || prog.done.load(Ordering::Relaxed) > 0);
+        // Escape on the loading screen
+        let given_up = Instant::now();
+        drop(claim);
+        wait_until("the abandoned download to stop", 6, || prog.ended.load(Ordering::Relaxed));
+        assert_eq!(prog.stage(), Stage::Failed);
+        assert!(prog.message().contains("cancelled"), "{}", prog.message());
+        // curl is gone, so the tile is not locked any more, and what it had fetched stays to be resumed
+        assert!(TileLock::try_acquire(&dir.join("_work").join("E008_N16.lock")).unwrap().is_some(), "curl still holds the tile");
+        assert!(dir.join("_work").join("MurrayLab_GlobalCTXMosaic_V01_E008_N16.zip.part").exists());
+        // another place goes on at once instead of waiting for the end of 900 MB nobody wants
+        let next = store.claim_from(second, &url);
+        let next_prog = next.progress().clone();
+        wait_until("the next place to download", 20, || next_prog.done.load(Ordering::Relaxed) > 0);
+        assert!(given_up.elapsed() < Duration::from_secs(20), "{:?}", given_up.elapsed());
+        drop(next);
+        wait_until("the second download to stop", 6, || next_prog.ended.load(Ordering::Relaxed));
+        store.shutdown(Duration::from_secs(10));
+        stop.store(true, Ordering::Relaxed);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_download_that_is_needed_elsewhere_goes_on_when_a_loading_gives_up() {
+        if !can_download() {
+            eprintln!("skipped: cjxl/djxl or curl missing");
+            return;
+        }
+        let dir = scratch("claim_shared");
+        let stop = Arc::new(AtomicBool::new(false));
+        let url = serve_slowly(stop.clone());
+        let store = Arc::new(CtxStore::new(&dir));
+        store.set_offline(false);
+        let t = TileId { lon0: 8, lat0: 16 };
+        // two loadings share one job; the running game asked for the tile too
+        let (one, two) = (store.claim_from(t, &url), store.claim_from(t, &url));
+        assert!(Arc::ptr_eq(one.progress(), two.progress()));
+        let background = store.ensure_from(t, &url);
+        assert!(Arc::ptr_eq(&background, one.progress()));
+        wait_until("the download to start", 90, || background.done.load(Ordering::Relaxed) > 0);
+        drop(one);
+        drop(two);
+        let seen = background.done.load(Ordering::Relaxed);
+        wait_until("the download to go on", 10, || background.done.load(Ordering::Relaxed) > seen);
+        assert!(!background.ended.load(Ordering::Relaxed) && !background.cancel.load(Ordering::Relaxed));
+        store.shutdown(Duration::from_secs(10));
+        assert!(background.ended.load(Ordering::Relaxed));
+        stop.store(true, Ordering::Relaxed);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_last_of_several_loadings_that_give_up_stops_the_download() {
+        if !can_download() {
+            eprintln!("skipped: cjxl/djxl or curl missing");
+            return;
+        }
+        let dir = scratch("claim_last");
+        let stop = Arc::new(AtomicBool::new(false));
+        let url = serve_slowly(stop.clone());
+        let store = Arc::new(CtxStore::new(&dir));
+        store.set_offline(false);
+        let t = TileId { lon0: 8, lat0: 16 };
+        let (one, two) = (store.claim_from(t, &url), store.claim_from(t, &url));
+        let prog = one.progress().clone();
+        wait_until("the download to start", 90, || prog.done.load(Ordering::Relaxed) > 0);
+        drop(one);
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(!prog.cancel.load(Ordering::Relaxed) && !prog.ended.load(Ordering::Relaxed), "the other loading still needs it");
+        drop(two);
+        wait_until("the download to stop", 6, || prog.ended.load(Ordering::Relaxed));
+        assert!(prog.message().contains("cancelled"), "{}", prog.message());
+        // a new request does not join a job that is stopping: it starts its own (waiting for the locks of the old one)
+        let again = store.claim_from(t, &url);
+        assert!(!Arc::ptr_eq(&prog, again.progress()));
+        assert!(!again.progress().cancel.load(Ordering::Relaxed));
+        let fresh = again.progress().clone();
+        wait_until("the new download to start", 20, || fresh.done.load(Ordering::Relaxed) > 0);
+        drop(again);
+        wait_until("the new download to stop", 6, || fresh.ended.load(Ordering::Relaxed));
+        store.shutdown(Duration::from_secs(10));
+        stop.store(true, Ordering::Relaxed);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_loading_that_is_given_up_does_not_wait_for_a_silent_server() {
+        if !can_download() {
+            eprintln!("skipped: cjxl/djxl or curl missing");
+            return;
+        }
+        let dir = scratch("claim_silent");
+        let stop = Arc::new(AtomicBool::new(false));
+        let url = serve_silently(stop.clone());
+        let store = Arc::new(CtxStore::new(&dir));
+        store.set_offline(false);
+        let claim = store.claim_from(TileId { lon0: 8, lat0: 16 }, &url);
+        let prog = claim.progress().clone();
+        // the size request (60 s at most) is under way once the job says it contacts the server
+        wait_until("the size request", 90, || prog.message().contains("contacting"));
+        std::thread::sleep(Duration::from_millis(300));
+        let given_up = Instant::now();
+        drop(claim);
+        wait_until("the size request to stop", 8, || prog.ended.load(Ordering::Relaxed));
+        assert!(given_up.elapsed() < Duration::from_secs(8), "{:?}", given_up.elapsed());
+        assert_eq!(prog.stage(), Stage::Failed);
+        assert!(prog.message().contains("cancelled"), "{}", prog.message());
+        assert!(TileLock::try_acquire(&dir.join("_work").join("E008_N16.lock")).unwrap().is_some());
+        store.shutdown(Duration::from_secs(10));
+        stop.store(true, Ordering::Relaxed);
+        fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn a_cancelled_conversion_stops_its_encoders_and_removes_its_scratch_files() {
         if !jxl::tools_available() {
@@ -1821,6 +2141,80 @@ mod tests {
         assert!(scratch_files.is_empty(), "{:?}", scratch_files);
         let half_written: Vec<_> = left(&part).into_iter().filter(|n| n.starts_with("tmp_")).collect();
         assert!(half_written.is_empty(), "{:?}", half_written);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn waiting_for_an_encoder_ends_at_once_when_the_job_is_cancelled_and_the_encoder_with_it() {
+        let alive = |pid: u32| Command::new("kill").arg("-0").arg(pid.to_string()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+        // an encoder that is left alone ends the wait with what it says
+        let prog = Progress::new();
+        assert!(wait_unless_cancelled(Command::new("true").spawn().unwrap(), &prog).unwrap().success());
+        assert!(!wait_unless_cancelled(Command::new("false").spawn().unwrap(), &prog).unwrap().success());
+        // one that would run for a minute is killed, and reaped (no process is left), when the job is cancelled
+        let prog = Arc::new(Progress::new());
+        let child = Command::new("sleep").arg("60").stdin(Stdio::null()).spawn().unwrap();
+        let pid = child.id();
+        assert!(alive(pid));
+        let p2 = prog.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            p2.cancel.store(true, Ordering::Relaxed);
+        });
+        let t0 = Instant::now();
+        let e = wait_unless_cancelled(child, &prog).unwrap_err();
+        canceller.join().unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::Interrupted, "{}", e);
+        assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+        assert!(!alive(pid), "the encoder was left running");
+    }
+
+    /// A zip that cancels the job once the reader is `after` bytes into the member that is being extracted.
+    struct Trip {
+        inner: io::Cursor<Vec<u8>>,
+        prog: Arc<Progress>,
+        after: u64,
+    }
+
+    impl Read for Trip {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            // (the directory of the archive is at its end: only the member's data counts)
+            if self.inner.position() > self.after && self.inner.position() + 4096 < self.inner.get_ref().len() as u64 {
+                self.prog.cancel.store(true, Ordering::Relaxed);
+            }
+            Ok(n)
+        }
+    }
+
+    impl io::Seek for Trip {
+        fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    #[test]
+    fn a_cancelled_extraction_stops_within_a_few_megabytes_and_leaves_nothing_behind() {
+        let dir = scratch("cancel_extract");
+        let mut z = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        z.start_file("x_Mosaic.tif", zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)).unwrap();
+        z.write_all(&vec![0x5a; 8 << 20]).unwrap();
+        let bytes = z.finish().unwrap().into_inner();
+        let prog = Arc::new(Progress::new());
+        let e = extract_from(Trip { inner: io::Cursor::new(bytes), prog: prog.clone(), after: 2 << 20 }, &dir.join("_work").join("out.tif"), &prog).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Interrupted, "{}", e);
+        let done = prog.done.load(Ordering::Relaxed);
+        assert!((2 << 20..=4 << 20).contains(&done), "it stopped after {} of {} bytes", done, 8 << 20);
+        // the whole import, cancelled in its extraction: neither the mosaic nor a half-made tile stays, and the tile is free
+        let store = CtxStore::new(&dir);
+        let t = TileId { lon0: 8, lat0: 16 };
+        let zip = tile_zip(&dir, "E008_N16", 300, 200);
+        let prog = Progress::new();
+        prog.cancel.store(true, Ordering::Relaxed);
+        let e = store.import_zip(t, &zip, &prog).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Interrupted, "{}", e);
+        assert!(!dir.join("_work").join("E008_N16.tif").exists() && !dir.join("ctx").join("E008_N16.partial").exists() && !store.is_ready(t));
+        assert!(TileLock::try_acquire(&dir.join("_work").join("E008_N16.lock")).unwrap().is_some(), "the tile is free again");
         fs::remove_dir_all(&dir).ok();
     }
 

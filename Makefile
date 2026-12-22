@@ -31,8 +31,24 @@ selftest: release
 data:
 	$(PYTHON) tools/fetch_data.py $(ARGS)
 
+# Which data files and tools are on this computer, what the game does without the missing ones, and how much is still to download.
+check-data: release
+	./$(BINARY) check-data $(ARGS)
+
+# All the tests, with a summary that tells the passes that checked something from the ones that were skipped for a missing
+# prerequisite (the data, the libjxl tools, curl) and from the ignored ones. make test FILTER="ctx::" runs the tests with that in their name.
 test:
-	PATH="$(BUILD_PATH)" RUST_TEST_THREADS=$(TEST_THREADS) $(CARGO) test --locked -j $(JOBS)
+	PATH="$(BUILD_PATH)" RUST_TEST_THREADS=$(TEST_THREADS) $(PYTHON) tools/test_report.py -j $(JOBS) -- $(FILTER)
+
+# The real-data gate, for a computer that has the whole data set and the tools: green only when check-data finds everything and
+# not one test was skipped for a missing prerequisite (make test only reports skips).
+test-real-data: release
+	./$(BINARY) check-data --all
+	PATH="$(BUILD_PATH)" RUST_TEST_THREADS=$(TEST_THREADS) $(PYTHON) tools/test_report.py --strict -j $(JOBS)
+
+# The tests of the Python tools (those of the body-map converter skip themselves without numpy, OpenCV, Pillow and SciPy).
+test-tools:
+	$(PYTHON) -m unittest discover -s tools -p 'test_*.py'
 
 lint:
 	PATH="$(BUILD_PATH)" $(CARGO) clippy --locked --all-targets -j $(JOBS)
@@ -40,4 +56,4 @@ lint:
 clean:
 	PATH="$(BUILD_PATH)" $(CARGO) clean
 
-.PHONY: all build release debug run selftest data test lint clean
+.PHONY: all build release debug run selftest data check-data test test-real-data test-tools lint clean

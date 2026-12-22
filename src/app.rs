@@ -1946,7 +1946,7 @@ mod tests {
         assert!(click_key(&mut a, Char('w')), "the button");
         assert_eq!(a.game().unwrap().plan.len(), 2);
 
-        // the cross and W agree where the map has no middle to move or keeps its middle short of the one that was asked for
+        // the cross and W agree: a global map has no middle to move, and a map round a pole has its middle where it was put
         let g = a.game_mut().unwrap();
         g.plan.clear();
         g.map.set_extent(0.0);
@@ -1969,6 +1969,81 @@ mod tests {
         g.map.centre = Some((-43.0, 89.95));
         press(&mut a, Char('w'));
         assert_eq!(a.game().unwrap().plan.last(), Some(&(-43.0, 89.95)), "{:?}", a.game().unwrap().toast_text());
+    }
+
+    #[test]
+    fn the_map_page_pans_and_points_across_a_pole_and_the_antimeridian_with_the_keys_and_the_mouse() {
+        use crate::mappage::MAP;
+        let Some((mut a, _dir)) = gale_app("0") else { return };
+        let place = |a: &App| a.game().unwrap().map.centre.expect("the map was moved");
+        press(&mut a, F(3));
+        a.update(0.05);
+        let g = a.game_mut().unwrap();
+        g.plan.clear();
+        g.map.set_extent(2000.0);
+        g.map.centre = Some((20.0, 89.0));
+        a.draw();
+        let view = a.game().unwrap().map.last.expect("the map was drawn");
+        assert_eq!(view.pole, 1.0, "a map this near the pole is round it");
+        let quarter = 0.25 * view.h as f64 / view.ppd;
+
+        // Shift+Up moves the middle by a quarter of the map's height: over the pole, which puts it on the opposite meridian
+        a.handle(Ev::Key(Up, Mods::SHIFT));
+        let (lon, lat) = place(&a);
+        assert!((lon + 160.0).abs() < 1e-6 && (lat - (90.0 - (quarter - 1.0))).abs() < 1e-6, "{:?}", (lon, lat));
+        a.draw();
+        assert_eq!(a.game().unwrap().map.last.unwrap().pole, 1.0, "and the map is still round the pole");
+        a.handle(Ev::Key(Down, Mods::SHIFT));
+        let (lon, lat) = place(&a);
+        assert!((lon - 20.0).abs() < 1e-6 && (lat - 89.0).abs() < 1e-6, "Shift+Down takes it back: {:?}", (lon, lat));
+
+        // a drag does the same: the map is pulled down the screen by 200 pixels, so its middle moves up by as many
+        let (x, y) = (MAP.x + MAP.w / 2, MAP.y + MAP.h / 2);
+        a.handle(Ev::Click { x, y, button: 1 });
+        for n in 1..=4 {
+            a.handle(Ev::Move { x, y: y + 50 * n });
+        }
+        a.handle(Ev::Release { x, y: y + 200, button: 1 });
+        let (lon, lat) = place(&a);
+        assert!((lon + 160.0).abs() < 1e-6 && (lat - (90.0 - (200.0 / view.ppd - 1.0))).abs() < 1e-6, "{:?}", (lon, lat));
+        assert!(a.game().unwrap().plan.is_empty(), "a drag is not a click");
+
+        // a click on the pole is a waypoint at the pole (the plan starts within the 2000 km that a waypoint may be from the one
+        // before it), and a click beyond it is the place that is under the mouse
+        a.game_mut().unwrap().plan = vec![(-160.0, 80.0)];
+        a.draw();
+        let view = a.game().unwrap().map.last.unwrap();
+        let (px, py) = view.to_px(0.0, 90.0);
+        let click = |a: &mut App, x: i32, y: i32| {
+            a.handle(Ev::Click { x, y, button: 1 });
+            a.handle(Ev::Release { x, y, button: 1 });
+        };
+        click(&mut a, MAP.x + px.round() as i32, MAP.y + py.round() as i32);
+        let plan = a.game().unwrap().plan.clone();
+        assert_eq!(plan.len(), 2, "{:?}", a.game().unwrap().toast_text());
+        assert!(plan[1].1 > 89.9, "the pole: {:?}", plan);
+        let (x, y) = (MAP.x + px.round() as i32, MAP.y + py.round() as i32 - 25);
+        click(&mut a, x, y);
+        let w = *a.game().unwrap().plan.last().unwrap();
+        let (qx, qy) = view.to_px(w.0, w.1);
+        assert!((qx + MAP.x as f64 - (x as f64 + 0.5)).abs() < 1e-3 && (qy + MAP.y as f64 - (y as f64 + 0.5)).abs() < 1e-3, "{:?} was clicked at {:?}", w, (x, y));
+        assert!(w.1 < 90.0 && w.1 > 88.0, "{:?}", w);
+
+        // across the antimeridian of a map that is not round a pole: the middle comes out on the other side, on the same parallel
+        let g = a.game_mut().unwrap();
+        g.plan = vec![(-178.0, 40.0)];
+        g.map.set_extent(500.0);
+        g.map.centre = Some((179.9, 40.0));
+        a.draw();
+        assert_eq!(a.game().unwrap().map.last.unwrap().pole, 0.0);
+        a.handle(Ev::Key(Right, Mods::SHIFT));
+        let (lon, lat) = place(&a);
+        assert!(lon < -170.0 && (lat - 40.0).abs() < 1e-6, "{:?}", (lon, lat));
+        a.draw();
+        let (x, y) = (MAP.x + MAP.w / 2, MAP.y + MAP.h / 2);
+        click(&mut a, x, y);
+        let w = *a.game().unwrap().plan.last().expect("a click on the map adds a waypoint");
+        assert!((-180.0..-170.0).contains(&w.0) && (w.0 - lon).abs() < 0.1 && (w.1 - 40.0).abs() < 0.1, "{:?} at the middle {:?}", w, (lon, lat));
     }
 
     #[test]

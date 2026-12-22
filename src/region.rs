@@ -398,6 +398,15 @@ impl Region {
 }
 
 #[cfg(test)]
+impl Region {
+    /// Level ground `h` metres high around (lon, lat) and no imagery: a terrain for tests that does not need the rasters.
+    pub fn flat(lon: f64, lat: f64, h: f32) -> Region {
+        let layer = || Layer { lon_c: lon, half_lon: 1.0, lat0: lat - 1.0, dlon: 0.5, dlat: 0.5, full: false, nx: 4, ny: 4, planes: vec![vec![h; 16]] };
+        Region { lon, lat, dem_near: layer(), dem_far: layer(), rgb_near: None, rgb_far: None, night_near: None, night_far: None, day_near: None, day_far: None }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::path::Path;

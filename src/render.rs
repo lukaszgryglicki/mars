@@ -15,6 +15,13 @@ use rayon::prelude::*;
 
 /// Radius of Mars in the renderer: the ground far away sinks by `d^2 / 2R` below the straight line of sight.
 pub const PLANET_R: f64 = 3_396_190.0;
+
+/// How far a round planet has sunk the ground at the horizontal distance `d` from the camera below the straight line of
+/// sight. The ground, what stands on it and the marks on it are all drawn that much lower, so that they keep together.
+pub fn sag(d: f64) -> f64 {
+    d * d / (2.0 * PLANET_R)
+}
+
 const MAX_GBUF_PIXELS: usize = 900_000;
 const SUN_PENUMBRA: f64 = 0.009;
 
@@ -412,7 +419,7 @@ impl March<'_> {
         while d < self.max_range && r_top > 0 {
             let (x, y) = (cx + sa * d, cy + ca * d);
             let h = self.tv.height(x, y, d) as f64;
-            let el = (h - eye - d * d / (2.0 * PLANET_R)).atan2(d);
+            let el = (h - eye - sag(d)).atan2(d);
             let r_new = (((g.e_hi - el) / g.da - 0.5).ceil() as i64).clamp(0, g.gh as i64);
             if r_new < r_top {
                 for r in r_new..r_top {
@@ -992,7 +999,8 @@ impl Frame<'_> {
             let (sh, ch) = ob.heading.sin_cos();
             let fwd = V3::new(sh, ch, 0.0);
             let left = V3::new(-ch, sh, 0.0);
-            let rel = V3::new(self.cam.x - ob.x, self.cam.y - ob.y, self.cam.z - ob.z);
+            // the camera as the object sees it: the object has sunk with the ground (the same `rel` as its sphere has)
+            let rel = V3::new(-v.rel.x, -v.rel.y, -v.rel.z);
             let o = [rel.dot(fwd) as f32, rel.dot(left) as f32, rel.z as f32];
             let d = [dir.dot(fwd) as f32, dir.dot(left) as f32, dir.z as f32];
             let Some(hit) = rayobj::cast(ob.parts, o, d) else { continue };
@@ -1158,7 +1166,9 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
             let c = p.shape.centre();
             ((c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt() + p.shape.extent()) as f64
         }).fold(0.5f64, f64::max);
-        let rel = V3::new(ob.x - cam.x, ob.y - cam.y, ob.z - cam.z);
+        // an object stands on the ground, which a round planet has sunk below the straight line of sight at its distance
+        let (dx, dy) = (ob.x - cam.x, ob.y - cam.y);
+        let rel = V3::new(dx, dy, ob.z - cam.z - sag(dx.hypot(dy)));
         let dist = rel.norm();
         if dist < 0.5 || dist > 20_000.0 {
             continue;
@@ -1269,7 +1279,7 @@ pub fn albedo_to_srgb(a: [f32; 3]) -> [u8; 3] {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1339,5 +1349,107 @@ mod tests {
         assert!(cone_box(&pinhole, V3::new(1.0, 0.0, 0.0), 0.5).is_none());
         let fish_eye = Projector::new(0.0, 0.0, 180f64.to_radians(), 640, 352);
         assert!(cone_box(&fish_eye, V3::new(0.0, -1.0, 0.0), 0.3).is_none());
+    }
+
+    /// A wall `height` metres tall, 2 m wide and a tenth of a metre thick, its face to a camera in the south.
+    pub(crate) fn wall(height: f32) -> Vec<Part> {
+        vec![Part { shape: crate::objects::Shape::Box { c: [0.0, 0.0, height / 2.0], h: [0.05, 1.0, height / 2.0] }, color: [0.8; 3], mat: Material::Metal, heat: 0.0 }]
+    }
+
+    /// A world of the ground `ground(x, y)` with its sky, photographed from its origin looking north.
+    pub(crate) struct Lookout {
+        terrain: Terrain,
+        sky: SkyModel,
+        env: Env,
+        thermal: ThermalLut,
+    }
+
+    impl Lookout {
+        pub(crate) fn new(ground: impl Fn(f64, f64) -> f32) -> Lookout {
+            Lookout { terrain: Terrain::from_fn(0.0, 0.0, ground), sky: crate::sky::tests::model(30.0, 0.5), env: Env::default(), thermal: ThermalLut::new(0.0, 0.0, 1.52, 0.0, 600.0, 0.0, 230.0, None) }
+        }
+
+        /// The height of the ground `north` metres from the origin.
+        pub(crate) fn ground(&self, north: f64) -> f64 {
+            self.terrain.height(0.0, north) as f64
+        }
+
+        /// The 3D elevation picture (640 by 336) from `eye` metres above the ground at the origin, the camera `pitch` degrees
+        /// up and `fov` degrees wide, with each `(parts, north)` standing on the ground `north` metres from the origin.
+        pub(crate) fn picture(&self, things: &[(&[Part], f64)], eye: f64, pitch: f64, fov: f64) -> Image {
+            let objects: Vec<ObjInst> = things.iter().map(|&(parts, y)| ObjInst { parts, x: 0.0, y, z: self.terrain.height(0.0, y) as f64, heading: 0.0, dust: 0.0, warm: false }).collect();
+            let scene = Scene { terrain: &self.terrain, sky: &self.sky, stars: None, milky: None, objects: &objects, env: &self.env, thermal: &self.thermal, cloud_shift: (0.0, 0.0), relay: vec![] };
+            let cam = Camera { x: 0.0, y: 0.0, z: self.terrain.height(0.0, 0.0) as f64 + eye, yaw: 0.0, pitch: pitch * DEG, fov: fov * DEG };
+            render(&scene, &cam, &Settings { w: 640, h: 336, mode: CamMode::Elevation3d, gain: 1.0, frame: 1, max_range: 80_000.0 })
+        }
+    }
+
+    /// The pixels in which two pictures differ: what an object makes of a picture of its place.
+    pub(crate) fn changed(a: &Image, b: &Image) -> Vec<(usize, usize)> {
+        (0..a.depth.len()).filter(|&k| a.depth[k] != b.depth[k] || a.rgb[3 * k..3 * k + 3] != b.rgb[3 * k..3 * k + 3]).map(|k| (k % a.w, k / a.w)).collect()
+    }
+
+    /// How many degrees up the camera has to point to see a place `up` metres above the level ground, `north` metres
+    /// away, from an eye `eye` metres above the ground: the round planet has sunk the ground by d^2 / 2R by then.
+    pub(crate) fn look_at(up: f64, eye: f64, north: f64) -> f64 {
+        (up - eye - north * north / (2.0 * PLANET_R)).atan2(north) / DEG
+    }
+
+    #[test]
+    fn the_box_of_the_audit_is_not_left_floating_in_the_sky_ten_kilometres_away() {
+        // the audit case: a 2 m box 10 km away, the camera 2 m above level ground, a field of view of 0.1 degrees
+        let world = Lookout::new(|_, _| 0.0);
+        let empty = world.picture(&[], 2.0, 0.0, 0.1);
+        assert!(empty.depth.iter().all(|d| d.is_infinite()), "there is only sky in this picture");
+        let boxed = wall(2.0);
+        let with = world.picture(&[(&boxed, 10_000.0)], 2.0, 0.0, 0.1);
+        let seen = changed(&with, &empty);
+        assert!(seen.is_empty(), "{} pixels of a box that the curved ground hides float in the sky", seen.len());
+    }
+
+    #[test]
+    fn what_the_curved_ground_hides_is_hidden_and_what_rises_above_it_is_seen() {
+        let level = Lookout::new(|_, _| 0.0);
+        // a ramp that rises 2 m in 100 m from 3 km on: 140 m at 10 km, 320 m at 19 km
+        let ramp = Lookout::new(|_, y| (0.02 * (y - 3000.0)).max(0.0) as f32);
+        // (the world, the eye above the ground, the height of the wall, its distance, whether the camera sees it)
+        let cases: [(&Lookout, f64, f32, f64, bool); 15] = [
+            // from an eye 2 m high the horizon is 3.7 km away and the top of a 2 m wall shows over it up to 7.4 km
+            (&level, 2.0, 2.0, 1000.0, true),
+            (&level, 2.0, 2.0, 5000.0, true),
+            (&level, 2.0, 2.0, 7000.0, true),
+            (&level, 2.0, 2.0, 7800.0, false),
+            (&level, 2.0, 2.0, 10_000.0, false),
+            (&level, 2.0, 2.0, 19_000.0, false),
+            (&level, 2.0, 2.0, 19_900.0, false),
+            // a 10 m tower shows over it up to 11.9 km
+            (&level, 2.0, 10.0, 11_000.0, true),
+            (&level, 2.0, 10.0, 13_000.0, false),
+            // from a mast 150 m high the horizon is 32 km away
+            (&level, 150.0, 2.0, 5000.0, true),
+            (&level, 150.0, 2.0, 10_000.0, true),
+            (&level, 150.0, 2.0, 19_000.0, true),
+            // the wall that the level ground hides 10 km away stands in the open on the ramp
+            (&ramp, 2.0, 2.0, 10_000.0, true),
+            (&ramp, 2.0, 2.0, 12_000.0, true),
+            (&ramp, 2.0, 2.0, 19_000.0, true),
+        ];
+        for (world, eye, height, north, visible) in cases {
+            let parts = wall(height);
+            let pitch = look_at(world.ground(north) + height as f64 / 2.0, eye, north);
+            let empty = world.picture(&[], eye, pitch, 1.0);
+            let with = world.picture(&[(&parts, north)], eye, pitch, 1.0);
+            let seen = changed(&with, &empty);
+            if visible {
+                assert!(seen.len() >= 6, "eye {} m: a wall of {} m at {} m is seen over the horizon, but only {} pixels of it are", eye, height, north, seen.len());
+                // what is seen of it is the wall, nearer than what is behind it, at about its distance (the slant is a bit longer)
+                assert!(seen.iter().all(|&(x, y)| {
+                    let k = y * with.w + x;
+                    with.depth[k] < empty.depth[k] && (with.depth[k] as f64 - north).abs() < 2.0 + 0.001 * north
+                }), "eye {} m, {} m: pixels that are not of the wall", eye, north);
+            } else {
+                assert!(seen.is_empty(), "eye {} m: a wall of {} m at {} m is hidden by the curved ground, yet {} pixels of it are drawn", eye, height, north, seen.len());
+            }
+        }
     }
 }

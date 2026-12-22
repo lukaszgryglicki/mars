@@ -442,28 +442,23 @@ impl SkyModel {
             return;
         }
         let ext = (r_px + 2.0).ceil() as i64;
-        for j in (cy.floor() as i64 - ext)..=(cy.floor() as i64 + ext) {
-            for i in (cx.floor() as i64 - ext)..=(cx.floor() as i64 + ext) {
-                if i < 0 || j < 0 || i >= proj.w as i64 || j >= proj.h as i64 {
-                    continue;
-                }
-                let p = proj.dir(i as f64 + 0.5, j as f64 + 0.5);
-                let q = p - dsc.dir * p.dot(dsc.dir);
-                let rho = q.norm() / dsc.radius;
-                let cov = ((1.0 - rho) * r_px + 0.5).clamp(0.0, 1.0);
-                if cov <= 0.0 {
-                    continue;
-                }
-                let w = (1.0 - rho.min(1.0) * rho.min(1.0)).sqrt();
-                let n = q * (1.0 / dsc.radius) + (-dsc.dir) * w;
-                let lam = n.dot(s).max(0.0);
-                let l = (l_full * lam * cov) as f32;
-                let px = &mut buf[j as usize * proj.w + i as usize];
-                px[0] = px[0] * (1.0 - cov as f32) + l * 1.0;
-                px[1] = px[1] * (1.0 - cov as f32) + l * 0.95;
-                px[2] = px[2] * (1.0 - cov as f32) + l * 0.88;
+        for_square(proj, cx, cy, ext, |i, j| {
+            let p = proj.dir(i as f64 + 0.5, j as f64 + 0.5);
+            let q = p - dsc.dir * p.dot(dsc.dir);
+            let rho = q.norm() / dsc.radius;
+            let cov = ((1.0 - rho) * r_px + 0.5).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                return;
             }
-        }
+            let w = (1.0 - rho.min(1.0) * rho.min(1.0)).sqrt();
+            let n = q * (1.0 / dsc.radius) + (-dsc.dir) * w;
+            let lam = n.dot(s).max(0.0);
+            let l = (l_full * lam * cov) as f32;
+            let px = &mut buf[j * proj.w + i];
+            px[0] = px[0] * (1.0 - cov as f32) + l * 1.0;
+            px[1] = px[1] * (1.0 - cov as f32) + l * 0.95;
+            px[2] = px[2] * (1.0 - cov as f32) + l * 0.88;
+        });
     }
 
     fn draw_sun(&self, buf: &mut [Rgb], proj: &Projector) {
@@ -481,27 +476,22 @@ impl SkyModel {
         let omega = PI * (self.sun_radius as f64).powi(2);
         let l0 = self.e_dir_n as f64 / omega * 1.25;
         let ext = (r_px + 2.0).ceil() as i64;
-        for j in (cy.floor() as i64 - ext)..=(cy.floor() as i64 + ext) {
-            for i in (cx.floor() as i64 - ext)..=(cx.floor() as i64 + ext) {
-                if i < 0 || j < 0 || i >= proj.w as i64 || j >= proj.h as i64 {
-                    continue;
-                }
-                let p = proj.dir(i as f64 + 0.5, j as f64 + 0.5);
-                let th = p.dot(self.sun).clamp(-1.0, 1.0).acos();
-                let rho = th / self.sun_radius as f64;
-                let cov = ((1.0 - rho) * r_px + 0.5).clamp(0.0, 1.0);
-                if cov <= 0.0 {
-                    continue;
-                }
-                let mu = (1.0 - rho.min(1.0).powi(2)).sqrt();
-                let limb = 1.0 - 0.6 * (1.0 - mu);
-                let l = (l0 * limb * cov) as f32;
-                let px = &mut buf[j as usize * proj.w + i as usize];
-                px[0] += l * self.dir_col[0];
-                px[1] += l * self.dir_col[1];
-                px[2] += l * self.dir_col[2];
+        for_square(proj, cx, cy, ext, |i, j| {
+            let p = proj.dir(i as f64 + 0.5, j as f64 + 0.5);
+            let th = p.dot(self.sun).clamp(-1.0, 1.0).acos();
+            let rho = th / self.sun_radius as f64;
+            let cov = ((1.0 - rho) * r_px + 0.5).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                return;
             }
-        }
+            let mu = (1.0 - rho.min(1.0).powi(2)).sqrt();
+            let limb = 1.0 - 0.6 * (1.0 - mu);
+            let l = (l0 * limb * cov) as f32;
+            let px = &mut buf[j * proj.w + i];
+            px[0] += l * self.dir_col[0];
+            px[1] += l * self.dir_col[1];
+            px[2] += l * self.dir_col[2];
+        });
     }
 
     /// Position on the cloud plane for a view direction, after the wind has carried the clouds by `shift` (metres east,
@@ -567,6 +557,35 @@ impl SkyModel {
     }
 }
 
+/// The pixels of one axis that a square of half-width `ext` around `c` shares with the picture, 0..size: none when it misses
+/// the picture, however far away it is and however much the magnification has made of it.
+fn clipped(c: f64, ext: i64, size: usize) -> std::ops::Range<i64> {
+    if !c.is_finite() {
+        return 0..0;
+    }
+    let mid = c.floor() as i64;
+    mid.saturating_sub(ext).max(0)..mid.saturating_add(ext).saturating_add(1).min(size as i64)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many pixels `for_square` has been asked to visit on this thread.
+    static VISITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Calls `f` for the pixels of the picture that lie in the square of half-width `ext` around (cx, cy), row by row. Under a
+/// strong magnification the square of the Sun has millions of pixels more than the picture: the work never does.
+fn for_square(proj: &Projector, cx: f64, cy: f64, ext: i64, mut f: impl FnMut(usize, usize)) {
+    let (rows, cols) = (clipped(cy, ext, proj.h), clipped(cx, ext, proj.w));
+    #[cfg(test)]
+    VISITED.with(|v| v.set(v.get() + (rows.end - rows.start).max(0) as u64 * (cols.end - cols.start).max(0) as u64));
+    for j in rows {
+        for i in cols.clone() {
+            f(i as usize, j as usize);
+        }
+    }
+}
+
 /// Adds a star image of illuminance `lux` (spread as a Gaussian of a pixel or so) to the buffer.
 pub fn splat(buf: &mut [Rgb], proj: &Projector, x: f64, y: f64, lux: f64, rgb: Rgb) {
     let k = lux * proj.f * proj.f / (2.0 * PI * STAR_SIGMA * STAR_SIGMA);
@@ -588,7 +607,7 @@ pub fn splat(buf: &mut [Rgb], proj: &Projector, x: f64, y: f64, lux: f64, rgb: R
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::astro::{BodyState, MarsFrame, Snapshot};
     use crate::chaos::Chaos;
@@ -615,7 +634,7 @@ mod tests {
         }
     }
 
-    fn model(el_deg: f64, tau: f32) -> SkyModel {
+    pub(crate) fn model(el_deg: f64, tau: f32) -> SkyModel {
         let site = Site { lon: 0.0, lat: 0.0, alt_m: 0.0 };
         let enu = crate::astro::enu(0.0, 0.0);
         // the sun at elevation `el` towards the east in the local frame: up = +x, east = +y
@@ -924,6 +943,136 @@ mod tests {
         assert!(night > 0.5, "the satellite is a clear point in a night exposure: {}", night);
         let day = added(&model(60.0, 0.5));
         assert!(day < 0.05, "and it vanishes in daylight: {}", day);
+    }
+
+    /// Only the Sun (bright, 0.003 rad) or only a moon disc of the same size, at `at`; nothing else in the sky.
+    fn lone_body(sun: bool, at: V3) -> SkyModel {
+        let mut m = model(30.0, 0.5);
+        m.points.clear();
+        m.discs.clear();
+        m.sun_radius = 0.003;
+        if sun {
+            m.sun = at;
+            m.e_dir_n = 80_000.0;
+        } else {
+            // lit from the side of the observer
+            m.sun = -at;
+            m.e_dir_n = 0.0;
+            m.discs.push(Disc { name: "Moon", dir: at, radius: 0.003, albedo: 0.2, mag: -9.0, lit: true });
+        }
+        m
+    }
+
+    fn paint(m: &SkyModel, proj: &Projector) -> Vec<Rgb> {
+        let mut buf = vec![[0.0f32; 3]; proj.w * proj.h];
+        m.draw_bodies(&mut buf, proj, None, 1.0, 6.0, &[]);
+        buf
+    }
+
+    /// The pixels that the draw routines have been asked to visit since the last call.
+    fn visited() -> u64 {
+        VISITED.with(|v| v.replace(0))
+    }
+
+    #[test]
+    fn a_square_around_a_body_is_cut_to_the_picture_before_its_pixels_are_visited() {
+        // the pixels that the square and the picture share, found the slow way
+        let slow = |c: f64, ext: i64, size: usize| (0..size as i64).filter(|i| (i - c.floor() as i64).abs() <= ext).collect::<Vec<_>>();
+        for size in [1usize, 7, 336, 640] {
+            for c in [-1e9, -11_000.0, -300.0, -5.5, -0.5, 0.0, 0.5, 3.3, 100.0, size as f64 - 0.5, size as f64, size as f64 + 2.5, 1e5, 2.1e6, 4e9] {
+                for ext in [0i64, 1, 4, 100, 11_002, 484_000_000] {
+                    let got: Vec<i64> = clipped(c, ext, size).collect();
+                    assert_eq!(got, slow(c, ext, size), "centre {} half-width {} picture {}", c, ext, size);
+                }
+            }
+        }
+        // what is no number has no square, and no size of the square overflows
+        for c in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(clipped(c, 5, 640).is_empty(), "{}", c);
+        }
+        assert_eq!(clipped(320.0, i64::MAX, 640), 0..640);
+        let view = Projector::new(0.0, 0.0, 70.0 * DEG, 64, 48);
+        let mut seen = Vec::new();
+        for_square(&view, 1.5, 47.2, 2, |i, j| seen.push((i, j)));
+        assert_eq!(seen, [(0, 45), (1, 45), (2, 45), (3, 45), (0, 46), (1, 46), (2, 46), (3, 46), (0, 47), (1, 47), (2, 47), (3, 47)]);
+        assert_eq!(visited(), 12);
+    }
+
+    #[test]
+    fn the_sun_and_the_moons_look_the_same_in_any_window_however_much_they_are_magnified() {
+        let (w, h, ox, oy) = (640usize, 336usize, 100usize, 60usize);
+        for sun in [true, false] {
+            for fov in [70.0, 1.0, 0.1, 0.01] {
+                let view = Projector::new(0.0, 40.0 * DEG, fov * DEG, w, h);
+                // the same picture seen through a window that is larger on every side and has the first one in it
+                let big = Projector { cx: view.cx + ox as f64, cy: view.cy + oy as f64, w: w + 2 * ox, h: h + 2 * oy, ..view };
+                let r_px = 0.003 * view.f;
+                let away = (view.fwd * 50f64.to_radians().cos() + view.right * 50f64.to_radians().sin()).unit();
+                for (place, at) in [
+                    ("in the middle", view.fwd),
+                    ("on the right edge", view.dir(w as f64, 0.5 * h as f64)),
+                    ("on a corner", view.dir(0.0, 0.0)),
+                    ("with its own edge in the picture", view.dir(r_px + 0.45 * w as f64, 0.5 * h as f64)),
+                    ("50 degrees away", away),
+                ] {
+                    let who = format!("{} at {} degrees, {}", if sun { "the Sun" } else { "a moon" }, fov, place);
+                    let m = lone_body(sun, at);
+                    visited();
+                    let small = paint(&m, &view);
+                    // the work is bounded by the picture, and nothing at all is done for what is not in it
+                    let work = visited();
+                    assert!(work <= (w * h) as u64, "{}: {} pixels visited in a picture of {}", who, work, w * h);
+                    let large = paint(&m, &big);
+                    visited();
+                    for j in 0..h {
+                        for i in 0..w {
+                            assert_eq!(small[j * w + i], large[(j + oy) * big.w + i + ox], "{}: pixel ({}, {})", who, i, j);
+                        }
+                    }
+                    let lit = |i: usize, j: usize| lum(small[j * w + i]) > 0.0;
+                    match place {
+                        "50 degrees away" => {
+                            assert_eq!(work, 0, "{}", who);
+                            assert!(small.iter().all(|p| *p == [0.0; 3]), "{}: something was drawn", who);
+                        }
+                        "in the middle" => {
+                            assert!(lit(w / 2, h / 2), "{}", who);
+                            if fov == 0.01 {
+                                // the whole picture is inside the disc, which is as bright everywhere
+                                let (lo, hi) = small.iter().fold((f32::MAX, 0.0f32), |(lo, hi), p| (lo.min(lum(*p)), hi.max(lum(*p))));
+                                assert!(lo > 0.0 && hi < 1.003 * lo, "{}: {} to {}", who, lo, hi);
+                            }
+                        }
+                        "with its own edge in the picture" => {
+                            // dark to the left of the edge, lit just inside it
+                            let inside = (0.45 * w as f64 + r_px.min(60.0)) as usize;
+                            assert!(!lit(100, h / 2) && lit(inside, h / 2), "{}", who);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_body_that_is_not_in_the_picture_costs_next_to_nothing_at_any_magnification() {
+        let mut scenes = Vec::new();
+        for sun in [true, false] {
+            for fov in [70.0, 1.0, 0.1, 0.01] {
+                let view = Projector::new(0.0, 40.0 * DEG, fov * DEG, 640, 336);
+                let away = (view.fwd * 50f64.to_radians().cos() + view.right * 50f64.to_radians().sin()).unit();
+                scenes.push((lone_body(sun, away), view));
+            }
+        }
+        visited();
+        let started = std::time::Instant::now();
+        let pictures: Vec<Vec<Rgb>> = scenes.iter().map(|(m, view)| paint(m, view)).collect();
+        let took = started.elapsed();
+        assert_eq!(visited(), 0, "pixels were visited for bodies that are not in the picture");
+        assert!(pictures.iter().all(|b| b.iter().all(|p| *p == [0.0; 3])));
+        // the square of the Sun at 0.01 degrees has 484 million pixels: a quarter of a second for eight pictures is a wide margin
+        assert!(took < std::time::Duration::from_millis(250), "{:?}", took);
     }
 
     #[test]

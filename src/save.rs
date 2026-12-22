@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"MARSSAVE";
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 /// Slot 0 is the autosave; the manual slots are 1..=MAX_SLOT.
 pub const MAX_SLOT: u32 = 20;
 const REASONS: [&str; 5] = ["SOLAR CONJUNCTION", "EARTH BELOW HORIZON, NO RELAY IN VIEW", "TERRAIN MASKS EARTH, NO RELAY IN VIEW", "NO SIGNAL", "EARTH TOO LOW, NO RELAY IN VIEW"];
@@ -73,6 +73,10 @@ pub struct SimState {
     /// The radio level of the game (`radio`). No simulation uses it, so `Sim::state` leaves it out and the saver puts it in
     /// (`save_slot`). None in saves before version 5: the game keeps the level of the run that loads it.
     pub radio: Option<f32>,
+    /// The delay of the polar relay orbiter at this moment and the one it is heading for, seconds: the delay builds up and dies
+    /// away slowly (`comms::lag_step`), so a game saved on the way must go on from there, or the operator's view jumps. None in
+    /// saves before version 6: they start with the full delay of the link they are on.
+    pub lag: Option<(f64, f64)>,
 }
 
 impl Sim {
@@ -123,6 +127,7 @@ impl Sim {
             max_slope: self.rover.max_slope,
             gear_low: self.gear_low,
             radio: None,
+            lag: Some((self.link.delay_s, self.lag_goal)),
         }
     }
 
@@ -167,7 +172,11 @@ impl Sim {
         };
         let mask_ground = ground.id();
         let grid_deg = ground.convergence(x, y) / DEG;
-        let link = crate::comms::link_state(&astro, crate::clock::et_from_unix(st.link_t), st.lon, st.lat, rover.z, st.tau, &|az| mask.at(az - grid_deg)).ok_or("the planetary ephemeris does not cover the saved date")?;
+        let mut link = crate::comms::link_state(&astro, crate::clock::et_from_unix(st.link_t), st.lon, st.lat, rover.z, st.tau, &|az| mask.at(az - grid_deg)).ok_or("the planetary ephemeris does not cover the saved date")?;
+        // a game saved while the delay of the polar relay was building up or dying away goes on from there
+        let (lag, lag_goal) = st.lag.unwrap_or((link.delay_s, link.delay_s));
+        link.owlt_s += lag - link.delay_s;
+        link.delay_s = lag;
         let first_pending = |v: &[f64]| v.iter().position(|k| !k.is_finite()).unwrap_or(v.len());
         let hist_unsent = first_pending(&st.history.iter().map(|s| s.known).collect::<Vec<_>>());
         let track_unsent = first_pending(&st.track.iter().map(|s| s.known).collect::<Vec<_>>());
@@ -205,7 +214,7 @@ impl Sim {
             log: st.log,
             log_unsent,
             pending_cmd,
-            lag_goal: link.delay_s,
+            lag_goal,
             link,
             link_t: st.link_t,
             down_since: st.down_since,
@@ -260,6 +269,9 @@ fn validate(st: &SimState) -> Result<(), String> {
     }
     if st.radio.is_some_and(|r| !(0.0..=crate::radio::MAX_LEVEL).contains(&r)) {
         return bad("the radio level is out of range");
+    }
+    if st.lag.is_some_and(|(now, goal)| ![now, goal].iter().all(|d| (0.0..=crate::comms::RELAY2_DELAY_S).contains(d))) {
+        return bad("the relay delay is out of range");
     }
     // the clocks of the simulation never run ahead of the game, and the sampling of sensors keeps up with it
     if st.last_pose_t > st.earth + 1.0 || st.link_t > st.earth + 1.0 || st.scan_t > st.earth + 1.0 {
@@ -612,6 +624,14 @@ pub fn encode(s: &SimState) -> Vec<u8> {
     w.f64(s.max_slope);
     w.bool(s.gear_low);
     w.f32(s.radio.unwrap_or(crate::radio::DEFAULT_LEVEL));
+    match s.lag {
+        Some((now, goal)) => {
+            w.bool(true);
+            w.f64(now);
+            w.f64(goal);
+        }
+        None => w.bool(false),
+    }
     let sum = fnv64(&w.0);
     w.u64(sum);
     w.0
@@ -764,6 +784,8 @@ pub fn decode(bytes: &[u8]) -> Res<SimState> {
     let (max_slope, gear_low) = if version >= 4 { (r.f64()?, r.bool()?) } else { (SLOPE_DEFAULT_DEG, false) };
     // saves before version 5 do not know the radio level: it stays what it is in the run that loads them
     let radio = if version >= 5 { Some(r.f32()?) } else { None };
+    // saves before version 6 do not know the delay of the polar relay at the moment of the save
+    let lag = if version >= 6 && r.bool()? { Some((r.f64()?, r.f64()?)) } else { None };
     Ok(SimState {
         level,
         seed,
@@ -806,6 +828,7 @@ pub fn decode(bytes: &[u8]) -> Res<SimState> {
         max_slope,
         gear_low,
         radio,
+        lag,
     })
 }
 
@@ -1565,24 +1588,140 @@ mod tests {
         assert_eq!((st.max_slope, st.gear_low, st.radio), (40.0, true, None), "the simulation does not know the radio level");
         st.radio = Some(1.75);
         let now = encode(&st);
+        // what version 6 appends to version 5: whether the relay delay is known (1 byte), and the two delays (16 bytes)
+        let lag = 17;
         // the current version keeps all three
         let same = decode(&now).unwrap();
-        assert_eq!((same.max_slope, same.gear_low, same.radio), (40.0, true, Some(1.75)));
-        // version 4 is the current one without the radio level (4 bytes) at the end: the run keeps its own level
-        let back = decode(&as_version(&now, 4, 4)).unwrap();
+        assert_eq!((same.max_slope, same.gear_low, same.radio, same.lag), (40.0, true, Some(1.75), st.lag));
+        // version 5 is the current one without the relay delay: the game starts with the full delay of its link
+        let back = decode(&as_version(&now, 5, lag)).unwrap();
+        assert_eq!((back.max_slope, back.gear_low, back.radio, back.lag), (40.0, true, Some(1.75), None));
+        assert!(restore_state(&a, back).is_ok());
+        // version 4 is that without the radio level (4 bytes): the run keeps its own level
+        let back = decode(&as_version(&now, 4, lag + 4)).unwrap();
         assert_eq!((back.max_slope, back.gear_low, back.radio), (40.0, true, None));
         assert!(restore_state(&a, back).is_ok());
         // version 3 knows neither the climb ability (8 bytes) nor the gear (1 byte)
-        let back = decode(&as_version(&now, 3, 13)).unwrap();
+        let back = decode(&as_version(&now, 3, lag + 13)).unwrap();
         assert_eq!((back.max_slope, back.gear_low, back.radio, back.step_acc, back.earth, back.cmds.len()), (SLOPE_DEFAULT_DEG, false, None, st.step_acc, st.earth, st.cmds.len()));
         assert!(restore_state(&a, back).is_ok());
         // version 2 knows no step remainder either
-        let back = decode(&as_version(&now, 2, 21)).unwrap();
+        let back = decode(&as_version(&now, 2, lag + 21)).unwrap();
         assert_eq!((back.max_slope, back.gear_low, back.radio, back.step_acc, back.earth, back.cmds.len()), (SLOPE_DEFAULT_DEG, false, None, 0.0, st.earth, st.cmds.len()));
         assert!(restore_state(&a, back).is_ok());
         // a version that is cut at the wrong place is damaged, not guessed
-        assert!(decode(&as_version(&now, 4, 9)).is_err());
-        assert!(decode(&as_version(&now, 5, 4)).is_err());
+        assert!(decode(&as_version(&now, 4, lag + 9)).is_err());
+        assert!(decode(&as_version(&now, 5, lag + 4)).is_err());
+        assert!(decode(&as_version(&now, 6, 9)).is_err());
+    }
+
+    #[test]
+    fn a_game_saved_while_the_relay_delay_builds_up_or_dies_away_goes_on_at_the_same_view_time() {
+        let Some(a) = astro() else { return };
+        let (lon, lat) = (77.0, 45.0);
+        let full = crate::comms::RELAY2_DELAY_S;
+        for (from, to) in [(LinkKind::Direct, LinkKind::Relay2), (LinkKind::Relay2, LinkKind::Direct)] {
+            let change = crate::sim::tests::link_passes(&a, lon, lat, from, to).unwrap_or_else(|| panic!("no change from {:?} to {:?} in three sols", from, to));
+            let mut sim = flat_sim(&a, lon, lat, change - 30.0, Chaos::deterministic());
+            // on the way: neither the delay it began with nor the one it is heading for
+            while !(sim.link.delay_s > 0.1 && sim.link.delay_s < full - 0.1) {
+                assert!(sim.earth_time() < change + 40.0, "{:?} -> {:?}: the delay is never half way ({})", from, to, sim.link.delay_s);
+                sim.update(0.5);
+            }
+            let (view, lag, goal) = (sim.view_time(), sim.link.delay_s, sim.lag_goal);
+            assert_ne!(lag, goal);
+            let mut b = restore_state(&a, decode(&encode(&sim.state())).unwrap()).unwrap();
+            assert!((b.view_time() - view).abs() < 1e-6, "{:?} -> {:?}: the view jumped from {} to {}", from, to, view, b.view_time());
+            assert_eq!((b.link.delay_s, b.lag_goal), (lag, goal));
+            // both go on alike, the view time forward all the way, to the same end
+            let mut last = view;
+            for _ in 0..100 {
+                sim.update(0.5);
+                b.update(0.5);
+                assert!((sim.view_time() - b.view_time()).abs() < 1e-6, "{:?} -> {:?}: {} against {}", from, to, sim.view_time(), b.view_time());
+                assert!(b.view_time() > last, "the view went back");
+                last = b.view_time();
+            }
+            assert_eq!((b.link.delay_s, b.link.kind), (sim.link.delay_s, to));
+            // a save of an older version does not know the delay: it starts with the full delay of its link
+            let mut old = sim.state();
+            old.lag = None;
+            let c = restore_state(&a, old).unwrap();
+            assert_eq!(c.link.delay_s, if to == LinkKind::Relay2 { full } else { 0.0 });
+        }
+    }
+
+    /// What Earth has been told, and when (the answers to commands, the telemetry, the track and the log), of a game and of the
+    /// same game after a save: down to the stamps of the news that has not arrived yet.
+    fn assert_same_news(x: &Sim, y: &Sim, what: &str) {
+        let close = |p: f64, q: f64| p == q || (p - q).abs() < 1e-6;
+        assert_eq!(x.cmds.len(), y.cmds.len(), "{}: the commands", what);
+        for (c, d) in x.cmds.iter().zip(&y.cmds) {
+            assert!(c.id == d.id && c.kind == d.kind && close(c.sent, d.sent) && close(c.arrive, d.arrive), "{}: command {} sent {} arrives {} against {} {}", what, c.id, c.sent, c.arrive, d.sent, d.arrive);
+            assert_eq!(c.events.len(), d.events.len(), "{}: the news of command {}", what, c.id);
+            for (e, f) in c.events.iter().zip(&d.events) {
+                assert!(e.v == f.v && close(e.t, f.t) && close(e.known, f.known), "{}: command {}: {:?} against {:?}", what, c.id, e, f);
+            }
+        }
+        assert_eq!(x.history.len(), y.history.len(), "{}: the telemetry", what);
+        for (p, q) in x.history.iter().zip(&y.history) {
+            let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+            assert!(close(p.t, q.t) && close(p.known, q.known) && bits(&p.v) == bits(&q.v), "{}: telemetry at {}: known {} against {}", what, p.t, p.known, q.known);
+        }
+        assert_eq!(x.track.len(), y.track.len(), "{}: the track", what);
+        assert!(x.track.iter().zip(&y.track).all(|(p, q)| close(p.t, q.t) && close(p.known, q.known)), "{}: the track", what);
+        assert_eq!(x.log.len(), y.log.len(), "{}: the log", what);
+        assert!(x.log.iter().zip(&y.log).all(|(p, q)| p.v == q.v && close(p.t, q.t) && close(p.known, q.known)), "{}: the log", what);
+        assert_eq!((x.hist_unsent, x.track_unsent, x.log_unsent, x.pending_cmd.len()), (y.hist_unsent, y.track_unsent, y.log_unsent, y.pending_cmd.len()), "{}: what waits for the link", what);
+    }
+
+    #[test]
+    fn a_game_saved_in_the_relay_ramp_hears_the_same_answers_and_telemetry_as_one_that_went_on() {
+        let Some(a) = astro() else { return };
+        let (lon, lat) = (77.0, 45.0);
+        for (from, to) in [(LinkKind::Direct, LinkKind::Relay2), (LinkKind::Relay2, LinkKind::Direct)] {
+            let what = format!("{:?} -> {:?}", from, to);
+            let change = crate::sim::tests::link_passes(&a, lon, lat, from, to).unwrap_or_else(|| panic!("no change from {:?} to {:?} in three sols", from, to));
+            let mut sim = flat_sim(&a, lon, lat, change - 30.0, Chaos::deterministic());
+            let owlt = sim.owlt();
+            // a drive that is on its way to the rover when the delay changes
+            sim.send_drive(vec![destination(lon, lat, 0.0, 40.0)], 3.0).unwrap();
+            while !(sim.link.delay_s > 0.1 && sim.link.delay_s < crate::comms::RELAY2_DELAY_S - 0.1) {
+                assert!(sim.earth_time() < change + 40.0, "{}: the delay is never half way", what);
+                sim.update(0.5);
+            }
+            let mut b = restore_state(&a, decode(&encode(&sim.state())).unwrap()).unwrap();
+            assert_same_news(&sim, &b, &format!("{} right after the save", what));
+            // and what the operator sends in the ramp goes the same way to both
+            for s in [&mut sim, &mut b] {
+                s.send_speed(2.0).unwrap();
+                s.send_drive(vec![destination(lon, lat, 90.0, 40.0)], 3.0).unwrap();
+            }
+            // until the answers to all of it have come back to Earth
+            let end = sim.earth_time() + 3.0 * owlt + 600.0;
+            while sim.earth_time() < end && !sim.cmds.iter().all(|c| c.state_at(sim.earth_time()).is_final()) {
+                sim.update(0.5);
+                b.update(0.5);
+            }
+            assert!(sim.cmds.iter().all(|c| c.state_at(sim.earth_time()).is_final()), "{}: {:?}", what, sim.cmds.iter().map(|c| c.state_at(sim.earth_time()).label()).collect::<Vec<_>>());
+            assert_same_news(&sim, &b, &what);
+            assert_eq!(sim.earth_time(), b.earth_time());
+            // the answers to the drive that was on its way all came back, each a light time after it happened
+            assert!(sim.cmds[0].events.len() >= 4 && sim.cmds[0].events.iter().skip(1).all(|e| e.known.is_finite() && e.known - e.t > 700.0), "{}: {:?}", what, sim.cmds[0].events);
+        }
+    }
+
+    #[test]
+    fn a_relay_delay_that_no_game_could_have_is_refused() {
+        let Some(a) = astro() else { return };
+        let good = busy_sim(&a).state();
+        assert!(good.lag.is_some() && restore_state(&a, good.clone()).is_ok());
+        for lag in [(-0.5, 0.0), (0.0, 3.5), (f64::NAN, 0.0), (0.0, f64::INFINITY)] {
+            let mut st = good.clone();
+            st.lag = Some(lag);
+            let e = restore_state(&a, st).err().unwrap_or_default();
+            assert!(e.contains("relay delay"), "{:?}: {:?}", lag, e);
+        }
     }
 
     #[test]

@@ -27,7 +27,7 @@ impl Sources {
     /// The rasters that `geo` has open, as they are on disk now.
     pub fn of(geo: &Geo) -> Sources {
         let stat = |open: bool, rel: &str| {
-            let m = std::fs::metadata(geo.data_dir.join(rel)).ok().filter(|_| open)?;
+            let m = std::fs::metadata(crate::mosaic::stamp_file(&geo.data_dir.join(rel))).ok().filter(|_| open)?;
             let t = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).unwrap_or_default();
             Some((m.len(), t.as_secs() as i64, t.subsec_nanos()))
         };
@@ -136,6 +136,10 @@ impl Overview {
             });
             (join_thread(a), join_thread(b), join_thread(c), join_thread(d))
         });
+        // a read of the whole planet leaves a row of decoded tiles of every converted raster behind
+        for r in [geo.dem.as_ref(), geo.mdim.as_ref(), geo.themis_day.as_ref(), geo.themis_night.as_ref()].into_iter().flatten() {
+            r.release();
+        }
         let dem = dem?;
         let dem: Vec<i16> = dem[0].iter().map(|v| if v.is_nan() { 0 } else { v.round().clamp(-32000.0, 32000.0) as i16 }).collect();
         let rgb = rgb?.map(|p| {

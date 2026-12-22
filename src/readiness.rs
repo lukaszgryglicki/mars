@@ -52,13 +52,30 @@ fn size(bytes: u64) -> String {
 pub fn check(data: &Path, find: &dyn Fn(&str) -> Option<PathBuf>) -> Report {
     let mut text = format!("marsrover check-data: the data folder is {}\n", data.display());
     let (mut can_start, mut complete, mut to_download) = (true, true, 0.0);
+    let have_djxl = find("djxl").is_some();
     for required in [true, false] {
         text += if required { "\nrequired: without these the game cannot start\n" } else { "\noptional: the game starts without them\n" };
         for item in ITEMS.iter().filter(|i| i.without.is_none() == required) {
-            let found = item.files.iter().find_map(|f| std::fs::metadata(data.join(f)).ok().filter(|m| m.len() > 0).map(|m| (*f, m.len())));
+            // the file itself, or the JPEG XL set it was converted into (`marsrover convert-data`)
+            let found = item.files.iter().find_map(|f| {
+                let path = data.join(f);
+                if let Some(m) = std::fs::metadata(&path).ok().filter(|m| m.len() > 0) {
+                    return Some((f.to_string(), size(m.len()), false));
+                }
+                let (_, index) = crate::mosaic::whole_set(&path)?;
+                let bytes: u64 = index.tiles.iter().map(|t| t.bytes).sum();
+                let note = format!("{}, JPEG XL {}, {} tiles", size(bytes), index.kind.name(), index.tiles.len());
+                Some((crate::mosaic::set_path(Path::new(f)).display().to_string(), note, true))
+            });
             match found {
-                Some((file, bytes)) => {
-                    let _ = writeln!(text, "  ok       {:<22} {} ({})", item.what, file, size(bytes));
+                Some((file, _, true)) if !have_djxl => {
+                    complete = false;
+                    can_start &= !required;
+                    let _ = writeln!(text, "  MISSING  {:<22} {} is stored as JPEG XL and djxl is not installed", item.what, file);
+                    let _ = writeln!(text, "           without it: {}", item.without.unwrap_or("the game cannot start"));
+                }
+                Some((file, note, _)) => {
+                    let _ = writeln!(text, "  ok       {:<22} {} ({})", item.what, file, note);
                 }
                 None => {
                     complete = false;
@@ -74,7 +91,7 @@ pub fn check(data: &Path, find: &dyn Fn(&str) -> Option<PathBuf>) -> Report {
     let jxl = find("cjxl").zip(find("djxl"));
     match &jxl {
         Some((c, _)) => {
-            let _ = writeln!(text, "  ok       cjxl, djxl             {}: 5 m CTX tiles are converted and read", c.display());
+            let _ = writeln!(text, "  ok       cjxl, djxl             {}: 5 m CTX tiles are converted and read, and so are the rasters stored as JPEG XL", c.display());
         }
         None => {
             complete = false;

@@ -30,6 +30,10 @@ USAGE
                                    build the global map cache now; it is also built when needed (missing, or made from
                                    other rasters than are here now); --rebuild makes it again even when it looks current
   marsrover prepare-sky            build the star cache
+  marsrover convert-data [--list] [--keep-source] [--budget-gb N] [--jobs N] [PATTERN...]
+                                   store the raster images of the data folder as JPEG XL (pictures lossy, measurements
+                                   lossless, big ones in 2x2 tiles within the memory budget, default 32 GB), prove each
+                                   set good, and only then delete the original; --list says what would be done
   marsrover check-data [--all]     say which data files and tools are there, what the game does without the missing ones and
                                    how much is still to download; exit status 1 when the game cannot start (--all: when
                                    anything at all is missing)
@@ -66,7 +70,7 @@ SCREENSHOT OPTIONS (besides the place options above)
   --labels           name the Sun, moons, planets and the relay orbiters in the picture
   --map-layer 1..5   colour, IR day, IR night, elevation, slope        --map-zoom 0..11   --map-km KM (0.03 .. 4000, 0 = planet)
   --chart N          selected reading on the charts page               --chart-window 1..7
-  (--data DIR also works for ctx-fetch, ctx-import, prepare-overview and prepare-sky)
+  (--data DIR also works for ctx-fetch, ctx-import, prepare-overview, prepare-sky, convert-data and check-data)
 ";
 
 struct Flags {

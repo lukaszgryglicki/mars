@@ -1,9 +1,11 @@
-//! Strip-organised, uncompressed TIFF / BigTIFF reader with GeoTIFF tags, reading through `pread`.
+//! Strip-organised TIFF / BigTIFF reader (uncompressed or LZW, with or without the horizontal predictor) with GeoTIFF
+//! tags, reading through `pread`.
 
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 pub struct Tiff {
     file: File,
@@ -20,13 +22,123 @@ pub struct Tiff {
     /// StripByteCounts: what each strip really holds (a file without the tag is read without the check).
     counts: Option<Vec<u64>>,
     little: bool,
+    /// 1 uncompressed, 5 LZW.
+    compression: u16,
+    /// 2: every sample is stored as its difference from the one to its left (LZW only).
+    predictor: u16,
+    /// The strips decoded last (compressed files): reading a row at a time must not decode a strip for every row.
+    decoded: Mutex<Vec<(usize, Arc<Vec<u8>>)>>,
     pub nodata: Option<f64>,
     pub pixel_scale: Option<[f64; 3]>,
     pub tiepoint: Option<[f64; 6]>,
 }
 
+/// The largest strip that is decoded into memory.
+const MAX_DECODED_STRIP: usize = 1 << 29;
+/// How many decoded strips are kept (the planes of one row, and one more).
+const KEPT_STRIPS: usize = 4;
+
 fn bad(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+/// TIFF LZW (compression 5, the version with codes that grow one code early): the bytes a strip holds.
+fn lzw_decode(src: &[u8], expected: usize) -> io::Result<Vec<u8>> {
+    const CLEAR: usize = 256;
+    const END: usize = 257;
+    if src.len() >= 2 && src[0] == 0 && src[1] & 1 == 1 {
+        return Err(bad("old-style (bit reversed) TIFF LZW is not supported"));
+    }
+    let mut out = Vec::with_capacity(expected);
+    let mut prefix = [0u16; 4096];
+    let mut last = [0u8; 4096];
+    let (mut next, mut width) = (258usize, 9u32);
+    let (mut acc, mut held, mut pos) = (0u32, 0u32, 0usize);
+    let mut prev: Option<usize> = None;
+    let mut text: Vec<u8> = Vec::with_capacity(64);
+    // the text of a code, backwards (its last byte first)
+    let spell = |code: usize, prefix: &[u16; 4096], last: &[u8; 4096], text: &mut Vec<u8>| {
+        text.clear();
+        let mut c = code;
+        while c >= 258 {
+            text.push(last[c]);
+            c = prefix[c] as usize;
+        }
+        text.push(c as u8);
+    };
+    while out.len() < expected {
+        while held < width {
+            let Some(&b) = src.get(pos) else {
+                return Ok(out);
+            };
+            acc = (acc << 8) | b as u32;
+            held += 8;
+            pos += 1;
+        }
+        let code = ((acc >> (held - width)) & ((1 << width) - 1)) as usize;
+        held -= width;
+        acc &= (1u32 << held) - 1;
+        if code == END {
+            break;
+        }
+        if code == CLEAR {
+            next = 258;
+            width = 9;
+            prev = None;
+            continue;
+        }
+        match prev {
+            None => {
+                if code > 255 {
+                    return Err(bad("damaged TIFF LZW data"));
+                }
+                out.push(code as u8);
+            }
+            Some(p) => {
+                let first;
+                if code < next {
+                    spell(code, &prefix, &last, &mut text);
+                    first = *text.last().unwrap_or(&0);
+                    out.extend(text.iter().rev());
+                } else if code == next {
+                    spell(p, &prefix, &last, &mut text);
+                    first = *text.last().unwrap_or(&0);
+                    out.extend(text.iter().rev());
+                    out.push(first);
+                } else {
+                    return Err(bad("damaged TIFF LZW data"));
+                }
+                if next < 4096 {
+                    prefix[next] = p as u16;
+                    last[next] = first;
+                    next += 1;
+                }
+            }
+        }
+        prev = Some(code);
+        if next + 1 >= (1 << width) && width < 12 {
+            width += 1;
+        }
+    }
+    Ok(out)
+}
+
+/// Undoes the horizontal predictor of a decoded strip: `data` holds rows of `width` pixels of `spp` samples of `bytes`
+/// bytes (1 or 2), each stored as the difference from the sample to its left.
+fn undo_predictor(data: &mut [u8], width: usize, spp: usize, bytes: usize, little: bool) {
+    let row = width * spp * bytes;
+    for line in data.chunks_exact_mut(row.max(1)) {
+        for i in spp..width * spp {
+            if bytes == 1 {
+                line[i] = line[i].wrapping_add(line[i - spp]);
+            } else {
+                let at = |l: &[u8], k: usize| if little { u16::from_le_bytes([l[2 * k], l[2 * k + 1]]) } else { u16::from_be_bytes([l[2 * k], l[2 * k + 1]]) };
+                let v = at(line, i).wrapping_add(at(line, i - spp));
+                let b = if little { v.to_le_bytes() } else { v.to_be_bytes() };
+                line[2 * i..2 * i + 2].copy_from_slice(&b);
+            }
+        }
+    }
 }
 
 /// Largest tag value that is read into memory (the strip tables are the biggest ones, 8 bytes per row).
@@ -185,8 +297,9 @@ impl Tiff {
         if width == 0 || height == 0 {
             return Err(bad("TIFF has no size"));
         }
-        if one(259, 1)? != 1 {
-            return Err(bad("compressed TIFF is not supported"));
+        let compression = one(259, 1)?;
+        if compression != 1 && compression != 5 {
+            return Err(bad("this TIFF compression is not supported (uncompressed and LZW are read)"));
         }
         if get(322).is_some() {
             return Err(bad("tiled TIFF is not supported"));
@@ -196,6 +309,10 @@ impl Tiff {
         let bits = get(258).map(|e| e.ints(&r)).transpose()?.and_then(|v| v.first().copied()).unwrap_or(1) as u16;
         if samples == 0 || bits == 0 || bits % 8 != 0 || bits > 64 {
             return Err(bad("unsupported TIFF sample layout"));
+        }
+        let predictor = one(317, 1)? as u16;
+        if compression == 5 && (predictor > 2 || (predictor == 2 && bits > 16)) {
+            return Err(bad("this TIFF predictor is not supported (the horizontal one of 8 and 16 bit samples is read)"));
         }
         let rows_per_strip = (one(278, height as u64)? as usize).min(height).max(1);
         let offsets = get(273).ok_or_else(|| bad("no strip offsets"))?.ints(&r)?;
@@ -221,6 +338,9 @@ impl Tiff {
             offsets,
             counts,
             little,
+            compression: compression as u16,
+            predictor,
+            decoded: Mutex::new(Vec::new()),
             nodata,
             pixel_scale,
             tiepoint,
@@ -235,6 +355,62 @@ impl Tiff {
         self.little
     }
 
+    /// The decoded strip `index` of a compressed file (`strip` is its number within its plane, `spp` the samples a pixel
+    /// has in it).
+    fn decoded_strip(&self, index: usize, strip: usize, spp: usize) -> io::Result<Arc<Vec<u8>>> {
+        if let Some((_, hit)) = self.decoded.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(i, _)| *i == index) {
+            return Ok(hit.clone());
+        }
+        let off = *self.offsets.get(index).ok_or_else(|| bad("missing TIFF strip"))?;
+        let held = *self.counts.as_ref().and_then(|c| c.get(index)).ok_or_else(|| bad("a compressed TIFF needs its strip sizes"))?;
+        let bytes = self.bits as usize / 8;
+        let rows = (self.height - strip * self.rows_per_strip).min(self.rows_per_strip);
+        let expected = rows.saturating_mul(self.width).saturating_mul(spp * bytes);
+        if expected > MAX_DECODED_STRIP || held > MAX_DECODED_STRIP as u64 {
+            return Err(bad("TIFF strip is too large to decode"));
+        }
+        let mut packed = vec![0u8; held as usize];
+        self.file.read_exact_at(&mut packed, off)?;
+        let mut data = lzw_decode(&packed, expected)?;
+        if data.len() < expected {
+            return Err(bad("TIFF strip holds less than its rows"));
+        }
+        data.truncate(expected);
+        if self.predictor == 2 {
+            undo_predictor(&mut data, self.width, spp, bytes, self.little);
+        }
+        let data = Arc::new(data);
+        let mut kept = self.decoded.lock().unwrap_or_else(|e| e.into_inner());
+        if kept.len() >= KEPT_STRIPS {
+            kept.remove(0);
+        }
+        kept.push((index, data.clone()));
+        Ok(data)
+    }
+
+    /// `read_row` for a compressed file.
+    fn read_row_compressed(&self, strip: usize, row_in_strip: usize, x0: usize, count: usize, out: &mut [u8]) -> io::Result<()> {
+        let bpp = self.bytes_per_pixel();
+        let short = || bad("TIFF strip is shorter than its rows");
+        if self.planar {
+            let bps = self.bits as usize / 8;
+            let per_plane = self.height.div_ceil(self.rows_per_strip);
+            for p in 0..self.samples as usize {
+                let data = self.decoded_strip(p * per_plane + strip, strip, 1)?;
+                let from = (row_in_strip * self.width + x0) * bps;
+                let src = data.get(from..from + count * bps).ok_or_else(short)?;
+                for i in 0..count {
+                    out[i * bpp + p * bps..i * bpp + (p + 1) * bps].copy_from_slice(&src[i * bps..(i + 1) * bps]);
+                }
+            }
+            return Ok(());
+        }
+        let data = self.decoded_strip(strip, strip, self.samples as usize)?;
+        let from = (row_in_strip * self.width + x0) * bpp;
+        out[..count * bpp].copy_from_slice(data.get(from..from + count * bpp).ok_or_else(short)?);
+        Ok(())
+    }
+
     /// Read `count` pixels (all samples) of row `y` starting at column `x0` into `out`.
     pub fn read_row(&self, y: usize, x0: usize, count: usize, out: &mut [u8]) -> io::Result<()> {
         let bpp = self.bytes_per_pixel();
@@ -243,6 +419,9 @@ impl Tiff {
         }
         let strip = y / self.rows_per_strip;
         let row_in_strip = y % self.rows_per_strip;
+        if self.compression == 5 {
+            return self.read_row_compressed(strip, row_in_strip, x0, count, out);
+        }
         // the bytes asked for must lie inside the strip as the file describes it
         let inside = |index: usize, per_pixel: usize| -> io::Result<()> {
             let Some(counts) = &self.counts else { return Ok(()) };
@@ -460,6 +639,189 @@ pub mod tests {
             let t = Tiff::open(&path).unwrap();
             assert_eq!(t.read_window(0, 1, w, 1).unwrap().len(), w * samples as usize);
             std::fs::remove_file(&path).ok();
+        }
+    }
+
+    pub fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap()).collect()
+    }
+
+    /// 40 x 12 pixels in strips of 5 rows (the last holds 2), written by libtiff (through GDAL) with LZW and the
+    /// horizontal predictor: 8 bit RGB pixel by pixel, 8 bit RGB plane by plane, 16 bit grey. The pictures are
+    /// `lzw_picture`.
+    pub const LZW_RGB: &str = concat!(
+        "49492a00080000000c0000010300010000002800000001010300010000000c00000002010300030000009e00000003010300",
+        "01000000050000000601030001000000020000001101040003000000aa000000150103000100000003000000160103000100",
+        "0000050000001701030003000000a40000001c01030001000000010000003d01030001000000020000005301030003000000",
+        "b600000000000000080008000800c300c6006600bc0000007f01000045020000010001000100800020405010060906013fa0",
+        "f0b84c30530485416191184422230f894363316864204d1d8848235088c45227227f00413087fc325a0200410050497cbc55",
+        "21014ce472e824c4042893cc27b3c9cc12813b8ccbe5934824629543a100a5f3a7f808253a9f566a135a851e7d58a654aa12",
+        "4a856ac567b04fea111afd86cc2799596b76e0186ecd6db3d3e335eb750696029bd462369bd4468f7f8ace2113e8c59af585",
+        "02092ff3a93546cd47bd5fe7d538247e8b678e65ae36aa45dee780b0e66e530808800145a020280801057f41608027fc1403",
+        "0882c1c0428854161a0287c321d168e44e231b8d4623b198945243128cc5e17128bc9a511d954400402030da252b8f80a130",
+        "68ac8453309045e254382c9a49209dd126705134f6770ba14824b1d97cea7337038fe3329a94cab91e9e586b75e9009e3b38",
+        "b0c4a93059fd862f47b4ce65d239cd46660824542cf75bdd82953bafd564d6faa4f6596c9cd3f0b22ab582f521c7ca81251a",
+        "55c29587015b7310bb5e32334db8d86d184016826f899cd8f4b579cda2590180028b4010280a08027f414050500415ff0e85",
+        "4144d110143e0d058480a160286c720a2782c1e2d1683c8a20021443255178f456570794cb2331b8b4766a0b31cd2573690c",
+        "f6110598cea5d2c83c76322995cd6291992c4a5f3e9249e3b208d4ee4f45874040"
+    );
+    pub const LZW_RGB_PLANAR: &str = concat!(
+        "49492a00080000000c0000010300010000002800000001010300010000000c00000002010300030000009e00000003010300",
+        "01000000050000000601030001000000020000001101040009000000b6000000150103000100000003000000160103000100",
+        "0000050000001701030009000000a40000001c01030001000000020000003d01030001000000020000005301030003000000",
+        "da0000000000000008000800080021002000140021002100140079007b003b00e00000000101000021010000350100005601",
+        "0000770100008b010000040200007f020000010001000100800000b03824160d07844260801854361d0a0143e251301c4e2d",
+        "0d0245e3507808800160503824160d07844100d098643612078744624088945618098b4660d010800280b03824160d078442",
+        "6080b854361d0a8080800000503824160d07844260809854361d0a0943e25130dc4e2d0d1245e3507808800b40503824160d",
+        "07844260836854361d0a1fc3e25132444e2d0d28c5e3507808801680503824160d07844260863854361d0a80808000002017",
+        "f40e0a2982c120c29854344d0688422210a7f805fe00013fdfe2a7f00a13171441001027f808511f8b3fc531591c964b2396",
+        "c8230008d40853308d0080028003fa31170009e7531984fe2a019e45e282a9ecea2afe90d1e0a009bcd22d148f0066028a3c",
+        "5e4a268cc8a3127ad4e0551a81cc20208000800fe013fc02fe000a20a01833fdfe280043225097fc45ff0287c5a2f040040a",
+        "071d7f8a61d0c00494500188c223a26014122b28144be540200c4dfd0c884460f3513c5e4b1f148020d3f84d0a5115014167",
+        "d0e014e66f2f98c923141974a6154ca6496513f90d0a5b3a134fe3001b0c0a1135b0c963cff8088000402fe01001feff0109",
+        "804ff81c14002700c1e05071400000018345c510d7fc6617168640c510b90801fc298f3fa04268bc46230f874320d010"
+    );
+    pub const LZW_GRAY16: &str = concat!(
+        "49492a00080000000c0000010300010000002800000001010300010000000c00000002010300010000001000000003010300",
+        "01000000050000000601030001000000010000001101040003000000a4000000150103000100000001000000160103000100",
+        "00000500000017010300030000009e0000001c01030001000000010000003d01030001000000020000005301030001000000",
+        "0100000000000000aa00b7005a00b00000005a0100001102000080000008701a0807048341a110782c36170b8543a1b118a4",
+        "4a2b15884322a2500220068401a0e1a858f80d0c0340c96412293c9241069248a57259749a510c99c9d012a01c7a652191c9",
+        "64e4a0048241319ecde4906a300e4904914a66b33a447aa54e9e52e812d86d36912cac1bc012793cc28122a8562af48b2c4a",
+        "5304a456a452493c827756864eec941b9c35291db3daa6d5f92da295409f606c13a92c7aef25b5d624593a161e02802e4008",
+        "401a14068301a20070484411030b8821c068288422250f824190d058a80e311085452290490c42331e84c7610de004290003",
+        "8bc721b329344235079c4220d3797c4a091499c122506864a2771301c6e0d230180c0343a44ea7112844526f3f9ac52a1408",
+        "ec1a2d1c87c4a4529ac52e715e9800c50018246e1152a0c7289499acbee742a3472cb38825f6d32f8ddb67156be00c9a01a5",
+        "4a24b1b9eca23784c7c76150887c1a7d1d874d2f127cadd2c71b8dc040801c8028701a14068201a120f0982c310c0341c421",
+        "90488c2209088b42e1f0a4080e091d8a00e1f0888c2a15044047a25269100d2e014444a231191c3a1b0a92c363b0f8ecc63b",
+        "38864c615298342a8b3a01cc6671290cee1901"
+    );
+
+    /// The pixel (x, y) of the pictures in the fixtures above, all samples.
+    pub fn lzw_picture(x: usize, y: usize, rgb: bool) -> Vec<u8> {
+        if rgb {
+            vec![((x * 5 + y) % 256) as u8, ((x * 2 + y * 9) % 256) as u8, (((x / 8) * 40 + ((x * 7 + y * 13) ^ (x * y)) % 3) % 256) as u8]
+        } else {
+            (((x * 900 + y * 37 + ((x * 3 + y * 5) ^ (x * y)) % 5) % 65536) as u16).to_le_bytes().to_vec()
+        }
+    }
+
+    #[test]
+    fn lzw_files_written_by_libtiff_are_read_exactly() {
+        for (name, hex, rgb) in [("rgb", LZW_RGB, true), ("planar", LZW_RGB_PLANAR, true), ("gray16", LZW_GRAY16, false)] {
+            let path = std::env::temp_dir().join(format!("marsrover_test_lzw_{}_{}.tif", name, std::process::id()));
+            std::fs::write(&path, unhex(hex)).unwrap();
+            let t = Tiff::open(&path).unwrap();
+            std::fs::remove_file(&path).ok();
+            assert_eq!((t.width, t.height, t.rows_per_strip), (40, 12, 5), "{}", name);
+            assert_eq!((t.samples, t.bits), (if rgb { 3 } else { 1 }, if rgb { 8 } else { 16 }), "{}", name);
+            // whole rows, then windows that start and end inside a row, across the three strips and back again
+            for y in [0usize, 4, 5, 9, 10, 11, 7, 2, 11, 0] {
+                let want: Vec<u8> = (0..40).flat_map(|x| lzw_picture(x, y, rgb)).collect();
+                assert!(t.read_window(0, y, 40, 1).unwrap() == want, "{}: row {}", name, y);
+                let part: Vec<u8> = (13..29).flat_map(|x| lzw_picture(x, y, rgb)).collect();
+                assert!(t.read_window(13, y, 16, 1).unwrap() == part, "{}: part of row {}", name, y);
+            }
+            assert!(t.read_window(0, 12, 1, 1).is_err(), "{}", name);
+        }
+    }
+
+    /// The writer side of `lzw_decode`.
+    fn lzw_encode(data: &[u8]) -> Vec<u8> {
+        struct Bits {
+            out: Vec<u8>,
+            acc: u32,
+            held: u32,
+        }
+        impl Bits {
+            fn put(&mut self, code: u32, width: u32) {
+                self.acc = (self.acc << width) | code;
+                self.held += width;
+                while self.held >= 8 {
+                    self.out.push((self.acc >> (self.held - 8)) as u8);
+                    self.held -= 8;
+                    self.acc &= (1 << self.held) - 1;
+                }
+            }
+        }
+        let mut bits = Bits { out: Vec::new(), acc: 0, held: 0 };
+        let mut table: std::collections::HashMap<(u32, u8), u32> = std::collections::HashMap::new();
+        let (mut next, mut width, mut seen, mut first) = (258u32, 9u32, 258u32, true);
+        bits.put(256, 9);
+        // what the decoder does after each code it reads: one more entry (but not after the first), and wider codes
+        let decoded = |width: &mut u32, seen: &mut u32, first: &mut bool| {
+            if *first {
+                *first = false;
+            } else {
+                *seen += 1;
+            }
+            if *seen + 1 >= (1 << *width) && *width < 12 {
+                *width += 1;
+            }
+        };
+        let mut current: Option<u32> = None;
+        for &c in data {
+            let Some(w) = current else {
+                current = Some(c as u32);
+                continue;
+            };
+            if let Some(&code) = table.get(&(w, c)) {
+                current = Some(code);
+                continue;
+            }
+            bits.put(w, width);
+            decoded(&mut width, &mut seen, &mut first);
+            table.insert((w, c), next);
+            next += 1;
+            current = Some(c as u32);
+            if next >= 4094 {
+                bits.put(256, width);
+                table.clear();
+                (next, width, seen, first) = (258, 9, 258, true);
+            }
+        }
+        if let Some(w) = current {
+            bits.put(w, width);
+            decoded(&mut width, &mut seen, &mut first);
+        }
+        bits.put(257, width);
+        if bits.held > 0 {
+            bits.put(0, 8 - bits.held);
+        }
+        bits.out
+    }
+
+    #[test]
+    fn lzw_survives_table_resets_and_every_code_width() {
+        let noise = |i: u64| (i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 41) as u8;
+        // runs, noise (the table fills up at once), and a repeating pattern (long strings, the KwKwK case)
+        let mut data: Vec<u8> = vec![7; 3000];
+        data.extend((0..40_000u64).map(noise));
+        data.extend((0..30_000usize).map(|i| (i % 5) as u8));
+        data.extend(std::iter::repeat(9).take(70_000));
+        for len in [0usize, 1, 2, 300, 4000, data.len()] {
+            let packed = lzw_encode(&data[..len]);
+            assert!(lzw_decode(&packed, len).unwrap() == data[..len], "{} bytes", len);
+        }
+    }
+
+    #[test]
+    fn a_lzw_strip_that_is_cut_short_or_damaged_is_an_error_or_short_never_a_panic() {
+        let data: Vec<u8> = (0..5000u32).map(|i| (i * i / 7) as u8).collect();
+        let packed = lzw_encode(&data);
+        // cut short: what was decoded is a prefix, and the caller compares it with the rows it needs
+        let cut = lzw_decode(&packed[..packed.len() / 2], data.len()).unwrap();
+        assert!(cut.len() < data.len() && cut[..] == data[..cut.len()]);
+        // a code that names an entry that does not exist yet
+        assert!(lzw_decode(&[0x80, 0x01, 0xFF, 0xFF, 0xFF], 100).is_err());
+        // old-style LZW
+        assert!(lzw_decode(&[0x00, 0x01, 0x02], 10).is_err());
+        // garbage of every kind: no panic, no more than asked for
+        for seed in 0..200u64 {
+            let junk: Vec<u8> = (0..400u64).map(|i| (seed.wrapping_mul(2654435761).wrapping_add(i.wrapping_mul(40503)) >> 7) as u8).collect();
+            if let Ok(v) = lzw_decode(&junk, 2000) {
+                assert!(v.len() <= 2000 + 4096, "an answer of {} bytes", v.len());
+            }
         }
     }
 

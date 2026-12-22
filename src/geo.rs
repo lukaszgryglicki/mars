@@ -1,7 +1,8 @@
-//! Georeferenced global rasters (DEM, Viking colour, THEMIS day/night) read straight from the big TIFF files,
-//! with resampling onto arbitrary lon/lat grids.
+//! Georeferenced global rasters (DEM, Viking colour, THEMIS day/night) read straight from the big TIFF files, or from
+//! the JPEG XL sets they were converted into (see `mosaic`), with resampling onto arbitrary lon/lat grids.
 
 use crate::ctx::CtxStore;
+use crate::mosaic::{self, Mosaic};
 use crate::tiff::Tiff;
 use crate::util::*;
 use std::io;
@@ -13,8 +14,30 @@ pub const MDIM_FILE: &str = "imagery/Mars_Viking_MDIM21_ClrMosaic_global_232m.ti
 pub const THEMIS_DAY_FILE: &str = "imagery/Mars_MO_THEMIS-IR-Day_mosaic_global_100m_v12.tif";
 pub const THEMIS_NIGHT_FILE: &str = "imagery/Mars_MO_THEMIS-IR-Night_mosaic_60N60S_100m_v14.tif";
 
+/// Where the rows of the raster come from.
+enum Source {
+    Tiff(Tiff),
+    Mosaic(Mosaic),
+}
+
+impl Source {
+    fn read_row(&self, y: usize, x0: usize, count: usize, out: &mut [u8]) -> io::Result<()> {
+        match self {
+            Source::Tiff(t) => t.read_row(y, x0, count, out),
+            Source::Mosaic(m) => m.read_row(y, x0, count, out),
+        }
+    }
+}
+
 pub struct GeoRaster {
-    pub tiff: Tiff,
+    src: Source,
+    width: usize,
+    height: usize,
+    bits: u16,
+    /// 1 unsigned, 2 signed, 3 float
+    sample_format: u16,
+    /// The samples are little-endian (a set always gives them so).
+    little: bool,
     pub planes: usize,
     nodata: Option<f32>,
     x0: f64,
@@ -51,24 +74,57 @@ fn cr_weights(t: f32) -> [f32; 4] {
 
 impl GeoRaster {
     /// `clon` is the central meridian of metre-based (equirectangular) rasters, ignored for degree-based ones.
+    /// The raster is read from the JPEG XL set that was made from the file when there is a whole one (see
+    /// `mosaic::whole_set`), otherwise from the file itself.
     pub fn open(path: &Path, clon: f64) -> io::Result<GeoRaster> {
-        let tiff = Tiff::open(path)?;
-        // what `value` decodes; any other layout would read as no data, or as numbers that look right and are not
-        if !matches!((tiff.bits, tiff.sample_format), (8, 1) | (16, 1) | (16, 2) | (32, 3)) {
-            return Err(bad(format!("unsupported raster samples ({} bits, sample format {}): 8 and 16 bit unsigned, 16 bit signed and 32 bit float are read", tiff.bits, tiff.sample_format)));
+        if let Some((dir, _)) = mosaic::whole_set(path) {
+            match GeoRaster::open_set(&dir, clon) {
+                Ok(r) => return Ok(r),
+                Err(e) if path.is_file() => eprintln!("note: {} is not read ({}), the original file is", dir.display(), e),
+                Err(e) => return Err(e),
+            }
         }
-        let scale = tiff.pixel_scale.ok_or_else(|| bad("raster is not georeferenced (no pixel scale)"))?;
-        let tie = tiff.tiepoint.ok_or_else(|| bad("raster is not georeferenced (no tiepoint)"))?;
+        GeoRaster::open_tiff(path, clon)
+    }
+
+    pub fn open_tiff(path: &Path, clon: f64) -> io::Result<GeoRaster> {
+        let tiff = Tiff::open(path)?;
+        let (width, height, bits, sample_format) = (tiff.width, tiff.height, tiff.bits, tiff.sample_format);
+        let (samples, little) = (tiff.samples as usize, tiff.is_little_endian());
+        let (nodata, scale, tie) = (tiff.nodata, tiff.pixel_scale, tiff.tiepoint);
+        GeoRaster::new(Source::Tiff(tiff), (width, height, bits, sample_format, samples, little), nodata, scale, tie, clon)
+    }
+
+    /// A raster from a set (`dir` is the folder, which must be whole).
+    pub fn open_set(dir: &Path, clon: f64) -> io::Result<GeoRaster> {
+        let mosaic = Mosaic::open(dir)?;
+        let l = mosaic.layout().clone();
+        GeoRaster::new(Source::Mosaic(mosaic), (l.width, l.height, l.bits, l.sample_format, l.channels, true), l.nodata, l.pixel_scale, l.tiepoint, clon)
+    }
+
+    fn new(
+        src: Source,
+        (width, height, bits, sample_format, planes, little): (usize, usize, u16, u16, usize, bool),
+        nodata: Option<f64>,
+        scale: Option<[f64; 3]>,
+        tie: Option<[f64; 6]>,
+        clon: f64,
+    ) -> io::Result<GeoRaster> {
+        // what `value` decodes; any other layout would read as no data, or as numbers that look right and are not
+        if !matches!((bits, sample_format), (8, 1) | (16, 1) | (16, 2) | (32, 3)) {
+            return Err(bad(format!("unsupported raster samples ({} bits, sample format {}): 8 and 16 bit unsigned, 16 bit signed and 32 bit float are read", bits, sample_format)));
+        }
+        let scale = scale.ok_or_else(|| bad("raster is not georeferenced (no pixel scale)"))?;
+        let tie = tie.ok_or_else(|| bad("raster is not georeferenced (no tiepoint)"))?;
         let metres = scale[0] > 20.0;
-        let planes = tiff.samples as usize;
         let x0 = tie[3] - tie[0] * scale[0];
         let (lon_left, step) = if metres { (clon + x0 / M_PER_DEG, scale[0] / M_PER_DEG) } else { (x0, scale[0]) };
-        let width = tiff.width as f64;
-        let wraps = (width * step - 360.0).abs() <= 2.0 * step;
-        let lon_step = if wraps { 360.0 / width } else { step };
-        let lon_left = if wraps { lon_left + 0.5 * width * (step - lon_step) } else { lon_left };
+        let w = width as f64;
+        let wraps = (w * step - 360.0).abs() <= 2.0 * step;
+        let lon_step = if wraps { 360.0 / w } else { step };
+        let lon_left = if wraps { lon_left + 0.5 * w * (step - lon_step) } else { lon_left };
         Ok(GeoRaster {
-            nodata: tiff.nodata.map(|v| v as f32),
+            nodata: nodata.map(|v| v as f32),
             planes,
             x0,
             y0: tie[4] + tie[1] * scale[1],
@@ -79,7 +135,12 @@ impl GeoRaster {
             lon_left,
             lon_step,
             wraps,
-            tiff,
+            src,
+            width,
+            height,
+            bits,
+            sample_format,
+            little,
         })
     }
 
@@ -88,11 +149,22 @@ impl GeoRaster {
         self.wraps
     }
 
+    /// Lets go of the tiles that a read of a wide window has left in memory (nothing for a file).
+    pub fn release(&self) {
+        if let Source::Mosaic(m) = &self.src {
+            m.release();
+        }
+    }
+
     pub fn width(&self) -> usize {
-        self.tiff.width
+        self.width
     }
     pub fn height(&self) -> usize {
-        self.tiff.height
+        self.height
+    }
+
+    fn bytes_per_pixel(&self) -> usize {
+        self.planes * (self.bits as usize / 8)
     }
 
     /// Native pixel size in degrees of longitude and latitude.
@@ -130,12 +202,11 @@ impl GeoRaster {
     }
 
     fn value(&self, bytes: &[u8], idx: usize, plane: usize) -> f32 {
-        let t = &self.tiff;
-        let bps = t.bits as usize / 8;
+        let bps = self.bits as usize / 8;
         let o = (idx * self.planes + plane) * bps;
         // the samples are in the byte order of the file
-        let le = t.is_little_endian();
-        let v = match (t.bits, t.sample_format) {
+        let le = self.little;
+        let v = match (self.bits, self.sample_format) {
             (8, _) => bytes[o] as f32,
             (16, 2) => {
                 let b = [bytes[o], bytes[o + 1]];
@@ -160,12 +231,12 @@ impl GeoRaster {
     /// Reads native row `y`, columns [x, x+n) (wrapping around the raster) into `out` as raw bytes.
     fn read_wrapped(&self, y: usize, x: i64, n: usize, out: &mut [u8]) -> io::Result<()> {
         let w = self.width() as i64;
-        let bpp = self.tiff.bytes_per_pixel();
+        let bpp = self.bytes_per_pixel();
         let mut x = x.rem_euclid(w);
         let mut done = 0usize;
         while done < n {
             let take = ((w - x) as usize).min(n - done);
-            self.tiff.read_row(y, x as usize, take, &mut out[done * bpp..(done + take) * bpp])?;
+            self.src.read_row(y, x as usize, take, &mut out[done * bpp..(done + take) * bpp])?;
             done += take;
             x = 0;
         }
@@ -182,7 +253,7 @@ impl GeoRaster {
         let (x0, y0) = (px.floor(), py.floor().max(0.0));
         let (fx, fy) = ((px - x0) as f32, (py - y0) as f32);
         let y1 = ((y0 as usize) + 1).min(self.height() - 1);
-        let bpp = self.tiff.bytes_per_pixel();
+        let bpp = self.bytes_per_pixel();
         let mut rows = [vec![0u8; 2 * bpp], vec![0u8; 2 * bpp]];
         self.read_wrapped(y0 as usize, x0 as i64, 2, &mut rows[0]).ok()?;
         self.read_wrapped(y1, x0 as i64, 2, &mut rows[1]).ok()?;
@@ -215,7 +286,7 @@ impl GeoRaster {
         let h = self.height() as i64;
         let np = self.planes;
         let mut planes = vec![vec![f32::NAN; nx * ny]; np];
-        let bpp = self.tiff.bytes_per_pixel();
+        let bpp = self.bytes_per_pixel();
         if rx < 1.5 && ry < 1.5 {
             // smooth upsampling: Catmull-Rom over a native window
             let wx0 = (pxl - 0.5).floor() as i64 - 1;
@@ -661,7 +732,7 @@ pub(crate) mod tests {
     #[test]
     fn real_dem_spot_checks_when_present() {
         let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("data").join(DEM_FILE);
-        if !p.exists() {
+        if !crate::mosaic::present(&p) {
             eprintln!("skipped: DEM not downloaded yet");
             return;
         }

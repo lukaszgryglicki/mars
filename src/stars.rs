@@ -178,6 +178,24 @@ impl MilkyWay {
         Ok(MilkyWay::from_rgb(info.width as usize, info.height as usize, buf))
     }
 
+    /// The picture as `convert-data` stores it (a JPEG XL set instead of the PNG, `mosaic`).
+    pub fn load_set(dir: &Path) -> io::Result<MilkyWay> {
+        let set = crate::mosaic::Mosaic::open(dir)?;
+        let l = set.layout();
+        if l.bits != 8 || l.channels != 3 {
+            return Err(bad("unexpected milky way set format"));
+        }
+        Ok(MilkyWay::from_rgb(l.width, l.height, set.read_all()?))
+    }
+
+    /// The set of this picture when there is a whole one, else the PNG itself.
+    pub fn load_any(png: &Path) -> io::Result<MilkyWay> {
+        match crate::mosaic::whole_set(png) {
+            Some((dir, _)) => MilkyWay::load_set(&dir),
+            None => MilkyWay::load(png),
+        }
+    }
+
     /// Texture coordinates (0..1) of an ICRF direction: RA 0h in the centre, RA growing to the left.
     pub fn uv(dir: V3) -> (f32, f32) {
         let ra = dir.y.atan2(dir.x).rem_euclid(TAU);
@@ -283,7 +301,7 @@ impl Sky {
             eprintln!("  {} stars", n);
         }
         let png = data_dir.join(MILKYWAY_FILE);
-        if !png.exists() {
+        if !crate::mosaic::present(&png) {
             let exr = data_dir.join(MILKYWAY_EXR);
             if exr.exists() {
                 eprintln!("reducing the Milky Way map ...");
@@ -291,11 +309,20 @@ impl Sky {
                 if let Err(e) = build_milkyway(&exr, &png) {
                     eprintln!("the Milky Way map {} cannot be reduced ({}): the sky goes without it", exr.display(), e);
                 }
+            } else if let Some((set, _)) = crate::mosaic::whole_set(&exr) {
+                // `convert-data` stored the map as JPEG XL: it is decoded to a file of the kind the reduction reads
+                eprintln!("reducing the Milky Way map (from its JPEG XL set) ...");
+                let tmp = data_dir.join("sky/_milkyway_decoded.exr");
+                let made = crate::jxl::decode_to_file(&set.join(crate::mosaic::tile_name(0, 0, 0)), &tmp, 4).and_then(|_| build_milkyway(&tmp, &png));
+                let _ = fs::remove_file(&tmp);
+                if let Err(e) = made {
+                    eprintln!("the Milky Way map {} cannot be reduced ({}): the sky goes without it", set.display(), e);
+                }
             }
         }
         // a damaged Milky Way picture must not take the stars with it
-        let milkyway = if png.exists() {
-            MilkyWay::load(&png).map_err(|e| eprintln!("the Milky Way picture {} cannot be read ({}): the sky goes without it", png.display(), e)).ok()
+        let milkyway = if crate::mosaic::present(&png) {
+            MilkyWay::load_any(&png).map_err(|e| eprintln!("the Milky Way picture {} cannot be read ({}): the sky goes without it", png.display(), e)).ok()
         } else {
             None
         };

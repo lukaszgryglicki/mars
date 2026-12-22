@@ -69,15 +69,38 @@ pub fn parse_pgm_header(b: &[u8]) -> io::Result<(usize, usize, usize)> {
     Ok((w, h, pos))
 }
 
+/// What the encoder may throw away.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Quality {
+    /// Butteraugli distance: 0.5 is close to invisible, 1.0 is the encoder's "visually lossless".
+    Distance(f32),
+    /// Every sample comes back as it went in.
+    Lossless,
+}
+
+impl Quality {
+    fn distance(self) -> f32 {
+        match self {
+            Quality::Distance(d) => d,
+            Quality::Lossless => 0.0,
+        }
+    }
+}
+
 /// Starts `cjxl` on a PGM file. `stdin` is the encoder's standard input, which it never reads: a file that holds a
 /// lock stays locked for as long as the encoder lives, whatever becomes of the program that started it.
 pub fn spawn_encode(pgm: &Path, jxl: &Path, distance: f32, effort: u8, threads: u8, stdin: Stdio) -> io::Result<Child> {
+    spawn_encode_q(pgm, jxl, Quality::Distance(distance), effort, threads, stdin)
+}
+
+/// `spawn_encode` for any picture the PNM family holds (see `write_pnm`), lossy or lossless.
+pub fn spawn_encode_q(input: &Path, jxl: &Path, quality: Quality, effort: u8, threads: u8, stdin: Stdio) -> io::Result<Child> {
     let tool = find_tool("cjxl").ok_or_else(|| bad("cjxl (libjxl tools) not found"))?;
     Command::new(tool)
-        .arg(pgm)
+        .arg(input)
         .arg(jxl)
         .arg("-d")
-        .arg(format!("{}", distance))
+        .arg(format!("{}", quality.distance()))
         .arg("-e")
         .arg(effort.to_string())
         .arg(format!("--num_threads={}", threads))
@@ -123,9 +146,240 @@ pub fn decode_gray(jxl: &Path) -> io::Result<(usize, usize, Vec<u8>)> {
     Ok((w, h, buf))
 }
 
+/// A picture as the encoder and the decoder exchange it: pixel-interleaved samples of 8 or 16 bits (16 bit samples
+/// are big-endian, as in PNM). A second or fourth channel is an alpha channel.
+pub struct Image {
+    pub w: usize,
+    pub h: usize,
+    pub channels: usize,
+    pub bits: u8,
+    pub data: Vec<u8>,
+}
+
+/// Writes pixel-interleaved samples (see `Image`) as PGM (1 channel), PPM (3) or PAM (2 or 4: with alpha), which is what
+/// `cjxl` reads; 16 bit samples keep their exact values.
+pub fn write_pnm(path: &Path, w: usize, h: usize, channels: usize, bits: u8, data: &[u8]) -> io::Result<()> {
+    let maxval = match bits {
+        8 => 255,
+        16 => 65535,
+        _ => return Err(bad("PNM holds 8 and 16 bit samples")),
+    };
+    let len = w * h * channels * (bits as usize / 8);
+    if data.len() != len {
+        return Err(bad("the samples do not fill the picture"));
+    }
+    let mut f = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(path)?);
+    match channels {
+        1 => write!(f, "P5\n{} {}\n{}\n", w, h, maxval)?,
+        3 => write!(f, "P6\n{} {}\n{}\n", w, h, maxval)?,
+        2 | 4 => write!(f, "P7\nWIDTH {}\nHEIGHT {}\nDEPTH {}\nMAXVAL {}\nTUPLTYPE {}\nENDHDR\n", w, h, channels, maxval, if channels == 2 { "GRAYSCALE_ALPHA" } else { "RGB_ALPHA" })?,
+        _ => return Err(bad("PNM holds 1 to 4 channels")),
+    }
+    f.write_all(data)?;
+    f.flush()
+}
+
+/// Parses the header of a binary PGM, PPM or PAM: (width, height, channels, bits, offset of the samples).
+pub fn parse_pnm_header(b: &[u8]) -> io::Result<(usize, usize, usize, u8, usize)> {
+    let word = |pos: &mut usize| -> io::Result<String> {
+        loop {
+            while *pos < b.len() && b[*pos].is_ascii_whitespace() {
+                *pos += 1;
+            }
+            if *pos < b.len() && b[*pos] == b'#' {
+                while *pos < b.len() && b[*pos] != b'\n' {
+                    *pos += 1;
+                }
+                continue;
+            }
+            break;
+        }
+        let s = *pos;
+        while *pos < b.len() && !b[*pos].is_ascii_whitespace() {
+            *pos += 1;
+        }
+        if s == *pos {
+            return Err(bad("truncated PNM header"));
+        }
+        Ok(String::from_utf8_lossy(&b[s..*pos]).to_string())
+    };
+    let num = |s: String| s.parse::<usize>().map_err(|_| bad("bad number in a PNM header"));
+    let mut pos = 0usize;
+    let magic = word(&mut pos)?;
+    let (w, h, channels, maxval) = match magic.as_str() {
+        "P5" | "P6" => {
+            let (w, h, maxval) = (num(word(&mut pos)?)?, num(word(&mut pos)?)?, num(word(&mut pos)?)?);
+            (w, h, if magic == "P5" { 1 } else { 3 }, maxval)
+        }
+        "P7" => {
+            let (mut w, mut h, mut depth, mut maxval) = (0, 0, 0, 0);
+            loop {
+                match word(&mut pos)?.as_str() {
+                    "ENDHDR" => break,
+                    "WIDTH" => w = num(word(&mut pos)?)?,
+                    "HEIGHT" => h = num(word(&mut pos)?)?,
+                    "DEPTH" => depth = num(word(&mut pos)?)?,
+                    "MAXVAL" => maxval = num(word(&mut pos)?)?,
+                    _ => {
+                        word(&mut pos)?;
+                    }
+                }
+            }
+            (w, h, depth, maxval)
+        }
+        _ => return Err(bad("not a PGM, PPM or PAM picture")),
+    };
+    let bits = match maxval {
+        255 => 8,
+        65535 => 16,
+        _ => return Err(bad("PNM sample range not supported")),
+    };
+    if w == 0 || h == 0 || !(1..=4).contains(&channels) {
+        return Err(bad("bad PNM size"));
+    }
+    // a single whitespace follows the last word
+    Ok((w, h, channels, bits, pos + 1))
+}
+
+/// Decodes a JXL file (any grey, colour, with or without alpha, 8 or 16 bit) through `djxl`.
+pub fn decode_image(jxl: &Path) -> io::Result<Image> {
+    let tool = find_tool("djxl").ok_or_else(|| bad("djxl (libjxl tools) not found"))?;
+    let mut child = Command::new(tool)
+        .arg(jxl)
+        .arg("-")
+        .arg("--output_format")
+        .arg("pam")
+        .arg("--num_threads=1")
+        .arg("--quiet")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut buf = Vec::new();
+    let read = match child.stdout.take() {
+        Some(mut out) => out.read_to_end(&mut buf).map(|_| ()),
+        None => Err(bad("no djxl pipe")),
+    };
+    if let Err(e) = read {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e);
+    }
+    if !child.wait()?.success() {
+        return Err(bad(format!("djxl failed on {}", jxl.display())));
+    }
+    let (w, h, channels, bits, off) = parse_pnm_header(&buf)?;
+    let len = w * h * channels * (bits as usize / 8);
+    if buf.len() < off + len {
+        return Err(bad("truncated picture from djxl"));
+    }
+    buf.drain(..off);
+    buf.truncate(len);
+    buf.shrink_to_fit();
+    Ok(Image { w, h, channels, bits, data: buf })
+}
+
+/// Decodes a JXL file into a file whose kind `djxl` takes from its name (`.exr` keeps a floating point picture).
+pub fn decode_to_file(jxl: &Path, out: &Path, threads: u8) -> io::Result<()> {
+    let tool = find_tool("djxl").ok_or_else(|| bad("djxl (libjxl tools) not found"))?;
+    let status = Command::new(tool)
+        .arg(jxl)
+        .arg(out)
+        .arg(format!("--num_threads={}", threads))
+        .arg("--quiet")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(bad(format!("djxl failed on {}", jxl.display())));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pnm_headers_of_every_kind_are_read() {
+        let mut p = Vec::new();
+        for (channels, bits, head) in [
+            (1usize, 8u8, "P5\n# a comment\n2 1\n255\n"),
+            (3, 16, "P6\n2 1\n65535\n"),
+            (2, 8, "P7\nWIDTH 2\nHEIGHT 1\nDEPTH 2\nMAXVAL 255\nTUPLTYPE GRAYSCALE_ALPHA\nENDHDR\n"),
+            (4, 16, "P7\nWIDTH 2\nHEIGHT 1\nDEPTH 4\nMAXVAL 65535\nTUPLTYPE RGB_ALPHA\nENDHDR\n"),
+        ] {
+            p.clear();
+            p.extend_from_slice(head.as_bytes());
+            p.extend_from_slice(&[7, 8, 9]);
+            let (w, h, c, b, off) = parse_pnm_header(&p).unwrap();
+            assert_eq!((w, h, c, b), (2, 1, channels, bits), "{}", head);
+            assert_eq!(&p[off..], &[7, 8, 9], "the samples start right after the header");
+        }
+        assert!(parse_pnm_header(b"P5\n2 1\n1023\n").is_err(), "10 bit samples are not read");
+        assert!(parse_pnm_header(b"P4\n2 1\n").is_err());
+        assert!(parse_pnm_header(b"P7\nWIDTH 2\nHEIGHT 1\nDEPTH 5\nMAXVAL 255\nENDHDR\n").is_err());
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("marsrover_jxl_{}_{}", std::process::id(), name));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Encodes and decodes a picture.
+    fn round_trip(dir: &Path, name: &str, w: usize, h: usize, channels: usize, bits: u8, data: &[u8], q: Quality) -> Image {
+        let (src, jxl) = (dir.join(format!("{}.pnm", name)), dir.join(format!("{}.jxl", name)));
+        write_pnm(&src, w, h, channels, bits, data).unwrap();
+        assert!(spawn_encode_q(&src, &jxl, q, 3, 1, Stdio::null()).unwrap().wait().unwrap().success());
+        decode_image(&jxl).unwrap()
+    }
+
+    #[test]
+    fn lossless_means_every_sample_for_every_layout() {
+        if !tools_available() {
+            eprintln!("skipped: cjxl/djxl missing");
+            return;
+        }
+        let dir = scratch("lossless");
+        let (w, h) = (67usize, 45usize);
+        let noise = |i: usize| ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 33) as u32;
+        for (channels, bits) in [(1usize, 8u8), (1, 16), (3, 8), (2, 8), (4, 8)] {
+            let n = w * h * channels * (bits as usize / 8);
+            let data: Vec<u8> = (0..n).map(|i| if bits == 16 { (noise(i / 2) >> (8 * (i % 2))) as u8 } else { noise(i) as u8 }).collect();
+            let back = round_trip(&dir, &format!("l{}_{}", channels, bits), w, h, channels, bits, &data, Quality::Lossless);
+            assert_eq!((back.w, back.h, back.channels, back.bits), (w, h, channels, bits));
+            assert!(back.data == data, "{} channels of {} bits came back changed", channels, bits);
+        }
+        // the extremes of a 16 bit range, which a conversion through 8 bits or through floats would not keep
+        let edge: Vec<u8> = [0u16, 1, 255, 256, 32767, 32768, 65534, 65535].iter().flat_map(|v| v.to_be_bytes()).collect();
+        assert!(round_trip(&dir, "edge", 8, 1, 1, 16, &edge, Quality::Lossless).data == edge);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn lossy_stays_within_a_small_error_and_keeps_alpha_exact() {
+        if !tools_available() {
+            eprintln!("skipped: cjxl/djxl missing");
+            return;
+        }
+        let dir = scratch("lossy");
+        let (w, h) = (96usize, 64usize);
+        let mut data = Vec::new();
+        for i in 0..w * h {
+            let (x, y) = ((i % w) as f32, (i / w) as f32);
+            data.push((128.0 + 70.0 * (x * 0.08).sin() * (y * 0.06).cos()) as u8);
+            data.push(if x < 10.0 { 0 } else { 255 });
+        }
+        let back = round_trip(&dir, "la", w, h, 2, 8, &data, Quality::Distance(1.0));
+        assert_eq!((back.channels, back.bits), (2, 8));
+        let alpha: Vec<u8> = data.chunks(2).map(|p| p[1]).collect();
+        assert!(back.data.chunks(2).map(|p| p[1]).eq(alpha.iter().copied()), "the alpha channel is exact");
+        let worst = data.chunks(2).zip(back.data.chunks(2)).filter(|(a, _)| a[1] != 0).map(|(a, b)| (a[0] as i32 - b[0] as i32).abs()).max().unwrap();
+        assert!(worst < 24, "worst error {}", worst);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn pgm_header_parsing() {

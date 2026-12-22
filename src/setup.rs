@@ -768,7 +768,7 @@ mod tests {
     #[test]
     fn the_named_places_are_where_the_elevation_model_says_they_are() {
         let data = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data");
-        if !data.join(crate::geo::DEM_FILE).exists() {
+        if !crate::mosaic::present(&data.join(crate::geo::DEM_FILE)) {
             eprintln!("SKIP: the elevation model is not downloaded");
             return;
         }

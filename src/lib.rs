@@ -12,6 +12,7 @@ pub mod charts;
 pub mod cli;
 pub mod clock;
 pub mod comms;
+pub mod convert;
 pub mod ctx;
 pub mod dev;
 pub mod entry;
@@ -26,6 +27,7 @@ pub mod ground;
 pub mod jxl;
 pub mod mappage;
 pub mod mapview;
+pub mod mosaic;
 pub mod objects;
 pub mod overview;
 pub mod pages;
@@ -83,7 +85,7 @@ pub fn run_cli() {
         return;
     }
     let mut data = std::env::var("MARS_DATA").unwrap_or_else(|_| "data".to_string());
-    if matches!(args.first().map(|s| s.as_str()), Some("prepare-sky" | "ctx-import" | "ctx-fetch" | "prepare-overview" | "check-data" | "terrain-map" | "render-test")) {
+    if matches!(args.first().map(|s| s.as_str()), Some("prepare-sky" | "ctx-import" | "ctx-fetch" | "prepare-overview" | "check-data" | "convert-data" | "terrain-map" | "render-test")) {
         match take_data_option(&mut args) {
             Ok(d) => data = d,
             Err(e) => {
@@ -229,6 +231,7 @@ pub fn run_cli() {
                 std::process::exit(1);
             }
         }
+        Some("convert-data") => std::process::exit(convert::command(&args[1..], std::path::Path::new(&data))),
         Some("terrain-map") => dev::terrain_map(&args[1..], std::path::Path::new(&data)),
         Some("render-test") => dev::render_test(&args[1..], std::path::Path::new(&data)),
         _ => std::process::exit(cli::main(&args)),

@@ -1,0 +1,1590 @@
+//! Saved games: any number of slots, each a folder `saves/slotN/` with `meta.txt` (readable summary for the slot
+//! list) and `state.bin` (the complete simulation state, checksummed). The world itself is not stored: terrain,
+//! weather and hazards are pure functions of the seed and randomness level and of the anchor of the local frame,
+//! which are part of the state.
+
+use crate::chaos::Chaos;
+use crate::comms::LinkKind;
+use crate::ground::{Ground, HorizonMask};
+use crate::objects::Catalog;
+use crate::rover::{Plan, Rover};
+use crate::sim::*;
+use crate::telemetry::*;
+use crate::util::*;
+use std::collections::{HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+const MAGIC: &[u8; 8] = b"MARSSAVE";
+const VERSION: u32 = 3;
+/// Slot 0 is the autosave; the manual slots are 1..=MAX_SLOT.
+pub const MAX_SLOT: u32 = 20;
+const REASONS: [&str; 5] = ["SOLAR CONJUNCTION", "EARTH BELOW HORIZON, NO RELAY IN VIEW", "TERRAIN MASKS EARTH, NO RELAY IN VIEW", "NO SIGNAL", "EARTH TOO LOW, NO RELAY IN VIEW"];
+
+/// Everything needed to resume a game.
+#[derive(Clone, Debug)]
+pub struct SimState {
+    pub level: f32,
+    pub seed: u64,
+    pub start_e: f64,
+    pub earth: f64,
+    pub lon: f64,
+    pub lat: f64,
+    pub heading: f64,
+    pub speed: f64,
+    pub odometer: f64,
+    pub health: f64,
+    pub dead: Option<String>,
+    pub struggle: f64,
+    pub power_use_w: f64,
+    pub plan: (f64, f64, bool, bool),
+    pub cmds: Vec<Command>,
+    pub inflight: Vec<usize>,
+    pub queue: Vec<usize>,
+    pub exec: Option<(usize, usize)>,
+    pub speed_limit: f64,
+    pub next_cmd_id: u32,
+    pub history: Vec<Stamped<[f32; NCH]>>,
+    pub next_sample_t: f64,
+    pub ring: Vec<RingPt>,
+    pub last_pose_t: f64,
+    pub track: Vec<Stamped<TrackPt>>,
+    pub log: Vec<Stamped<LogLine>>,
+    pub seen: Vec<usize>,
+    pub ignored: Vec<usize>,
+    pub scan_t: f64,
+    pub link_t: f64,
+    pub down_since: Option<f64>,
+    pub tau: f32,
+    pub blackout: Option<Blackout>,
+    pub game_over: Option<Stamped<String>>,
+    pub silent: bool,
+    /// Longitude and latitude of the origin of the local frame (where the procedural detail is anchored).
+    pub anchor: (f64, f64),
+    /// The horizon mask in use: longitude and latitude of its centre and the elevation per 10 degrees of azimuth.
+    pub mask: Option<(f64, f64, [f32; 36])>,
+    /// Real time that was given to the simulation and not yet stepped (less than one step).
+    pub step_acc: f64,
+}
+
+impl Sim {
+    pub fn state(&self) -> SimState {
+        let (lon, lat) = self.ground.to_lonlat(self.rover.x, self.rover.y);
+        SimState {
+            level: self.chaos.level(),
+            seed: self.chaos.seed,
+            start_e: self.start_e,
+            earth: self.earth,
+            lon,
+            lat,
+            heading: self.rover.heading,
+            speed: self.rover.speed,
+            odometer: self.rover.odometer,
+            health: self.rover.health,
+            dead: self.rover.dead.clone(),
+            struggle: self.rover.struggle,
+            power_use_w: self.rover.power_use_w,
+            plan: (self.rover.plan.offset, self.rover.plan.since_check, self.rover.plan.missed, self.rover.plan.fresh),
+            cmds: self.cmds.clone(),
+            inflight: self.inflight.iter().copied().collect(),
+            queue: self.queue.iter().copied().collect(),
+            exec: self.exec.map(|e| (e.cmd, e.wp)),
+            speed_limit: self.speed_limit,
+            next_cmd_id: self.next_cmd_id,
+            history: self.history.clone(),
+            next_sample_t: self.next_sample_t,
+            ring: self.ring.iter().copied().collect(),
+            last_pose_t: self.last_pose_t,
+            track: self.track.clone(),
+            log: self.log.clone(),
+            seen: self.seen.iter().copied().collect(),
+            ignored: self.ignored.iter().copied().collect(),
+            scan_t: self.scan_t,
+            link_t: self.link_t,
+            down_since: self.down_since,
+            tau: self.tau,
+            blackout: self.blackout.clone(),
+            game_over: self.game_over.clone(),
+            silent: self.silent,
+            anchor: self.ground.origin(),
+            mask: {
+                let (lon, lat) = self.ground.to_lonlat(self.mask.x, self.mask.y);
+                Some((lon, lat, self.mask.el_deg))
+            },
+            step_acc: self.step_acc,
+        }
+    }
+
+    /// Rebuilds a game. `ground` must be a local frame around the saved position (any origin will do).
+    pub fn restore(astro: Arc<crate::astro::Astro>, catalog: Arc<Catalog>, ground: Arc<dyn Ground>, st: SimState) -> Result<Sim, String> {
+        validate(&st)?;
+        let chaos = Chaos::new(st.level, st.seed);
+        let (x, y) = ground.to_xy(st.lon, st.lat);
+        let mut rover = Rover::new(&*ground, x, y, st.heading / DEG);
+        rover.heading = st.heading;
+        rover.speed = st.speed;
+        rover.odometer = st.odometer;
+        rover.health = st.health;
+        rover.dead = st.dead.clone();
+        rover.struggle = st.struggle;
+        rover.power_use_w = st.power_use_w;
+        rover.plan = Plan { offset: st.plan.0, since_check: st.plan.1, missed: st.plan.2, fresh: st.plan.3 };
+        let n = st.cmds.len();
+        if st.inflight.iter().chain(st.queue.iter()).any(|&i| i >= n) || st.exec.is_some_and(|(c, _)| c >= n) {
+            return Err("damaged save: command index out of range".to_string());
+        }
+        if st.ring.is_empty() {
+            return Err("damaged save: no poses".to_string());
+        }
+        for c in &st.cmds {
+            if matches!(&c.kind, CmdKind::Drive { wps, .. } if wps.is_empty()) {
+                return Err("damaged save: a drive command without waypoints".to_string());
+            }
+        }
+        if let Some((c, w)) = st.exec {
+            if !matches!(&st.cmds[c].kind, CmdKind::Drive { wps, .. } if w < wps.len()) {
+                return Err("damaged save: the running command is not a route".to_string());
+            }
+        }
+        let mask = match st.mask {
+            Some((lon, lat, el_deg)) => {
+                let (mx, my) = ground.to_xy(lon, lat);
+                HorizonMask { x: mx, y: my, el_deg }
+            }
+            None => HorizonMask::build(&*ground, x, y),
+        };
+        let mask_ground = ground.id();
+        let link = crate::comms::link_state(&astro, crate::clock::et_from_unix(st.link_t), st.lon, st.lat, rover.z, st.tau, &|az| mask.at(az)).ok_or("the planetary ephemeris does not cover the saved date")?;
+        let first_pending = |v: &[f64]| v.iter().position(|k| !k.is_finite()).unwrap_or(v.len());
+        let hist_unsent = first_pending(&st.history.iter().map(|s| s.known).collect::<Vec<_>>());
+        let track_unsent = first_pending(&st.track.iter().map(|s| s.known).collect::<Vec<_>>());
+        let log_unsent = first_pending(&st.log.iter().map(|s| s.known).collect::<Vec<_>>());
+        let mut pending_cmd = Vec::new();
+        for (i, c) in st.cmds.iter().enumerate() {
+            for (k, e) in c.events.iter().enumerate() {
+                if !e.known.is_finite() {
+                    pending_cmd.push((i, k));
+                }
+            }
+        }
+        let mut sim = Sim {
+            astro,
+            catalog,
+            chaos,
+            ground,
+            factory: None,
+            start_e: st.start_e,
+            earth: st.earth,
+            rover,
+            cmds: st.cmds,
+            inflight: st.inflight.into_iter().collect(),
+            queue: st.queue.into_iter().collect(),
+            exec: st.exec.map(|(cmd, wp)| Exec { cmd, wp }),
+            speed_limit: st.speed_limit,
+            history: st.history,
+            hist_unsent,
+            next_sample_t: st.next_sample_t,
+            ring: st.ring.into_iter().collect::<VecDeque<_>>(),
+            last_pose_t: st.last_pose_t,
+            track: st.track,
+            track_unsent,
+            log: st.log,
+            log_unsent,
+            pending_cmd,
+            link,
+            link_t: st.link_t,
+            down_since: st.down_since,
+            mask,
+            mask_ground,
+            tau: st.tau,
+            seen: st.seen.into_iter().collect::<HashSet<_>>(),
+            ignored: st.ignored.into_iter().collect::<HashSet<_>>(),
+            scan_t: st.scan_t,
+            next_cmd_id: st.next_cmd_id,
+            blackout: st.blackout,
+            game_over: st.game_over,
+            rebased: false,
+            ground_gen: 0,
+            silent: st.silent,
+            async_rebase: false,
+            rebase_req: None,
+            rebase_pending: false,
+            rebase_retry_t: f64::NEG_INFINITY,
+            fast_forward: false,
+            step_acc: st.step_acc,
+            ff_limit_s: FF_LIMIT_S,
+        };
+        // the link was down when the game was saved and is up now: what was stored arrives before anything new is stamped
+        if sim.link.up() && sim.has_unsent() {
+            sim.flush_downlink(sim.earth);
+            sim.down_since = None;
+        }
+        Ok(sim)
+    }
+}
+
+/// Refuses a state that no game could have produced (a hand-made or damaged file that passed its checksum): numbers
+/// that are not numbers, times that make the simulation wait for ever or catch up for ever, commands that would be
+/// delivered twice.
+fn validate(st: &SimState) -> Result<(), String> {
+    let bad = |what: &str| Err(format!("damaged save: {}", what));
+    let day = 86_400.0;
+    let scalars = [
+        st.level as f64, st.start_e, st.earth, st.lon, st.lat, st.heading, st.speed, st.odometer, st.health, st.struggle, st.power_use_w, st.plan.0, st.plan.1, st.speed_limit, st.next_sample_t, st.last_pose_t,
+        st.link_t, st.tau as f64, st.anchor.0, st.anchor.1, st.step_acc,
+    ];
+    if scalars.iter().any(|v| !v.is_finite()) || st.scan_t.is_nan() || st.down_since.is_some_and(|d| !d.is_finite()) {
+        return bad("a number is not a number");
+    }
+    if st.lat.abs() > 90.0 || st.anchor.1.abs() > 90.0 || st.lon.abs() > 360.0 || st.speed < 0.0 || st.odometer < 0.0 || !(0.0..=100.0).contains(&st.health) || st.speed_limit <= 0.0 || !(0.0..=1.0).contains(&st.step_acc) {
+        return bad("a value is out of range");
+    }
+    // the clocks of the simulation never run ahead of the game, and the sampling of sensors keeps up with it
+    if st.last_pose_t > st.earth + 1.0 || st.link_t > st.earth + 1.0 || st.scan_t > st.earth + 1.0 {
+        return bad("a clock runs ahead of the game");
+    }
+    if !st.silent && (st.next_sample_t < st.earth - day || st.next_sample_t > st.earth + day) {
+        return bad("the sensor clock is far from the game's");
+    }
+    let times_ok = |t: f64, known: f64| t.is_finite() && !known.is_nan();
+    if st.history.iter().any(|s| !times_ok(s.t, s.known)) || st.track.iter().any(|s| !times_ok(s.t, s.known) || !s.v.lon.is_finite() || !s.v.lat.is_finite()) || st.log.iter().any(|s| !times_ok(s.t, s.known)) {
+        return bad("a time is not a time");
+    }
+    if st.game_over.as_ref().is_some_and(|g| !times_ok(g.t, g.known)) {
+        return bad("a time is not a time");
+    }
+    if st.ring.iter().any(|p| !p.pose.t.is_finite() || !p.pose.lon.is_finite() || !p.pose.lat.is_finite()) || st.ring.windows(2).any(|w| w[1].pose.t < w[0].pose.t) {
+        return bad("the poses are not in order");
+    }
+    if let Some(b) = &st.blackout {
+        if !b.from.is_finite() || b.to.is_some_and(|t| !t.is_finite()) || !b.shown_s.is_finite() || !b.skipped_s.is_finite() {
+            return bad("a time is not a time");
+        }
+    }
+    let mut ids = HashSet::new();
+    for c in &st.cmds {
+        let kind_ok = match &c.kind {
+            CmdKind::Drive { wps, speed } => speed.is_finite() && wps.iter().all(|w| w.0.is_finite() && w.1.is_finite() && w.1.abs() <= 90.0),
+            CmdKind::Speed(v) => v.is_finite(),
+            CmdKind::Stop | CmdKind::Cancel(_) => true,
+        };
+        if !kind_ok || !c.sent.is_finite() || !c.arrive.is_finite() || c.events.iter().any(|e| !times_ok(e.t, e.known)) {
+            return bad("a command is not a command");
+        }
+        if !ids.insert(c.id) || c.id >= st.next_cmd_id {
+            return bad("command numbers repeat");
+        }
+    }
+    // each command is in at most one place: on its way, waiting, or running
+    let mut placed = HashSet::new();
+    let places = st.inflight.iter().chain(st.queue.iter()).copied().chain(st.exec.map(|(c, _)| c));
+    if places.into_iter().any(|i| !placed.insert(i)) {
+        return bad("a command is in two places");
+    }
+    Ok(())
+}
+
+// -------------------------------------------------------------------------------------------------
+// binary codec
+
+struct W(Vec<u8>);
+
+impl W {
+    fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+    fn bool(&mut self, v: bool) {
+        self.u8(v as u8);
+    }
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn f32(&mut self, v: f32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn f64(&mut self, v: f64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn len(&mut self, n: usize) {
+        self.u32(n as u32);
+    }
+    fn str(&mut self, s: &str) {
+        self.len(s.len());
+        self.0.extend_from_slice(s.as_bytes());
+    }
+    fn opt_f64(&mut self, v: Option<f64>) {
+        self.bool(v.is_some());
+        self.f64(v.unwrap_or(0.0));
+    }
+    fn opt_str(&mut self, v: &Option<String>) {
+        self.bool(v.is_some());
+        if let Some(s) = v {
+            self.str(s);
+        }
+    }
+}
+
+struct R<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+type Res<T> = Result<T, String>;
+
+impl<'a> R<'a> {
+    fn take(&mut self, n: usize) -> Res<&'a [u8]> {
+        if self.i + n > self.b.len() {
+            return Err("damaged save: truncated".to_string());
+        }
+        let s = &self.b[self.i..self.i + n];
+        self.i += n;
+        Ok(s)
+    }
+    fn u8(&mut self) -> Res<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn bool(&mut self) -> Res<bool> {
+        Ok(self.u8()? != 0)
+    }
+    fn u32(&mut self) -> Res<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> Res<u64> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn f32(&mut self) -> Res<f32> {
+        Ok(f32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn f64(&mut self) -> Res<f64> {
+        Ok(f64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    /// A length that cannot exceed what is left of the file (each element needs at least `min` bytes).
+    fn len(&mut self, min: usize) -> Res<usize> {
+        let n = self.u32()? as usize;
+        if n.saturating_mul(min.max(1)) > self.b.len() - self.i {
+            return Err("damaged save: bad length".to_string());
+        }
+        Ok(n)
+    }
+    fn str(&mut self) -> Res<String> {
+        let n = self.len(1)?;
+        String::from_utf8(self.take(n)?.to_vec()).map_err(|_| "damaged save: bad text".to_string())
+    }
+    fn opt_f64(&mut self) -> Res<Option<f64>> {
+        let some = self.bool()?;
+        let v = self.f64()?;
+        Ok(some.then_some(v))
+    }
+    fn opt_str(&mut self) -> Res<Option<String>> {
+        if self.bool()? {
+            Ok(Some(self.str()?))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+fn fnv64(data: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn put_state(w: &mut W, s: &CmdState) {
+    match s {
+        CmdState::InFlight => w.u8(0),
+        CmdState::Received => w.u8(1),
+        CmdState::Executing => w.u8(2),
+        CmdState::Completed => w.u8(3),
+        CmdState::Aborted(m) => {
+            w.u8(4);
+            w.str(m);
+        }
+        CmdState::Cancelled => w.u8(5),
+    }
+}
+
+fn get_state(r: &mut R) -> Res<CmdState> {
+    Ok(match r.u8()? {
+        0 => CmdState::InFlight,
+        1 => CmdState::Received,
+        2 => CmdState::Executing,
+        3 => CmdState::Completed,
+        4 => CmdState::Aborted(r.str()?),
+        5 => CmdState::Cancelled,
+        _ => return Err("damaged save: command state".to_string()),
+    })
+}
+
+fn put_pose(w: &mut W, p: &RingPt) {
+    let q = &p.pose;
+    w.f64(q.t);
+    w.f64(q.lon);
+    w.f64(q.lat);
+    for v in [q.alt, q.heading, q.pitch, q.roll, q.speed, p.use_w, p.health] {
+        w.f32(v);
+    }
+    w.bool(q.link_up);
+}
+
+fn get_pose(r: &mut R) -> Res<RingPt> {
+    let (t, lon, lat) = (r.f64()?, r.f64()?, r.f64()?);
+    let (alt, heading, pitch, roll, speed, use_w, health) = (r.f32()?, r.f32()?, r.f32()?, r.f32()?, r.f32()?, r.f32()?, r.f32()?);
+    let link_up = r.bool()?;
+    Ok(RingPt { pose: Pose { t, lon, lat, alt, heading, pitch, roll, speed, link_up }, use_w, health })
+}
+
+pub fn encode(s: &SimState) -> Vec<u8> {
+    let mut w = W(Vec::with_capacity(s.history.len() * 160 + s.ring.len() * 60 + 4096));
+    w.0.extend_from_slice(MAGIC);
+    w.u32(VERSION);
+    w.f32(s.level);
+    w.u64(s.seed);
+    for v in [s.start_e, s.earth, s.lon, s.lat, s.heading, s.speed, s.odometer, s.health, s.struggle, s.power_use_w, s.plan.0, s.plan.1, s.speed_limit, s.next_sample_t, s.last_pose_t, s.scan_t, s.link_t] {
+        w.f64(v);
+    }
+    w.bool(s.plan.2);
+    w.bool(s.plan.3);
+    w.opt_str(&s.dead);
+    w.u32(s.next_cmd_id);
+    w.f32(s.tau);
+    w.opt_f64(s.down_since);
+    w.bool(s.silent);
+    w.len(s.cmds.len());
+    for c in &s.cmds {
+        w.u32(c.id);
+        match &c.kind {
+            CmdKind::Drive { wps, speed } => {
+                w.u8(0);
+                w.f64(*speed);
+                w.len(wps.len());
+                for &(lo, la) in wps {
+                    w.f64(lo);
+                    w.f64(la);
+                }
+            }
+            CmdKind::Stop => w.u8(1),
+            CmdKind::Speed(v) => {
+                w.u8(2);
+                w.f64(*v);
+            }
+            CmdKind::Cancel(id) => {
+                w.u8(3);
+                w.u32(*id);
+            }
+        }
+        w.f64(c.sent);
+        w.f64(c.arrive);
+        w.len(c.events.len());
+        for e in &c.events {
+            w.f64(e.t);
+            w.f64(e.known);
+            match &e.v {
+                CmdEvent::State(st) => {
+                    w.u8(0);
+                    put_state(&mut w, st);
+                }
+                CmdEvent::Reached(n) => {
+                    w.u8(1);
+                    w.u32(*n as u32);
+                }
+            }
+        }
+    }
+    for list in [&s.inflight, &s.queue, &s.seen, &s.ignored] {
+        w.len(list.len());
+        for &i in list {
+            w.u32(i as u32);
+        }
+    }
+    w.bool(s.exec.is_some());
+    let (ec, ew) = s.exec.unwrap_or((0, 0));
+    w.u32(ec as u32);
+    w.u32(ew as u32);
+    w.len(s.history.len());
+    for h in &s.history {
+        w.f64(h.t);
+        w.f64(h.known);
+        for &v in h.v.iter() {
+            w.f32(v);
+        }
+    }
+    w.len(s.ring.len());
+    for p in &s.ring {
+        put_pose(&mut w, p);
+    }
+    w.len(s.track.len());
+    for t in &s.track {
+        w.f64(t.t);
+        w.f64(t.known);
+        w.f64(t.v.lon);
+        w.f64(t.v.lat);
+        w.f32(t.v.alt);
+    }
+    w.len(s.log.len());
+    for l in &s.log {
+        w.f64(l.t);
+        w.f64(l.known);
+        w.u8(match l.v.level {
+            Level::Info => 0,
+            Level::Warn => 1,
+            Level::Alert => 2,
+        });
+        w.str(&l.v.text);
+    }
+    match &s.blackout {
+        Some(b) => {
+            w.bool(true);
+            w.f64(b.from);
+            w.opt_f64(b.to);
+            w.f64(b.shown_s);
+            w.f64(b.skipped_s);
+            w.u8(REASONS.iter().position(|r| *r == b.reason).unwrap_or(3) as u8);
+        }
+        None => w.bool(false),
+    }
+    match &s.game_over {
+        Some(g) => {
+            w.bool(true);
+            w.f64(g.t);
+            w.f64(g.known);
+            w.str(&g.v);
+        }
+        None => w.bool(false),
+    }
+    w.f64(s.anchor.0);
+    w.f64(s.anchor.1);
+    match &s.mask {
+        Some((lon, lat, el)) => {
+            w.bool(true);
+            w.f64(*lon);
+            w.f64(*lat);
+            for &v in el {
+                w.f32(v);
+            }
+        }
+        None => w.bool(false),
+    }
+    w.f64(s.step_acc);
+    let sum = fnv64(&w.0);
+    w.u64(sum);
+    w.0
+}
+
+pub fn decode(bytes: &[u8]) -> Res<SimState> {
+    if bytes.len() < 28 || &bytes[..8] != MAGIC {
+        return Err("not a saved game".to_string());
+    }
+    let (body, tail) = bytes.split_at(bytes.len() - 8);
+    if fnv64(body) != u64::from_le_bytes(tail.try_into().unwrap()) {
+        return Err("damaged save: checksum mismatch".to_string());
+    }
+    let mut r = R { b: body, i: 8 };
+    let version = r.u32()?;
+    if !(1..=VERSION).contains(&version) {
+        return Err(format!("save version {} is not supported", version));
+    }
+    let level = r.f32()?;
+    let seed = r.u64()?;
+    let mut f = [0.0f64; 17];
+    for v in f.iter_mut() {
+        *v = r.f64()?;
+    }
+    let (plan_missed, plan_fresh) = (r.bool()?, r.bool()?);
+    let dead = r.opt_str()?;
+    let next_cmd_id = r.u32()?;
+    let tau = r.f32()?;
+    let down_since = r.opt_f64()?;
+    let silent = r.bool()?;
+    let ncmd = r.len(24)?;
+    let mut cmds = Vec::with_capacity(ncmd);
+    for _ in 0..ncmd {
+        let id = r.u32()?;
+        let kind = match r.u8()? {
+            0 => {
+                let speed = r.f64()?;
+                let n = r.len(16)?;
+                let mut wps = Vec::with_capacity(n);
+                for _ in 0..n {
+                    wps.push((r.f64()?, r.f64()?));
+                }
+                CmdKind::Drive { wps, speed }
+            }
+            1 => CmdKind::Stop,
+            2 => CmdKind::Speed(r.f64()?),
+            3 => CmdKind::Cancel(r.u32()?),
+            _ => return Err("damaged save: command kind".to_string()),
+        };
+        let (sent, arrive) = (r.f64()?, r.f64()?);
+        let ne = r.len(17)?;
+        let mut events = Vec::with_capacity(ne);
+        for _ in 0..ne {
+            let (t, known) = (r.f64()?, r.f64()?);
+            let v = match r.u8()? {
+                0 => CmdEvent::State(get_state(&mut r)?),
+                1 => CmdEvent::Reached(r.u32()? as usize),
+                _ => return Err("damaged save: command event".to_string()),
+            };
+            events.push(Stamped { t, known, v });
+        }
+        cmds.push(Command { id, kind, sent, arrive, events });
+    }
+    let mut lists: [Vec<usize>; 4] = Default::default();
+    for l in lists.iter_mut() {
+        let n = r.len(4)?;
+        for _ in 0..n {
+            l.push(r.u32()? as usize);
+        }
+    }
+    let [inflight, queue, seen, ignored] = lists;
+    let has_exec = r.bool()?;
+    let (ec, ew) = (r.u32()? as usize, r.u32()? as usize);
+    let nh = r.len(16 + 4 * NCH)?;
+    let mut history = Vec::with_capacity(nh);
+    for _ in 0..nh {
+        let (t, known) = (r.f64()?, r.f64()?);
+        let mut v = [0.0f32; NCH];
+        for x in v.iter_mut() {
+            *x = r.f32()?;
+        }
+        history.push(Stamped { t, known, v });
+    }
+    let np = r.len(53)?;
+    let mut ring = Vec::with_capacity(np);
+    for _ in 0..np {
+        ring.push(get_pose(&mut r)?);
+    }
+    let nt = r.len(36)?;
+    let mut track = Vec::with_capacity(nt);
+    for _ in 0..nt {
+        let (t, known, lon, lat, alt) = (r.f64()?, r.f64()?, r.f64()?, r.f64()?, r.f32()?);
+        track.push(Stamped { t, known, v: TrackPt { lon, lat, alt } });
+    }
+    let nl = r.len(21)?;
+    let mut log = Vec::with_capacity(nl);
+    for _ in 0..nl {
+        let (t, known) = (r.f64()?, r.f64()?);
+        let level = match r.u8()? {
+            0 => Level::Info,
+            1 => Level::Warn,
+            _ => Level::Alert,
+        };
+        let text = r.str()?;
+        log.push(Stamped { t, known, v: LogLine { level, text } });
+    }
+    let blackout = if r.bool()? {
+        let (from, to, shown_s, skipped_s) = (r.f64()?, r.opt_f64()?, r.f64()?, r.f64()?);
+        let reason = REASONS[(r.u8()? as usize).min(REASONS.len() - 1)];
+        Some(Blackout { from, to, shown_s, reason, skipped_s })
+    } else {
+        None
+    };
+    let game_over = if r.bool()? {
+        let (t, known, v) = (r.f64()?, r.f64()?, r.str()?);
+        Some(Stamped { t, known, v })
+    } else {
+        None
+    };
+    // version 1 saves have no anchor (the frame was centred on the rover) and no horizon mask
+    let (anchor, mask) = if version >= 2 {
+        let anchor = (r.f64()?, r.f64()?);
+        let mask = if r.bool()? {
+            let (lon, lat) = (r.f64()?, r.f64()?);
+            let mut el = [0.0f32; 36];
+            for v in el.iter_mut() {
+                *v = r.f32()?;
+            }
+            Some((lon, lat, el))
+        } else {
+            None
+        };
+        (anchor, mask)
+    } else {
+        ((f[2], f[3]), None)
+    };
+    // saves before version 3 do not know the remainder of a step
+    let step_acc = if version >= 3 { r.f64()? } else { 0.0 };
+    Ok(SimState {
+        level,
+        seed,
+        start_e: f[0],
+        earth: f[1],
+        lon: f[2],
+        lat: f[3],
+        heading: f[4],
+        speed: f[5],
+        odometer: f[6],
+        health: f[7],
+        dead,
+        struggle: f[8],
+        power_use_w: f[9],
+        plan: (f[10], f[11], plan_missed, plan_fresh),
+        cmds,
+        inflight,
+        queue,
+        exec: has_exec.then_some((ec, ew)),
+        speed_limit: f[12],
+        next_cmd_id,
+        history,
+        next_sample_t: f[13],
+        ring,
+        last_pose_t: f[14],
+        track,
+        log,
+        seen,
+        ignored,
+        scan_t: f[15],
+        link_t: f[16],
+        down_since,
+        tau,
+        blackout,
+        game_over,
+        silent,
+        anchor,
+        mask,
+        step_acc,
+    })
+}
+
+// -------------------------------------------------------------------------------------------------
+// slots on disk
+
+#[derive(Clone, Debug)]
+pub struct SlotInfo {
+    pub slot: u32,
+    pub label: String,
+    /// Wall-clock time of the save (UTC text).
+    pub saved: String,
+    /// Earth date of the game at the time of the save.
+    pub game_time: String,
+    pub lon: f64,
+    pub lat: f64,
+    pub odometer_km: f64,
+    pub health: f64,
+    pub level: f32,
+    pub dead: bool,
+}
+
+pub fn slot_dir(root: &Path, slot: u32) -> PathBuf {
+    root.join(format!("slot{}", slot))
+}
+
+fn meta_text(s: &SimState, label: &str) -> String {
+    format!(
+        "label={}\nsaved={}\ngame_time={}\nlon={:.6}\nlat={:.6}\nodometer_km={:.3}\nhealth={:.1}\nlevel={}\nseed={}\ncommands={}\ndead={}\n",
+        label.replace('\n', " "),
+        crate::clock::format_utc(crate::clock::now_unix()),
+        crate::clock::format_utc(s.earth),
+        s.lon,
+        s.lat,
+        s.odometer / 1000.0,
+        s.health,
+        s.level,
+        s.seed,
+        s.cmds.len(),
+        s.dead.is_some()
+    )
+}
+
+pub fn save_slot(sim: &Sim, root: &Path, slot: u32, label: &str) -> Result<(), String> {
+    save_state(&sim.state(), root, slot, label)
+}
+
+static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Writes `bytes` to a file of its own beside `path` (`<name>.tmp-<process>-<number>`) and flushes it to disk: two
+/// programs saving at once never write into the same file.
+fn write_beside(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    use std::io::Write;
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let tmp = path.with_file_name(format!("{}.tmp-{}-{}", name, std::process::id(), WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    match std::fs::File::create(&tmp).and_then(|mut f| f.write_all(bytes).and_then(|_| f.sync_all())) {
+        Ok(()) => Ok(tmp),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(format!("cannot write {}: {}", tmp.display(), e))
+        }
+    }
+}
+
+/// Replaces the files (name, content) of `dir`. Every file is written out beside its place first, and only then are
+/// they renamed over the old ones: a file that cannot be written (the disk is full) fails the save with all of them as
+/// they were, and a reader sees an old file or a new one, never a mix.
+fn replace_files(dir: &Path, files: &[(&str, &[u8])]) -> Result<(), String> {
+    let mut written: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut outcome = Ok(());
+    for (name, bytes) in files {
+        let path = dir.join(name);
+        match write_beside(&path, bytes) {
+            Ok(tmp) => written.push((tmp, path)),
+            Err(e) => {
+                outcome = Err(e);
+                break;
+            }
+        }
+    }
+    if outcome.is_ok() {
+        outcome = written.iter().try_for_each(|(tmp, path)| std::fs::rename(tmp, path).map_err(|e| format!("cannot finish the save: {}", e)));
+    }
+    // nothing stays behind that was not renamed
+    for (tmp, _) in &written {
+        let _ = std::fs::remove_file(tmp);
+    }
+    outcome
+}
+
+/// The lock of a slot: an advisory lock (`flock`) on a file in its directory, held while the files of the slot are
+/// replaced or removed. Programs (and threads) that save into one slot at the same time then take turns, and the two
+/// files of the slot always come from the same save.
+struct SlotLock(#[allow(dead_code)] std::fs::File);
+
+const LOCK_FILE: &str = "save.lock";
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+impl SlotLock {
+    fn take(dir: &Path) -> Result<SlotLock, String> {
+        SlotLock::take_for(dir, LOCK_WAIT)
+    }
+
+    fn take_for(dir: &Path, wait: std::time::Duration) -> Result<SlotLock, String> {
+        let path = dir.join(LOCK_FILE);
+        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).map_err(|e| format!("cannot open {}: {}", path.display(), e))?;
+        let t0 = std::time::Instant::now();
+        loop {
+            match file.try_lock() {
+                Err(std::fs::TryLockError::WouldBlock) if t0.elapsed() < wait => std::thread::sleep(std::time::Duration::from_millis(10)),
+                Err(std::fs::TryLockError::WouldBlock) => return Err(format!("{} is being saved by another program", dir.display())),
+                // a file system that cannot lock: saving goes on as it always did
+                Ok(()) | Err(std::fs::TryLockError::Error(_)) => return Ok(SlotLock(file)),
+            }
+        }
+    }
+}
+
+fn save_state(state: &SimState, root: &Path, slot: u32, label: &str) -> Result<(), String> {
+    if slot > MAX_SLOT {
+        return Err(format!("slot {} does not exist (0..{})", slot, MAX_SLOT));
+    }
+    let dir = slot_dir(root, slot);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+    let _lock = SlotLock::take(&dir)?;
+    replace_files(&dir, &[("state.bin", &encode(state)[..]), ("meta.txt", meta_text(state, label).as_bytes())])
+}
+
+pub fn load_slot(root: &Path, slot: u32) -> Result<SimState, String> {
+    let path = slot_dir(root, slot).join("state.bin");
+    let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    decode(&bytes)
+}
+
+/// Whether a file of a slot directory is one of the game's own: the two files of a save, what an interrupted save
+/// left beside them (`state.bin.tmp-<process>-<number>`, see `write_beside`) and the lock.
+fn is_slot_file(name: &str) -> bool {
+    let temporary = |base: &str| {
+        name.strip_prefix(base).and_then(|r| r.strip_prefix(".tmp-")).is_some_and(|r| {
+            let parts: Vec<&str> = r.split('-').collect();
+            parts.len() == 2 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()))
+        })
+    };
+    name == "state.bin" || name == "meta.txt" || name == LOCK_FILE || temporary("state.bin") || temporary("meta.txt")
+}
+
+pub fn delete_slot(root: &Path, slot: u32) -> Result<(), String> {
+    let dir = slot_dir(root, slot);
+    // (a directory that cannot be looked at is not one that is not there)
+    match dir.try_exists() {
+        Ok(false) => return Ok(()),
+        Ok(true) => {}
+        Err(e) => return Err(format!("cannot look at {}: {}", dir.display(), e)),
+    }
+    // the lock file and the directory stay: a save that waits for the lock has that very file open and writes into that
+    // very directory, so removing either would lose the save, or let two programs write the slot at once
+    let _lock = SlotLock::take(&dir)?;
+    // the state goes first, and a state that stays stops the delete: a slot that is still listed keeps its summary
+    let state = dir.join("state.bin");
+    match std::fs::remove_file(&state) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(format!("cannot remove {}: {}", state.display(), err)),
+        _ => {}
+    }
+    let mut failed = None;
+    for e in std::fs::read_dir(&dir).map_err(|e| format!("cannot read {}: {}", dir.display(), e))? {
+        let e = e.map_err(|e| format!("cannot read {}: {}", dir.display(), e))?;
+        let name = e.file_name().to_string_lossy().to_string();
+        if name != LOCK_FILE && is_slot_file(&name) {
+            match std::fs::remove_file(e.path()) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                    failed.get_or_insert(format!("cannot remove {}: {}", e.path().display(), err));
+                }
+                _ => {}
+            }
+        }
+    }
+    failed.map_or(Ok(()), Err)
+}
+
+pub fn list_slots(root: &Path) -> Vec<SlotInfo> {
+    let mut out = Vec::new();
+    for slot in 0..=MAX_SLOT {
+        let dir = slot_dir(root, slot);
+        if !dir.join("state.bin").exists() {
+            continue;
+        }
+        let meta = std::fs::read_to_string(dir.join("meta.txt")).unwrap_or_default();
+        let get = |k: &str| meta.lines().find_map(|l| l.strip_prefix(&format!("{}=", k))).unwrap_or("").to_string();
+        let num = |k: &str| get(k).parse::<f64>().unwrap_or(0.0);
+        out.push(SlotInfo {
+            slot,
+            label: get("label"),
+            saved: get("saved"),
+            game_time: get("game_time"),
+            lon: num("lon"),
+            lat: num("lat"),
+            odometer_km: num("odometer_km"),
+            health: num("health"),
+            level: num("level") as f32,
+            dead: get("dead") == "true",
+        });
+    }
+    out
+}
+
+/// First free manual slot.
+pub fn next_free_slot(root: &Path) -> Option<u32> {
+    (1..=MAX_SLOT).find(|s| !slot_dir(root, *s).join("state.bin").exists())
+}
+
+impl LinkKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            LinkKind::None => "NO LINK",
+            LinkKind::Direct => "DIRECT",
+            LinkKind::Relay => "RELAY",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::*;
+    use crate::ground::FnGround;
+    use crate::sim::tests::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let d = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/_work").join(name);
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_saved_game_resumes_exactly() {
+        let Some(a) = astro() else { return };
+        let (lon, lat) = (77.0, 0.0);
+        let mut start = unix_from_ymdhms(2021, 3, 10, 0, 0, 0.0);
+        loop {
+            let flat = |_az: f64| 0.0;
+            if (0..90).all(|k| crate::comms::link_state(&a, et_from_unix(start + k as f64 * 60.0), lon, lat, 0.0, 0.5, &flat).unwrap().up()) {
+                break;
+            }
+            start += 600.0;
+        }
+        let mut sim = flat_sim(&a, lon, lat, start, Chaos::deterministic());
+        let wp = destination(lon, lat, 30.0, 4000.0);
+        sim.send_drive(vec![wp], 4.0).unwrap();
+        let c2 = destination(lon, lat, 90.0, 300.0);
+        sim.send_drive(vec![c2, wp], 3.0).unwrap();
+        for _ in 0..(2 * 900) {
+            sim.update(0.5);
+        }
+        assert!(sim.rover().odometer > 100.0);
+        sim.send_cancel(2).unwrap();
+
+        let dir = temp_dir("save_test");
+        save_slot(&sim, &dir, 3, "test game").unwrap();
+        let slots = list_slots(&dir);
+        assert_eq!(slots.len(), 1);
+        assert_eq!((slots[0].slot, slots[0].label.as_str()), (3, "test game"));
+        assert!(slots[0].odometer_km > 0.05 && !slots[0].dead);
+        assert_eq!(next_free_slot(&dir), Some(1));
+
+        let st = load_slot(&dir, 3).unwrap();
+        let mut b = Sim::restore(a.clone(), Arc::new(Catalog::builtin()), Arc::new(FnGround::flat(lon, lat, 0.0)), st).unwrap();
+        assert_eq!(b.earth_time(), sim.earth_time());
+        assert_eq!(b.history.len(), sim.history.len());
+        assert_eq!(b.cmds.len(), sim.cmds.len());
+        assert_eq!(b.cmds[0].events, sim.cmds[0].events);
+        assert_eq!(b.log.len(), sim.log.len());
+        assert_eq!(b.track.len(), sim.track.len());
+        assert!((b.rover().odometer - sim.rover().odometer).abs() < 1e-9);
+        // both continue identically (flat ground, level 0)
+        for _ in 0..(2 * 1700) {
+            sim.update(0.5);
+            b.update(0.5);
+        }
+        assert!((b.rover().odometer - sim.rover().odometer).abs() < 0.5, "{} vs {}", b.rover().odometer, sim.rover().odometer);
+        let (pa, pb) = (sim.truth_pose(), b.truth_pose());
+        assert!(dist_bearing(pa.lon, pa.lat, pb.lon, pb.lat).0 < 1.0);
+        assert_eq!(b.cmds.iter().map(|c| c.truth_state().clone()).collect::<Vec<_>>(), sim.cmds.iter().map(|c| c.truth_state().clone()).collect::<Vec<_>>());
+        assert_eq!(b.history.len(), sim.history.len());
+        assert_eq!(b.history.last().unwrap().t, sim.history.last().unwrap().t);
+        assert_eq!(b.history.last().unwrap().v[ch::PRESSURE], sim.history.last().unwrap().v[ch::PRESSURE]);
+        delete_slot(&dir, 3).unwrap();
+        assert!(list_slots(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saves_into_one_slot_at_the_same_time_never_mix_and_leave_nothing_behind() {
+        let Some(a) = astro() else { return };
+        let start = unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0);
+        let states: Vec<SimState> = [(0.5, 1u64), (1.5, 2u64)]
+            .iter()
+            .map(|&(level, seed)| {
+                let mut sim = flat_sim(&a, 77.0, 0.0, start, Chaos::new(level, seed));
+                for _ in 0..1500 {
+                    sim.update(0.5);
+                }
+                sim.state()
+            })
+            .collect();
+        let dir = temp_dir("save_race");
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let reads = std::sync::atomic::AtomicU32::new(0);
+        std::thread::scope(|s| {
+            let writers: Vec<_> = (0..4)
+                .map(|w| {
+                    let (states, dir) = (&states, &dir);
+                    s.spawn(move || {
+                        for _ in 0..40 {
+                            save_state(&states[w % 2], dir, 5, "race").unwrap();
+                        }
+                    })
+                })
+                .collect();
+            let reader = s.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    if slot_dir(&dir, 5).join("state.bin").exists() {
+                        let st = load_slot(&dir, 5).expect("a save that is being replaced is read as a whole, old or new");
+                        assert!(st.seed == 1 || st.seed == 2);
+                        reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+            });
+            // the reader is stopped whatever became of the writers
+            let results: Vec<_> = writers.into_iter().map(|w| w.join()).collect();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            let read = reader.join();
+            for r in results {
+                r.unwrap();
+            }
+            read.unwrap();
+        });
+        assert!(reads.load(std::sync::atomic::Ordering::Relaxed) > 0);
+        let mut names: Vec<_> = std::fs::read_dir(slot_dir(&dir, 5)).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        names.sort();
+        assert_eq!(names, vec!["meta.txt", "save.lock", "state.bin"], "no temporary file is left");
+        // both files are from one save
+        let (st, meta) = (load_slot(&dir, 5).unwrap(), std::fs::read_to_string(slot_dir(&dir, 5).join("meta.txt")).unwrap());
+        assert!(meta.contains(&format!("seed={}\n", st.seed)) && meta.contains(&format!("level={}\n", st.level)), "{} against seed {} level {}", meta, st.seed, st.level);
+        // a save that cannot be finished leaves nothing behind either (here a directory sits where the save belongs)
+        let blocked = slot_dir(&dir, 6);
+        std::fs::create_dir_all(blocked.join("state.bin")).unwrap();
+        assert!(save_state(&states[0], &dir, 6, "blocked").is_err());
+        let mut left: Vec<_> = std::fs::read_dir(&blocked).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        left.sort();
+        assert_eq!(left, vec!["save.lock", "state.bin"]);
+        std::fs::remove_dir(blocked.join("state.bin")).unwrap();
+        // deleting a slot removes what an interrupted save left in it
+        std::fs::write(blocked.join("state.bin.tmp-123-4"), b"half").unwrap();
+        std::fs::write(blocked.join("meta.txt.tmp-123-5"), b"half").unwrap();
+        delete_slot(&dir, 6).unwrap();
+        let left: Vec<_> = std::fs::read_dir(&blocked).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(left, vec!["save.lock"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleting_a_slot_removes_its_own_files_only() {
+        let dir = temp_dir("save_delete");
+        let slot = slot_dir(&dir, 3);
+        std::fs::create_dir_all(&slot).unwrap();
+        let ours = ["state.bin", "meta.txt", "save.lock", "state.bin.tmp-123-4", "meta.txt.tmp-5-67"];
+        let not_ours = ["state.bin.bak", "meta.txt.old", "state.bin.tmp-x-1", "state.bin.tmp-1", "state.bin.tmp-1-2-3", "meta.txt.tmp--2", "notes.txt"];
+        for n in ours.iter().chain(&not_ours) {
+            std::fs::write(slot.join(n), b"x").unwrap();
+        }
+        delete_slot(&dir, 3).unwrap();
+        let mut left: Vec<_> = std::fs::read_dir(&slot).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        left.sort();
+        // the lock file stays, see `delete_slot`
+        let mut want: Vec<String> = not_ours.iter().map(|n| n.to_string()).chain(["save.lock".to_string()]).collect();
+        want.sort();
+        assert_eq!(left, want);
+        assert!(list_slots(&dir).is_empty(), "the slot is gone for the game");
+        // with nothing else in it the lock file is all that stays
+        for n in not_ours {
+            std::fs::remove_file(slot.join(n)).unwrap();
+        }
+        std::fs::write(slot.join("state.bin"), b"x").unwrap();
+        delete_slot(&dir, 3).unwrap();
+        let left: Vec<_> = std::fs::read_dir(&slot).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(left, vec!["save.lock"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_delete_keeps_the_lock_file_that_a_waiting_save_has_open() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = temp_dir("save_delete_lock");
+        let slot = slot_dir(&dir, 4);
+        std::fs::create_dir_all(&slot).unwrap();
+        std::fs::write(slot.join("state.bin"), b"x").unwrap();
+        std::fs::write(slot.join("notes.txt"), b"not the game's").unwrap();
+        drop(SlotLock::take(&slot).unwrap());
+        let before = std::fs::metadata(slot.join("save.lock")).unwrap().ino();
+        delete_slot(&dir, 4).unwrap();
+        // a save that waited for the lock holds this very file; another one must meet the same file
+        assert_eq!(std::fs::metadata(slot.join("save.lock")).unwrap().ino(), before);
+        std::fs::remove_file(slot.join("notes.txt")).unwrap();
+        delete_slot(&dir, 4).unwrap();
+        assert_eq!(std::fs::metadata(slot.join("save.lock")).unwrap().ino(), before, "also when nothing else is left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_delete_that_cannot_remove_the_games_files_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("save_delete_fails");
+        let slot = slot_dir(&dir, 2);
+        std::fs::create_dir_all(&slot).unwrap();
+        for n in ["state.bin", "meta.txt"] {
+            std::fs::write(slot.join(n), b"x").unwrap();
+        }
+        drop(SlotLock::take(&slot).unwrap());
+        std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // the super-user can remove files from any directory
+        if std::fs::write(slot.join("probe"), b"x").is_ok() {
+            std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            eprintln!("skipped: the directory cannot be made read-only for this user");
+            return;
+        }
+        let result = delete_slot(&dir, 2);
+        std::fs::set_permissions(&slot, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let e = result.expect_err("nothing could be removed, so the delete did not happen");
+        assert!(e.contains("cannot remove") && (e.contains("state.bin") || e.contains("meta.txt")), "{}", e);
+        assert_eq!(list_slots(&dir).len(), 1, "the slot is still there");
+        // once it can be done, it is
+        delete_slot(&dir, 2).unwrap();
+        assert!(list_slots(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_save_that_cannot_be_written_out_leaves_the_slot_as_it_was() {
+        let dir = temp_dir("save_all_or_nothing");
+        let slot = slot_dir(&dir, 1);
+        std::fs::create_dir_all(&slot).unwrap();
+        std::fs::write(slot.join("state.bin"), b"old state").unwrap();
+        std::fs::write(slot.join("meta.txt"), b"old summary").unwrap();
+        let names = || {
+            let mut n: Vec<String> = std::fs::read_dir(&slot).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+            n.sort();
+            n
+        };
+        // the second file cannot be written (a full disk is the same): the first one must not be replaced all the same
+        let e = replace_files(&slot, &[("state.bin", b"new state"), ("missing/meta.txt", b"new summary")]).unwrap_err();
+        assert!(e.contains("cannot write"), "{}", e);
+        assert_eq!(std::fs::read(slot.join("state.bin")).unwrap(), b"old state");
+        assert_eq!(std::fs::read(slot.join("meta.txt")).unwrap(), b"old summary");
+        assert_eq!(names(), vec!["meta.txt", "state.bin"], "no temporary file stays behind");
+        // when both can be written, both are replaced
+        replace_files(&slot, &[("state.bin", b"new state"), ("meta.txt", b"new summary")]).unwrap();
+        assert_eq!(std::fs::read(slot.join("state.bin")).unwrap(), b"new state");
+        assert_eq!(std::fs::read(slot.join("meta.txt")).unwrap(), b"new summary");
+        assert_eq!(names(), vec!["meta.txt", "state.bin"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_delete_that_cannot_look_at_the_slot_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("save_delete_no_access");
+        let slot = slot_dir(&dir, 2);
+        std::fs::create_dir_all(&slot).unwrap();
+        std::fs::write(slot.join("state.bin"), b"x").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // the super-user looks everywhere
+        let blind = slot.metadata().is_err();
+        let result = if blind { Some(delete_slot(&dir, 2)) } else { None };
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let Some(result) = result else {
+            let _ = std::fs::remove_dir_all(&dir);
+            eprintln!("skipped: the directory cannot be hidden from this user");
+            return;
+        };
+        let e = result.expect_err("nothing could be looked at, so nothing was deleted");
+        assert!(e.contains("cannot look at"), "{}", e);
+        assert_eq!(list_slots(&dir).len(), 1, "the slot is still there");
+        delete_slot(&dir, 2).unwrap();
+        assert!(list_slots(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_save_whose_summary_cannot_be_written_leaves_the_old_slot_whole() {
+        let Some(a) = astro() else { return };
+        let start = unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0);
+        let old = flat_sim(&a, 77.0, 0.0, start, Chaos::new(1.0, 3)).state();
+        let mut new = old.clone();
+        new.odometer += 1234.0;
+        let dir = temp_dir("save_summary_fails");
+        let slot = slot_dir(&dir, 6);
+        save_state(&old, &dir, 6, "old").unwrap();
+        let (old_bytes, old_meta) = (std::fs::read(slot.join("state.bin")).unwrap(), std::fs::read(slot.join("meta.txt")).unwrap());
+        // every name the summary could be written under is taken by a directory (other tests save at the same time and
+        // move the counter on, so a good many names are blocked)
+        let first = WRITES.load(std::sync::atomic::Ordering::Relaxed);
+        let blocked: Vec<PathBuf> = (first..first + 400).map(|n| slot.join(format!("meta.txt.tmp-{}-{}", std::process::id(), n))).collect();
+        for b in &blocked {
+            std::fs::create_dir(b).unwrap();
+        }
+        let e = save_state(&new, &dir, 6, "new").unwrap_err();
+        assert!(e.contains("cannot write"), "{}", e);
+        assert_eq!(std::fs::read(slot.join("state.bin")).unwrap(), old_bytes, "the state was replaced although the save failed");
+        assert_eq!(std::fs::read(slot.join("meta.txt")).unwrap(), old_meta);
+        assert!(load_slot(&dir, 6).unwrap().odometer < new.odometer);
+        for b in &blocked {
+            std::fs::remove_dir(b).unwrap();
+        }
+        let left: Vec<String> = std::fs::read_dir(&slot).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).filter(|n| n.contains(".tmp-")).collect();
+        assert!(left.is_empty(), "temporary files stay behind: {:?}", left);
+        save_state(&new, &dir, 6, "new").unwrap();
+        assert_eq!(load_slot(&dir, 6).unwrap().odometer, new.odometer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_delete_waits_for_a_save_that_holds_the_slot() {
+        let dir = temp_dir("save_delete_waits");
+        let slot = slot_dir(&dir, 5);
+        std::fs::create_dir_all(&slot).unwrap();
+        for n in ["state.bin", "meta.txt"] {
+            std::fs::write(slot.join(n), b"x").unwrap();
+        }
+        let held = SlotLock::take(&slot).unwrap();
+        std::thread::scope(|s| {
+            let deleter = s.spawn(|| delete_slot(&dir, 5));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(!deleter.is_finished() && slot.join("state.bin").exists(), "the delete waits for the save");
+            drop(held);
+            deleter.join().unwrap().unwrap();
+        });
+        assert!(list_slots(&dir).is_empty() && !slot.join("meta.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_delete_that_cannot_remove_the_state_leaves_the_summary_of_the_slot() {
+        let dir = temp_dir("save_delete_state_stays");
+        let slot = slot_dir(&dir, 3);
+        // whatever sits at the name of the state and cannot be removed as a file keeps the slot listed
+        std::fs::create_dir_all(slot.join("state.bin")).unwrap();
+        std::fs::write(slot.join("meta.txt"), b"label=kept\n").unwrap();
+        let e = delete_slot(&dir, 3).expect_err("the state could not be removed");
+        assert!(e.contains("cannot remove") && e.contains("state.bin"), "{}", e);
+        assert_eq!(std::fs::read_to_string(slot.join("meta.txt")).unwrap(), "label=kept\n", "the slot is listed, so it keeps its summary");
+        assert_eq!(list_slots(&dir).len(), 1);
+        // once the state is an ordinary file again the delete goes through
+        std::fs::remove_dir_all(slot.join("state.bin")).unwrap();
+        std::fs::write(slot.join("state.bin"), b"x").unwrap();
+        delete_slot(&dir, 3).unwrap();
+        assert!(list_slots(&dir).is_empty() && !slot.join("meta.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_save_that_waits_while_the_slot_is_deleted_is_not_lost() {
+        let Some(a) = astro() else { return };
+        let start = unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0);
+        let state = flat_sim(&a, 77.0, 0.0, start, Chaos::new(1.0, 3)).state();
+        let dir = temp_dir("save_vs_delete");
+        let slot = slot_dir(&dir, 4);
+        std::fs::create_dir_all(&slot).unwrap();
+        for round in 0..20 {
+            let held = SlotLock::take(&slot).unwrap();
+            std::thread::scope(|s| {
+                let saver = s.spawn(|| save_state(&state, &dir, 4, "racing"));
+                let deleter = s.spawn(|| delete_slot(&dir, 4));
+                // both are waiting for the lock when it is let go; which one gets it first is not known
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                drop(held);
+                saver.join().unwrap().unwrap_or_else(|e| panic!("round {}: the save was lost: {}", round, e));
+                deleter.join().unwrap().unwrap();
+            });
+            // the slot is either saved whole or deleted, never half
+            let listed = list_slots(&dir);
+            let gone = !slot.join("state.bin").exists() && !slot.join("meta.txt").exists();
+            assert!(gone == listed.is_empty() && (gone || (listed.len() == 1 && slot.join("meta.txt").exists() && load_slot(&dir, 4).is_ok())), "round {}", round);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_save_waits_while_another_program_is_saving_into_the_slot() {
+        let Some(a) = astro() else { return };
+        let start = unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0);
+        let state = flat_sim(&a, 77.0, 0.0, start, Chaos::new(1.0, 3)).state();
+        let dir = temp_dir("save_lock");
+        let slot = slot_dir(&dir, 7);
+        std::fs::create_dir_all(&slot).unwrap();
+        let held = SlotLock::take(&slot).unwrap();
+        assert!(SlotLock::take_for(&slot, std::time::Duration::from_millis(60)).is_err(), "the wait ends");
+        std::thread::scope(|s| {
+            let saver = s.spawn(|| save_state(&state, &dir, 7, "waiting"));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(!saver.is_finished(), "the save waits for the lock");
+            assert!(!slot.join("state.bin").exists());
+            drop(held);
+            saver.join().unwrap().unwrap();
+        });
+        assert!(slot.join("state.bin").exists() && slot.join("meta.txt").exists());
+        // the lock is free again, and a delete takes it too
+        drop(SlotLock::take_for(&slot, std::time::Duration::from_millis(60)).unwrap());
+        delete_slot(&dir, 7).unwrap();
+        assert!(list_slots(&dir).is_empty() && slot.join("save.lock").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Restores a state on a flat ground around its position.
+    fn restore_state(a: &Arc<crate::astro::Astro>, st: SimState) -> Result<Sim, String> {
+        let ground = Arc::new(FnGround::flat(st.lon, st.lat, 0.0));
+        Sim::restore(a.clone(), Arc::new(Catalog::builtin()), ground, st)
+    }
+
+    /// A game on its way: two commands are in flight, the link is up.
+    fn busy_sim(a: &Arc<crate::astro::Astro>) -> Sim {
+        let (lon, lat) = (77.0, 0.0);
+        let start = linked_start(a, lon, lat, unix_from_ymdhms(2021, 3, 10, 0, 0, 0.0), 90);
+        let mut sim = flat_sim(a, lon, lat, start, Chaos::deterministic());
+        sim.send_drive(vec![destination(lon, lat, 90.0, 500.0)], 3.0).unwrap();
+        sim.send_stop().unwrap();
+        for _ in 0..40 {
+            sim.update(0.5);
+        }
+        sim
+    }
+
+    #[test]
+    fn a_save_that_no_game_could_have_made_is_refused() {
+        let Some(a) = astro() else { return };
+        let good = busy_sim(&a).state();
+        assert!(restore_state(&a, good.clone()).is_ok());
+        let cases: Vec<(&str, fn(&mut SimState))> = vec![
+            ("a sensor clock at minus infinity (the game froze)", |s| s.next_sample_t = f64::NEG_INFINITY),
+            ("a sensor clock days behind", |s| s.next_sample_t = s.earth - 3.0 * 86_400.0),
+            ("a heading that is not a number", |s| s.heading = f64::NAN),
+            ("a pose clock ahead of the game", |s| s.last_pose_t = s.earth + 1e6),
+            ("a link clock ahead of the game", |s| s.link_t = s.earth + 1e6),
+            ("a step remainder of seven seconds", |s| s.step_acc = 7.0),
+            ("a latitude of 123 degrees", |s| s.lat = 123.0),
+            ("a negative speed limit", |s| s.speed_limit = -1.0),
+            ("the same command twice on its way", |s| s.inflight = vec![0, 0]),
+            ("a command on its way and in the queue", |s| {
+                s.inflight = vec![0];
+                s.queue = vec![0];
+            }),
+            ("repeated command numbers", |s| s.cmds[1].id = s.cmds[0].id),
+            ("a command counter behind the commands", |s| s.next_cmd_id = 1),
+            ("poses out of order", |s| {
+                let n = s.ring.len();
+                s.ring.swap(0, n - 1);
+            }),
+            ("a time that is not a number in the history", |s| s.history[3].t = f64::NAN),
+            ("a waypoint that is not a number", |s| {
+                if let CmdKind::Drive { wps, .. } = &mut s.cmds[0].kind {
+                    wps[0].0 = f64::NAN;
+                }
+            }),
+        ];
+        for (what, change) in cases {
+            let mut s = good.clone();
+            change(&mut s);
+            let e = restore_state(&a, s).err().unwrap_or_else(|| panic!("{} was accepted", what));
+            assert!(e.contains("damaged save"), "{}: {}", what, e);
+        }
+        // a game that has used up its command numbers refuses the next command instead of overflowing
+        let mut s = good.clone();
+        s.next_cmd_id = u32::MAX;
+        let mut full = restore_state(&a, s).unwrap();
+        assert!(full.send_stop().is_err());
+    }
+
+    #[test]
+    fn a_game_loaded_with_the_link_up_gets_what_was_stored_while_it_was_down() {
+        let Some(a) = astro() else { return };
+        let mut st = busy_sim(&a).state();
+        // what the rover reported while it could not be heard: no time at which Earth knows it
+        let n = st.history.len();
+        for s in st.history.iter_mut().skip(n - 30) {
+            s.known = NEVER;
+        }
+        st.track.last_mut().unwrap().known = NEVER;
+        for l in st.log.iter_mut().rev().take(3) {
+            l.known = NEVER;
+        }
+        st.cmds[0].events.last_mut().unwrap().known = NEVER;
+        // the saved link had been checked a while before: after the load it is up, and no change of the link follows
+        st.link_t = st.earth - 100.0;
+        let mut b = restore_state(&a, st.clone()).unwrap();
+        b.update(0.5);
+        assert!(b.history.iter().all(|s| s.known.is_finite()), "stored sensor data is delivered");
+        assert!(b.track.iter().all(|s| s.known.is_finite()));
+        assert!(b.log.iter().all(|s| s.known.is_finite()));
+        assert!(b.cmds[0].events.iter().all(|e| e.known.is_finite()));
+        assert!(!b.has_unsent());
+        // checked a moment before the save, so that the next check is some seconds away: the stored data is delivered
+        // at the load, before the first new report is stamped, and the reports arrive in the order they were made
+        st.link_t = st.earth - 1.0;
+        let mut c = restore_state(&a, st).unwrap();
+        assert!(!c.has_unsent(), "delivered at the load");
+        for _ in 0..60 {
+            c.update(0.5);
+        }
+        assert!(c.history.windows(2).all(|w| w[0].known <= w[1].known), "sensor data arrives in order");
+        assert!(c.track.windows(2).all(|w| w[0].known <= w[1].known), "the track arrives in order");
+    }
+
+    #[test]
+    fn the_remainder_of_a_step_survives_a_save() {
+        let Some(a) = astro() else { return };
+        let mut sim = busy_sim(&a);
+        sim.update(0.06);
+        let mut b = restore_state(&a, decode(&encode(&sim.state())).unwrap()).unwrap();
+        // 0.06 + 0.05 s are one whole step of 0.1 s, whether or not the game was saved in between
+        let t0 = sim.earth_time();
+        sim.update(0.05);
+        b.update(0.05);
+        // (times are seconds since 1970: a few hundred nanoseconds are all a number of that size can tell apart)
+        assert!((sim.earth_time() - t0 - 0.1).abs() < 1e-5);
+        assert_eq!(sim.earth_time(), b.earth_time());
+    }
+
+    #[test]
+    fn a_save_of_the_version_before_knows_no_step_remainder() {
+        let Some(a) = astro() else { return };
+        let st = busy_sim(&a).state();
+        let v3 = encode(&st);
+        // version 2 is version 3 without the remainder at the end
+        let mut v2 = v3[..v3.len() - 16].to_vec();
+        v2[8..12].copy_from_slice(&2u32.to_le_bytes());
+        let sum = fnv64(&v2);
+        v2.extend_from_slice(&sum.to_le_bytes());
+        let back = decode(&v2).unwrap();
+        assert_eq!((back.step_acc, back.earth, back.cmds.len()), (0.0, st.earth, st.cmds.len()));
+        assert!(restore_state(&a, back).is_ok());
+    }
+
+    #[test]
+    fn damaged_saves_are_rejected_not_trusted() {
+        let Some(a) = astro() else { return };
+        let sim = flat_sim(&a, 77.0, 0.0, unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0), Chaos::new(0.755, 99));
+        let bytes = encode(&sim.state());
+        let st = decode(&bytes).unwrap();
+        assert_eq!((st.level, st.seed), (0.755, 99));
+        assert_eq!(st.history.len(), sim.history.len());
+        let mut bad = bytes.clone();
+        bad[100] ^= 0x40;
+        assert!(decode(&bad).unwrap_err().contains("checksum"));
+        assert!(decode(&bytes[..bytes.len() / 2]).is_err());
+        assert!(decode(b"hello").is_err());
+        assert!(decode(&[]).is_err());
+        let mut wrong = bytes.clone();
+        wrong[8] = 9;
+        assert!(decode(&wrong).is_err());
+    }
+
+    #[test]
+    fn the_frame_anchor_and_the_horizon_mask_survive_a_save_in_any_frame() {
+        let Some(a) = astro() else { return };
+        let (lon, lat) = (77.0, 0.0);
+        let mut sim = flat_sim(&a, lon, lat, unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0), Chaos::default());
+        // a ridge to the east so that the mask is not flat
+        sim.mask.el_deg = std::array::from_fn(|i| if (6..12).contains(&i) { 12.5 } else { 0.5 });
+        let st = decode(&encode(&sim.state())).unwrap();
+        assert_eq!(st.anchor, sim.ground().origin());
+        let (mlon, mlat, el) = st.mask.expect("the mask is saved");
+        assert_eq!(el, sim.mask.el_deg);
+        // restored on a ground whose frame is somewhere else: the same ridge in the same place
+        let other: Arc<dyn Ground> = Arc::new(FnGround::flat(lon + 0.002, lat - 0.001, 0.0));
+        let b = Sim::restore(a.clone(), Arc::new(Catalog::builtin()), other, st).unwrap();
+        let (rlon, rlat) = b.ground().to_lonlat(b.mask.x, b.mask.y);
+        assert!((rlon - mlon).abs() < 1e-9 && (rlat - mlat).abs() < 1e-9);
+        assert_eq!(b.mask.el_deg, el);
+        let (pa, pb) = (sim.truth_pose(), b.truth_pose());
+        assert!(dist_bearing(pa.lon, pa.lat, pb.lon, pb.lat).0 < 0.01, "the rover stays where it was");
+    }
+
+    #[test]
+    fn a_save_with_impossible_commands_is_refused_instead_of_crashing_later() {
+        let Some(a) = astro() else { return };
+        let (lon, lat) = (77.0, 0.0);
+        let start = linked_start(&a, lon, lat, unix_from_ymdhms(2021, 3, 10, 0, 0, 0.0), 10);
+        let mut sim = flat_sim(&a, lon, lat, start, Chaos::deterministic());
+        sim.send_stop().unwrap();
+        let st = sim.state();
+        let restore = |st: SimState| Sim::restore(a.clone(), Arc::new(Catalog::builtin()), Arc::new(FnGround::flat(lon, lat, 0.0)), st);
+        assert!(restore(st.clone()).is_ok());
+        let mut bad = st.clone();
+        bad.inflight.clear();
+        bad.exec = Some((0, 0));
+        assert!(restore(bad).err().unwrap().contains("not a route"));
+        let mut bad = st;
+        bad.cmds[0].kind = CmdKind::Drive { wps: vec![], speed: 1.0 };
+        assert!(restore(bad).err().unwrap().contains("without waypoints"));
+    }
+
+    #[test]
+    fn a_blackout_in_progress_and_a_lost_rover_survive_a_save() {
+        let Some(a) = astro() else { return };
+        let (lon, lat) = (77.0, 45.0);
+        let from = unix_from_ymdhms(2021, 3, 10, 0, 0, 0.0);
+        let mut t = from;
+        let mut set = None;
+        while set.is_none() && t < from + 86_400.0 {
+            match next_link_change(&a, lon, lat, t, 7200.0) {
+                Some((tc, false)) => set = Some(tc),
+                Some((tc, true)) => t = tc + 60.0,
+                None => t += 7200.0,
+            }
+        }
+        let set = set.unwrap();
+        let owlt = flat_sim(&a, lon, lat, set - 300.0, Chaos::deterministic()).owlt();
+        let mut sim = flat_sim(&a, lon, lat, set + owlt - 60.0, Chaos::deterministic());
+        while sim.blackout().is_none() {
+            sim.update(0.5);
+        }
+        sim.blackout_tick(5.0, 0.001);
+        let st = decode(&encode(&sim.state())).unwrap();
+        assert!(st.blackout.is_some());
+        let mut b = Sim::restore(a.clone(), Arc::new(Catalog::builtin()), Arc::new(FnGround::flat(lon, lat, 0.0)), st).unwrap();
+        assert!(b.blackout().is_some());
+        let mut real = 0.0;
+        while b.blackout().is_some() && real < 200.0 {
+            b.blackout_tick(1.0, 0.05);
+            real += 1.0;
+        }
+        assert!(b.blackout().is_none(), "the restored blackout finishes");
+        assert!(b.pose_at(b.view_time()).link_up);
+        // sim.pending data flushed after the restore: nothing is stuck at NEVER
+        assert!(b.history.iter().all(|h| h.known.is_finite() || h.t > b.earth_time() - 10.0));
+    }
+}

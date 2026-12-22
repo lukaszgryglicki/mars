@@ -1,0 +1,810 @@
+//! Terrain: a clipmap of 13 toroidal height/attribute grids (cell 0.125 m .. 512 m) around the rover, filled from the
+//! real rasters (DEM, Viking colour, THEMIS, CTX) and extended below their resolution by seeded procedural detail
+//! (fractal relief, dunes and ripples, craters, boulders). The terrain is a pure function of position and `Chaos`.
+//! Procedural detail is keyed on the metres of the `World` frame, which stays fixed for a game; the map windows
+//! (`Region`) are re-centred on the rover as it drives, without changing the ground.
+
+use crate::chaos::Chaos;
+use crate::ctx::{CtxStore, Sampler};
+use crate::region::Region;
+use crate::util::*;
+use rayon::prelude::*;
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
+
+pub const N: usize = 512;
+const MASK: i64 = (N as i64) - 1;
+pub const LEVELS: usize = 13;
+pub const CELL0: f64 = 0.125;
+/// A level is re-centred when the camera is this many cells away from the middle of its window.
+const RECENTRE_CELLS: i64 = 48;
+/// Cells (from the camera) up to which a level is used for rendering.
+pub const USE_CELLS: f64 = 160.0;
+
+pub const MAT_REGOLITH: u8 = 0;
+pub const MAT_SAND: u8 = 1;
+pub const MAT_ROCK: u8 = 2;
+pub const MAT_ICE: u8 = 3;
+
+/// Azimuthal equidistant map around the world origin: x east, y north, metres.
+#[derive(Clone, Copy, Debug)]
+pub struct World {
+    pub lon0: f64,
+    pub lat0: f64,
+    sin0: f64,
+    cos0: f64,
+}
+
+impl World {
+    pub fn new(lon0: f64, lat0: f64) -> World {
+        let lat0 = lat0.clamp(-89.9, 89.9);
+        let (sin0, cos0) = (lat0 * DEG).sin_cos();
+        World { lon0: wrap180(lon0), lat0, sin0, cos0 }
+    }
+
+    pub fn to_lonlat(&self, x: f64, y: f64) -> (f64, f64) {
+        let rho = x.hypot(y);
+        if rho < 1e-9 {
+            return (self.lon0, self.lat0);
+        }
+        let (sc, cc) = (rho / R_MARS).sin_cos();
+        let lat = (cc * self.sin0 + y * sc * self.cos0 / rho).clamp(-1.0, 1.0).asin();
+        let dlon = (x * sc).atan2(rho * self.cos0 * cc - y * self.sin0 * sc);
+        (wrap180(self.lon0 + dlon / DEG), lat / DEG)
+    }
+
+    pub fn to_xy(&self, lon: f64, lat: f64) -> (f64, f64) {
+        let (p, dl) = (lat * DEG, wrap180(lon - self.lon0) * DEG);
+        let (sp, cp) = p.sin_cos();
+        let hav = ((p - self.lat0 * DEG) / 2.0).sin().powi(2) + self.cos0 * cp * (dl / 2.0).sin().powi(2);
+        let c = 2.0 * hav.sqrt().min(1.0).asin();
+        let k = if c < 1e-9 { 1.0 } else { c / c.sin() };
+        (R_MARS * k * cp * dl.sin(), R_MARS * k * (self.cos0 * sp - self.sin0 * cp * dl.cos()))
+    }
+}
+
+/// One terrain sample. Albedo is stored as sqrt(linear reflectance) per channel.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Cell {
+    pub h: f32,
+    pub rgb: [u8; 3],
+    /// Thermal inertia / 4 (SI units).
+    pub ti: u8,
+    /// Radar roughness.
+    pub rough: u8,
+    pub mat: u8,
+    /// Fraction of boulders (0..255).
+    pub rock: u8,
+    /// Dust cover (0..255).
+    pub dust: u8,
+}
+
+pub fn enc_albedo(a: f32) -> u8 {
+    (a.clamp(0.0, 1.0).sqrt() * 255.0 + 0.5) as u8
+}
+pub fn dec_albedo(v: u8) -> f32 {
+    let f = v as f32 / 255.0;
+    f * f
+}
+
+fn sstep(e0: f64, e1: f64, x: f64) -> f64 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// How much warmer than its surroundings the night-time infrared mosaic shows a place (in units of 22 DN, at most 1.5
+/// either way); neutral where the mosaic has no data, in the window or around it.
+fn thermal_anomaly(near: f32, far: f32) -> f64 {
+    let a = (near - far) / 22.0;
+    if a.is_nan() {
+        0.0
+    } else {
+        a.clamp(-1.5, 1.5) as f64
+    }
+}
+
+fn rot(x: f64, y: f64, a: f64) -> (f64, f64) {
+    let (s, c) = a.sin_cos();
+    (x * c - y * s, x * s + y * c)
+}
+
+const ROCK_CLASSES: usize = 7;
+const CRATER_CLASSES: usize = 8;
+const OCTAVES: usize = 12;
+
+/// Procedural terrain function: map data in, detailed cells out.
+pub struct Generator {
+    pub world: World,
+    pub region: Region,
+    pub ctx: Arc<CtxStore>,
+    pub chaos: Chaos,
+    seed_fbm: u32,
+    seed_misc: u32,
+    seed_rock: [u32; ROCK_CLASSES],
+    seed_crater: [u32; CRATER_CLASSES],
+    amp: [f32; OCTAVES],
+}
+
+impl Generator {
+    pub fn new(world: World, region: Region, ctx: Arc<CtxStore>, chaos: Chaos) -> Generator {
+        let mut amp = [0.0f32; OCTAVES];
+        for (o, a) in amp.iter_mut().enumerate() {
+            *a = 1.1 * ((400.0 / 2f64.powi(o as i32) / 100.0) as f32).powf(0.9);
+        }
+        let mut seed_rock = [0u32; ROCK_CLASSES];
+        for (c, s) in seed_rock.iter_mut().enumerate() {
+            *s = chaos.feature_seed(c as i64, 0x5100 + c as u32);
+        }
+        let mut seed_crater = [0u32; CRATER_CLASSES];
+        for (c, s) in seed_crater.iter_mut().enumerate() {
+            *s = chaos.feature_seed(c as i64, 0x5200 + c as u32);
+        }
+        Generator {
+            world,
+            region,
+            ctx,
+            chaos,
+            seed_fbm: chaos.feature_seed(0, 0x5300),
+            seed_misc: chaos.feature_seed(1, 0x5301),
+            seed_rock,
+            seed_crater,
+            amp,
+        }
+    }
+
+    /// Fractal relief between 400 m and the cell size.
+    fn fractal(&self, x: f64, y: f64, cell: f64, rf: f32) -> f32 {
+        let mut h = 0.0f32;
+        let mut lam = 400.0f64;
+        for o in 0..OCTAVES {
+            if lam < 2.2 * cell {
+                break;
+            }
+            let (u, v) = rot(x, y, 0.7 * o as f64 + 0.3);
+            let n = vnoise(u / lam, v / lam, self.seed_fbm.wrapping_add(o as u32 * 7919)) - 0.5;
+            h += 2.0 * self.amp[o] * rf * n;
+            lam *= 0.5;
+        }
+        h
+    }
+
+    /// Wind-formed ripples and dunes where the ground is sandy.
+    fn aeolian(&self, x: f64, y: f64, cell: f64, sandy: f32) -> f32 {
+        if sandy < 0.03 {
+            return 0.0;
+        }
+        let wind = self.chaos.noise(x / 60_000.0, y / 60_000.0, 0x5400) as f64 * std::f64::consts::TAU;
+        let (s, c) = wind.sin_cos();
+        let along = x * s + y * c;
+        let mut h = 0.0f32;
+        let lam_d = 45.0 + 70.0 * self.chaos.noise(x / 25_000.0, y / 25_000.0, 0x5401) as f64;
+        if cell < lam_d / 2.5 {
+            let mask = sstep(0.45, 0.65, self.chaos.noise(x / 7_000.0, y / 7_000.0, 0x5402) as f64) as f32 * sandy * sandy;
+            if mask > 0.01 {
+                let warp = 0.45 * (vnoise(x / (2.0 * lam_d), y / (2.0 * lam_d), self.seed_misc) as f64 - 0.5);
+                let u = along / lam_d + warp;
+                let saw = (u - u.floor()) as f32;
+                // gentle windward slope, steep slip face
+                let prof = if saw < 0.75 { saw / 0.75 } else { (1.0 - saw) / 0.25 };
+                h += mask * 0.05 * lam_d as f32 * (prof - 0.5);
+            }
+        }
+        let lam_r = 3.4;
+        if cell < lam_r / 2.3 {
+            let warp = 0.35 * (vnoise(x / 8.0, y / 8.0, self.seed_misc ^ 77) as f64 - 0.5);
+            let u = along / lam_r + warp;
+            h += sandy * 0.07 * ((std::f64::consts::TAU * u).sin() as f32 * 0.8 + (2.0 * std::f64::consts::TAU * u + 1.3).sin() as f32 * 0.2);
+        }
+        h
+    }
+
+    /// Small impact craters from 6 m to 1.5 km: (height change, boulder boost).
+    fn craters(&self, x: f64, y: f64, cell: f64, density: f64) -> (f32, f32) {
+        let (mut dh, mut boost) = (0.0f32, 1.0f32);
+        for c in 0..CRATER_CLASSES {
+            let dc = 6.0 * 2f64.powi(c as i32);
+            if dc < 3.0 * cell {
+                continue;
+            }
+            let s = 4.0 * dc;
+            let (ix, iy) = ((x / s).floor() as i64, (y / s).floor() as i64);
+            let seed = self.seed_crater[c];
+            let p = 12.0 * 3e-4 * density;
+            if hash2f(ix, iy, seed) as f64 >= p {
+                continue;
+            }
+            let u = |n: i64| hash2f(ix, iy, seed ^ (0x9E37 * n as u32 + 1)) as f64;
+            let d = dc * (1.0 + u(1));
+            let r_max = 0.5 * d * 1.4;
+            let cx = (ix as f64 + 0.5 + (u(2) - 0.5) * (1.0 - 2.0 * r_max / s)) * s;
+            let cy = (iy as f64 + 0.5 + (u(3) - 0.5) * (1.0 - 2.0 * r_max / s)) * s;
+            let r = ((x - cx).powi(2) + (y - cy).powi(2)).sqrt() / (0.5 * d);
+            if r > 1.4 {
+                continue;
+            }
+            let fresh = 0.25 + 0.75 * u(4) * u(4);
+            let depth = 0.19 * d * fresh;
+            let rim = 0.045 * d * fresh;
+            let bowl = if r < 1.0 { -depth * (1.0 - r * r) } else { 0.0 };
+            let ridge = rim * (-((r - 1.0) / 0.22).powi(2)).exp();
+            dh += ((bowl + ridge) * sstep(1.4, 1.05, r)) as f32;
+            if r < 1.35 {
+                boost += (2.5 * fresh * (1.0 - 0.5 * r.min(1.0))) as f32;
+            }
+        }
+        (dh, boost)
+    }
+
+    /// Boulders from 0.25 m: (height above ground, rock tone 0..1 or -1 for none).
+    fn rocks(&self, x: f64, y: f64, cell: f64, k: f32) -> (f32, f32) {
+        // the landing site is chosen clear of big boulders
+        let r0 = x.hypot(y);
+        let q = 1.79 + 0.152 / k as f64;
+        let big = k as f64 / 0.1;
+        let (mut best_h, mut tone) = (0.0f32, -1.0f32);
+        for c in 0..ROCK_CLASSES {
+            let ds = 0.25 * 2f64.powi(c as i32);
+            if ds < 2.0 * cell || (ds > 0.9 && r0 < 12.0 + 3.0 * ds) {
+                continue;
+            }
+            // fraction of the ground covered by rocks with a diameter in [ds, 2 ds)
+            let frac = if c < 4 {
+                k as f64 * ((-q * ds).exp() - (-q * 2.0 * ds).exp())
+            } else {
+                0.0004 * big * (4.0 / ds).powf(1.6)
+            };
+            let s = 2.2 * 2.0 * ds;
+            let p = frac * (s * s) / (std::f64::consts::FRAC_PI_4 * 2.25 * ds * ds);
+            let (ix, iy) = ((x / s).floor() as i64, (y / s).floor() as i64);
+            let seed = self.seed_rock[c];
+            if hash2f(ix, iy, seed) as f64 >= p {
+                continue;
+            }
+            let u = |n: i64| hash2f(ix, iy, seed ^ (0x7F4A * n as u32 + 3)) as f64;
+            let d = ds * (1.0 + u(1));
+            let cx = (ix as f64 + 0.5 + (u(2) - 0.5) * (1.0 - d / s)) * s;
+            let cy = (iy as f64 + 0.5 + (u(3) - 0.5) * (1.0 - d / s)) * s;
+            let r = ((x - cx).powi(2) + (y - cy).powi(2)).sqrt() / (0.5 * d);
+            if r >= 1.0 {
+                continue;
+            }
+            let height = d * (0.22 + 0.3 * u(4));
+            let h = height * (1.0 - r * r).powf(0.55);
+            if h as f32 > best_h {
+                best_h = h as f32;
+                tone = u(5) as f32;
+            }
+        }
+        (best_h, tone)
+    }
+
+    /// Everything about the ground at one place; `cell_m` is the size of the cell being filled.
+    pub fn cell(&self, x: f64, y: f64, cell_m: f64, sm: &mut Sampler) -> Cell {
+        let (lon, lat) = self.world.to_lonlat(x, y);
+        let reg = &self.region;
+        // the 200 m window serves the surroundings, the 800 m window the rest; they are cross-faded where they meet
+        // (measured from the centre of the windows, which need not be the origin of the frame)
+        let d_reg = {
+            let dy = (lat - reg.lat) * M_PER_DEG;
+            let dx = wrap180(lon - reg.lon) * M_PER_DEG * (0.5 * (lat + reg.lat) * DEG).cos();
+            dx.hypot(dy)
+        };
+        let w_far = sstep(46_000.0, 58_000.0, d_reg) as f32;
+        let fetch = |dem_l: &crate::region::Layer, rgb_l: Option<&crate::region::Layer>| {
+            // base colour from the Viking mosaic
+            let (mr, mg, mb) = match rgb_l {
+                Some(l) => (l.sample(0, lon, lat), l.sample(1, lon, lat), l.sample(2, lon, lat)),
+                None => (118.0, 92.0, 62.0),
+            };
+            (dem_l.sample_cubic(0, lon, lat), dem_l.slope(0, lon, lat), mr, mg, mb)
+        };
+        let (dem, slope, mr, mg, mb) = if w_far <= 0.0 {
+            fetch(&reg.dem_near, reg.rgb_near.as_ref())
+        } else if w_far >= 1.0 {
+            fetch(&reg.dem_far, reg.rgb_far.as_ref())
+        } else {
+            let (a, b) = (fetch(&reg.dem_near, reg.rgb_near.as_ref()), fetch(&reg.dem_far, reg.rgb_far.as_ref()));
+            (lerp(a.0, b.0, w_far), lerp(a.1, b.1, w_far), lerp(a.2, b.2, w_far), lerp(a.3, b.3, w_far), lerp(a.4, b.4, w_far))
+        };
+        let lin = |v: f32| (v / 255.0).clamp(0.0, 1.0).powi(2) * 1.12;
+        // the Viking colour mosaic is too blue for natural colour: pull blue down to the dust spectrum
+        let (mut ar, mut ag, mut ab) = (lin(mr), lin(mg), lin(mb) * 0.55);
+
+        // brightness detail from CTX (5 m) where the tile is present, else procedural patchiness
+        let footprint = cell_m.max(0.5);
+        let patch = 1.0 + 0.5 * (self.chaos.noise(x / 55.0, y / 55.0, 0x5500) - 0.5);
+        let detail = match (sm.sample(lon, lat, footprint), sm.sample(lon, lat, 90.0)) {
+            (Some(v), Some(ov)) => (v / ov.max(8.0)).clamp(0.45, 2.1),
+            _ => patch,
+        };
+        let micro = if cell_m < 8.0 { 1.0 + 0.3 * (vnoise(x / 1.7, y / 1.7, self.seed_misc ^ 91) - 0.5) + 0.2 * (vnoise(x / 0.45, y / 0.45, self.seed_misc ^ 92) - 0.5) } else { 1.0 };
+        let shade = detail * micro;
+        ar *= shade;
+        ag *= shade;
+        ab *= shade;
+        let lum = 0.3 * ar + 0.55 * ag + 0.15 * ab;
+
+        // surface classes from brightness, slope and a little noise
+        let terrain_noise = self.chaos.noise(x / 4000.0, y / 4000.0, 0x5501) as f64;
+        // the night-time infrared mosaic (THEMIS) shows warm = high inertia: use its local anomaly against the regional mean
+        let night_anomaly = match (&reg.night_near, &reg.night_far) {
+            (Some(near), Some(far)) if w_far < 1.0 => thermal_anomaly(near.sample(0, lon, lat), far.sample(0, lon, lat)) * (1.0 - w_far as f64),
+            _ => 0.0,
+        };
+        let ti_si = ((420.0 - 1100.0 * (lum as f64 - 0.1) + 120.0 * (terrain_noise - 0.5)) * (0.6 * night_anomaly).exp()).clamp(40.0, 700.0);
+        let k = (0.035 + 0.2 * sstep(0.08, 0.35, slope as f64) + 0.12 * sstep(180.0, 480.0, ti_si) + 0.05 * (terrain_noise - 0.5)).clamp(0.01, 0.35) as f32;
+        let sandy = (sstep(0.17, 0.07, lum as f64) * (1.0 - sstep(0.05, 0.2, slope as f64))) as f32;
+        let ice = lat.abs() > 68.0 && lum > 0.4;
+
+        // relief
+        let rf = (0.55 + 1.7 * sstep(0.02, 0.22, slope as f64)) as f32 * (0.75 + 0.5 * self.chaos.noise(x / 3000.0, y / 3000.0, 0x5502));
+        let age = 1.0 + 3.0 * sstep(500.0, 3000.0, dem as f64) + 1.5 * sstep(0.04, 0.15, slope as f64);
+        let (dh_crater, boulder_boost) = self.craters(x, y, cell_m, 6.0 * age);
+        let mut h = dem + self.fractal(x, y, cell_m, rf) + self.aeolian(x, y, cell_m, sandy) + dh_crater;
+        let (rock_h, rock_tone) = self.rocks(x, y, cell_m, (k * boulder_boost).min(0.5));
+        let mut rock_cover = 0.0f32;
+        if rock_tone >= 0.0 {
+            h += rock_h;
+            rock_cover = 1.0;
+            let dark = 0.55 + 0.9 * rock_tone;
+            let base = 0.08 * dark;
+            ar = base * 1.05;
+            ag = base * 0.9;
+            ab = base * 0.8;
+        }
+        if ice {
+            let a = 0.55 + 0.25 * (shade - 1.0).clamp(-0.3, 0.3);
+            ar = a;
+            ag = a * 0.97;
+            ab = a * 0.93;
+        }
+        let rock_u8 = ((k * boulder_boost * 255.0).min(255.0)) as u8;
+        let rough = (30.0 + 420.0 * k as f64 + 600.0 * slope as f64 + if rock_cover > 0.0 { 120.0 } else { 0.0 } - 60.0 * sandy as f64).clamp(0.0, 255.0) as u8;
+        let mat = if ice {
+            MAT_ICE
+        } else if rock_cover > 0.0 || k > 0.22 {
+            MAT_ROCK
+        } else if sandy > 0.5 {
+            MAT_SAND
+        } else {
+            MAT_REGOLITH
+        };
+        Cell {
+            h,
+            rgb: [enc_albedo(ar), enc_albedo(ag), enc_albedo(ab)],
+            ti: (ti_si / 4.0 + if rock_cover > 0.0 { 40.0 } else { 0.0 }).min(255.0) as u8,
+            rough,
+            mat,
+            rock: rock_u8,
+            dust: (sstep(0.12, 0.34, lum as f64) * 255.0) as u8,
+        }
+    }
+}
+
+pub struct Level {
+    pub cell: f64,
+    /// Absolute index of the south-west cell of the window.
+    pub ix0: i64,
+    pub iy0: i64,
+    pub cells: Vec<Cell>,
+}
+
+fn tidx(ix: i64, iy: i64) -> usize {
+    ((iy & MASK) as usize) * N + (ix & MASK) as usize
+}
+
+impl Level {
+    fn empty(cell: f64) -> Level {
+        Level { cell, ix0: 0, iy0: 0, cells: vec![Cell::default(); N * N] }
+    }
+
+    /// True when (x, y) is safely inside the window (two cells of margin for interpolation).
+    #[inline]
+    pub fn covers(&self, x: f64, y: f64) -> bool {
+        let u = x / self.cell - self.ix0 as f64;
+        let v = y / self.cell - self.iy0 as f64;
+        u > 2.0 && v > 2.0 && u < (N - 2) as f64 && v < (N - 2) as f64
+    }
+
+    #[inline]
+    pub fn height(&self, x: f64, y: f64) -> f32 {
+        let (u, v) = (x / self.cell - 0.5, y / self.cell - 0.5);
+        let (ix, iy) = (u.floor() as i64, v.floor() as i64);
+        let (fx, fy) = ((u - ix as f64) as f32, (v - iy as f64) as f32);
+        let a = self.cells[tidx(ix, iy)].h;
+        let b = self.cells[tidx(ix + 1, iy)].h;
+        let c = self.cells[tidx(ix, iy + 1)].h;
+        let d = self.cells[tidx(ix + 1, iy + 1)].h;
+        lerp(lerp(a, b, fx), lerp(c, d, fx), fy)
+    }
+
+    /// Interpolated sample: smooth height and colour, nearest-cell classes.
+    pub fn sample(&self, x: f64, y: f64) -> Sample {
+        let (u, v) = (x / self.cell - 0.5, y / self.cell - 0.5);
+        let (ix, iy) = (u.floor() as i64, v.floor() as i64);
+        let (fx, fy) = ((u - ix as f64) as f32, (v - iy as f64) as f32);
+        let c = [self.cells[tidx(ix, iy)], self.cells[tidx(ix + 1, iy)], self.cells[tidx(ix, iy + 1)], self.cells[tidx(ix + 1, iy + 1)]];
+        let w = [(1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy];
+        let mut s = Sample::default();
+        for (cell, w) in c.iter().zip(w) {
+            s.h += cell.h * w;
+            for ch in 0..3 {
+                s.albedo[ch] += dec_albedo(cell.rgb[ch]) * w;
+            }
+            s.ti += cell.ti as f32 * 4.0 * w;
+            s.rough += cell.rough as f32 * w;
+            s.rock += cell.rock as f32 / 255.0 * w;
+            s.dust += cell.dust as f32 / 255.0 * w;
+        }
+        let near = c[if fx > 0.5 { 1 } else { 0 } + if fy > 0.5 { 2 } else { 0 }];
+        s.mat = near.mat;
+        s
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Sample {
+    pub h: f32,
+    pub albedo: [f32; 3],
+    pub ti: f32,
+    pub rough: f32,
+    pub rock: f32,
+    pub dust: f32,
+    pub mat: u8,
+}
+
+struct Rect {
+    ix: i64,
+    iy: i64,
+    w: usize,
+    cells: Vec<Cell>,
+}
+
+struct Patch {
+    ix0: i64,
+    iy0: i64,
+    rects: Vec<Rect>,
+}
+
+/// Cell rectangles (absolute index, width, height) of the new window that the old one does not hold.
+fn new_rects(ox: i64, oy: i64, nx: i64, ny: i64) -> Vec<(i64, i64, usize, usize)> {
+    let n = N as i64;
+    if (nx - ox).abs() >= n || (ny - oy).abs() >= n {
+        return vec![(nx, ny, N, N)];
+    }
+    let mut v = Vec::new();
+    if ny > oy {
+        v.push((nx, oy + n, N, (ny - oy) as usize));
+    } else if ny < oy {
+        v.push((nx, ny, N, (oy - ny) as usize));
+    }
+    let (ry0, ry1) = (oy.max(ny), (oy + n).min(ny + n));
+    if nx > ox {
+        v.push((ox + n, ry0, (nx - ox) as usize, (ry1 - ry0) as usize));
+    } else if nx < ox {
+        v.push((nx, ry0, (ox - nx) as usize, (ry1 - ry0) as usize));
+    }
+    v
+}
+
+fn fill_rect(gen: &Generator, cell: f64, ix: i64, iy: i64, w: usize, h: usize) -> Rect {
+    let mut cells = vec![Cell::default(); w * h];
+    cells.par_chunks_mut(w).enumerate().for_each_init(
+        || gen.ctx.sampler(),
+        |sm, (j, row)| {
+            let y = (iy + j as i64) as f64 * cell + 0.5 * cell;
+            for (i, c) in row.iter_mut().enumerate() {
+                *c = gen.cell((ix + i as i64) as f64 * cell + 0.5 * cell, y, cell, sm);
+            }
+        },
+    );
+    Rect { ix, iy, w, cells }
+}
+
+fn make_patch(gen: &Generator, cell: f64, old: (i64, i64), new: (i64, i64)) -> Patch {
+    let rects = new_rects(old.0, old.1, new.0, new.1).into_iter().map(|(ix, iy, w, h)| fill_rect(gen, cell, ix, iy, w, h)).collect();
+    Patch { ix0: new.0, iy0: new.1, rects }
+}
+
+fn origin_for(cam: f64, cell: f64) -> i64 {
+    let c = (cam / cell).floor() as i64 - (N / 2) as i64;
+    c.div_euclid(16) * 16
+}
+
+pub struct Terrain {
+    pub gen: Arc<Generator>,
+    pub levels: Vec<Level>,
+    /// Highest ground within the coarsest window (plus a margin), metres.
+    pub h_ceiling: f32,
+    pending: Vec<Option<Mutex<Receiver<Patch>>>>,
+}
+
+fn ceiling_of(level: &Level) -> f32 {
+    level.cells.iter().fold(f32::MIN, |m, c| m.max(c.h)) + 300.0
+}
+
+impl Terrain {
+    /// Fills all levels around (cx, cy); `progress(done_levels)` is called after each level.
+    pub fn build(gen: Arc<Generator>, cx: f64, cy: f64, progress: &dyn Fn(usize)) -> Terrain {
+        let mut levels = Vec::with_capacity(LEVELS);
+        for k in 0..LEVELS {
+            let cell = CELL0 * 2f64.powi(k as i32);
+            let (ix0, iy0) = (origin_for(cx, cell), origin_for(cy, cell));
+            let mut lv = Level::empty(cell);
+            let r = fill_rect(&gen, cell, ix0, iy0, N, N);
+            lv.ix0 = ix0;
+            lv.iy0 = iy0;
+            write_rect(&mut lv, &r);
+            levels.push(lv);
+            progress(k + 1);
+        }
+        let h_ceiling = ceiling_of(&levels[LEVELS - 1]);
+        Terrain { gen, levels, h_ceiling, pending: (0..LEVELS).map(|_| None).collect() }
+    }
+
+    /// Applies finished window shifts and starts new ones for levels the camera has drifted away from.
+    pub fn update(&mut self, cx: f64, cy: f64) {
+        for k in 0..LEVELS {
+            if let Some(rx) = self.pending[k].as_mut() {
+                match rx.get_mut().unwrap_or_else(|e| e.into_inner()).try_recv() {
+                    Ok(p) => {
+                        let lv = &mut self.levels[k];
+                        for r in &p.rects {
+                            write_rect(lv, r);
+                        }
+                        lv.ix0 = p.ix0;
+                        lv.iy0 = p.iy0;
+                        if k == LEVELS - 1 {
+                            self.h_ceiling = ceiling_of(lv);
+                        }
+                        self.pending[k] = None;
+                    }
+                    Err(TryRecvError::Empty) => continue,
+                    Err(TryRecvError::Disconnected) => self.pending[k] = None,
+                }
+            }
+            let lv = &self.levels[k];
+            let (cix, ciy) = ((cx / lv.cell).floor() as i64, (cy / lv.cell).floor() as i64);
+            let half = (N / 2) as i64;
+            if (cix - (lv.ix0 + half)).abs() > RECENTRE_CELLS || (ciy - (lv.iy0 + half)).abs() > RECENTRE_CELLS {
+                let (old, new, cell, gen) = ((lv.ix0, lv.iy0), (origin_for(cx, lv.cell), origin_for(cy, lv.cell)), lv.cell, self.gen.clone());
+                let (tx, rx) = channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(make_patch(&gen, cell, old, new));
+                });
+                self.pending[k] = Some(Mutex::new(rx));
+            }
+        }
+    }
+
+    /// True while any level is waiting for new cells.
+    pub fn busy(&self) -> bool {
+        self.pending.iter().any(|p| p.is_some())
+    }
+
+    /// Finest level that is allowed to serve distance `d` (m) around the camera.
+    pub fn level_for_distance(d: f64) -> usize {
+        let k = (d / (USE_CELLS * CELL0)).max(1.0).log2().ceil();
+        (k as usize).min(LEVELS - 1)
+    }
+
+    /// Ground height under (x, y) from the finest level whose window holds the point.
+    pub fn height(&self, x: f64, y: f64) -> f32 {
+        for lv in &self.levels {
+            if lv.covers(x, y) {
+                return lv.height(x, y);
+            }
+        }
+        self.gen.cell(x, y, 512.0, &mut self.gen.ctx.sampler()).h
+    }
+
+    /// Terrain slope in degrees (steepest direction) measured over `span` metres.
+    pub fn slope_deg(&self, x: f64, y: f64, span: f64) -> f32 {
+        let hx = (self.height(x + span, y) - self.height(x - span, y)) / (2.0 * span as f32);
+        let hy = (self.height(x, y + span) - self.height(x, y - span)) / (2.0 * span as f32);
+        hx.hypot(hy).atan().to_degrees()
+    }
+
+    pub fn sample(&self, x: f64, y: f64) -> Sample {
+        for lv in &self.levels {
+            if lv.covers(x, y) {
+                return lv.sample(x, y);
+            }
+        }
+        let c = self.gen.cell(x, y, 512.0, &mut self.gen.ctx.sampler());
+        Sample { h: c.h, albedo: [dec_albedo(c.rgb[0]), dec_albedo(c.rgb[1]), dec_albedo(c.rgb[2])], ti: c.ti as f32 * 4.0, rough: c.rough as f32, rock: c.rock as f32 / 255.0, dust: c.dust as f32 / 255.0, mat: c.mat }
+    }
+}
+
+fn write_rect(lv: &mut Level, r: &Rect) {
+    for (j, row) in r.cells.chunks(r.w).enumerate() {
+        for (i, c) in row.iter().enumerate() {
+            lv.cells[tidx(r.ix + i as i64, r.iy + j as i64)] = *c;
+        }
+    }
+}
+
+/// Hill-shaded colour picture of one level (for development and tests): returns RGB bytes, N x N.
+pub fn level_picture(lv: &Level, sun_az_deg: f64, sun_el_deg: f64) -> Vec<u8> {
+    let (sa, ea) = (sun_az_deg * DEG, sun_el_deg * DEG);
+    let l = (ea.cos() * sa.sin(), ea.cos() * sa.cos(), ea.sin());
+    let mut out = vec![0u8; N * N * 3];
+    for j in 0..N {
+        for i in 0..N {
+            let (ix, iy) = (lv.ix0 + i as i64, lv.iy0 + (N - 1 - j) as i64);
+            let c = lv.cells[tidx(ix, iy)];
+            let hx = (lv.cells[tidx(ix + 1, iy)].h - lv.cells[tidx(ix - 1, iy)].h) as f64 / (2.0 * lv.cell);
+            let hy = (lv.cells[tidx(ix, iy + 1)].h - lv.cells[tidx(ix, iy - 1)].h) as f64 / (2.0 * lv.cell);
+            let n = 1.0 / (hx * hx + hy * hy + 1.0).sqrt();
+            let lit = ((-hx * l.0 - hy * l.1 + l.2) * n).max(0.0);
+            let shade = 0.12 + 0.88 * lit;
+            for ch in 0..3 {
+                let v = (dec_albedo(c.rgb[ch]) as f64 * 2.4 * shade).clamp(0.0, 1.0).powf(1.0 / 2.2);
+                out[(j * N + i) * 3 + ch] = (v * 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geo::Geo;
+    use std::path::Path;
+
+    #[test]
+    fn world_projection_round_trips_and_keeps_distances() {
+        for (lon0, lat0) in [(137.44, -4.59), (-179.9, 60.0), (10.0, 85.0), (0.0, -89.0), (77.45, 18.44)] {
+            let w = World::new(lon0, lat0);
+            assert_eq!(w.to_lonlat(0.0, 0.0), (w.lon0, w.lat0));
+            for (x, y) in [(1000.0, 0.0), (0.0, -2500.0), (123_456.0, 98_765.0), (-250_000.0, 40_000.0), (3.0, 4.0)] {
+                let (lon, lat) = w.to_lonlat(x, y);
+                let (bx, by) = w.to_xy(lon, lat);
+                assert!((bx - x).abs() < 1e-3 && (by - y).abs() < 1e-3, "{:?}: ({},{}) -> ({},{})", (lon0, lat0), x, y, bx, by);
+                let (d, _) = dist_bearing(lon0, lat0, lon, lat);
+                assert!((d - x.hypot(y)).abs() < 0.5 + 1e-6 * d, "distance from centre is exact: {} vs {}", d, x.hypot(y));
+            }
+        }
+        // east is east, north is north
+        let w = World::new(0.0, 0.0);
+        let (lon, lat) = w.to_lonlat(M_PER_DEG, 0.0);
+        assert!((lon - 1.0).abs() < 1e-9 && lat.abs() < 1e-9);
+        let (lon, lat) = w.to_lonlat(0.0, M_PER_DEG);
+        assert!(lon.abs() < 1e-9 && (lat - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ground_poleward_of_the_night_mosaic_is_not_driven_to_extremes_by_the_missing_data() {
+        let data = std::env::var("MARS_DATA").unwrap_or_else(|_| "data".into());
+        let geo = Geo::open(Path::new(&data));
+        if geo.dem.is_none() || geo.mdim.is_none() || geo.themis_night.is_none() {
+            eprintln!("SKIP terrain test: no DEM/MDIM/THEMIS night");
+            return;
+        }
+        // the night mosaic ends at 60 degrees of latitude: its mean thermal inertia and rock cover, and how many cells
+        // are at the top of the scale, on a patch of ground 1 km across
+        let patch = |lat: f64| {
+            let region = Region::load(&geo, -100.0, lat).unwrap();
+            let gen = Generator::new(World::new(-100.0, lat), region, geo.ctx.clone(), Chaos::new(1.0, 12345));
+            let mut sm = gen.ctx.sampler();
+            let (mut ti, mut rock, mut top) = (0.0, 0.0, 0);
+            for i in 0..40 {
+                for j in 0..40 {
+                    let c = gen.cell(i as f64 * 25.0, j as f64 * 25.0, 25.0, &mut sm);
+                    ti += c.ti as f64 / 1600.0;
+                    rock += c.rock as f64 / 1600.0;
+                    top += (c.ti == 255) as usize;
+                }
+            }
+            (ti, rock, top)
+        };
+        for lat in [50.0, 70.0] {
+            let (ti, rock, top) = patch(lat);
+            assert!(top < 160, "{} cells of 1600 at {} degrees have the highest thermal inertia", top, lat);
+            assert!(ti < 160.0 && rock < 100.0, "mean thermal inertia {} and rock cover {} at {} degrees", ti, rock, lat);
+        }
+    }
+
+    #[test]
+    fn the_thermal_anomaly_is_neutral_where_the_night_mosaic_has_no_data() {
+        for (near, far) in [(f32::NAN, 125.0), (0.0, f32::NAN), (f32::NAN, f32::NAN)] {
+            assert_eq!(thermal_anomaly(near, far), 0.0, "{} against {}", near, far);
+        }
+        assert!((thermal_anomaly(122.0, 100.0) - 1.0).abs() < 1e-6);
+        assert_eq!(thermal_anomaly(0.0, 125.0), -1.5);
+        assert_eq!(thermal_anomaly(200.0, 100.0), 1.5);
+    }
+
+    #[test]
+    fn cell_albedo_encoding_is_monotone_and_accurate() {
+        for a in [0.0f32, 0.01, 0.05, 0.12, 0.3, 0.6, 1.0] {
+            let back = dec_albedo(enc_albedo(a));
+            assert!((back - a).abs() < 0.01 + 0.02 * a, "{} -> {}", a, back);
+        }
+        assert!(enc_albedo(0.2) < enc_albedo(0.3));
+    }
+
+    #[test]
+    fn window_shifts_only_regenerate_new_cells() {
+        // moving right and up: a band of new rows plus a band of new columns in the retained rows
+        let r = new_rects(0, 0, 64, 32);
+        assert_eq!(r, vec![(64, 512, 512, 32), (512, 32, 64, 480)]);
+        let covered: i64 = r.iter().map(|&(_, _, w, h)| (w * h) as i64).sum();
+        assert_eq!(covered, (N * N) as i64 - (N as i64 - 64) * (N as i64 - 32));
+        // moving left and down
+        let r = new_rects(100, 100, 20, 150);
+        let covered: i64 = r.iter().map(|&(_, _, w, h)| (w * h) as i64).sum();
+        assert_eq!(covered, (N * N) as i64 - (N as i64 - 80) * (N as i64 - 50));
+        // a jump larger than the window rebuilds everything
+        assert_eq!(new_rects(0, 0, 600, 0), vec![(600, 0, N, N)]);
+        assert_eq!(new_rects(5, 5, 5, 5), vec![]);
+        assert_eq!(origin_for(0.0, 1.0), -256);
+        assert_eq!(origin_for(1000.0, 1.0).rem_euclid(16), 0);
+    }
+
+    fn gale() -> Option<(Arc<Generator>, Geo)> {
+        let data = std::env::var("MARS_DATA").unwrap_or_else(|_| "data".into());
+        let geo = Geo::open(Path::new(&data));
+        if geo.dem.is_none() || geo.mdim.is_none() {
+            eprintln!("SKIP terrain test: no DEM/MDIM");
+            return None;
+        }
+        let (lon, lat) = (137.4417, -4.5895);
+        let region = Region::load(&geo, lon, lat).unwrap();
+        let ctx = geo.ctx.clone();
+        Some((Arc::new(Generator::new(World::new(lon, lat), region, ctx, Chaos::new(1.0, 12345))), geo))
+    }
+
+    #[test]
+    fn terrain_around_gale_is_plausible_and_consistent_between_levels() {
+        let Some((gen, _geo)) = gale() else { return };
+        let t0 = std::time::Instant::now();
+        let t = Terrain::build(gen.clone(), 0.0, 0.0, &|_| {});
+        eprintln!("terrain build: {:.2} s", t0.elapsed().as_secs_f64());
+        // the landing site is at about -4500 m
+        let h0 = t.height(0.0, 0.0);
+        assert!((-4800.0..-4200.0).contains(&h0), "{}", h0);
+        // levels agree with each other on the large scale (differences are small detail)
+        for &(x, y) in &[(0.0, 0.0), (35.0, -20.0), (700.0, 300.0), (5000.0, -2000.0)] {
+            let mut hs: Vec<f32> = Vec::new();
+            for lv in t.levels.iter().filter(|lv| lv.covers(x, y)) {
+                hs.push(lv.height(x, y));
+            }
+            assert!(hs.len() >= 4, "{} levels cover ({}, {})", hs.len(), x, y);
+            let (lo, hi) = hs.iter().fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(*v), h.max(*v)));
+            assert!(hi - lo < 25.0, "levels disagree at ({}, {}): {:?}", x, y, hs);
+        }
+        // slopes: the rover-scale terrain near the landing site is gentle, Mount Sharp's flank is steeper
+        let near = t.slope_deg(0.0, 0.0, 2.0);
+        assert!(near < 20.0, "{}", near);
+        // detail is not flat: ground has relief at metre scale
+        let lv3 = &t.levels[3];
+        let hs: Vec<f32> = (0..64).map(|i| lv3.height(i as f64 * 1.0, 0.0)).collect();
+        assert!(hs.windows(2).any(|w| (w[0] - w[1]).abs() > 0.005));
+        // reproducible
+        let t2 = Terrain::build(gen, 0.0, 0.0, &|_| {});
+        assert_eq!(t.levels[2].cells[1234], t2.levels[2].cells[1234]);
+    }
+
+    #[test]
+    fn moving_the_camera_scrolls_levels_without_changing_the_ground() {
+        let Some((gen, _geo)) = gale() else { return };
+        let mut t = Terrain::build(gen, 0.0, 0.0, &|_| {});
+        let before = (t.height(30.0, 10.0), t.height(900.0, 400.0));
+        t.update(80.0, 40.0);
+        for _ in 0..400 {
+            if !t.busy() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            t.update(80.0, 40.0);
+        }
+        assert!(!t.busy());
+        let lv0 = &t.levels[0];
+        assert!(lv0.covers(80.0, 40.0) && (lv0.ix0 as f64 * lv0.cell) > -30.0, "level 0 re-centred: {}", lv0.ix0);
+        let after = (t.height(30.0, 10.0), t.height(900.0, 400.0));
+        assert!((before.0 - after.0).abs() < 0.05, "{} vs {}", before.0, after.0);
+        assert!((before.1 - after.1).abs() < 1.0, "{} vs {}", before.1, after.1);
+    }
+}

@@ -1,0 +1,2426 @@
+//! Murray Lab global CTX mosaic (5 m/pixel), fetched per 4x4 degree tile on demand:
+//! zip download -> TIFF -> lossy JPEG XL chunks. Only the JXL files are kept.
+
+use crate::jxl;
+use crate::tiff::Tiff;
+use crate::util::*;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const CHUNK: usize = 2048;
+pub const OV_FACTOR: usize = 16;
+pub const BASE_URL: &str = "https://murray-lab.caltech.edu/CTX/V01/tiles";
+/// Metres per CTX pixel.
+pub const PIXEL_M: f64 = 4.999_974_485;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct TileId {
+    pub lon0: i32,
+    pub lat0: i32,
+}
+
+impl TileId {
+    /// Parses `E-004_N-04`, `E008_N84` or a Murray Lab zip name such as `MurrayLab_GlobalCTXMosaic_V01_E136_N-08.zip`.
+    pub fn parse(name: &str) -> Option<TileId> {
+        let base = name.rsplit('/').next().unwrap_or(name);
+        let base = base.strip_suffix(".zip").unwrap_or(base);
+        let base = base.strip_prefix("MurrayLab_GlobalCTXMosaic_V01_").unwrap_or(base);
+        let (lon, lat) = base.split_once("_N")?;
+        let lon0: i32 = lon.strip_prefix('E')?.parse().ok()?;
+        let lat0: i32 = lat.parse().ok()?;
+        if lon0 % 4 != 0 || lat0 % 4 != 0 || !(-180..=176).contains(&lon0) || !(-88..=84).contains(&lat0) {
+            return None;
+        }
+        Some(TileId { lon0, lat0 })
+    }
+    pub fn containing(lon: f64, lat: f64) -> Option<TileId> {
+        let lon = wrap180(lon);
+        let lon0 = ((lon / 4.0).floor() as i32 * 4).clamp(-180, 176);
+        let lat0 = (lat / 4.0).floor() as i32 * 4;
+        if !(-88..=84).contains(&lat0) {
+            return None;
+        }
+        Some(TileId { lon0, lat0 })
+    }
+
+    pub fn name(&self) -> String {
+        let lon = if self.lon0 < 0 {
+            format!("E-{:03}", -self.lon0)
+        } else {
+            format!("E{:03}", self.lon0)
+        };
+        let lat = if self.lat0 < 0 {
+            format!("N-{:02}", -self.lat0)
+        } else {
+            format!("N{:02}", self.lat0)
+        };
+        format!("{}_{}", lon, lat)
+    }
+
+    pub fn url(&self) -> String {
+        format!("{}/MurrayLab_GlobalCTXMosaic_V01_{}.zip", BASE_URL, self.name())
+    }
+
+    pub fn center(&self) -> (f64, f64) {
+        (self.lon0 as f64 + 2.0, self.lat0 as f64 + 2.0)
+    }
+
+    /// The eight surrounding tiles (longitude wraps, poles do not).
+    pub fn neighbors(&self) -> Vec<TileId> {
+        let mut v = Vec::new();
+        for dy in [-1i32, 0, 1] {
+            for dx in [-1i32, 0, 1] {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let lat0 = self.lat0 + dy * 4;
+                if !(-88..=84).contains(&lat0) {
+                    continue;
+                }
+                let lon0 = (wrap180((self.lon0 + dx * 4) as f64 + 0.5).floor() as i32).clamp(-180, 176);
+                v.push(TileId { lon0, lat0 });
+            }
+        }
+        v
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stage {
+    Idle = 0,
+    Download = 1,
+    Extract = 2,
+    Convert = 3,
+    Done = 4,
+    Failed = 5,
+}
+
+impl Stage {
+    fn from_u8(v: u8) -> Stage {
+        match v {
+            1 => Stage::Download,
+            2 => Stage::Extract,
+            3 => Stage::Convert,
+            4 => Stage::Done,
+            5 => Stage::Failed,
+            _ => Stage::Idle,
+        }
+    }
+}
+
+/// Shared progress of one tile job (read by the UI, written by the worker thread).
+pub struct Progress {
+    stage: AtomicU8,
+    pub done: AtomicU64,
+    pub total: AtomicU64,
+    msg: Mutex<String>,
+    /// Set when the job is to stop as soon as it can (the program is closing).
+    cancel: AtomicBool,
+    /// Set when the worker thread of the job has let go of its processes, locks and scratch files.
+    ended: AtomicBool,
+}
+
+impl Progress {
+    pub fn new() -> Progress {
+        Progress {
+            stage: AtomicU8::new(Stage::Idle as u8),
+            done: AtomicU64::new(0),
+            total: AtomicU64::new(0),
+            msg: Mutex::new(String::new()),
+            cancel: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
+        }
+    }
+    /// Fails with `Interrupted` once the job has been cancelled.
+    fn check(&self) -> io::Result<()> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        Ok(())
+    }
+    pub fn stage(&self) -> Stage {
+        Stage::from_u8(self.stage.load(Ordering::Relaxed))
+    }
+    fn set_stage(&self, s: Stage, total: u64) {
+        self.done.store(0, Ordering::Relaxed);
+        self.total.store(total, Ordering::Relaxed);
+        self.stage.store(s as u8, Ordering::Relaxed);
+    }
+    pub fn message(&self) -> String {
+        self.msg.lock().map(|m| m.clone()).unwrap_or_default()
+    }
+    fn set_message(&self, m: &str) {
+        if let Ok(mut g) = self.msg.lock() {
+            *g = m.to_string();
+        }
+    }
+    /// Overall fraction 0..1 (download 60 %, extraction 5 %, conversion 35 %).
+    pub fn fraction(&self) -> f32 {
+        let part = |d: u64, t: u64| if t == 0 { 0.0 } else { (d as f32 / t as f32).clamp(0.0, 1.0) };
+        let (d, t) = (self.done.load(Ordering::Relaxed), self.total.load(Ordering::Relaxed));
+        match self.stage() {
+            Stage::Idle => 0.0,
+            Stage::Download => 0.6 * part(d, t),
+            Stage::Extract => 0.6 + 0.05 * part(d, t),
+            Stage::Convert => 0.65 + 0.35 * part(d, t),
+            Stage::Done => 1.0,
+            Stage::Failed => 0.0,
+        }
+    }
+    pub fn is_finished(&self) -> bool {
+        matches!(self.stage(), Stage::Done | Stage::Failed)
+    }
+    pub fn label(&self) -> String {
+        match self.stage() {
+            Stage::Idle => "waiting".into(),
+            Stage::Download => format!(
+                "downloading {:.0} / {:.0} MB",
+                self.done.load(Ordering::Relaxed) as f64 / 1e6,
+                self.total.load(Ordering::Relaxed) as f64 / 1e6
+            ),
+            Stage::Extract => "unpacking the mosaic".into(),
+            Stage::Convert => format!(
+                "converting to JPEG XL {} / {}",
+                self.done.load(Ordering::Relaxed),
+                self.total.load(Ordering::Relaxed)
+            ),
+            Stage::Done => "ready".into(),
+            Stage::Failed => format!("failed: {}", self.message()),
+        }
+    }
+}
+
+impl Default for Progress {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub struct ConvertParams {
+    pub distance: f32,
+    pub effort: u8,
+    pub procs: usize,
+    /// The lock file of the tile (see `TileLock`): every encoder keeps it open, so the tile stays locked for as long as
+    /// one of them runs, even if the program that started it is killed.
+    pub lock: Option<fs::File>,
+}
+
+impl ConvertParams {
+    fn encoder_stdin(&self) -> io::Result<Stdio> {
+        match &self.lock {
+            Some(f) => Ok(Stdio::from(f.try_clone()?)),
+            None => Ok(Stdio::null()),
+        }
+    }
+}
+
+impl Default for ConvertParams {
+    fn default() -> Self {
+        let distance = std::env::var("MARS_JXL_DISTANCE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(jxl::DEFAULT_DISTANCE);
+        ConvertParams {
+            distance,
+            effort: jxl::DEFAULT_EFFORT,
+            procs: 6,
+            lock: None,
+        }
+    }
+}
+
+struct Pool {
+    running: Vec<(Child, PathBuf, PathBuf, PathBuf)>,
+    max: usize,
+}
+
+impl Drop for Pool {
+    /// An aborted conversion must not leave encoders running or scratch files behind.
+    fn drop(&mut self) {
+        for (mut child, pgm, tmp, _) in self.running.drain(..) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_file(&pgm);
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+}
+
+impl Pool {
+    fn reap(&mut self, block: bool, progress: &Progress) -> io::Result<()> {
+        loop {
+            let mut i = 0;
+            let mut finished = false;
+            while i < self.running.len() {
+                if let Some(st) = self.running[i].0.try_wait()? {
+                    let (_, pgm, tmp, dst) = self.running.swap_remove(i);
+                    let _ = fs::remove_file(&pgm);
+                    if !st.success() {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(io::Error::other("cjxl failed"));
+                    }
+                    fs::rename(&tmp, &dst)?;
+                    progress.done.fetch_add(1, Ordering::Relaxed);
+                    finished = true;
+                } else {
+                    i += 1;
+                }
+            }
+            if !block || finished || self.running.is_empty() {
+                return Ok(());
+            }
+            progress.check()?;
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    fn submit(&mut self, pgm: PathBuf, tmp: PathBuf, dst: PathBuf, p: &ConvertParams, progress: &Progress) -> io::Result<()> {
+        while self.running.len() >= self.max {
+            if let Err(e) = self.reap(true, progress) {
+                let _ = fs::remove_file(&pgm);
+                return Err(e);
+            }
+        }
+        let child = match p.encoder_stdin().and_then(|stdin| jxl::spawn_encode(&pgm, &tmp, p.distance, p.effort, 1, stdin)) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = fs::remove_file(&pgm);
+                return Err(e);
+            }
+        };
+        self.running.push((child, pgm, tmp, dst));
+        self.reap(false, progress)
+    }
+
+    fn drain(&mut self, progress: &Progress) -> io::Result<()> {
+        while !self.running.is_empty() {
+            self.reap(true, progress)?;
+        }
+        Ok(())
+    }
+}
+
+/// Converts an 8-bit grayscale mosaic TIFF into `out_dir/c_<row>_<col>.jxl` chunks plus `ov.jxl` (1/16 overview).
+pub fn convert_tiff(tif: &Path, out_dir: &Path, work: &Path, p: &ConvertParams, progress: &Progress) -> io::Result<()> {
+    let t = Tiff::open(tif)?;
+    if t.bits != 8 || t.samples != 1 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "CTX mosaic must be 8-bit gray"));
+    }
+    let (w, h) = (t.width, t.height);
+    let (nr, nc) = (h.div_ceil(CHUNK), w.div_ceil(CHUNK));
+    fs::create_dir_all(out_dir)?;
+    fs::create_dir_all(work)?;
+    for e in fs::read_dir(out_dir)? {
+        let e = e?;
+        if e.file_name().to_string_lossy().starts_with("tmp_") {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+    progress.set_stage(Stage::Convert, (nr * nc + 1) as u64);
+    let (ovw, ovh) = (w.div_ceil(OV_FACTOR), h.div_ceil(OV_FACTOR));
+    let mut ov = vec![0u8; ovw * ovh];
+    let mut pool = Pool {
+        running: Vec::new(),
+        max: p.procs.max(1),
+    };
+    let mut band = vec![0u8; w * CHUNK];
+    let stem = tif.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    for r in 0..nr {
+        let y0 = r * CHUNK;
+        let hh = CHUNK.min(h - y0);
+        for row in 0..hh {
+            t.read_row(y0 + row, 0, w, &mut band[row * w..(row + 1) * w])?;
+        }
+        for oy in (y0 / OV_FACTOR)..(y0 + hh).div_ceil(OV_FACTOR) {
+            for ox in 0..ovw {
+                let (mut sum, mut cnt) = (0u32, 0u32);
+                for yy in (oy * OV_FACTOR).max(y0)..((oy + 1) * OV_FACTOR).min(y0 + hh) {
+                    let row = &band[(yy - y0) * w..(yy - y0 + 1) * w];
+                    for &v in &row[ox * OV_FACTOR..((ox + 1) * OV_FACTOR).min(w)] {
+                        if v != 0 {
+                            sum += v as u32;
+                            cnt += 1;
+                        }
+                    }
+                }
+                ov[oy * ovw + ox] = sum.checked_div(cnt).map_or(0, |v| v as u8);
+            }
+        }
+        for c in 0..nc {
+            progress.check()?;
+            let x0 = c * CHUNK;
+            let cw = CHUNK.min(w - x0);
+            let name = format!("c_{}_{}.jxl", r, c);
+            let dst = out_dir.join(&name);
+            if dst.exists() {
+                progress.done.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let pgm = work.join(format!("{}_{}_{}.pgm", stem, r, c));
+            let written = fs::File::create(&pgm).map(|f| io::BufWriter::with_capacity(1 << 20, f)).and_then(|mut f| {
+                write!(f, "P5\n{} {}\n255\n", cw, hh)?;
+                for row in 0..hh {
+                    f.write_all(&band[row * w + x0..row * w + x0 + cw])?;
+                }
+                f.flush()
+            });
+            if let Err(e) = written {
+                let _ = fs::remove_file(&pgm);
+                return Err(e);
+            }
+            pool.submit(pgm, out_dir.join(format!("tmp_{}", name)), dst, p, progress)?;
+        }
+    }
+    pool.drain(progress)?;
+    let ov_pgm = work.join(format!("{}_ov.pgm", stem));
+    let tmp = out_dir.join("tmp_ov.jxl");
+    let encoded = start_overview_encoder(p, &ov_pgm, &tmp, ovw, ovh, &ov).and_then(|mut c| c.wait());
+    let _ = fs::remove_file(&ov_pgm);
+    if !matches!(&encoded, Ok(st) if st.success()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(encoded.err().unwrap_or_else(|| io::Error::other("cjxl failed on the overview")));
+    }
+    fs::rename(&tmp, out_dir.join("ov.jxl"))?;
+    progress.done.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Writes the overview picture and starts its encoder, which holds the tile's lock like the chunk encoders do.
+fn start_overview_encoder(p: &ConvertParams, pgm: &Path, jxl: &Path, w: usize, h: usize, data: &[u8]) -> io::Result<Child> {
+    jxl::write_pgm(pgm, w, h, data).and_then(|_| p.encoder_stdin()).and_then(|stdin| jxl::spawn_encode(pgm, jxl, 1.0, p.effort, 2, stdin))
+}
+
+fn curl_size(url: &str) -> Option<u64> {
+    // -f: when the last request fails, a redirect before it must not be taken for the file
+    let out = Command::new("curl").args(["-sfIL", "--max-time", "60", url]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    last_content_length(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The Content-Length of the last response in a header dump (curl -L prints a block of headers per redirect).
+fn last_content_length(headers: &str) -> Option<u64> {
+    let headers = headers.replace('\r', "");
+    let last = headers.rsplit("\n\n").find(|b| !b.trim().is_empty())?;
+    last.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok()))
+}
+
+/// A child process that is killed if it is still running when this goes away (a failed or abandoned transfer must not
+/// keep writing into the file the next attempt resumes).
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+/// Starts curl on `url`, resuming into `part`. `hold` is curl's standard input, which it never reads: a lock file stays
+/// locked for as long as curl lives.
+fn start_curl(url: &str, part: &Path, hold: Stdio) -> io::Result<KillOnDrop> {
+    Command::new("curl")
+        // -y/-Y: a transfer below 1 kB/s for a minute counts as stalled, and is retried (resuming) like any timeout
+        .args(["-fL", "-sS", "-C", "-", "--retry", "6", "--retry-delay", "5", "--connect-timeout", "30", "-y", "60", "-Y", "1024", "-o"])
+        .arg(part)
+        .arg(url)
+        .stdin(hold)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map(KillOnDrop)
+        .map_err(|e| io::Error::new(e.kind(), format!("cannot run curl: {}", e)))
+}
+
+/// Resumable download of `url` to `dest` with progress. The caller holds the tile's lock, which curl inherits as its
+/// standard input: a curl that outlives a program that was killed keeps the tile locked until it has finished writing.
+fn download(url: &str, dest: &Path, progress: &Progress, lock: &TileLock) -> io::Result<()> {
+    let total = curl_size(url).unwrap_or(0);
+    progress.set_stage(Stage::Download, total);
+    if dest.exists() && fs::metadata(dest)?.len() == total && total > 0 {
+        progress.done.store(total, Ordering::Relaxed);
+        return Ok(());
+    }
+    let part = dest.with_extension("zip.part");
+    let mut child = start_curl(url, &part, lock.share()?)?;
+    loop {
+        if let Some(st) = child.0.try_wait()? {
+            if !st.success() {
+                let mut err = String::new();
+                if let Some(mut s) = child.0.stderr.take() {
+                    let _ = s.read_to_string(&mut err);
+                }
+                return Err(io::Error::other(format!("download failed: {}", err.trim())));
+            }
+            break;
+        }
+        progress.check()?;
+        if let Ok(m) = fs::metadata(&part) {
+            progress.done.store(m.len(), Ordering::Relaxed);
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    fs::rename(&part, dest)?;
+    progress.done.store(total, Ordering::Relaxed);
+    Ok(())
+}
+
+/// A tile zip that cannot be read (bad archive, wrong checksum): the same size again would not help, downloading it anew does.
+#[derive(Debug)]
+struct DamagedZip(String);
+
+impl std::fmt::Display for DamagedZip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the downloaded zip is damaged ({})", self.0)
+    }
+}
+
+impl std::error::Error for DamagedZip {}
+
+fn damaged(why: impl ToString) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, DamagedZip(why.to_string()))
+}
+
+/// A failed read of a zip member: a bad checksum, a broken stream or a short file mean the zip is damaged; a failing
+/// disk or network share is no reason to throw a good download away.
+fn zip_read_error(e: io::Error) -> io::Error {
+    if matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput | io::ErrorKind::UnexpectedEof) {
+        damaged(e)
+    } else {
+        e
+    }
+}
+
+fn is_damaged(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<DamagedZip>())
+}
+
+/// Cross-process lock of one tile: an advisory lock (`flock`) on a file in the work directory. The game, `ctx-fetch`
+/// and `ctx-import` never share a tile's intermediate files. The system releases the lock when its owner ends, however
+/// it ends, so there is nothing to go stale; the file itself is never deleted (a program that had just opened it would
+/// then hold a lock on a file nobody else sees).
+struct TileLock {
+    file: fs::File,
+}
+
+impl TileLock {
+    fn open(path: &Path) -> io::Result<fs::File> {
+        fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)
+    }
+
+    /// Takes the lock, waiting while another program holds it. `waiting` is called about twice a second meanwhile and
+    /// ends the wait by failing.
+    fn acquire(path: &Path, waiting: &dyn Fn() -> io::Result<()>) -> io::Result<TileLock> {
+        let file = TileLock::open(path)?;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(TileLock { file }),
+                Err(fs::TryLockError::WouldBlock) => {
+                    waiting()?;
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                Err(fs::TryLockError::Error(e)) => return Err(e),
+            }
+        }
+    }
+
+    /// Takes the lock only if nobody holds it.
+    fn try_acquire(path: &Path) -> io::Result<Option<TileLock>> {
+        let file = TileLock::open(path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(TileLock { file })),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
+
+    /// The lock's file for a child process to inherit: the lock stays taken for as long as the child lives.
+    fn share(&self) -> io::Result<Stdio> {
+        Ok(Stdio::from(self.handle()?))
+    }
+
+    fn handle(&self) -> io::Result<fs::File> {
+        self.file.try_clone()
+    }
+}
+
+/// Extracts the `*_Mosaic.tif` member of a tile zip.
+fn extract_mosaic(zip_path: &Path, dest: &Path, progress: &Progress) -> io::Result<()> {
+    extract_from(fs::File::open(zip_path)?, dest, progress)
+}
+
+/// A reader that remembers the first error of the file under it. The zip crate passes over a central directory that it
+/// cannot read and then reports that it found no archive: that must not make a failing disk look like a damaged zip.
+/// Calls that were interrupted by a signal are repeated here (nobody does that for a seek).
+struct Watch<R> {
+    inner: R,
+    failed: Rc<RefCell<Option<io::Error>>>,
+}
+
+impl<R> Watch<R> {
+    fn note<T>(&self, r: io::Result<T>) -> io::Result<T> {
+        if let Err(e) = &r {
+            self.failed.borrow_mut().get_or_insert_with(|| io::Error::new(e.kind(), e.to_string()));
+        }
+        r
+    }
+}
+
+impl<R: Read> Read for Watch<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match self.inner.read(buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                r => return self.note(r),
+            }
+        }
+    }
+}
+
+impl<R: io::Seek> io::Seek for Watch<R> {
+    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+        loop {
+            match self.inner.seek(pos) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                r => return self.note(r),
+            }
+        }
+    }
+}
+
+/// How often a zip is opened when the disk fails while it is.
+const OPEN_TRIES: usize = 3;
+
+fn extract_from<R: Read + io::Seek>(zip: R, dest: &Path, progress: &Progress) -> io::Result<()> {
+    let failed = Rc::new(RefCell::new(None));
+    // a zip that cannot be understood is damaged; a failing disk or share under it is not
+    let zip_error = |e: zip::result::ZipError| match e {
+        zip::result::ZipError::Io(e) => zip_read_error(e),
+        other => failed.borrow_mut().take().map_or_else(|| damaged(other), zip_read_error),
+    };
+    let mut z = zip::ZipArchive::new(Watch { inner: zip, failed: failed.clone() }).map_err(&zip_error)?;
+    // The zip crate goes on to an earlier end record when it cannot read the directory of the last one, so an archive
+    // that was opened while the disk failed may be another archive than the one in the file (one inside a member).
+    // It is opened again, and a failure that keeps coming back is reported as what it is.
+    let mut tries = 1;
+    loop {
+        let recorded = failed.borrow_mut().take();
+        let Some(e) = recorded else { break };
+        if tries == OPEN_TRIES {
+            return Err(zip_read_error(e));
+        }
+        tries += 1;
+        z = zip::ZipArchive::new(z.into_inner()).map_err(&zip_error)?;
+    }
+    let mut idx = None;
+    for i in 0..z.len() {
+        if z.by_index_raw(i).map_err(&zip_error)?.name().ends_with("_Mosaic.tif") {
+            idx = Some(i);
+            break;
+        }
+    }
+    let idx = idx.ok_or_else(|| damaged("no mosaic in it"))?;
+    let mut entry = z.by_index(idx).map_err(&zip_error)?;
+    progress.set_stage(Stage::Extract, entry.size());
+    let mut out = io::BufWriter::with_capacity(1 << 22, fs::File::create(dest)?);
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        progress.check()?;
+        let n = entry.read(&mut buf).map_err(zip_read_error)?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n])?;
+        progress.done.fetch_add(n as u64, Ordering::Relaxed);
+    }
+    out.flush()
+}
+
+#[derive(Default)]
+struct Cache {
+    map: HashMap<(TileId, u16, u16), (Arc<Chunk>, u64)>,
+    tick: u64,
+    bytes: usize,
+}
+
+pub struct Chunk {
+    pub w: usize,
+    pub h: usize,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TileMeta {
+    w: usize,
+    h: usize,
+}
+
+const OV_KEY: u16 = u16::MAX;
+const CACHE_BYTES: usize = 160 << 20;
+
+static DOWNLOAD_LOCK: Mutex<()> = Mutex::new(());
+
+pub struct CtxStore {
+    root: PathBuf,
+    work: PathBuf,
+    cache: Mutex<Cache>,
+    meta: Mutex<HashMap<TileId, Option<TileMeta>>>,
+    jobs: Mutex<HashMap<TileId, Arc<Progress>>>,
+    /// Held while a chunk is being decoded, so threads that need the same chunk wait for it instead of decoding it again.
+    decoding: Mutex<()>,
+    /// Chunks that could not be decoded, and when: they are not tried again at once (every try starts a process).
+    failed: Mutex<HashMap<(TileId, u16, u16), Instant>>,
+    /// Counts the tiles that became available while the program runs, so that long-lived samplers notice them.
+    epoch: AtomicU64,
+    /// Tiles that were found missing and have not been seen to arrive since (see `notice_arrivals`).
+    missing: Mutex<HashSet<TileId>>,
+    /// No tile is downloaded (`MARS_OFFLINE=1`): missing tiles are treated as unavailable.
+    offline: AtomicBool,
+    /// The program is closing: jobs are cancelled as they start.
+    closing: AtomicBool,
+}
+
+/// How long a chunk that failed to decode is left alone.
+const RETRY_DECODE: Duration = Duration::from_secs(60);
+
+/// How long a closing program waits for its downloads and encoders to stop.
+pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
+
+/// Shuts the store down when it is dropped, so that a tool stops its downloads whichever way it ends, a failure included.
+pub struct ShutdownOnDrop(pub Arc<CtxStore>);
+
+impl Drop for ShutdownOnDrop {
+    fn drop(&mut self) {
+        self.0.shutdown(SHUTDOWN_WAIT);
+    }
+}
+
+impl CtxStore {
+    /// `data` is the game data directory; tiles live in `data/ctx`, scratch in `data/_work`.
+    pub fn new(data: &Path) -> CtxStore {
+        CtxStore {
+            root: data.join("ctx"),
+            work: data.join("_work"),
+            cache: Mutex::new(Cache::default()),
+            meta: Mutex::new(HashMap::new()),
+            jobs: Mutex::new(HashMap::new()),
+            decoding: Mutex::new(()),
+            failed: Mutex::new(HashMap::new()),
+            epoch: AtomicU64::new(0),
+            missing: Mutex::new(HashSet::new()),
+            closing: AtomicBool::new(false),
+            offline: AtomicBool::new(std::env::var_os("MARS_OFFLINE").is_some_and(|v| !v.is_empty() && v != "0")),
+        }
+    }
+
+    pub fn set_offline(&self, offline: bool) {
+        self.offline.store(offline, Ordering::Relaxed);
+    }
+
+    pub fn tile_dir(&self, t: TileId) -> PathBuf {
+        self.root.join(t.name())
+    }
+
+    pub fn is_ready(&self, t: TileId) -> bool {
+        let ready = self.tile_dir(t).join("ov.jxl").is_file();
+        if !ready {
+            if let Ok(mut m) = self.missing.lock() {
+                m.insert(t);
+            }
+        }
+        ready
+    }
+
+    /// Makes the samplers look again at the tiles that were found missing and have appeared since without this
+    /// program making them (another program imported them): the store notices its own imports by itself.
+    pub fn notice_arrivals(&self) {
+        let seen: Vec<TileId> = self.missing.lock().map(|m| m.iter().copied().collect()).unwrap_or_default();
+        for t in seen {
+            if self.tile_dir(t).join("ov.jxl").is_file() {
+                self.forget(t);
+            }
+        }
+    }
+
+    /// Changes whenever a tile has been added to the store by this program.
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Relaxed)
+    }
+
+    /// Drops what is remembered about a tile (a tile that was missing or damaged has just been replaced).
+    fn forget(&self, t: TileId) {
+        if let Ok(mut m) = self.missing.lock() {
+            m.remove(&t);
+        }
+        if let Ok(mut m) = self.meta.lock() {
+            m.remove(&t);
+        }
+        if let Ok(mut f) = self.failed.lock() {
+            f.retain(|k, _| k.0 != t);
+        }
+        if let Ok(mut c) = self.cache.lock() {
+            let stale: Vec<_> = c.map.keys().filter(|k| k.0 == t).copied().collect();
+            for k in stale {
+                if let Some((ch, _)) = c.map.remove(&k) {
+                    c.bytes -= ch.data.len();
+                }
+            }
+        }
+        self.epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Progress of a running or finished job for the tile, if any.
+    pub fn job(&self, t: TileId) -> Option<Arc<Progress>> {
+        self.jobs.lock().ok()?.get(&t).cloned()
+    }
+
+    /// Starts (once) the background job that makes the tile available and returns its progress.
+    pub fn ensure(self: &Arc<Self>, t: TileId) -> Arc<Progress> {
+        self.ensure_from(t, &t.url())
+    }
+
+    fn ensure_from(self: &Arc<Self>, t: TileId, url: &str) -> Arc<Progress> {
+        let mut jobs = self.jobs.lock().unwrap();
+        if let Some(p) = jobs.get(&t) {
+            if p.stage() != Stage::Failed {
+                return p.clone();
+            }
+        }
+        let p = Arc::new(Progress::new());
+        if self.is_ready(t) {
+            p.set_stage(Stage::Done, 1);
+            p.ended.store(true, Ordering::Relaxed);
+            jobs.insert(t, p.clone());
+            return p;
+        }
+        if self.closing.load(Ordering::Relaxed) {
+            p.cancel.store(true, Ordering::Relaxed);
+        }
+        jobs.insert(t, p.clone());
+        let (store, prog, url) = (self.clone(), p.clone(), url.to_string());
+        std::thread::spawn(move || {
+            // a bug in here must not leave the screen waiting for ever
+            let failure = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.fetch_tile_from(t, &url, &prog))) {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(e.to_string()),
+                Err(_) => Some("internal error while preparing the tile".to_string()),
+            };
+            if let Some(msg) = failure {
+                prog.set_message(&msg);
+                prog.stage.store(Stage::Failed as u8, Ordering::Relaxed);
+            }
+            prog.ended.store(true, Ordering::Relaxed);
+        });
+        p
+    }
+
+    /// The program is closing: stops the jobs that are running and waits (for `wait` at most) until they have killed
+    /// their downloads and encoders and removed their scratch files, which a quitting program would leave running.
+    pub fn shutdown(&self, wait: Duration) {
+        self.closing.store(true, Ordering::Relaxed);
+        let jobs: Vec<Arc<Progress>> = self.jobs.lock().map(|j| j.values().cloned().collect()).unwrap_or_default();
+        for p in &jobs {
+            p.cancel.store(true, Ordering::Relaxed);
+        }
+        let t0 = Instant::now();
+        while t0.elapsed() < wait && jobs.iter().any(|p| !p.ended.load(Ordering::Relaxed)) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Removes what a program that was stopped half way through a tile left behind (the mosaic TIFF of 2 GB, crops
+    /// for the encoder, a half-made tile directory) for the tiles nobody is working on. Downloads, finished or not,
+    /// are kept: they are resumed.
+    pub fn clean_work(&self) {
+        let Ok(rd) = fs::read_dir(&self.work) else { return };
+        let tiles: Vec<TileId> = rd.flatten().filter_map(|e| TileId::parse(e.file_name().to_string_lossy().strip_suffix(".lock")?)).collect();
+        for t in tiles {
+            let name = t.name();
+            let Ok(Some(_lock)) = TileLock::try_acquire(&self.work.join(format!("{}.lock", name))) else { continue };
+            let _ = fs::remove_file(self.work.join(format!("{}.tif", name)));
+            let prefix = format!("{}_", name);
+            for e in fs::read_dir(&self.work).into_iter().flatten().flatten() {
+                let n = e.file_name().to_string_lossy().to_string();
+                if n.starts_with(&prefix) && n.ends_with(".pgm") {
+                    let _ = fs::remove_file(e.path());
+                }
+            }
+            let _ = fs::remove_dir_all(self.root.join(format!("{}.partial", name)));
+        }
+    }
+
+    fn lock_tile(&self, t: TileId, progress: &Progress) -> io::Result<TileLock> {
+        fs::create_dir_all(&self.work)?;
+        TileLock::acquire(&self.work.join(format!("{}.lock", t.name())), &|| {
+            progress.set_message("another program is preparing this tile");
+            progress.check()
+        })
+    }
+
+    /// The tile's lock if nobody holds it.
+    fn try_lock_tile(&self, t: TileId) -> io::Result<Option<TileLock>> {
+        fs::create_dir_all(&self.work)?;
+        TileLock::try_acquire(&self.work.join(format!("{}.lock", t.name())))
+    }
+
+    fn fetch_tile_from(&self, t: TileId, url: &str, progress: &Progress) -> io::Result<()> {
+        if self.offline.load(Ordering::Relaxed) {
+            return Err(io::Error::other("offline mode: nothing is downloaded"));
+        }
+        if !jxl::tools_available() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "cjxl/djxl not found (install libjxl tools: libjxl-tools, jpeg-xl or libjxl)",
+            ));
+        }
+        // One tile at a time in this program, and a tile is locked only on its turn: a job that waits for its turn locks
+        // nothing, and a tile that another program works on does not hold up this program's other tiles. A job that is
+        // cancelled does not wait.
+        let (lock, _one_at_a_time) = loop {
+            let turn = loop {
+                match DOWNLOAD_LOCK.try_lock() {
+                    Ok(g) => break g,
+                    Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        progress.set_message("waiting for another download to finish");
+                        progress.check()?;
+                        if self.is_ready(t) {
+                            // another program made the tile while this one waited
+                            self.forget(t);
+                            progress.set_stage(Stage::Done, 1);
+                            return Ok(());
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            };
+            match self.try_lock_tile(t)? {
+                Some(lock) => break (lock, turn),
+                None => {
+                    drop(turn);
+                    progress.set_message("another program is preparing this tile");
+                    progress.check()?;
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }
+        };
+        progress.check()?;
+        if self.is_ready(t) {
+            // another program made it while this one waited
+            self.forget(t);
+            progress.set_stage(Stage::Done, 1);
+            return Ok(());
+        }
+        let name = t.name();
+        let zip = self.work.join(format!("MurrayLab_GlobalCTXMosaic_V01_{}.zip", name));
+        progress.set_message("contacting murray-lab.caltech.edu");
+        download(url, &zip, progress, &lock)?;
+        if let Err(e) = self.import_locked(t, &zip, &lock, progress) {
+            if is_damaged(&e) {
+                // a damaged download of the full size would be taken for a finished one for ever
+                let _ = fs::remove_file(&zip);
+            }
+            return Err(e);
+        }
+        let _ = fs::remove_file(&zip);
+        progress.set_stage(Stage::Done, 1);
+        Ok(())
+    }
+
+    /// Turns a downloaded tile zip into the local compressed tile: extract, convert to lossy JXL chunks,
+    /// then delete the intermediate TIFF. The zip itself is left to the caller.
+    pub fn import_zip(&self, t: TileId, zip: &Path, progress: &Progress) -> io::Result<()> {
+        let lock = self.lock_tile(t, progress)?;
+        self.import_locked(t, zip, &lock, progress)
+    }
+
+    /// `import_zip` for a caller that holds the tile's lock.
+    fn import_locked(&self, t: TileId, zip: &Path, lock: &TileLock, progress: &Progress) -> io::Result<()> {
+        if self.is_ready(t) {
+            return Ok(());
+        }
+        fs::create_dir_all(&self.work)?;
+        fs::create_dir_all(&self.root)?;
+        let name = t.name();
+        let tif = self.work.join(format!("{}.tif", name));
+        let partial = self.root.join(format!("{}.partial", name));
+        // chunks of an earlier attempt may stem from another download: they must go, or the import must not go on
+        match fs::remove_dir_all(&partial) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let params = ConvertParams { lock: Some(lock.handle()?), ..ConvertParams::default() };
+        let done = extract_mosaic(zip, &tif, progress)
+            .and_then(|_| convert_tiff(&tif, &partial, &self.work, &params, progress))
+            .and_then(|_| {
+                // a tile directory without its overview is what an earlier, interrupted run left
+                let _ = fs::remove_dir_all(self.tile_dir(t));
+                fs::rename(&partial, self.tile_dir(t))
+            });
+        let _ = fs::remove_file(&tif);
+        if done.is_err() {
+            let _ = fs::remove_dir_all(&partial);
+        }
+        done?;
+        self.forget(t);
+        Ok(())
+    }
+
+    fn cached(&self, key: (TileId, u16, u16)) -> Option<Arc<Chunk>> {
+        let mut cache = self.cache.lock().ok()?;
+        cache.tick += 1;
+        let tick = cache.tick;
+        let (ch, used) = cache.map.get_mut(&key)?;
+        *used = tick;
+        Some(ch.clone())
+    }
+
+    fn load(&self, t: TileId, r: u16, c: u16) -> Option<Arc<Chunk>> {
+        let key = (t, r, c);
+        if let Some(ch) = self.cached(key) {
+            return Some(ch);
+        }
+        let _one_at_a_time = self.decoding.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ch) = self.cached(key) {
+            return Some(ch);
+        }
+        if self.failed.lock().ok()?.get(&key).is_some_and(|at| at.elapsed() < RETRY_DECODE) {
+            return None;
+        }
+        let file = if r == OV_KEY {
+            self.tile_dir(t).join("ov.jxl")
+        } else {
+            self.tile_dir(t).join(format!("c_{}_{}.jxl", r, c))
+        };
+        let t0 = std::time::Instant::now();
+        let Ok((w, h, data)) = jxl::decode_gray(&file) else {
+            if let Ok(mut f) = self.failed.lock() {
+                f.insert(key, Instant::now());
+            }
+            return None;
+        };
+        if std::env::var_os("MARS_TRACE").is_some() {
+            eprintln!("[ctx] decoded {} in {:.0} ms", file.display(), t0.elapsed().as_secs_f64() * 1e3);
+        }
+        let ch = Arc::new(Chunk { w, h, data });
+        let mut cache = self.cache.lock().ok()?;
+        cache.tick += 1;
+        let tick = cache.tick;
+        cache.bytes += ch.data.len();
+        if let Some((old, _)) = cache.map.insert(key, (ch.clone(), tick)) {
+            cache.bytes -= old.data.len();
+        }
+        while cache.bytes > CACHE_BYTES && cache.map.len() > 1 {
+            let oldest = cache.map.iter().min_by_key(|(_, v)| v.1).map(|(k, _)| *k)?;
+            if let Some((old, _)) = cache.map.remove(&oldest) {
+                cache.bytes -= old.data.len();
+            }
+        }
+        Some(ch)
+    }
+
+    fn tile_meta(&self, t: TileId) -> Option<TileMeta> {
+        if let Some(m) = self.meta.lock().ok()?.get(&t) {
+            return *m;
+        }
+        let (mut nr, mut nc) = (0u16, 0u16);
+        for e in fs::read_dir(self.tile_dir(t)).ok()? {
+            let name = e.ok()?.file_name().to_string_lossy().to_string();
+            if let Some(rest) = name.strip_prefix("c_").and_then(|n| n.strip_suffix(".jxl")) {
+                let mut it = rest.split('_');
+                if let (Some(r), Some(c)) = (it.next().and_then(|v| v.parse::<u16>().ok()), it.next().and_then(|v| v.parse::<u16>().ok())) {
+                    nr = nr.max(r.saturating_add(1));
+                    nc = nc.max(c.saturating_add(1));
+                }
+            }
+        }
+        let meta = if nr > 0 && nc > 0 {
+            self.load(t, nr - 1, nc - 1).map(|last| TileMeta {
+                w: (nc as usize - 1) * CHUNK + last.w,
+                h: (nr as usize - 1) * CHUNK + last.h,
+            })
+        } else {
+            None
+        };
+        // a failure is not remembered: the chunk may be readable later (and `load` already holds off retrying)
+        if meta.is_some() {
+            self.meta.lock().ok()?.insert(t, meta);
+        }
+        meta
+    }
+
+    /// Brightness (1..255, mean over the footprint, nodata excluded) at a position; None without data.
+    pub fn sample(&self, lon: f64, lat: f64, footprint_m: f64) -> Option<f32> {
+        let t = TileId::containing(lon, lat)?;
+        if !self.is_ready(t) {
+            return None;
+        }
+        let fx = (wrap180(lon) - t.lon0 as f64) / 4.0;
+        let fy = (t.lat0 as f64 + 4.0 - lat) / 4.0;
+        if !(0.0..1.0).contains(&fx) || !(0.0..1.0).contains(&fy) {
+            return None;
+        }
+        if footprint_m >= 3.0 * PIXEL_M * 4.0 {
+            let ov = self.load(t, OV_KEY, 0)?;
+            return overview_value(&ov, fx, fy, self.tile_meta(t));
+        }
+        let meta = self.tile_meta(t)?;
+        let (px, py) = ((fx * meta.w as f64) as usize, (fy * meta.h as f64) as usize);
+        let m = ((footprint_m / PIXEL_M).round() as usize).clamp(1, 8);
+        let (bx, by) = (px.saturating_sub(m / 2).min(meta.w - 1), py.saturating_sub(m / 2).min(meta.h - 1));
+        let ch = self.load(t, (by / CHUNK) as u16, (bx / CHUNK) as u16)?;
+        let (lx, ly) = (bx % CHUNK, by % CHUNK);
+        let (mut sum, mut cnt) = (0u32, 0u32);
+        for yy in ly..(ly + m).min(ch.h) {
+            for xx in lx..(lx + m).min(ch.w) {
+                let v = ch.data[yy * ch.w + xx];
+                if v > 2 {
+                    sum += v as u32;
+                    cnt += 1;
+                }
+            }
+        }
+        if cnt == 0 {
+            None
+        } else {
+            Some(sum as f32 / cnt as f32)
+        }
+    }
+}
+
+/// Bilinear brightness on the tile's overview at the tile fractions (fx, fy); None over nodata. An overview pixel covers
+/// 16 x 16 tile pixels, and the last one fewer: the scale comes from the tile's size when that is known.
+fn overview_value(ov: &Chunk, fx: f64, fy: f64, tile: Option<TileMeta>) -> Option<f32> {
+    let (sx, sy) = match tile {
+        Some(m) => (m.w as f64 / OV_FACTOR as f64, m.h as f64 / OV_FACTOR as f64),
+        None => (ov.w as f64, ov.h as f64),
+    };
+    let (x, y) = (fx * sx - 0.5, fy * sy - 0.5);
+    let (x0, y0) = (x.floor().clamp(0.0, (ov.w - 1) as f64) as usize, y.floor().clamp(0.0, (ov.h - 1) as f64) as usize);
+    let (x1, y1) = ((x0 + 1).min(ov.w - 1), (y0 + 1).min(ov.h - 1));
+    let (tx, ty) = ((x - x0 as f64).clamp(0.0, 1.0) as f32, (y - y0 as f64).clamp(0.0, 1.0) as f32);
+    let p = |xx: usize, yy: usize| ov.data[yy * ov.w + xx] as f32;
+    let v = lerp(lerp(p(x0, y0), p(x1, y0), tx), lerp(p(x0, y1), p(x1, y1), tx), ty);
+    if v < 2.0 {
+        None
+    } else {
+        Some(v)
+    }
+}
+
+/// Dense bilinear access with a one-chunk cache, so sampling a whole terrain strip takes the shared cache lock
+/// only when it crosses into another chunk. One sampler per thread.
+pub struct Sampler<'a> {
+    store: StoreRef<'a>,
+    /// The tile looked at last: whether it is ready, its size, and the store's epoch when that was found out.
+    tile: Option<(TileId, bool, Option<TileMeta>, u64)>,
+    /// The chunk used last (None when it could not be decoded) and the store's epoch when it was loaded.
+    chunk: Option<((TileId, u16, u16), Option<Arc<Chunk>>, u64)>,
+}
+
+/// The store a sampler reads from: borrowed for short-lived (per-thread) use, shared for samplers kept in long-lived objects.
+enum StoreRef<'a> {
+    Borrowed(&'a CtxStore),
+    Shared(Arc<CtxStore>),
+}
+
+impl std::ops::Deref for StoreRef<'_> {
+    type Target = CtxStore;
+    fn deref(&self) -> &CtxStore {
+        match self {
+            StoreRef::Borrowed(s) => s,
+            StoreRef::Shared(s) => s,
+        }
+    }
+}
+
+impl CtxStore {
+    pub fn sampler(&self) -> Sampler<'_> {
+        Sampler { store: StoreRef::Borrowed(self), tile: None, chunk: None }
+    }
+
+    /// A sampler that keeps the store alive itself.
+    pub fn sampler_shared(self: &Arc<Self>) -> Sampler<'static> {
+        Sampler { store: StoreRef::Shared(self.clone()), tile: None, chunk: None }
+    }
+}
+
+impl Sampler<'_> {
+    fn tile_state(&mut self, t: TileId) -> (bool, Option<TileMeta>) {
+        let epoch = self.store.epoch();
+        if let Some((id, ready, meta, at)) = self.tile {
+            // a tile that was not there (or not readable, or has been replaced) is looked at again once the store has
+            // gained one
+            if id == t && at == epoch {
+                return (ready, meta);
+            }
+        }
+        let ready = self.store.is_ready(t);
+        let meta = if ready { self.store.tile_meta(t) } else { None };
+        self.tile = Some((t, ready, meta, epoch));
+        (ready, meta)
+    }
+
+    /// A chunk of a tile, loaded again once the store has gained a tile (a chunk that failed may have been repaired).
+    fn chunk_of(&mut self, t: TileId, r: u16, c: u16) -> Option<&Arc<Chunk>> {
+        let (k, epoch) = ((t, r, c), self.store.epoch());
+        if !matches!(&self.chunk, Some((ck, _, at)) if *ck == k && *at == epoch) {
+            self.chunk = Some((k, self.store.load(t, r, c), epoch));
+        }
+        self.chunk.as_ref()?.1.as_ref()
+    }
+
+    fn pixel(&mut self, t: TileId, key: (u16, u16), x: usize, y: usize) -> Option<u8> {
+        let ch = self.chunk_of(t, key.0, key.1)?;
+        ch.data.get((y % CHUNK) * ch.w + (x % CHUNK)).copied().filter(|&v| v > 2)
+    }
+
+    /// Brightness (3..255) at a position; bilinear at full resolution for footprints under 20 m (averaged over
+    /// the footprint), bilinear on the 80 m overview above that. None without data.
+    pub fn sample(&mut self, lon: f64, lat: f64, footprint_m: f64) -> Option<f32> {
+        let t = TileId::containing(lon, lat)?;
+        let (ready, meta) = self.tile_state(t);
+        if !ready {
+            return None;
+        }
+        let fx = (wrap180(lon) - t.lon0 as f64) / 4.0;
+        let fy = (t.lat0 as f64 + 4.0 - lat) / 4.0;
+        if !(0.0..1.0).contains(&fx) || !(0.0..1.0).contains(&fy) {
+            return None;
+        }
+        if footprint_m >= 20.0 {
+            return overview_value(self.chunk_of(t, OV_KEY, 0)?, fx, fy, meta);
+        }
+        let meta = meta?;
+        let taps = (footprint_m / PIXEL_M).round().clamp(1.0, 4.0);
+        let offsets: &[f64] = if taps <= 1.0 { &[0.0] } else { &[-0.25, 0.25] };
+        let (mut acc, mut n) = (0.0f32, 0.0f32);
+        for &oy in offsets {
+            for &ox in offsets {
+                let px = fx * meta.w as f64 + ox * taps - 0.5;
+                let py = fy * meta.h as f64 + oy * taps - 0.5;
+                let (x0, y0) = (px.floor().max(0.0), py.floor().max(0.0));
+                let (tx, ty) = (((px - x0).clamp(0.0, 1.0)) as f32, ((py - y0).clamp(0.0, 1.0)) as f32);
+                let (x0, y0) = (x0 as usize, y0 as usize);
+                let (x1, y1) = ((x0 + 1).min(meta.w - 1), (y0 + 1).min(meta.h - 1));
+                let mut vals = [(0.0f32, 0.0f32); 4];
+                for (i, (xx, yy, w)) in [(x0, y0, (1.0 - tx) * (1.0 - ty)), (x1, y0, tx * (1.0 - ty)), (x0, y1, (1.0 - tx) * ty), (x1, y1, tx * ty)].into_iter().enumerate() {
+                    if let Some(v) = self.pixel(t, ((yy / CHUNK) as u16, (xx / CHUNK) as u16), xx, yy) {
+                        vals[i] = (v as f32, w);
+                    }
+                }
+                let wsum: f32 = vals.iter().map(|v| v.1).sum();
+                if wsum > 1e-4 {
+                    acc += vals.iter().map(|v| v.0 * v.1).sum::<f32>() / wsum;
+                    n += 1.0;
+                }
+            }
+        }
+        if n > 0.0 {
+            Some(acc / n)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_last_response_tells_the_size() {
+        assert_eq!(last_content_length("HTTP/1.1 302 Found\r\nLocation: x\r\nContent-Length: 123\r\n\r\nHTTP/2 200\r\ncontent-length: 5000\r\n\r\n"), Some(5000));
+        assert_eq!(last_content_length("HTTP/1.1 302 Found\r\nContent-Length: 123\r\n\r\nHTTP/1.1 200 OK\r\nServer: x\r\n\r\n"), None);
+        assert_eq!(last_content_length(""), None);
+    }
+
+    #[test]
+    fn tile_names_and_urls() {
+        assert_eq!(TileId { lon0: -4, lat0: -4 }.name(), "E-004_N-04");
+        assert_eq!(TileId { lon0: 8, lat0: 84 }.name(), "E008_N84");
+        assert_eq!(TileId { lon0: 40, lat0: 16 }.name(), "E040_N16");
+        assert_eq!(TileId { lon0: -180, lat0: -88 }.name(), "E-180_N-88");
+        assert_eq!(
+            TileId { lon0: 136, lat0: -8 }.url(),
+            "https://murray-lab.caltech.edu/CTX/V01/tiles/MurrayLab_GlobalCTXMosaic_V01_E136_N-08.zip"
+        );
+    }
+
+    #[test]
+    fn tile_names_round_trip_through_parse() {
+        for t in [
+            TileId { lon0: -4, lat0: -4 },
+            TileId { lon0: 8, lat0: 84 },
+            TileId { lon0: 136, lat0: -8 },
+            TileId { lon0: -180, lat0: -88 },
+        ] {
+            assert_eq!(TileId::parse(&t.name()), Some(t));
+            assert_eq!(TileId::parse(&format!("data/_work/MurrayLab_GlobalCTXMosaic_V01_{}.zip", t.name())), Some(t));
+        }
+        assert_eq!(TileId::parse("E005_N-04"), None);
+        assert_eq!(TileId::parse("garbage"), None);
+    }
+
+    #[test]
+    fn containing_tile() {
+        // Jezero 77.45E 18.4N -> E076_N16; Gale 137.44E -4.59 -> E136_N-08
+        assert_eq!(TileId::containing(77.45, 18.4).unwrap().name(), "E076_N16");
+        assert_eq!(TileId::containing(137.44, -4.59).unwrap().name(), "E136_N-08");
+        assert_eq!(TileId::containing(-0.5, -0.5).unwrap().name(), "E-004_N-04");
+        assert_eq!(TileId::containing(190.0, 0.0).unwrap().lon0, -172);
+        assert!(TileId::containing(10.0, 89.0).is_none());
+        assert_eq!(TileId::containing(10.0, 87.9).unwrap().lat0, 84);
+    }
+
+    #[test]
+    fn neighbors_wrap_longitude() {
+        let n = TileId { lon0: 176, lat0: 0 }.neighbors();
+        assert_eq!(n.len(), 8);
+        assert!(n.iter().any(|t| t.lon0 == -180));
+        assert_eq!(TileId { lon0: 0, lat0: 84 }.neighbors().len(), 5);
+    }
+
+    #[test]
+    fn convert_and_sample_synthetic_tile() {
+        if !jxl::tools_available() {
+            eprintln!("skipped: cjxl/djxl missing");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("marsrover_ctx_{}", std::process::id()));
+        let data_dir = dir.join("data");
+        fs::create_dir_all(data_dir.join("ctx")).unwrap();
+        fs::create_dir_all(data_dir.join("_work")).unwrap();
+        // 3000 x 2300 px gradient "tile" (2 x 2 chunks, a nodata hole in the corner)
+        let (w, h) = (3000usize, 2300usize);
+        let px: Vec<u8> = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                if x < 200 && y < 200 {
+                    0
+                } else {
+                    (40 + (x * 150 / w) + (y * 60 / h)) as u8
+                }
+            })
+            .collect();
+        let tif = data_dir.join("_work").join("E008_N16.tif");
+        fs::write(&tif, crate::tiff::tests::make_tiff(w, h, 8, 1, &px)).unwrap();
+        let store = CtxStore::new(&data_dir);
+        let prog = Progress::new();
+        let part = data_dir.join("ctx").join("E008_N16.partial");
+        convert_tiff(&tif, &part, &data_dir.join("_work"), &ConvertParams::default(), &prog).unwrap();
+        fs::rename(&part, store.tile_dir(TileId { lon0: 8, lat0: 16 })).unwrap();
+        assert!(store.is_ready(TileId { lon0: 8, lat0: 16 }));
+        assert!(fs::read_dir(data_dir.join("_work")).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".pgm")));
+        // centre of the tile: lon 10, lat 18 -> pixel (1500, 1150)
+        let v = store.sample(10.0, 18.0, 5.0).unwrap();
+        let want = (40 + 1500 * 150 / w + 1150 * 60 / h) as f32;
+        assert!((v - want).abs() < 6.0, "{} vs {}", v, want);
+        // the nodata hole in the upper-left corner
+        assert!(store.sample(8.01, 19.99, 5.0).is_none());
+        // outside any converted tile
+        assert!(store.sample(20.0, 18.0, 5.0).is_none());
+        // coarse footprint uses the overview
+        let ov = store.sample(10.0, 18.0, 100.0).unwrap();
+        assert!((ov - want).abs() < 8.0, "{} vs {}", ov, want);
+        // dense sampler: bilinear, continuous across the 2048 px chunk border, honours the nodata hole
+        let mut sm = store.sampler();
+        let v = sm.sample(10.0, 18.0, 0.125).unwrap();
+        assert!((v - want).abs() < 6.0, "{} vs {}", v, want);
+        let border = 8.0 + 4.0 * 2048.0 / w as f64;
+        let eps = 0.4 / w as f64 * 4.0;
+        let (a, b) = (sm.sample(border - eps, 18.0, 1.0).unwrap(), sm.sample(border + eps, 18.0, 1.0).unwrap());
+        assert!((a - b).abs() < 1.0, "chunk seam {} vs {}", a, b);
+        let sub = (sm.sample(10.0 + 0.2 / w as f64 * 4.0, 18.0, 1.0).unwrap() - v).abs();
+        assert!(sub < 0.2, "bilinear is smooth between pixels: {}", sub);
+        assert!(sm.sample(8.01, 19.99, 1.0).is_none());
+        assert!(sm.sample(20.0, 18.0, 1.0).is_none());
+        let coarse = sm.sample(10.0, 18.0, 60.0).unwrap();
+        assert!((coarse - want).abs() < 8.0);
+        // threads that need the same chunks share one decode and the cache accounting stays exact
+        let fresh = CtxStore::new(&data_dir);
+        std::thread::scope(|s| {
+            for _ in 0..16 {
+                s.spawn(|| {
+                    let mut sm = fresh.sampler();
+                    for (lon, fp) in [(10.0, 1.0), (10.0, 100.0), (8.5, 1.0)] {
+                        sm.sample(lon, 18.0, fp);
+                    }
+                });
+            }
+        });
+        let cache = fresh.cache.lock().unwrap();
+        let held: usize = cache.map.values().map(|(c, _)| c.data.len()).sum();
+        assert_eq!(cache.bytes, held);
+        assert!(cache.map.len() >= 3);
+        drop(cache);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("marsrover_ctx_{}_{}", std::process::id(), name));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("ctx")).unwrap();
+        fs::create_dir_all(dir.join("_work")).unwrap();
+        dir
+    }
+
+    /// A gradient "tile" of w x h pixels written as a TIFF into the work directory.
+    fn gradient_tiff(data_dir: &Path, name: &str, w: usize, h: usize) -> PathBuf {
+        let px: Vec<u8> = (0..w * h).map(|i| (40 + (i % w) * 150 / w + (i / w) * 60 / h) as u8).collect();
+        let tif = data_dir.join("_work").join(format!("{}.tif", name));
+        fs::write(&tif, crate::tiff::tests::make_tiff(w, h, 8, 1, &px)).unwrap();
+        tif
+    }
+
+    /// A zip like the ones the Murray Lab serves, holding a gradient mosaic of w x h pixels.
+    fn tile_zip(data_dir: &Path, name: &str, w: usize, h: usize) -> PathBuf {
+        let tif = gradient_tiff(data_dir, name, w, h);
+        let zip_path = data_dir.join(format!("served_{}.zip", name));
+        let mut z = zip::ZipWriter::new(fs::File::create(&zip_path).unwrap());
+        z.start_file(format!("MurrayLab_GlobalCTXMosaic_V01_{}_Mosaic.tif", name), zip::write::SimpleFileOptions::default()).unwrap();
+        z.write_all(&fs::read(&tif).unwrap()).unwrap();
+        z.finish().unwrap();
+        fs::remove_file(&tif).unwrap();
+        zip_path
+    }
+
+    #[test]
+    fn a_tile_lock_is_held_by_its_owner_and_by_a_child_that_outlives_it() {
+        let dir = scratch("lock");
+        let path = dir.join("_work").join("E008_N16.lock");
+        let first = TileLock::acquire(&path, &|| Ok(())).unwrap();
+        assert!(TileLock::try_acquire(&path).unwrap().is_none());
+        // a wait that is given up
+        let e = TileLock::acquire(&path, &|| Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"))).err().unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::Interrupted);
+        // a child that inherited the lock (a curl left behind by a program that was killed) keeps it when its owner is gone
+        let mut child = Command::new("sleep").arg("1").stdin(first.share().unwrap()).spawn().unwrap();
+        drop(first);
+        assert!(TileLock::try_acquire(&path).unwrap().is_none(), "the child still holds the lock");
+        let waited = std::sync::atomic::AtomicU32::new(0);
+        let started = Instant::now();
+        let second = TileLock::acquire(&path, &|| {
+            waited.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap();
+        child.wait().unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(800), "{:?}", started.elapsed());
+        assert!(waited.load(Ordering::Relaxed) >= 1);
+        drop(second);
+        // the file stays (deleting it would let two programs hold "the" lock), and the lock is free again
+        assert!(path.exists());
+        assert!(TileLock::try_acquire(&path).unwrap().is_some());
+        // what a program that died left behind, however old, is simply taken
+        fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(3600)).unwrap();
+        let t0 = Instant::now();
+        let taken = TileLock::acquire(&path, &|| panic!("waited for a lock nobody holds")).unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        drop(taken);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_tile_lock_never_has_two_owners() {
+        let dir = scratch("owners");
+        let path = dir.join("_work").join("E008_N16.lock");
+        let inside = std::sync::atomic::AtomicU32::new(0);
+        let worst = std::sync::atomic::AtomicU32::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..25 {
+                        let lock = loop {
+                            if let Some(l) = TileLock::try_acquire(&path).unwrap() {
+                                break l;
+                            }
+                            std::thread::sleep(Duration::from_micros(300));
+                        };
+                        let n = inside.fetch_add(1, Ordering::SeqCst) + 1;
+                        worst.fetch_max(n, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_micros(500));
+                        inside.fetch_sub(1, Ordering::SeqCst);
+                        drop(lock);
+                    }
+                });
+            }
+        });
+        assert_eq!(worst.load(Ordering::SeqCst), 1);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_damaged_zip_is_told_apart_from_a_missing_one() {
+        let dir = scratch("zip");
+        let tif = dir.join("out.tif");
+        let prog = Progress::new();
+        let make = |name: &str, member: &str| -> PathBuf {
+            let p = dir.join(name);
+            let mut z = zip::ZipWriter::new(fs::File::create(&p).unwrap());
+            z.start_file(member, zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)).unwrap();
+            z.write_all(&[0x5a; 5000]).unwrap();
+            z.finish().unwrap();
+            p
+        };
+        let good = make("good.zip", "x_Mosaic.tif");
+        extract_mosaic(&good, &tif, &prog).unwrap();
+        assert_eq!(fs::metadata(&tif).unwrap().len(), 5000);
+        // a flipped bit in the data: same size, wrong checksum
+        let mut bytes = fs::read(&good).unwrap();
+        let at = bytes.windows(4).position(|w| w == [0x5a; 4]).unwrap() + 100;
+        bytes[at] ^= 0x01;
+        let bad = dir.join("bad.zip");
+        fs::write(&bad, &bytes).unwrap();
+        let e = extract_mosaic(&bad, &tif, &prog).unwrap_err();
+        assert!(is_damaged(&e), "{}", e);
+        // not a zip at all, and a zip without the mosaic
+        fs::write(dir.join("junk.zip"), b"junk").unwrap();
+        assert!(is_damaged(&extract_mosaic(&dir.join("junk.zip"), &tif, &prog).unwrap_err()));
+        let other = make("other.zip", "readme.txt");
+        assert!(is_damaged(&extract_mosaic(&other, &tif, &prog).unwrap_err()));
+        // a zip that is not there is another matter: there is nothing to throw away
+        let e = extract_mosaic(&dir.join("nothing.zip"), &tif, &prog).unwrap_err();
+        assert!(!is_damaged(&e) && e.kind() == io::ErrorKind::NotFound, "{}", e);
+        // trouble with the disk or the network share while reading does not condemn a good zip
+        for kind in [io::ErrorKind::InvalidData, io::ErrorKind::UnexpectedEof] {
+            assert!(is_damaged(&zip_read_error(io::Error::new(kind, "x"))), "{:?}", kind);
+        }
+        for kind in [io::ErrorKind::TimedOut, io::ErrorKind::Interrupted, io::ErrorKind::PermissionDenied, io::ErrorKind::Other, io::ErrorKind::BrokenPipe] {
+            assert!(!is_damaged(&zip_read_error(io::Error::new(kind, "x"))), "{:?}", kind);
+        }
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_failed_conversion_leaves_no_encoders_and_no_scratch_files() {
+        if !jxl::tools_available() {
+            eprintln!("skipped: cjxl/djxl missing");
+            return;
+        }
+        let dir = scratch("failed");
+        let tif = gradient_tiff(&dir, "E008_N16", 2300, 2100);
+        let part = dir.join("ctx").join("E008_N16.partial");
+        // cjxl refuses a negative distance
+        let p = ConvertParams { distance: -1.0, effort: 3, procs: 3, lock: None };
+        let r = convert_tiff(&tif, &part, &dir.join("_work"), &p, &Progress::new());
+        assert!(r.is_err());
+        let left = |d: &Path| fs::read_dir(d).map(|rd| rd.map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect::<Vec<_>>()).unwrap_or_default();
+        let scratch_files: Vec<_> = left(&dir.join("_work")).into_iter().filter(|n| n.ends_with(".pgm")).collect();
+        assert!(scratch_files.is_empty(), "{:?}", scratch_files);
+        let half_written: Vec<_> = left(&part).into_iter().filter(|n| n.starts_with("tmp_")).collect();
+        assert!(half_written.is_empty(), "{:?}", half_written);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_new_tile_is_noticed_and_a_broken_chunk_is_not_retried_at_once() {
+        if !jxl::tools_available() {
+            eprintln!("skipped: cjxl/djxl missing");
+            return;
+        }
+        let dir = scratch("arrival");
+        let store = CtxStore::new(&dir);
+        let t = TileId { lon0: 8, lat0: 16 };
+        let mut sm = store.sampler();
+        assert!(sm.sample(10.0, 18.0, 1.0).is_none(), "no tile yet");
+        // the tile arrives the way a finished import puts it there
+        let tif = gradient_tiff(&dir, "E008_N16", 1800, 1600);
+        let part = dir.join("ctx").join("E008_N16.partial");
+        convert_tiff(&tif, &part, &dir.join("_work"), &ConvertParams::default(), &Progress::new()).unwrap();
+        fs::rename(&part, store.tile_dir(t)).unwrap();
+        store.forget(t);
+        assert!(sm.sample(10.0, 18.0, 1.0).is_some(), "a sampler that found the tile missing looks again when the store has gained one");
+        // a chunk that cannot be decoded is left alone for a while, even if the file is repaired meanwhile
+        let chunk = store.tile_dir(t).join("c_0_0.jxl");
+        let good = fs::read(&chunk).unwrap();
+        fs::write(&chunk, b"damaged").unwrap();
+        store.forget(t);
+        assert!(store.load(t, 0, 0).is_none());
+        fs::write(&chunk, &good).unwrap();
+        assert!(store.load(t, 0, 0).is_none(), "a failure is remembered for a while");
+        store.forget(t);
+        assert!(store.load(t, 0, 0).is_some());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_overview_is_scaled_by_the_real_size_of_the_tile() {
+        // four overview pixels for a tile 61 pixels wide: the last one covers only 13 of them
+        let ov = Chunk { w: 4, h: 1, data: vec![10, 20, 30, 40] };
+        let tile = Some(TileMeta { w: 61, h: 16 });
+        // tile pixel 40 is the centre of overview pixel 2 (pixels 32..48)
+        let v = overview_value(&ov, 40.0 / 61.0, 0.5, tile).unwrap();
+        assert!((v - 30.0).abs() < 1e-3, "{}", v);
+        let v = overview_value(&ov, 56.0 / 61.0, 0.5, tile).unwrap();
+        assert!((v - 40.0).abs() < 1e-3, "{}", v);
+        // without the size the overview itself is all there is to go by
+        let v = overview_value(&ov, 0.5, 0.5, None).unwrap();
+        assert!((v - 25.0).abs() < 1e-3, "{}", v);
+    }
+
+    /// Serves `body` at `http://127.0.0.1:<port>/tile.zip` (HEAD, GET and open-ended Range requests) until `stop` is set;
+    /// the counter tells how many GET requests came in.
+    fn serve(body: Arc<Vec<u8>>, stop: Arc<AtomicBool>) -> (String, Arc<AtomicU64>) {
+        use std::io::BufRead;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let gets = Arc::new(AtomicU64::new(0));
+        let counter = gets.clone();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                let mut r = io::BufReader::new(s.try_clone().unwrap());
+                let (mut head, mut line) = (String::new(), String::new());
+                while r.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                    head.push_str(&line.to_ascii_lowercase());
+                    line.clear();
+                }
+                if head.starts_with("get") {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+                let n = body.len();
+                let from = head.split("range: bytes=").nth(1).and_then(|v| v.split('-').next()).and_then(|v| v.trim().parse::<usize>().ok());
+                let (status, extra, from, send) = match from {
+                    _ if head.starts_with("head") => ("200 OK", String::new(), 0, false),
+                    Some(f) if f >= n => ("416 Range Not Satisfiable", format!("Content-Range: bytes */{}\r\n", n), n, false),
+                    Some(f) => ("206 Partial Content", format!("Content-Range: bytes {}-{}/{}\r\n", f, n - 1, n), f, true),
+                    None => ("200 OK", String::new(), 0, true),
+                };
+                let len = if head.starts_with("head") { n } else { n - from };
+                let _ = write!(s, "HTTP/1.1 {}\r\n{}Content-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n", status, extra, len);
+                if send {
+                    let _ = s.write_all(&body[from..]);
+                }
+            }
+        });
+        (format!("http://127.0.0.1:{}/tile.zip", port), gets)
+    }
+
+    #[test]
+    fn an_interrupted_download_resumes_and_a_finished_one_is_kept() {
+        if Command::new("curl").arg("--version").output().is_err() {
+            eprintln!("skipped: curl missing");
+            return;
+        }
+        let dir = scratch("download");
+        let body: Arc<Vec<u8>> = Arc::new((0..3_000_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect());
+        let stop = Arc::new(AtomicBool::new(false));
+        let (url, gets) = serve(body.clone(), stop.clone());
+        let dest = dir.join("_work").join("tile.zip");
+        let part = dest.with_extension("zip.part");
+        let lock = TileLock::acquire(&dir.join("_work").join("E008_N16.lock"), &|| Ok(())).unwrap();
+        let t0 = Instant::now();
+        // an earlier transfer that was interrupted got the first megabyte (just now: whoever wrote it is gone, the lock is ours)
+        fs::write(&part, &body[..1_000_000]).unwrap();
+        let prog = Progress::new();
+        download(&url, &dest, &prog, &lock).unwrap();
+        assert!(*body == fs::read(&dest).unwrap(), "resumed transfer differs");
+        assert!(!part.exists());
+        assert_eq!(prog.done.load(Ordering::Relaxed), body.len() as u64);
+        // everything was there when the last program closed, only the rename was missing: nothing left to send is no failure
+        fs::rename(&dest, &part).unwrap();
+        download(&url, &dest, &Progress::new(), &lock).unwrap();
+        assert!(*body == fs::read(&dest).unwrap());
+        // a finished download is not fetched again
+        let before = gets.load(Ordering::Relaxed);
+        download(&url, &dest, &Progress::new(), &lock).unwrap();
+        assert_eq!(gets.load(Ordering::Relaxed), before);
+        // nobody waits for a recently written part file any more: the lock tells whether somebody is writing it
+        assert!(t0.elapsed() < Duration::from_secs(7), "{:?}", t0.elapsed());
+        stop.store(true, Ordering::Relaxed);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_tile_is_downloaded_converted_and_cleaned_up() {
+        if !jxl::tools_available() || Command::new("curl").arg("--version").output().is_err() {
+            eprintln!("skipped: cjxl/djxl or curl missing");
+            return;
+        }
+        let dir = scratch("fetch");
+        let zip_path = tile_zip(&dir, "E008_N16", 1800, 1600);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (url, gets) = serve(Arc::new(fs::read(&zip_path).unwrap()), stop.clone());
+        let store = CtxStore::new(&dir);
+        // (MARS_OFFLINE may be set in the environment of whoever runs the tests)
+        store.set_offline(false);
+        let t = TileId { lon0: 8, lat0: 16 };
+        let (before, prog) = (store.epoch(), Progress::new());
+        store.fetch_tile_from(t, &url, &prog).unwrap();
+        assert!(store.is_ready(t) && prog.stage() == Stage::Done);
+        assert!(store.epoch() > before);
+        assert!(store.sample(10.0, 18.0, 1.0).is_some_and(|v| v > 40.0));
+        // nothing but the finished tile is left: no zip, TIFF or partial directory (the lock file stays, it is never deleted)
+        let work = |d: &Path| -> Vec<String> { fs::read_dir(d.join("_work")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).filter(|n| !n.ends_with(".lock")).collect() };
+        assert!(work(&dir).is_empty(), "{:?}", work(&dir));
+        let root: Vec<_> = fs::read_dir(dir.join("ctx")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(root, vec!["E008_N16".to_string()]);
+        // asking again does not fetch anything
+        let gets_now = gets.load(Ordering::Relaxed);
+        store.fetch_tile_from(t, &url, &Progress::new()).unwrap();
+        assert_eq!(gets.load(Ordering::Relaxed), gets_now);
+        // a damaged download is removed so that the next try downloads it anew
+        fs::remove_dir_all(store.tile_dir(t)).unwrap();
+        let mut bad = fs::read(&zip_path).unwrap();
+        let mid = bad.len() / 2;
+        bad[mid] ^= 0xff;
+        stop.store(true, Ordering::Relaxed);
+        let stop2 = Arc::new(AtomicBool::new(false));
+        let (url2, _) = serve(Arc::new(bad), stop2.clone());
+        let e = store.fetch_tile_from(t, &url2, &Progress::new()).unwrap_err();
+        assert!(is_damaged(&e), "{}", e);
+        assert!(!store.is_ready(t));
+        assert!(work(&dir).is_empty(), "a damaged zip or a TIFF was left: {:?}", work(&dir));
+        stop2.store(true, Ordering::Relaxed);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A server that promises a huge file and hands out a few kilobytes at a time until `stop` is set.
+    fn serve_slowly(stop: Arc<AtomicBool>) -> String {
+        use std::io::BufRead;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    s.set_nonblocking(false).unwrap();
+                    let mut r = io::BufReader::new(s.try_clone().unwrap());
+                    let (mut head, mut line) = (String::new(), String::new());
+                    while r.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+                        head.push_str(&line.to_ascii_lowercase());
+                        line.clear();
+                    }
+                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 900000000\r\nConnection: close\r\n\r\n");
+                    while !head.starts_with("head") && !stop.load(Ordering::Relaxed) {
+                        if s.write_all(&[7u8; 4096]).is_err() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                });
+            }
+        });
+        format!("http://127.0.0.1:{}/tile.zip", port)
+    }
+
+    #[test]
+    fn closing_the_store_stops_a_download_and_frees_the_tile() {
+        if !jxl::tools_available() || Command::new("curl").arg("--version").output().is_err() {
+            eprintln!("skipped: cjxl/djxl or curl missing");
+            return;
+        }
+        let dir = scratch("closing");
+        let stop = Arc::new(AtomicBool::new(false));
+        let url = serve_slowly(stop.clone());
+        let store = Arc::new(CtxStore::new(&dir));
+        store.set_offline(false);
+        let t = TileId { lon0: 8, lat0: 16 };
+        let prog = store.ensure_from(t, &url);
+        let t0 = Instant::now();
+        while prog.done.load(Ordering::Relaxed) == 0 && !prog.ended.load(Ordering::Relaxed) && t0.elapsed() < Duration::from_secs(90) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(prog.done.load(Ordering::Relaxed) > 0, "the download did not start: {} {}", prog.label(), prog.message());
+        let closing = Instant::now();
+        store.shutdown(Duration::from_secs(10));
+        assert!(closing.elapsed() < Duration::from_secs(6), "{:?}", closing.elapsed());
+        assert!(prog.ended.load(Ordering::Relaxed));
+        assert_eq!(prog.stage(), Stage::Failed);
+        assert!(prog.message().contains("cancelled"), "{}", prog.message());
+        // curl is gone, so the tile is not locked any more, and what it had fetched stays for the next time
+        assert!(TileLock::try_acquire(&dir.join("_work").join("E008_N16.lock")).unwrap().is_some());
+        assert!(dir.join("_work").join("MurrayLab_GlobalCTXMosaic_V01_E008_N16.zip.part").exists());
+        // nothing is started once the program is closing
+        let other = store.ensure_from(TileId { lon0: 12, lat0: 16 }, &url);
+        let t0 = Instant::now();
+        while !other.ended.load(Ordering::Relaxed) && t0.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(other.ended.load(Ordering::Relaxed) && other.stage() == Stage::Failed);
+        assert!(!dir.join("_work").join("MurrayLab_GlobalCTXMosaic_V01_E012_N16.zip.part").exists());
+        stop.store(true, Ordering::Relaxed);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_tool_that_fails_stops_its_downloads_on_the_way_out() {
+        if !jxl::tools_available() || Command::new("curl").arg("--version").output().is_err() {
+            eprintln!("skipped: cjxl/djxl or curl missing");
+            return;
+        }
+        let dir = scratch("tool_fails");
+        let stop = Arc::new(AtomicBool::new(false));
+        let url = serve_slowly(stop.clone());
+        let store = Arc::new(CtxStore::new(&dir));
+        store.set_offline(false);
+        let prog = store.ensure_from(TileId { lon0: 8, lat0: 16 }, &url);
+        let t0 = Instant::now();
+        while prog.done.load(Ordering::Relaxed) == 0 && !prog.ended.load(Ordering::Relaxed) && t0.elapsed() < Duration::from_secs(90) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(prog.done.load(Ordering::Relaxed) > 0, "the download did not start: {} {}", prog.label(), prog.message());
+        // a tool that gives up half way through, as one does on `?`
+        let tool = |store: &Arc<CtxStore>| -> Result<(), String> {
+            let _stop = ShutdownOnDrop(store.clone());
+            Err("the picture cannot be written".to_string())
+        };
+        assert!(tool(&store).is_err());
+        assert!(prog.ended.load(Ordering::Relaxed), "the download is still running");
+        assert_eq!(prog.stage(), Stage::Failed);
+        assert!(prog.message().contains("cancelled"), "{}", prog.message());
+        assert!(TileLock::try_acquire(&dir.join("_work").join("E008_N16.lock")).unwrap().is_some(), "curl still holds the tile");
+        stop.store(true, Ordering::Relaxed);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_cancelled_conversion_stops_its_encoders_and_removes_its_scratch_files() {
+        if !jxl::tools_available() {
+            eprintln!("skipped: cjxl/djxl missing");
+            return;
+        }
+        let dir = scratch("cancelled");
+        let tif = gradient_tiff(&dir, "E008_N16", 6200, 4200);
+        let part = dir.join("ctx").join("E008_N16.partial");
+        let (work, prog) = (dir.join("_work"), Arc::new(Progress::new()));
+        let p = ConvertParams { distance: 1.5, effort: 3, procs: 1, lock: None };
+        let (tif2, part2, prog2) = (tif.clone(), part.clone(), prog.clone());
+        let job = std::thread::spawn(move || convert_tiff(&tif2, &part2, &work, &p, &prog2));
+        let t0 = Instant::now();
+        while prog.done.load(Ordering::Relaxed) == 0 && t0.elapsed() < Duration::from_secs(120) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        prog.cancel.store(true, Ordering::Relaxed);
+        let e = job.join().unwrap().unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Interrupted, "{}", e);
+        let left = |d: &Path| fs::read_dir(d).map(|rd| rd.map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect::<Vec<_>>()).unwrap_or_default();
+        let scratch_files: Vec<_> = left(&dir.join("_work")).into_iter().filter(|n| n.ends_with(".pgm")).collect();
+        assert!(scratch_files.is_empty(), "{:?}", scratch_files);
+        let half_written: Vec<_> = left(&part).into_iter().filter(|n| n.starts_with("tmp_")).collect();
+        assert!(half_written.is_empty(), "{:?}", half_written);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn chunks_of_an_earlier_attempt_are_not_mixed_into_a_new_import() {
+        if !jxl::tools_available() {
+            eprintln!("skipped: cjxl/djxl missing");
+            return;
+        }
+        let dir = scratch("stale_partial");
+        let zip_path = tile_zip(&dir, "E008_N16", 1800, 1600);
+        let store = CtxStore::new(&dir);
+        let t = TileId { lon0: 8, lat0: 16 };
+        // what an interrupted import of another download left behind
+        let part = dir.join("ctx").join("E008_N16.partial");
+        fs::create_dir_all(&part).unwrap();
+        fs::write(part.join("c_0_0.jxl"), b"not a chunk of this tile").unwrap();
+        fs::write(part.join("tmp_c_0_0.jxl"), b"half written").unwrap();
+        store.import_zip(t, &zip_path, &Progress::new()).unwrap();
+        let ch = store.load(t, 0, 0).expect("the chunk of the new import");
+        assert_eq!((ch.w, ch.h), (1800, 1600));
+        assert!(!part.exists());
+        let names: Vec<_> = fs::read_dir(store.tile_dir(t)).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert!(!names.iter().any(|n| n.starts_with("tmp_")), "{:?}", names);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn scratch_files_of_a_stopped_run_are_cleaned_up_unless_somebody_is_working() {
+        let dir = scratch("clean");
+        let store = CtxStore::new(&dir);
+        let (work, root) = (dir.join("_work"), dir.join("ctx"));
+        for name in ["E008_N16", "E012_N16"] {
+            fs::write(work.join(format!("{}.lock", name)), b"").unwrap();
+            fs::write(work.join(format!("{}.tif", name)), b"2 GB").unwrap();
+            fs::write(work.join(format!("{}_0_1.pgm", name)), b"crop").unwrap();
+            fs::write(work.join(format!("{}_ov.pgm", name)), b"crop").unwrap();
+            fs::write(work.join(format!("MurrayLab_GlobalCTXMosaic_V01_{}.zip", name)), b"zip").unwrap();
+            fs::write(work.join(format!("MurrayLab_GlobalCTXMosaic_V01_{}.zip.part", name)), b"part").unwrap();
+            fs::create_dir_all(root.join(format!("{}.partial", name))).unwrap();
+            fs::write(root.join(format!("{}.partial", name)).join("c_0_0.jxl"), b"x").unwrap();
+        }
+        // a finished tile and an unrelated file are none of its business
+        fs::create_dir_all(root.join("E016_N16")).unwrap();
+        fs::write(work.join("E016_N16_0_0.pgm"), b"no lock file: not ours").unwrap();
+        let busy = TileLock::acquire(&work.join("E012_N16.lock"), &|| Ok(())).unwrap();
+        store.clean_work();
+        let has = |p: PathBuf| p.exists();
+        assert!(!has(work.join("E008_N16.tif")) && !has(work.join("E008_N16_0_1.pgm")) && !has(work.join("E008_N16_ov.pgm")));
+        assert!(!has(root.join("E008_N16.partial")));
+        // downloads are kept for the next run
+        assert!(has(work.join("MurrayLab_GlobalCTXMosaic_V01_E008_N16.zip")) && has(work.join("MurrayLab_GlobalCTXMosaic_V01_E008_N16.zip.part")));
+        // the tile that is being worked on is left alone
+        assert!(has(work.join("E012_N16.tif")) && has(work.join("E012_N16_0_1.pgm")) && has(root.join("E012_N16.partial")));
+        assert!(has(root.join("E016_N16")) && has(work.join("E016_N16_0_0.pgm")));
+        drop(busy);
+        store.clean_work();
+        assert!(!has(work.join("E012_N16.tif")) && !has(root.join("E012_N16.partial")));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_tile_that_another_program_imported_is_noticed() {
+        if !jxl::tools_available() {
+            eprintln!("skipped: cjxl/djxl missing");
+            return;
+        }
+        let dir = scratch("external");
+        let store = Arc::new(CtxStore::new(&dir));
+        let t = TileId { lon0: 8, lat0: 16 };
+        let mut sm = store.sampler_shared();
+        assert!(sm.sample(10.0, 18.0, 1.0).is_none(), "no tile yet");
+        let epoch = store.epoch();
+        store.notice_arrivals();
+        assert_eq!(store.epoch(), epoch, "nothing has arrived");
+        // another program puts the tile there: this store's epoch does not change by itself
+        let tif = gradient_tiff(&dir, "E008_N16", 1800, 1600);
+        let part = dir.join("ctx").join("E008_N16.partial");
+        convert_tiff(&tif, &part, &dir.join("_work"), &ConvertParams::default(), &Progress::new()).unwrap();
+        fs::rename(&part, store.tile_dir(t)).unwrap();
+        assert!(sm.sample(10.0, 18.0, 1.0).is_none(), "the sampler still goes by what it found");
+        store.notice_arrivals();
+        assert!(store.epoch() > epoch);
+        assert!(sm.sample(10.0, 18.0, 1.0).is_some(), "the tile is used once the store has noticed it");
+        // it is noticed once
+        let epoch = store.epoch();
+        store.notice_arrivals();
+        assert_eq!(store.epoch(), epoch);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A tile of w x h pixels whose brightness depends on the pixel, not on the place in the tile.
+    fn ramp_tiff(data_dir: &Path, name: &str, w: usize, h: usize) -> PathBuf {
+        let px: Vec<u8> = (0..w * h).map(|i| (40 + ((i % w) / 4) % 100) as u8).collect();
+        let tif = data_dir.join("_work").join(format!("{}.tif", name));
+        fs::write(&tif, crate::tiff::tests::make_tiff(w, h, 8, 1, &px)).unwrap();
+        tif
+    }
+
+    #[test]
+    fn a_sampler_follows_a_tile_that_is_replaced_by_one_of_another_size() {
+        if !jxl::tools_available() {
+            eprintln!("skipped: cjxl/djxl missing");
+            return;
+        }
+        let dir = scratch("replaced");
+        let store = CtxStore::new(&dir);
+        let t = TileId { lon0: 8, lat0: 16 };
+        let import = |w: usize, h: usize| {
+            let tif = ramp_tiff(&dir, "E008_N16", w, h);
+            let part = dir.join("ctx").join("E008_N16.partial");
+            convert_tiff(&tif, &part, &dir.join("_work"), &ConvertParams::default(), &Progress::new()).unwrap();
+            let _ = fs::remove_dir_all(store.tile_dir(t));
+            fs::rename(&part, store.tile_dir(t)).unwrap();
+            store.forget(t);
+        };
+        import(1800, 1600);
+        let mut sm = store.sampler();
+        let first = sm.sample(10.0, 18.0, 1.0).unwrap();
+        import(2400, 2100);
+        let (kept, fresh) = (sm.sample(10.0, 18.0, 1.0).unwrap(), store.sampler().sample(10.0, 18.0, 1.0).unwrap());
+        assert!((kept - fresh).abs() < 1e-3, "the sampler that knew the old tile gives {} where a new one gives {}", kept, fresh);
+        assert!((first - fresh).abs() > 5.0, "the two tiles differ at that place ({} and {})", first, fresh);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_import_does_not_go_on_over_a_partial_directory_it_cannot_clear() {
+        use std::os::unix::fs::PermissionsExt;
+        if !jxl::tools_available() {
+            eprintln!("skipped: cjxl/djxl missing");
+            return;
+        }
+        let dir = scratch("stuck_partial");
+        let zip_path = tile_zip(&dir, "E008_N16", 1800, 1600);
+        let store = CtxStore::new(&dir);
+        let t = TileId { lon0: 8, lat0: 16 };
+        // chunks of an earlier attempt, one of them in a directory that nobody may change
+        let part = dir.join("ctx").join("E008_N16.partial");
+        let stuck = part.join("stuck");
+        fs::create_dir_all(&stuck).unwrap();
+        fs::write(part.join("c_0_0.jxl"), b"not a chunk of this tile").unwrap();
+        fs::write(stuck.join("c_0_1.jxl"), b"x").unwrap();
+        fs::set_permissions(&stuck, fs::Permissions::from_mode(0o500)).unwrap();
+        let cleared = fs::remove_dir_all(&part).is_ok();
+        let result = if cleared { None } else { Some(store.import_zip(t, &zip_path, &Progress::new())) };
+        fs::set_permissions(&stuck, fs::Permissions::from_mode(0o700)).ok();
+        if let Some(r) = result {
+            assert!(r.is_err(), "stale chunks must not be built into a tile");
+            assert!(!store.is_ready(t));
+            // once it can be cleared the import works
+            fs::remove_dir_all(&part).unwrap();
+            store.import_zip(t, &zip_path, &Progress::new()).unwrap();
+            assert!(store.is_ready(t));
+        } else {
+            eprintln!("skipped: the directory could be removed (running as root?)");
+        }
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A reader that fails like a bad disk at one chosen read (counting from 0) and counts the reads it is asked for.
+    struct Failing {
+        inner: io::Cursor<Vec<u8>>,
+        fail_at: usize,
+        reads: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl Read for Failing {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.reads.get();
+            self.reads.set(n + 1);
+            if n == self.fail_at {
+                return Err(io::Error::other("input/output error"));
+            }
+            self.inner.read(buf)
+        }
+    }
+
+    impl io::Seek for Failing {
+        fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    #[test]
+    fn a_failing_disk_is_not_taken_for_a_damaged_zip() {
+        let dir = scratch("zip_errors");
+        let tif = vec![7u8; 5000];
+        let mut z = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        z.start_file("MurrayLab_GlobalCTXMosaic_V01_E008_N16_Mosaic.tif", zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)).unwrap();
+        z.write_all(&tif).unwrap();
+        let good = z.finish().unwrap().into_inner();
+        let out = dir.join("out.tif");
+        // the whole zip reads, and takes a few reads: of the end of the file, of the central directory, of the member
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let on_disk = |fail_at: usize| {
+            reads.set(0);
+            Failing { inner: io::Cursor::new(good.clone()), fail_at, reads: reads.clone() }
+        };
+        extract_from(on_disk(usize::MAX), &out, &Progress::new()).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), tif);
+        let total = reads.get();
+        assert!(total >= 5, "{} reads", total);
+        // a disk that fails at any one of those reads is no reason to throw the download away, and the error says so
+        for fail_at in 0..total {
+            let e = extract_from(on_disk(fail_at), &out, &Progress::new()).unwrap_err();
+            assert!(!is_damaged(&e) && e.to_string().contains("input/output error"), "a failing disk at read {} of {} must not condemn the download: {}", fail_at, total, e);
+        }
+        // what really is damaged
+        for bad in [b"this is not a zip at all".to_vec(), good[..good.len() - 40].to_vec(), good[..good.len() / 2].to_vec()] {
+            let e = extract_from(io::Cursor::new(bad), &out, &Progress::new()).unwrap_err();
+            assert!(is_damaged(&e), "{}", e);
+        }
+        let mut z = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        z.start_file("readme.txt", zip::write::SimpleFileOptions::default()).unwrap();
+        z.write_all(b"no mosaic here").unwrap();
+        let e = extract_from(io::Cursor::new(z.finish().unwrap().into_inner()), &out, &Progress::new()).unwrap_err();
+        assert!(is_damaged(&e), "{}", e);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A zip with one stored member that looks like a tile.
+    fn stored_zip(content: &[u8]) -> Vec<u8> {
+        let mut z = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        z.start_file("MurrayLab_GlobalCTXMosaic_V01_E008_N16_Mosaic.tif", zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)).unwrap();
+        z.write_all(content).unwrap();
+        z.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn a_failed_read_that_the_zip_library_got_over_is_not_held_against_the_members() {
+        let dir = scratch("zip_recovered");
+        let tif = vec![7u8; 5000];
+        let mut good = stored_zip(&tif);
+        // a stray end-of-archive record behind the real one: the library tries it first, cannot read the directory it
+        // points at, and goes on to the real one
+        good.extend_from_slice(b"PK\x05\x06");
+        good.extend_from_slice(&[0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0xf0, 0xff, 0xff, 0x7f, 0, 0]);
+        let mut damaged = good.clone();
+        damaged[0] = b'X'; // the signature of the member's local header
+        let out = dir.join("out.tif");
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let on_disk = |bytes: &[u8], fail_at: usize| {
+            reads.set(0);
+            Failing { inner: io::Cursor::new(bytes.to_vec()), fail_at, reads: reads.clone() }
+        };
+        extract_from(on_disk(&good, usize::MAX), &out, &Progress::new()).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), tif);
+        let total = reads.get();
+        let mut got_over = 0;
+        for fail_at in 0..total {
+            // where the library gets over a failing read, a damaged member found later is damage, not a failing disk
+            if extract_from(on_disk(&good, fail_at), &out, &Progress::new()).is_ok() {
+                got_over += 1;
+                let e = extract_from(on_disk(&damaged, fail_at), &out, &Progress::new()).unwrap_err();
+                assert!(is_damaged(&e), "read {} of {} failed and was got over, the damaged member must be reported as damaged: {}", fail_at, total, e);
+            }
+        }
+        assert!(got_over > 0, "the library no longer gets over a failing read of a stray end record: this test needs another way in");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A zip whose mosaic is itself a zip (stored): an archive that the zip crate can mistake for the real one when the
+    /// directory of the real one cannot be read. Returns the outer zip and the bytes of the member.
+    fn zip_with_a_zip_inside() -> (Vec<u8>, Vec<u8>) {
+        let mut z = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        z.start_file("readme.txt", zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)).unwrap();
+        z.write_all(b"an inner archive without a mosaic").unwrap();
+        let inner = z.finish().unwrap().into_inner();
+        (stored_zip(&inner), inner)
+    }
+
+    #[test]
+    fn an_archive_inside_the_tile_is_not_taken_for_it_when_the_disk_fails() {
+        let dir = scratch("zip_inside");
+        let (outer, inner) = zip_with_a_zip_inside();
+        let out = dir.join("out.tif");
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let on_disk = |fail_at: usize| {
+            reads.set(0);
+            Failing { inner: io::Cursor::new(outer.clone()), fail_at, reads: reads.clone() }
+        };
+        extract_from(on_disk(usize::MAX), &out, &Progress::new()).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), inner);
+        let total = reads.get();
+        let mut opened_again = 0;
+        for fail_at in 0..total {
+            match extract_from(on_disk(fail_at), &out, &Progress::new()) {
+                Ok(()) => {
+                    // the zip crate settled for the archive inside the member and the zip was opened again
+                    opened_again += 1;
+                    assert_eq!(fs::read(&out).unwrap(), inner, "read {} of {}", fail_at, total);
+                }
+                Err(e) => assert!(!is_damaged(&e) && e.to_string().contains("input/output error"), "a failing disk at read {} of {} must not condemn the download: {}", fail_at, total, e),
+            }
+        }
+        assert!(opened_again > 0, "the zip crate no longer settles for the archive inside the member: this test needs another way in");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A reader whose disk cannot be read at one place for good.
+    struct BadSpot {
+        inner: io::Cursor<Vec<u8>>,
+        at: u64,
+    }
+
+    impl Read for BadSpot {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.inner.position() == self.at {
+                return Err(io::Error::other("input/output error"));
+            }
+            self.inner.read(buf)
+        }
+    }
+
+    impl io::Seek for BadSpot {
+        fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    #[test]
+    fn a_disk_that_keeps_failing_is_reported_and_the_archive_inside_the_tile_is_not_trusted() {
+        let dir = scratch("zip_bad_spot");
+        let (outer, _) = zip_with_a_zip_inside();
+        // the end record of the real archive (22 bytes, no comment) cannot be read: the zip crate settles for the one inside
+        let eocd = (outer.len() - 22) as u64;
+        let e = extract_from(BadSpot { inner: io::Cursor::new(outer), at: eocd }, &dir.join("out.tif"), &Progress::new()).unwrap_err();
+        assert!(!is_damaged(&e) && e.to_string().contains("input/output error"), "{}", e);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A reader whose every call is interrupted once before it goes through, as a signal can do.
+    struct Interrupted {
+        inner: io::Cursor<Vec<u8>>,
+        pending: bool,
+    }
+
+    impl Interrupted {
+        fn interrupt(&mut self) -> io::Result<()> {
+            self.pending = !self.pending;
+            if self.pending {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        }
+    }
+
+    impl Read for Interrupted {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.interrupt()?;
+            self.inner.read(buf)
+        }
+    }
+
+    impl io::Seek for Interrupted {
+        fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+            self.interrupt()?;
+            self.inner.seek(pos)
+        }
+    }
+
+    #[test]
+    fn calls_that_a_signal_interrupted_are_repeated_not_reported() {
+        let dir = scratch("zip_interrupted");
+        let tif: Vec<u8> = (0..5000u32).map(|i| (i * 7) as u8).collect();
+        let good = stored_zip(&tif);
+        let out = dir.join("out.tif");
+        extract_from(Interrupted { inner: io::Cursor::new(good.clone()), pending: false }, &out, &Progress::new()).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), tif);
+        // and what is damaged stays damaged however often the calls are interrupted
+        let e = extract_from(Interrupted { inner: io::Cursor::new(good[..good.len() / 2].to_vec()), pending: false }, &out, &Progress::new()).unwrap_err();
+        assert!(is_damaged(&e), "{}", e);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_running_download_keeps_the_tile_locked_when_the_program_that_started_it_is_gone() {
+        if Command::new("curl").arg("--version").output().is_err() {
+            eprintln!("skipped: curl missing");
+            return;
+        }
+        let dir = scratch("curl_lock");
+        let stop = Arc::new(AtomicBool::new(false));
+        let url = serve_slowly(stop.clone());
+        let path = dir.join("_work").join("E008_N16.lock");
+        let lock = TileLock::acquire(&path, &|| Ok(())).unwrap();
+        let curl = start_curl(&url, &dir.join("_work").join("tile.zip.part"), lock.share().unwrap()).unwrap();
+        // the program is gone (killed): curl is all that is left of it
+        drop(lock);
+        assert!(TileLock::try_acquire(&path).unwrap().is_none(), "curl keeps the lock");
+        drop(curl);
+        assert!(TileLock::try_acquire(&path).unwrap().is_some(), "the lock goes with curl");
+        stop.store(true, Ordering::Relaxed);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn encoders_keep_the_tile_locked_when_the_program_that_started_them_is_gone() {
+        if !jxl::tools_available() {
+            eprintln!("skipped: cjxl/djxl missing");
+            return;
+        }
+        let dir = scratch("encoder_lock");
+        let path = dir.join("_work").join("E008_N16.lock");
+        let lock = TileLock::acquire(&path, &|| Ok(())).unwrap();
+        let params = ConvertParams { distance: 1.5, effort: 7, procs: 1, lock: Some(lock.handle().unwrap()) };
+        // a picture that keeps the encoder busy for a while
+        let (w, h) = (2400usize, 2400usize);
+        let noise: Vec<u8> = (0..w * h).map(|i| ((i as u64).wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        let pgm = dir.join("_work").join("noise.pgm");
+        jxl::write_pgm(&pgm, w, h, &noise).unwrap();
+        let (mut pool, prog) = (Pool { running: Vec::new(), max: 1 }, Progress::new());
+        pool.submit(pgm, dir.join("ctx").join("tmp_noise.jxl"), dir.join("ctx").join("noise.jxl"), &params, &prog).unwrap();
+        // the program is gone (killed): the encoder is all that is left of it
+        drop(params);
+        drop(lock);
+        assert!(TileLock::try_acquire(&path).unwrap().is_none(), "the encoder keeps the lock");
+        pool.drain(&prog).unwrap();
+        assert!(TileLock::try_acquire(&path).unwrap().is_some(), "the lock goes with the encoder");
+        assert!(dir.join("ctx").join("noise.jxl").is_file());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_overview_encoder_keeps_the_tile_locked_when_the_program_that_started_it_is_gone() {
+        if !jxl::tools_available() {
+            eprintln!("skipped: cjxl/djxl missing");
+            return;
+        }
+        let dir = scratch("overview_lock");
+        let path = dir.join("_work").join("E008_N16.lock");
+        let lock = TileLock::acquire(&path, &|| Ok(())).unwrap();
+        let params = ConvertParams { distance: 1.5, effort: 7, procs: 1, lock: Some(lock.handle().unwrap()) };
+        // a picture that keeps the encoder busy for a while
+        let (w, h) = (2400usize, 2400usize);
+        let noise: Vec<u8> = (0..w * h).map(|i| ((i as u64).wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        let mut encoder = start_overview_encoder(&params, &dir.join("_work").join("ov.pgm"), &dir.join("ctx").join("tmp_ov.jxl"), w, h, &noise).unwrap();
+        // the program is gone (killed): the encoder is all that is left of it
+        drop(params);
+        drop(lock);
+        assert!(TileLock::try_acquire(&path).unwrap().is_none(), "the overview encoder keeps the lock");
+        assert!(encoder.wait().unwrap().success());
+        assert!(TileLock::try_acquire(&path).unwrap().is_some(), "the lock goes with the encoder");
+        assert!(dir.join("ctx").join("tmp_ov.jxl").is_file());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_tile_that_waits_for_its_turn_is_not_locked() {
+        if !jxl::tools_available() || Command::new("curl").arg("--version").output().is_err() {
+            eprintln!("skipped: cjxl/djxl or curl missing");
+            return;
+        }
+        let dir = scratch("queued");
+        let stop = Arc::new(AtomicBool::new(false));
+        let url = serve_slowly(stop.clone());
+        let store = Arc::new(CtxStore::new(&dir));
+        store.set_offline(false);
+        // the first tile is on its way (slowly), the second one waits for its turn
+        let first = store.ensure_from(TileId { lon0: 8, lat0: 16 }, &url);
+        let t0 = Instant::now();
+        while first.done.load(Ordering::Relaxed) == 0 && !first.ended.load(Ordering::Relaxed) && t0.elapsed() < Duration::from_secs(90) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(first.done.load(Ordering::Relaxed) > 0, "the download did not start: {} {}", first.label(), first.message());
+        let second = store.ensure_from(TileId { lon0: 12, lat0: 16 }, &url);
+        // the job has to be seen waiting: a job that has not even started would pass for one that holds no lock
+        let t0 = Instant::now();
+        while !second.message().contains("waiting for another download") && t0.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(second.message().contains("waiting for another download"), "the second tile is not waiting: {} {}", second.label(), second.message());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!second.ended.load(Ordering::Relaxed) && second.done.load(Ordering::Relaxed) == 0, "the second tile is waiting: {} {}", second.label(), second.message());
+        // while it waits, another program (or this one, through the sampler or a map) can take the tile
+        assert!(TileLock::try_acquire(&dir.join("_work").join("E012_N16.lock")).unwrap().is_some(), "a tile that waits for its turn is locked");
+        store.shutdown(Duration::from_secs(10));
+        stop.store(true, Ordering::Relaxed);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_queued_tile_that_another_program_made_meanwhile_does_not_wait_for_its_turn() {
+        if !jxl::tools_available() || Command::new("curl").arg("--version").output().is_err() {
+            eprintln!("skipped: cjxl/djxl or curl missing");
+            return;
+        }
+        let dir = scratch("queued_made");
+        let zip_path = tile_zip(&dir, "E012_N16", 1800, 1600);
+        let stop = Arc::new(AtomicBool::new(false));
+        let url = serve_slowly(stop.clone());
+        let store = Arc::new(CtxStore::new(&dir));
+        store.set_offline(false);
+        // the first tile is on its way (slowly), the second one waits for its turn
+        let first = store.ensure_from(TileId { lon0: 8, lat0: 16 }, &url);
+        let t0 = Instant::now();
+        while first.done.load(Ordering::Relaxed) == 0 && !first.ended.load(Ordering::Relaxed) && t0.elapsed() < Duration::from_secs(90) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(first.done.load(Ordering::Relaxed) > 0, "the download did not start: {} {}", first.label(), first.message());
+        let queued = TileId { lon0: 12, lat0: 16 };
+        let second = store.ensure_from(queued, &url);
+        let t0 = Instant::now();
+        while !second.message().contains("waiting for another download") && t0.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(second.message().contains("waiting for another download"), "{} {}", second.label(), second.message());
+        // another program makes the second tile: its job is over at once, the first download is still on
+        let importer = Arc::new(Progress::new());
+        let import = {
+            let (dir, zip_path, importer) = (dir.clone(), zip_path.clone(), importer.clone());
+            std::thread::spawn(move || CtxStore::new(&dir).import_zip(queued, &zip_path, &importer))
+        };
+        let t0 = Instant::now();
+        while !import.is_finished() && !importer.message().contains("another program") && t0.elapsed() < Duration::from_secs(90) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // an import that is stuck behind the lock of the queued job is cancelled, not left to hang the test
+        let blocked = importer.message().contains("another program");
+        importer.cancel.store(blocked, Ordering::Relaxed);
+        assert!(!blocked, "the queued job holds the lock of its tile while it waits for its turn");
+        import.join().unwrap().unwrap();
+        let t0 = Instant::now();
+        while !second.ended.load(Ordering::Relaxed) && t0.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(second.ended.load(Ordering::Relaxed) && store.is_ready(queued), "the queued job waits for a tile that is there: {} {}", second.label(), second.message());
+        assert_eq!(second.label(), "ready");
+        assert!(!first.ended.load(Ordering::Relaxed), "the first download is still going");
+        store.shutdown(Duration::from_secs(10));
+        stop.store(true, Ordering::Relaxed);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_tile_that_another_program_works_on_does_not_hold_up_the_other_tiles() {
+        if !jxl::tools_available() || Command::new("curl").arg("--version").output().is_err() {
+            eprintln!("skipped: cjxl/djxl or curl missing");
+            return;
+        }
+        let dir = scratch("neighbour");
+        let zip_path = tile_zip(&dir, "E012_N16", 1800, 1600);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (url, _) = serve(Arc::new(fs::read(&zip_path).unwrap()), stop.clone());
+        let store = Arc::new(CtxStore::new(&dir));
+        store.set_offline(false);
+        // another program is busy with the tile next door
+        let busy = TileId { lon0: 8, lat0: 16 };
+        let other_program = TileLock::acquire(&dir.join("_work").join("E008_N16.lock"), &|| Ok(())).unwrap();
+        let waiting = store.ensure_from(busy, &url);
+        let t0 = Instant::now();
+        while !waiting.message().contains("another program") && t0.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(waiting.message().contains("another program"), "{}", waiting.message());
+        // the start tile is made all the same
+        let wanted = TileId { lon0: 12, lat0: 16 };
+        let prog = store.ensure_from(wanted, &url);
+        let t0 = Instant::now();
+        while !prog.ended.load(Ordering::Relaxed) && t0.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(prog.ended.load(Ordering::Relaxed) && store.is_ready(wanted), "the tile waited for the other one: {} {}", prog.label(), prog.message());
+        assert!(!waiting.ended.load(Ordering::Relaxed));
+        // the other program is done: the waiting job goes on (it is cancelled here)
+        waiting.cancel.store(true, Ordering::Relaxed);
+        drop(other_program);
+        let t0 = Instant::now();
+        while !waiting.ended.load(Ordering::Relaxed) && t0.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(waiting.ended.load(Ordering::Relaxed));
+        stop.store(true, Ordering::Relaxed);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_failed_chunk_is_looked_at_again_when_the_store_has_gained_a_tile() {
+        if !jxl::tools_available() {
+            eprintln!("skipped: cjxl/djxl missing");
+            return;
+        }
+        let dir = scratch("repaired");
+        let store = CtxStore::new(&dir);
+        let t = TileId { lon0: 8, lat0: 16 };
+        // 3 x 2 chunks: the size of the tile is told by the last one, the middle chunk of the top row is damaged
+        let tif = gradient_tiff(&dir, "E008_N16", 4300, 2100);
+        let part = dir.join("ctx").join("E008_N16.partial");
+        convert_tiff(&tif, &part, &dir.join("_work"), &ConvertParams::default(), &Progress::new()).unwrap();
+        fs::rename(&part, store.tile_dir(t)).unwrap();
+        let chunk = store.tile_dir(t).join("c_0_1.jxl");
+        let good = fs::read(&chunk).unwrap();
+        fs::write(&chunk, b"damaged").unwrap();
+        let mut sm = store.sampler();
+        assert!(sm.sample(10.8, 18.0, 1.0).is_none(), "the chunk cannot be decoded");
+        // the tile is replaced (the way a repair imports it again): the sampler must not keep the failure it remembers
+        fs::write(&chunk, &good).unwrap();
+        store.forget(t);
+        assert!(sm.sample(10.8, 18.0, 1.0).is_some_and(|v| v > 40.0));
+        fs::remove_dir_all(&dir).ok();
+    }
+}

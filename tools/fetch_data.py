@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""Download the core Mars data set (about 63 GB) into ./data (resumable, several connections per file).
+
+usage: tools/fetch_data.py [--data DIR] [--conns N] [--list] [name-substring ...]
+  --data DIR       where the data goes (default: $MARS_DATA, else ./data in this repository)
+  --conns N        connections per big file (default 12)
+  --list           show every file, where it comes from and whether it is already in DIR; downloads nothing
+  name-substring   only the files whose path contains one of these words (for example: dem sky spice)
+Run it again after an interruption: finished files are skipped and partial ones are resumed.
+The USGS host limits every connection to about 1 MB/s, so each big file is split in N ranges
+that are fetched in parallel with curl and written in place (sparse .part file + .state file).
+"""
+import errno
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DATA = os.path.abspath(os.environ.get("MARS_DATA") or os.path.join(ROOT, "data"))
+NAIF = "https://naif.jpl.nasa.gov/pub/naif/generic_kernels"
+SVS = "https://assets.science.nasa.gov/content/dam/science/cds/svs/a000000/a004800/a004851"
+USGS = "https://planetarymaps.usgs.gov/mosaic"
+
+FILES = [
+    (NAIF + "/lsk/naif0012.tls", "spice/naif0012.tls"),
+    (NAIF + "/pck/pck00011.tpc", "spice/pck00011.tpc"),
+    (NAIF + "/spk/planets/de440s.bsp", "spice/de440s.bsp"),
+    (NAIF + "/spk/satellites/mar099s.bsp", "spice/mar099s.bsp"),
+    ("https://codeberg.org/astronexus/athyg/media/branch/main/data/athyg_40.csv.gz", "sky/athyg_40.csv.gz"),
+    (SVS + "/milkyway_2020_16k.exr", "sky/milkyway_2020_16k.exr"),
+    (USGS + "/Mars/HRSC_MOLA_Blend/Mars_HRSC_MOLA_BlendDEM_Global_200mp_v2.tif",
+     "dem/Mars_HRSC_MOLA_BlendDEM_Global_200mp_v2.tif"),
+    (USGS + "/Mars_Viking_MDIM21_ClrMosaic_global_232m.tif",
+     "imagery/Mars_Viking_MDIM21_ClrMosaic_global_232m.tif"),
+    (USGS + "/Mars_MO_THEMIS-IR-Night_mosaic_60N60S_100m_v14.tif",
+     "imagery/Mars_MO_THEMIS-IR-Night_mosaic_60N60S_100m_v14.tif"),
+    (USGS + "/Mars_MO_THEMIS-IR-Day_mosaic_global_100m_v12.tif",
+     "imagery/Mars_MO_THEMIS-IR-Day_mosaic_global_100m_v12.tif"),
+]
+
+# azmth.space (CC BY 4.0): where the human hardware on Mars is, and the real paths of the rovers. Small files, kept as they are.
+AZMTH = "https://azmth.space/data"
+SMALL = [(AZMTH + "/" + n, "objects/" + n) for n in ("mars-sites.csv", "mars-sites.json", "mars-sites.metadata.json", "mars-missions.json")]
+SMALL += [(AZMTH + "/mars-traverses/%s.json" % n, "objects/traverse_%s.json" % n)
+          for n in ("curiosity", "ingenuity", "opportunity", "perseverance", "sojourner", "spirit", "zhurong")]
+
+
+def utc():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def log(msg):
+    print(utc() + " " + msg, flush=True)
+
+
+def final_content_length(headers):
+    """The Content-Length of the last response in a header dump (curl -L prints a block for every redirect)."""
+    blocks = [b for b in headers.replace("\r", "").split("\n\n") if b.strip()]
+    for line in blocks[-1].splitlines() if blocks else []:
+        if line.lower().startswith("content-length:"):
+            try:
+                return int(line.split(":", 1)[1])
+            except ValueError:
+                return None
+    return None
+
+
+def remote_size(url):
+    # -f: an error page (404 ...) has a Content-Length too, and must not be taken for the file; when the last
+    # request fails, the redirect before it must not be taken for the file either
+    r = subprocess.run(["curl", "-sfIL", "--max-time", "60", url], capture_output=True, text=True)
+    return final_content_length(r.stdout) if r.returncode == 0 else None
+
+
+class Job:
+    def __init__(self, url, dest, size, conns):
+        if size <= 0:
+            raise RuntimeError("the server reports an empty file for " + url)
+        self.url, self.dest, self.size = url, dest, size
+        self.part, self.state = dest + ".part", dest + ".state"
+        n = conns if size > 64 * 1024 * 1024 else 1
+        self.seg = -(-size // n)
+        self.n = -(-size // self.seg)
+        self.done = [0] * self.n
+        self.lock = threading.Lock()
+        self.fail = None
+        self.fd = None
+        if os.path.exists(self.state) and os.path.exists(self.part) and os.path.getsize(self.part) == size:
+            # progress counts only together with the part file it describes (a new part file is all zeros)
+            try:
+                with open(self.state) as f:
+                    st = json.load(f)
+                if st["size"] == size and st["seg"] == self.seg and len(st["done"]) == self.n:
+                    self.done = [min(max(int(d), 0), self.seg_len(i)) for i, d in enumerate(st["done"])]
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        self.save()  # the state exists before the part file does: a part file without one is never trusted
+        self.fd = os.open(self.part, os.O_RDWR | os.O_CREAT)
+        os.ftruncate(self.fd, size)
+
+    def seg_len(self, i):
+        return min(self.seg, self.size - i * self.seg)
+
+    def save(self):
+        with self.lock:
+            done = list(self.done)
+            if self.fd is not None:
+                os.fsync(self.fd)  # the data the state vouches for is on disk
+            tmp = self.state + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump({"size": self.size, "seg": self.seg, "done": done}, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.state)
+
+    def is_range_reply(self, hdr, start, end):
+        """True when the answer curl dumped into `hdr` is the 206 for exactly the range that was asked for."""
+        try:
+            with open(hdr, encoding="latin-1") as f:
+                blocks = [b for b in f.read().replace("\r", "").split("\n\n") if b.strip()]
+        except OSError:
+            return False
+        lines = blocks[-1].splitlines() if blocks else []
+        if not lines or " 206" not in lines[0]:
+            return False
+        for line in lines[1:]:
+            if line.lower().startswith("content-range:"):
+                return line.split(":", 1)[1].strip().lower() == "bytes %d-%d/%d" % (start, end, self.size)
+        return False
+
+    def worker(self, i):
+        tries = 0
+        while self.done[i] < self.seg_len(i) and self.fail is None:
+            start = i * self.seg + self.done[i]
+            end = i * self.seg + self.seg_len(i) - 1
+            hdr = "%s.hdr%d" % (self.part, i)
+            # -f: no error page as data; -y/-Y: a transfer below 1 kB/s for a minute is stalled, and is tried again
+            p = subprocess.Popen(["curl", "-fsSL", "--connect-timeout", "30", "-y", "60", "-Y", "1024", "-D", hdr,
+                                  "-r", "%d-%d" % (start, end), self.url], stdout=subprocess.PIPE)
+            checked = False
+            try:
+                while True:
+                    buf = p.stdout.read(1 << 20)
+                    if not buf:
+                        break
+                    if not checked:
+                        # a server that ignores the range (200 and the whole file) must not be written at this offset
+                        checked = self.is_range_reply(hdr, start, end)
+                        if not checked:
+                            log("  %s: the server did not answer with the requested range" % os.path.basename(self.dest))
+                            break
+                    buf = memoryview(buf)[:self.seg_len(i) - self.done[i]]
+                    try:
+                        while len(buf):
+                            # pwrite may take only part of the data: what is counted is what was written
+                            n = os.pwrite(self.fd, buf, i * self.seg + self.done[i])
+                            if n <= 0:
+                                raise OSError(errno.EIO, "the disk took no data")
+                            self.done[i] += n
+                            buf = buf[n:]
+                    except OSError as e:
+                        self.fail = "cannot write %s: %s" % (os.path.basename(self.part), e)
+                        return
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                p.wait()
+                try:
+                    os.remove(hdr)
+                except OSError:
+                    pass
+            if self.done[i] < self.seg_len(i):
+                tries += 1
+                if tries > 200:
+                    self.fail = "segment %d keeps failing" % i
+                    return
+                time.sleep(10)
+
+    def run(self):
+        threads = [threading.Thread(target=self.worker, args=(i,), daemon=True) for i in range(self.n)]
+        t0, base = time.time(), sum(self.done)
+        for t in threads:
+            t.start()
+        last = t0
+        while any(t.is_alive() for t in threads):
+            time.sleep(5)
+            self.save()
+            if time.time() - last >= 120:
+                last = time.time()
+                got = sum(self.done)
+                log("  %s %.1f%% %.2f MB/s" % (os.path.basename(self.dest), 100.0 * got / self.size,
+                                              (got - base) / 1e6 / (time.time() - t0)))
+        if self.fail or sum(self.done) != self.size:
+            raise RuntimeError(self.fail or "incomplete")
+        os.fsync(self.fd)
+        os.close(self.fd)
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 22), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def fetch(url, rel, conns):
+    dest = os.path.join(DATA, rel)
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    size = remote_size(url)
+    if size is None:
+        raise RuntimeError("no Content-Length for " + url)
+    if os.path.exists(dest) and os.path.getsize(dest) == size:
+        log("skip %s (%d B already present)" % (rel, size))
+        return
+    t0 = time.time()
+    job = Job(url, dest, size, conns)
+    job.run()
+    os.rename(job.part, dest)
+    if os.path.exists(job.state):
+        os.remove(job.state)
+    digest = sha256(dest)
+    with open(os.path.join(DATA, "MANIFEST.tsv"), "a") as m:
+        m.write("\t".join([utc(), rel, str(size), digest, url]) + "\n")
+    dt = max(time.time() - t0, 1e-9)
+    log("done %s %d B in %.0fs (%.1f MB/s) sha256=%s" % (rel, size, dt, size / 1e6 / dt, digest[:16]))
+
+
+def fetch_small(url, rel):
+    dest = os.path.join(DATA, rel)
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    if os.path.exists(dest) and os.path.getsize(dest) > 0:
+        log("skip %s (already present)" % rel)
+        return
+    part = dest + ".part"
+    subprocess.run(["curl", "-fsSL", "--retry", "5", "--connect-timeout", "30", "--max-time", "600", "-o", part, url], check=True)
+    if rel.endswith(".json"):
+        json.load(open(part))  # an error page or a cut-off answer is not JSON
+    os.replace(part, dest)
+    size = os.path.getsize(dest)
+    with open(os.path.join(DATA, "MANIFEST.tsv"), "a") as m:
+        m.write("\t".join([utc(), rel, str(size), sha256(dest), url]) + "\n")
+    log("done %s %d B" % (rel, size))
+
+
+def main():
+    global DATA
+    args = sys.argv[1:]
+    if "-h" in args or "--help" in args:
+        print(__doc__.strip())
+        return 0
+    conns, listing, words = 12, False, []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--conns", "--data"):
+            if i + 1 >= len(args):
+                print("%s needs a value (see --help)" % a, file=sys.stderr)
+                return 2
+            v = args[i + 1]
+            if a == "--data":
+                DATA = os.path.abspath(v)
+            elif v.isdigit() and int(v) > 0:
+                conns = int(v)
+            else:
+                print("--conns needs a positive number", file=sys.stderr)
+                return 2
+            i += 2
+        elif a == "--list":
+            listing = True
+            i += 1
+        elif a.startswith("-"):
+            print("unknown option %s (see --help)" % a, file=sys.stderr)
+            return 2
+        else:
+            words.append(a)
+            i += 1
+    todo = [(u, r) for u, r in FILES + SMALL if not words or any(w in r for w in words)]
+    if not todo:
+        print("no file matches %s; the files are:" % " ".join(words), file=sys.stderr)
+        for _, rel in FILES + SMALL:
+            print("  " + rel, file=sys.stderr)
+        return 2
+    if listing:
+        print("data folder: " + DATA)
+        for url, rel in todo:
+            path = os.path.join(DATA, rel)
+            print("%-8s %s\n         %s" % ("present" if os.path.isfile(path) and os.path.getsize(path) > 0 else "missing", rel, url))
+        return 0
+    for attempt in range(1, 4):
+        failed = []
+        for url, rel in todo:
+            try:
+                if (url, rel) in SMALL:
+                    fetch_small(url, rel)
+                else:
+                    fetch(url, rel, conns)
+            except Exception as e:
+                log("FAILED %s: %s" % (rel, e))
+                failed.append((url, rel))
+        if not failed:
+            log("all %d files complete" % len(todo))
+            return 0
+        todo = failed
+        log("pass %d finished, %d failed, retrying in 60 s" % (attempt, len(failed)))
+        time.sleep(60)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

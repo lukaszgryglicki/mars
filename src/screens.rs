@@ -1,0 +1,528 @@
+//! The screens outside the console pages: main menu, new game, loading, saved games, help, and the overlays that cover
+//! the console (pause menu, loss of the rover, blackout).
+
+use crate::ctx::TileId;
+use crate::fx;
+use crate::gfx::*;
+use crate::pages::{big, hms, txt, utc};
+use crate::save::{SlotInfo, MAX_SLOT};
+use crate::session::{Job, LOAD_STEPS};
+use crate::setup::*;
+use crate::sim::Blackout;
+use crate::ui::*;
+use crate::units::fmt_duration;
+use crate::util::*;
+
+pub const LIST_FIELD: u16 = 20;
+pub const LIST_PRESET: u16 = 21;
+pub const LIST_SLOT: u16 = 22;
+pub const LIST_MENU: u16 = 23;
+
+fn key(c: char) -> Act {
+    Act::Key(Key::Char(c), Mods::NONE)
+}
+
+fn fkey(n: u8) -> Act {
+    Act::Key(Key::F(n), Mods::NONE)
+}
+
+/// A dusk scene on the Martian plain with the rover, drawn small and shown through the old-TV effect.
+pub fn backdrop(c: &mut Canvas, frame: u32, t: f64) {
+    const BW: usize = 200;
+    const BH: usize = 150;
+    const HZ: usize = 98;
+    let mut rgb = vec![0u8; BW * BH * 3];
+    let (sun_x, sun_y) = (138.0f32, HZ as f32 - 5.0);
+    for y in 0..BH {
+        for x in 0..BW {
+            let (xi, yi) = (x as i64, y as i64);
+            let mut col: [f32; 3];
+            if y < HZ {
+                let f = y as f32 / HZ as f32;
+                let k = f.powf(2.2);
+                col = [lerp(9.0, 196.0, k), lerp(7.0, 126.0, k), lerp(20.0, 92.0, k)];
+                let d2 = (x as f32 - sun_x).powi(2) + ((y as f32 - sun_y) * 1.7).powi(2);
+                // the blue sunset aureole of the dusty Martian sky
+                let glow = (-d2 / 700.0).exp();
+                col = [col[0] * (1.0 - 0.55 * glow) + 30.0 * glow, col[1] * (1.0 - 0.3 * glow) + 85.0 * glow, col[2] + 175.0 * glow];
+                if f < 0.6 && hash2f(xi, yi, 0x5747) > 0.987 {
+                    let b = (1.0 - f / 0.6) * 255.0 * (0.45 + 0.55 * hash2f(xi, yi, 0x77));
+                    col = [col[0] + b, col[1] + b, col[2] + b * 1.05];
+                }
+                if d2 < 12.0 {
+                    col = [255.0, 246.0, 236.0];
+                }
+            } else {
+                let g = (y - HZ) as f32 / (BH - HZ) as f32;
+                let n = 0.8 + 0.3 * hash2f(xi / 2, yi, 0x6A1) + 0.25 * vnoise(x as f64 * 0.09, y as f64 * 0.31, 9);
+                let shade = 1.0 - 0.55 * g;
+                col = [118.0 * shade * n, 62.0 * shade * n, 40.0 * shade * n];
+            }
+            let i = (y * BW + x) * 3;
+            for k in 0..3 {
+                rgb[i + k] = col[k].clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    let mut fill = |x0: i32, y0: i32, x1: i32, y1: i32, col: [u8; 3]| {
+        for y in y0.max(0)..y1.min(BH as i32) {
+            for x in x0.max(0)..x1.min(BW as i32) {
+                let i = (y as usize * BW + x as usize) * 3;
+                rgb[i..i + 3].copy_from_slice(&col);
+            }
+        }
+    };
+    // rocks on the plain
+    for k in 0..26u32 {
+        let (rx, ry) = (hash2f(k as i64, 1, 0x40) * BW as f32, HZ as f32 + 4.0 + hash2f(k as i64, 2, 0x40).powi(2) * 46.0);
+        let s = 1.0 + (ry - HZ as f32) / 14.0;
+        fill(rx as i32, ry as i32 - s as i32, (rx + s * 2.0) as i32, ry as i32 + 1, [58, 32, 24]);
+    }
+    // the rover, seen from behind-left, with a long shadow towards the dark side
+    fill(10, 138, 98, 143, [66, 34, 24]);
+    fill(34, 118, 82, 130, [34, 30, 32]);
+    fill(38, 114, 78, 118, [52, 48, 50]);
+    fill(24, 119, 34, 126, [26, 24, 26]);
+    fill(66, 100, 69, 114, [60, 56, 58]);
+    fill(62, 97, 74, 102, [44, 42, 44]);
+    fill(64, 98, 66, 100, [200, 210, 220]);
+    fill(70, 98, 72, 100, [200, 210, 220]);
+    fill(44, 108, 56, 110, [80, 78, 80]);
+    for wx in [34, 48, 62, 76] {
+        for dy in -4i32..=4 {
+            for dx in -4i32..=4 {
+                if dx * dx + dy * dy <= 16 {
+                    let (x, y) = (wx + dx, 133 + dy);
+                    let i = (y as usize * BW + x as usize) * 3;
+                    let v = if dx * dx + dy * dy <= 3 { 90 } else { 22 };
+                    rgb[i..i + 3].copy_from_slice(&[v, v, v + 2]);
+                }
+            }
+        }
+    }
+    let tv = fx::Tv { quality: 0.8 + 0.1 * (t * 0.4).sin() as f32, frame, t: t as f32, scanlines: true };
+    fx::apply(&mut rgb, BW, BH, &tv);
+    c.blit_rgb_scaled(0, 0, W as i32, H as i32, BW, BH, &rgb);
+}
+
+// ---------------------------------------------------------------------------------------------
+// main menu
+
+pub struct MenuItem {
+    pub label: String,
+    pub act: Act,
+    pub enabled: bool,
+}
+
+pub fn menu(c: &mut Canvas, ui: &mut Ui, frame: u32, t: f64, sel: usize, items: &[MenuItem], info: &[String], notice: Option<&str>) {
+    backdrop(c, frame, t);
+    c.fill_rect_alpha(0, 0, W as i32, 190, pal::BLACK, 0.45);
+    c.text_aligned(W as i32 / 2 + 2, 42, "MARS ROVER", pal::BLACK, &LARGE, 5, Align::Center);
+    big(c, W as i32 / 2, 40, "MARS ROVER", pal::AMBER, 5, Align::Center);
+    big(c, W as i32 / 2, 140, "OPERATOR CONSOLE", pal::TEXT, 2, Align::Center);
+    c.text_aligned(400, 188, "real Mars data, real light-time delay, one second per second", pal::TEXT, &SMALL, 1, Align::Center);
+    for (i, it) in items.iter().enumerate() {
+        let r = Rect::new(240, 214 + i as i32 * 38, 320, 30);
+        if it.enabled {
+            ui.button(c, r, &it.label, it.act, i == sel);
+        } else {
+            c.fill_rect(r.x, r.y, r.w, r.h, pal::PANEL);
+            c.frame(r.x, r.y, r.w, r.h, pal::BORDER);
+            c.text_aligned(r.x + r.w / 2, r.y + 9, &it.label, pal::DIM, &SMALL, 1, Align::Center);
+        }
+    }
+    let h = 12 + 13 * info.len() as i32;
+    c.fill_rect_alpha(0, H as i32 - h - 8, W as i32, h + 8, pal::BLACK, 0.55);
+    for (i, line) in info.iter().enumerate() {
+        txt(c, 10, H as i32 - h + i as i32 * 13, line, pal::DIM);
+    }
+    if let Some(n) = notice {
+        let w = SMALL.width_of(n, 1) as i32 + 20;
+        c.fill_rect(400 - w / 2, 196 + 38 * items.len() as i32, w, 22, pal::PANEL2);
+        c.frame(400 - w / 2, 196 + 38 * items.len() as i32, w, 22, pal::AMBER);
+        c.text_aligned(400, 201 + 38 * items.len() as i32, n, pal::AMBER, &SMALL, 1, Align::Center);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// new game
+
+const FIELD_HINTS: [&str; FIELDS] = [
+    "137\u{b0}26'30\"E  or  137 26 30 E  or  137.4417 (negative = west)  or  random",
+    "4\u{b0}35'22\"S  or  -4.5895 (north positive, up to 85\u{b0})  or  random",
+    "YYYY-MM-DD HH:MI:SS (UTC), 1970-01-01 .. today  or  random  or  best",
+    "0 = deterministic, 1 = default, 2 = most random; any value, e.g. 0.755",
+    "a whole number repeats a game; empty = a new random game",
+];
+const FIELD_NAMES: [&str; FIELDS] = ["Longitude", "Latitude", "Date and time", "Randomness", "Random seed"];
+
+pub fn field_rect(i: usize) -> Rect {
+    Rect::new(170, 84 + i as i32 * 46, 300, 22)
+}
+
+pub fn setup(c: &mut Canvas, ui: &mut Ui, s: &Setup, preview: Option<&Preview>, tile: Option<(TileId, bool)>) {
+    c.clear(pal::BG);
+    big(c, 20, 12, "NEW GAME", pal::AMBER, 2, Align::Left);
+    txt(c, 20, 54, "Choose where and when the rover starts. Leave a field empty or type 'random' for a random choice.", pal::DIM);
+    for i in 0..FIELDS {
+        let r = field_rect(i);
+        txt(c, 20, r.y + 5, FIELD_NAMES[i], if s.focus == i { pal::AMBER } else { pal::TEXT });
+        s.field_ref(i).draw(c, r, s.focus == i, s.valid(i));
+        ui.add(r, Act::Row(LIST_FIELD, i));
+        txt(c, r.x, r.y + 25, FIELD_HINTS[i], if s.valid(i) { pal::DIM } else { pal::RED });
+    }
+    // buttons beside the fields
+    ui.button(c, Rect::new(480, field_rect(F_LON).y, 120, 22), "F2 RANDOM PLACE", fkey(2), false);
+    ui.button(c, Rect::new(480, field_rect(F_DATE).y, 66, 22), "F3 RANDOM", fkey(3), false);
+    ui.button(c, Rect::new(550, field_rect(F_DATE).y, 50, 22), "F4 BEST", fkey(4), false);
+    ui.button(c, Rect::new(480, field_rect(F_LEVEL).y, 26, 22), "-", fkey(5), false);
+    ui.button(c, Rect::new(510, field_rect(F_LEVEL).y, 26, 22), "+", fkey(6), false);
+    let lv = s.level_value().unwrap_or(1.0);
+    txt(c, 544, field_rect(F_LEVEL).y + 5, if lv == 0.0 { "deterministic" } else if lv < 1.0 { "calmer" } else if lv == 1.0 { "default" } else { "wilder" }, pal::DIM);
+
+    // the places
+    let pr = Rect::new(616, 84, 178, 14 + PRESETS.len() as i32 * 16);
+    panel(c, pr, "PLACES  F7/F8");
+    for (i, p) in PRESETS.iter().enumerate() {
+        let r = Rect::new(pr.x + 2, pr.y + 8 + i as i32 * 16, pr.w - 4, 16);
+        if i == s.preset {
+            c.fill_rect(r.x, r.y, r.w, r.h, pal::PANEL2);
+        }
+        txt(c, r.x + 4, r.y + 2, &ellipsize(p.name, 28), if i == s.preset { pal::AMBER } else { pal::TEXT });
+        ui.add(r, Act::Row(LIST_PRESET, i));
+    }
+
+    // what the choice means
+    let pv = Rect::new(20, 322, 760, 150);
+    panel(c, pv, "THIS START");
+    let mut y = pv.y + 12;
+    match preview {
+        Some(p) => {
+            let day = if p.sun_el_deg > 0.0 { format!("Sun {:.0}\u{b0} above the horizon", p.sun_el_deg) } else if p.sun_el_deg > -12.0 { format!("twilight, Sun {:.0}\u{b0} below the horizon", -p.sun_el_deg) } else { "night: the stars and the Milky Way are out".to_string() };
+            txt(c, pv.x + 10, y, &format!("Local solar time {}  -  {}", hms(p.ltst_h), day), pal::TEXT);
+            y += 15;
+            txt(c, pv.x + 10, y, &format!("Mars date {}   season Ls {:.0}\u{b0}   Sun-Earth-Mars angle {:.1}\u{b0}", p.mars_date.clone().unwrap_or_default(), p.ls_deg, p.link.sep_deg), pal::TEXT);
+            y += 15;
+            let (text, col) = if p.link.up() {
+                (format!("Radio: {} at {:.0} %, one-way light time {} ({:.0} million km)", if p.link.kind == crate::comms::LinkKind::Direct { "direct link to Earth" } else { "link via the orbiter" }, p.link.quality * 100.0, fmt_duration(p.link.owlt_s), p.link.distance_km / 1e6), pal::GREEN)
+            } else {
+                (format!("Radio: NO LINK at this moment ({}): the game starts with a BLACKOUT", if p.link.reason.is_empty() { "no signal" } else { p.link.reason }), pal::AMBER)
+            };
+            txt(c, pv.x + 10, y, &text, col);
+            y += 15;
+        }
+        None => {
+            txt(c, pv.x + 10, y, "Fill in a place and a date to see the sky and the radio link of that moment.", pal::DIM);
+            y += 15;
+        }
+    }
+    match tile {
+        Some((t, true)) => {
+            txt(c, pv.x + 10, y, &format!("5 m imagery tile {}: on this computer, the game starts at once.", t.name()), pal::GREEN);
+        }
+        Some((t, false)) => {
+            txt(c, pv.x + 10, y, &format!("5 m imagery tile {}: not here yet. It is downloaded now (about 2 GB, ten minutes or more),", t.name()), pal::AMBER);
+            txt(c, pv.x + 10, y + 13, "converted to a ~250 MB JPEG XL file and kept, so the next start at this place is instant.", pal::AMBER);
+        }
+        None => {
+            txt(c, pv.x + 10, y, "No 5 m imagery covers this latitude: the game uses the Viking colour map and procedural detail.", pal::DIM);
+        }
+    }
+    if !s.message.is_empty() {
+        txt(c, 20, 482, &ellipsize(&s.message, 128), pal::AMBER);
+    }
+    txt(c, 20, 502, "Tab / Up / Down: next field    Left / Right / Home / End: edit    PageUp / PageDown or F7 / F8: places", pal::DIM);
+    ui.button(c, Rect::new(20, 526, 120, 30), "ESC  BACK", Act::Key(Key::Escape, Mods::NONE), false);
+    ui.button(c, Rect::new(270, 522, 260, 36), "ENTER  START THE GAME", Act::Key(Key::Enter, Mods::NONE), true);
+}
+
+// ---------------------------------------------------------------------------------------------
+// loading
+
+pub fn loading(c: &mut Canvas, ui: &mut Ui, job: Option<&Job>, title: &str, frame: u32, t: f64, error: Option<&str>) {
+    backdrop(c, frame, t);
+    c.fill_rect_alpha(0, 0, W as i32, H as i32, pal::BLACK, 0.55);
+    let p = Rect::new(80, 110, 640, 360);
+    c.fill_rect(p.x, p.y, p.w, p.h, pal::PANEL);
+    c.frame(p.x, p.y, p.w, p.h, pal::BORDER);
+    big(c, 400, p.y + 14, "PREPARING THE ROVER", pal::AMBER, 2, Align::Center);
+    c.text_aligned(400, p.y + 54, &ellipsize(title, 100), pal::TEXT, &SMALL, 1, Align::Center);
+    if let Some(e) = error {
+        c.text_aligned(400, p.y + 110, "COULD NOT START", pal::RED, &LARGE, 2, Align::Center);
+        for (i, l) in wrap(e, 96).iter().take(6).enumerate() {
+            c.text_aligned(400, p.y + 160 + i as i32 * 14, l, pal::TEXT, &SMALL, 1, Align::Center);
+        }
+        ui.button(c, Rect::new(340, p.bottom() - 44, 120, 28), "ESC  BACK", Act::Key(Key::Escape, Mods::NONE), true);
+        return;
+    }
+    let Some(job) = job else { return };
+    let step = job.step.load(std::sync::atomic::Ordering::Relaxed);
+    txt(c, p.x + 20, p.y + 84, &job.status(), pal::CYAN);
+    bar(c, Rect::new(p.x + 20, p.y + 104, p.w - 40, 14), step as f32 / LOAD_STEPS as f32, pal::CYAN);
+    let ctx = job.ctx.lock().ok().and_then(|g| g.clone());
+    let mut y = p.y + 134;
+    if let Some((tile, progress)) = ctx {
+        if !progress.is_finished() || progress.stage() == crate::ctx::Stage::Failed {
+            c.text_aligned(400, y, "downloading data...", pal::AMBER, &LARGE, 2, Align::Center);
+            y += 34;
+            txt(c, p.x + 20, y, &format!("5 m CTX imagery, tile {} (4\u{b0} x 4\u{b0}):  {}", tile.name(), progress.label()), pal::TEXT);
+            bar(c, Rect::new(p.x + 20, y + 18, p.w - 40, 14), progress.fraction(), pal::AMBER);
+            y += 44;
+            for l in wrap("The mosaic of this tile comes from the Murray Lab at Caltech. It is converted to a compressed JPEG XL file and the original is deleted. The next game at this place starts instantly. Esc cancels.", 96) {
+                txt(c, p.x + 20, y, &l, pal::DIM);
+                y += 13;
+            }
+        }
+    }
+    let warnings = job.warnings.lock().map(|w| w.clone()).unwrap_or_default();
+    for w in warnings.iter().take(3) {
+        for l in wrap(w, 96).iter().take(2) {
+            txt(c, p.x + 20, y + 6, l, pal::AMBER);
+            y += 13;
+        }
+    }
+    let dots = ".".repeat(1 + (t * 2.0) as usize % 3);
+    txt(c, p.x + 20, p.bottom() - 24, &format!("working{}", dots), pal::DIM);
+    ui.button(c, Rect::new(p.right() - 140, p.bottom() - 34, 120, 24), "ESC  CANCEL", Act::Key(Key::Escape, Mods::NONE), false);
+}
+
+// ---------------------------------------------------------------------------------------------
+// saved games
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveMode {
+    Save,
+    Load,
+}
+
+pub const SLOT_ROWS: usize = MAX_SLOT as usize + 1;
+
+pub fn saves(c: &mut Canvas, ui: &mut Ui, mode: SaveMode, slots: &[SlotInfo], sel: usize, message: &str, armed: bool) {
+    c.clear(pal::BG);
+    big(c, 12, 4, if mode == SaveMode::Save { "SAVE GAME" } else { "LOAD GAME" }, pal::AMBER, 2, Align::Left);
+    for (x, head) in [(12, "SLOT"), (52, "NAME"), (202, "GAME TIME (UTC)"), (340, "PLACE"), (574, "DISTANCE"), (640, "HEALTH"), (690, "SAVED")] {
+        txt(c, x, 43, head, pal::DIM);
+    }
+    for slot in 0..=MAX_SLOT {
+        let y = 54 + slot as i32 * 24;
+        let r = Rect::new(6, y, 788, 22);
+        let info = slots.iter().find(|s| s.slot == slot);
+        if slot as usize == sel {
+            c.fill_rect(r.x, r.y, r.w, r.h, pal::PANEL2);
+            c.frame(r.x, r.y, r.w, r.h, pal::AMBER);
+        } else {
+            c.fill_rect(r.x, r.y, r.w, r.h, pal::PANEL);
+        }
+        ui.add(r, Act::Row(LIST_SLOT, slot as usize));
+        let name = if slot == 0 { "autosave".to_string() } else { slot.to_string() };
+        txt(c, 12, y + 5, &format!("{:>4}", name), if slot == 0 { pal::CYAN } else { pal::TEXT });
+        match info {
+            Some(i) => {
+                let col = if i.dead { pal::RED } else { pal::TEXT };
+                txt(c, 52, y + 5, &ellipsize(&i.label, 22), col);
+                txt(c, 202, y + 5, &i.game_time, pal::DIM);
+                txt(c, 340, y + 5, &format!("{} {}", crate::setup::lat_text(i.lat), crate::setup::lon_text(i.lon)), pal::DIM);
+                txt(c, 574, y + 5, &format!("{:.1} km", i.odometer_km), pal::DIM);
+                txt(c, 640, y + 5, &if i.dead { "LOST".to_string() } else { format!("{:.0} %", i.health) }, if i.dead { pal::RED } else { pal::DIM });
+                txt(c, 690, y + 5, i.saved.get(..16).unwrap_or(""), pal::DIM);
+            }
+            None => {
+                txt(c, 52, y + 5, if mode == SaveMode::Save && slot > 0 { "(empty)" } else { "-" }, pal::DIM);
+            }
+        }
+    }
+    if !message.is_empty() {
+        txt(c, 12, 562, &ellipsize(message, 70), if armed { pal::RED } else { pal::AMBER });
+    }
+    let enter = if mode == SaveMode::Save { "ENTER  SAVE HERE" } else { "ENTER  LOAD" };
+    ui.button(c, Rect::new(470, 558, 120, 20), enter, Act::Key(Key::Enter, Mods::NONE), true);
+    if mode == SaveMode::Save {
+        ui.button(c, Rect::new(594, 558, 70, 20), "N  NEW", key('n'), false);
+    }
+    ui.button(c, Rect::new(668, 558, 60, 20), "D  DEL", key('d'), armed);
+    ui.button(c, Rect::new(732, 558, 60, 20), "ESC", Act::Key(Key::Escape, Mods::NONE), false);
+}
+
+// ---------------------------------------------------------------------------------------------
+// help
+
+const HELP: [(&str, &str); 10] = [
+    ("PAGES", "F1 camera, F2 sensors, F3 map, F4 charts, F5 commands, F6 system, F7 objects, F8 settings. Esc opens the pause menu, P pauses, F9 quick save, F12 saves a screenshot, F10 shows this help."),
+    ("CAMERA F1", "Arrow keys turn the 360\u{b0} camera (Shift: faster), + and - or the wheel zoom, drag with the mouse. Tab or 1-7 pick the camera: visible, night, near infrared, thermal, ultraviolet, radar, lidar. H home, N north, B back. W adds a waypoint ahead, D sets how far ahead, Enter sends the plan, S stops the rover."),
+    ("MAP F3", "Click the map to add a waypoint (up to 10 per command), drag to pan, wheel or + and - zoom, right click removes a waypoint. 1-5 or L change the layer: colour, infrared by day, infrared by night, elevation, slope. G global view, C back to the rover. Backspace undoes, Delete clears the plan. The strip below shows the slope profile of the route."),
+    ("COMMANDS F5", "Enter sends the plan. Commands travel at the speed of light, wait for a radio link, and are carried out in order. Telemetry comes back one light time later. V sets the speed limit, [ and ] change it, S stops the rover and clears its queue, X cancels the selected command (a cancel can arrive too late)."),
+    ("SENSORS F2, CHARTS F4", "Up and Down pick a reading, U changes its unit. Sensors: S metric / imperial / SI, C coordinate style. Charts: 1-7 choose the window, Left and Right scroll back, End is live. The first two hours were recorded before you started."),
+    ("TIME", "The game runs in real time, one second per second; Earth time is the clock of the real solar system at the chosen date. What you see is what the rover did one light time ago. Mars date and local solar time are on the sensors page."),
+    ("BLACKOUT", "When the rover has no path to Earth (it is behind the planet and so is the relay orbiter, or the Sun is in the way) the screen shows BLACKOUT for up to a minute and time skips to the moment the link returns. Camera pictures of that time are lost; sensors and the track are sent when the link is back. You cannot rewind."),
+    ("DANGER", "Steep slopes, loose sand, cliffs and rock fields can stop the rover or hurt it. A command can abort with a reason and the rover waits for orders. A fall from a cliff can end the mission. The rover sees what its camera sees, so rocks behind a ridge can surprise it."),
+    ("OBJECTS F7", "Landers and rovers that reached Mars before the game date are listed with their landing dates. G sends the rover next to one, M shows it on the map, C looks at it with the camera. Clouds, dust devils and frost are real weather: look at the sky."),
+    ("RANDOMNESS", "Level 0 is fully deterministic (the same game every time), 1 is the default, 2 is the most random. Hazards, weather and the terrain details follow it. The level and seed are on the system page; a saved game keeps them."),
+];
+
+pub fn help(c: &mut Canvas, ui: &mut Ui) {
+    c.clear(pal::BG);
+    big(c, 12, 10, "HELP", pal::AMBER, 2, Align::Left);
+    let mut y = 44;
+    for (head, body) in HELP.iter() {
+        txt(c, 12, y, head, pal::CYAN);
+        y += 14;
+        for l in wrap(body, 126) {
+            txt(c, 24, y, &l, pal::TEXT);
+            y += 13;
+        }
+        y += 5;
+    }
+    ui.button(c, Rect::new(340, 566, 120, 24), "ESC  BACK", Act::Key(Key::Escape, Mods::NONE), true);
+}
+
+// ---------------------------------------------------------------------------------------------
+// overlays over the console
+
+pub struct PauseItem {
+    pub label: &'static str,
+    pub key: char,
+}
+
+pub const PAUSE_ITEMS: [PauseItem; 7] = [
+    PauseItem { label: "R  RESUME", key: 'r' },
+    PauseItem { label: "S  SAVE GAME", key: 's' },
+    PauseItem { label: "L  LOAD GAME", key: 'l' },
+    PauseItem { label: "H  HELP", key: 'h' },
+    PauseItem { label: "N  NEW GAME", key: 'n' },
+    PauseItem { label: "M  MAIN MENU", key: 'm' },
+    PauseItem { label: "Q  SAVE AND QUIT", key: 'q' },
+];
+
+pub fn pause_menu(c: &mut Canvas, ui: &mut Ui, sel: usize, msg: &str) {
+    c.fill_rect_alpha(0, 0, W as i32, H as i32, pal::BLACK, 0.6);
+    let p = Rect::new(250, 120, 300, 340);
+    c.fill_rect(p.x, p.y, p.w, p.h, pal::PANEL);
+    c.frame(p.x, p.y, p.w, p.h, pal::AMBER);
+    big(c, 400, p.y + 14, "PAUSED", pal::AMBER, 2, Align::Center);
+    for (i, it) in PAUSE_ITEMS.iter().enumerate() {
+        ui.button(c, Rect::new(p.x + 30, p.y + 56 + i as i32 * 38, p.w - 60, 30), it.label, key(it.key), i == sel);
+    }
+    if !msg.is_empty() {
+        let lines = wrap(msg, 90);
+        c.fill_rect(120, p.y + p.h + 6, 560, 8 + 14 * lines.len().min(4) as i32, pal::PANEL);
+        for (i, l) in lines.iter().take(4).enumerate() {
+            c.text_aligned(400, p.y + p.h + 10 + i as i32 * 14, l, pal::RED, &SMALL, 1, Align::Center);
+        }
+    }
+}
+
+pub fn game_over(c: &mut Canvas, ui: &mut Ui, reason: &str, frame: u32) {
+    c.fill_rect_alpha(0, 0, W as i32, H as i32, pal::BLACK, 0.5);
+    let p = Rect::new(150, 130, 500, 310);
+    c.fill_rect(p.x, p.y, p.w, p.h, pal::PANEL);
+    c.frame(p.x, p.y, p.w, p.h, if frame / 20 % 2 == 0 { pal::RED } else { pal::BORDER });
+    big(c, 400, p.y + 16, "ROVER LOST", pal::RED, 3, Align::Center);
+    for (i, l) in wrap(reason, 70).iter().take(4).enumerate() {
+        c.text_aligned(400, p.y + 84 + i as i32 * 14, l, pal::TEXT, &SMALL, 1, Align::Center);
+    }
+    c.text_aligned(400, p.y + 150, "The last telemetry has arrived. Nothing more will come back.", pal::DIM, &SMALL, 1, Align::Center);
+    ui.button(c, Rect::new(p.x + 40, p.y + 186, 190, 30), "L  LOAD A SAVED GAME", key('l'), false);
+    ui.button(c, Rect::new(p.x + 270, p.y + 186, 190, 30), "N  NEW GAME", key('n'), false);
+    ui.button(c, Rect::new(p.x + 40, p.y + 232, 190, 30), "V  LOOK AT THE DATA", key('v'), false);
+    ui.button(c, Rect::new(p.x + 270, p.y + 232, 190, 30), "M  MAIN MENU", key('m'), false);
+}
+
+/// The black screen with static that covers everything while the rover cannot be heard.
+pub fn blackout(c: &mut Canvas, b: &Blackout, earth: f64, view: f64, frame: u32) {
+    let (w, h) = (200usize, 150usize);
+    let mut rgb = vec![0u8; w * h * 3];
+    fx::static_screen(&mut rgb, w, h, frame, 0.16);
+    c.blit_rgb_scaled(0, 0, W as i32, H as i32, w, h, &rgb);
+    c.fill_rect(0, 0, W as i32, 20, pal::BLACK);
+    txt(c, 6, 3, &format!("EARTH {}", utc(earth)), pal::TEXT);
+    txt(c, 196, 3, &format!("ROVER {}", utc(view)), pal::AMBER);
+    let flicker = if frame / 7 % 5 == 0 { pal::DIM } else { pal::RED };
+    big(c, 400, 188, "BLACKOUT", flicker, 6, Align::Center);
+    c.text_aligned(400, 290, "NO SIGNAL FROM THE ROVER", pal::TEXT, &LARGE, 2, Align::Center);
+    c.text_aligned(400, 326, b.reason, pal::AMBER, &LARGE, 1, Align::Center);
+    let bar_r = Rect::new(200, 372, 400, 14);
+    bar(c, bar_r, b.progress(), pal::RED);
+    let left = (b.show_s() - b.shown_s).max(0.0);
+    c.text_aligned(400, 394, &format!("the picture returns in {:.0} s   -   {} of rover time skipped so far", left.ceil(), fmt_duration(b.skipped_s)), pal::DIM, &SMALL, 1, Align::Center);
+    for (i, l) in ["The rover keeps working and stores its readings and path.", "Camera pictures cannot be stored: this time is lost. You cannot rewind.", "When the link is back the stored readings and the track are sent to Earth."].iter().enumerate() {
+        c.text_aligned(400, 440 + i as i32 * 14, l, pal::DIM, &SMALL, 1, Align::Center);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn count_non_bg(c: &Canvas) -> usize {
+        c.px.iter().filter(|p| **p != pal::BG).count()
+    }
+
+    #[test]
+    fn the_backdrop_and_the_menu_draw_something() {
+        let mut c = Canvas::new(W, H);
+        let mut ui = Ui::default();
+        let items = vec![MenuItem { label: "N  NEW GAME".into(), act: key('n'), enabled: true }, MenuItem { label: "C  CONTINUE".into(), act: key('c'), enabled: false }];
+        menu(&mut c, &mut ui, 3, 1.0, 0, &items, &["data ok".to_string()], Some("hello"));
+        assert!(count_non_bg(&c) > W * H / 2);
+        assert_eq!(ui.hits.len(), 1, "a disabled item is not clickable");
+        // the sky is dark at the top and bright at the horizon, the ground is reddish brown
+        let top = unpack(c.get(10, 2));
+        let horizon = unpack(c.get(20, 290));
+        let ground = unpack(c.get(700, 520));
+        assert!(horizon[0] as u32 + horizon[1] as u32 > top[0] as u32 + top[1] as u32);
+        assert!(ground[0] > ground[2], "{:?}", ground);
+    }
+
+    #[test]
+    fn the_setup_screen_lists_fields_places_and_buttons() {
+        let mut c = Canvas::new(W, H);
+        let mut ui = Ui::default();
+        let s = Setup::new(1.0, 1.6e9, None);
+        setup(&mut c, &mut ui, &s, None, None);
+        let rows = ui.hits.iter().filter(|h| matches!(h.act, Act::Row(LIST_FIELD, _))).count();
+        assert_eq!(rows, FIELDS);
+        let places = ui.hits.iter().filter(|h| matches!(h.act, Act::Row(LIST_PRESET, _))).count();
+        assert_eq!(places, PRESETS.len());
+        assert!(ui.hits.iter().any(|h| h.act == Act::Key(Key::Enter, Mods::NONE)));
+        // clicking inside a field row finds that field
+        let r = field_rect(F_DATE);
+        assert_eq!(ui.at(r.x + 5, r.y + 5).map(|h| h.act), Some(Act::Row(LIST_FIELD, F_DATE)));
+    }
+
+    #[test]
+    fn the_help_ends_above_its_button() {
+        let mut y = 44;
+        for (_, body) in HELP.iter() {
+            y += 14 + 13 * wrap(body, 126).len() as i32 + 5;
+        }
+        assert!(y <= 566, "the help text ends at {} and the button starts at 566", y);
+    }
+
+    #[test]
+    fn saves_and_help_and_overlays_draw() {
+        let mut c = Canvas::new(W, H);
+        let mut ui = Ui::default();
+        let slots = vec![SlotInfo { slot: 0, label: "autosave".into(), saved: "2026-12-21 20:00:00".into(), game_time: "2021-03-10 12:00:00".into(), lon: 137.4, lat: -4.6, odometer_km: 3.2, health: 99.0, level: 1.0, dead: false }];
+        saves(&mut c, &mut ui, SaveMode::Load, &slots, 0, "", false);
+        assert_eq!(ui.hits.iter().filter(|h| matches!(h.act, Act::Row(LIST_SLOT, _))).count(), SLOT_ROWS);
+        ui.clear();
+        help(&mut c, &mut ui);
+        assert!(count_non_bg(&c) > 2000);
+        let red_under_the_menu = |c: &Canvas| (466..500).any(|y| (120..680).any(|x| c.get(x, y) == pal::RED));
+        c.clear(pal::BG);
+        ui.clear();
+        pause_menu(&mut c, &mut ui, 1, "");
+        assert_eq!(ui.hits.len(), PAUSE_ITEMS.len());
+        assert!(!red_under_the_menu(&c));
+        c.clear(pal::BG);
+        ui.clear();
+        pause_menu(&mut c, &mut ui, 1, "NOT SAVED, SO NOT QUITTING: cannot create saves/slot0: File exists (os error 17)");
+        assert!(red_under_the_menu(&c), "the reason is drawn under the menu");
+        ui.clear();
+        game_over(&mut c, &mut ui, "fell from a cliff", 0);
+        assert_eq!(ui.hits.len(), 4);
+        let b = Blackout { from: 0.0, to: None, shown_s: 12.0, reason: "FAR SIDE OF MARS", skipped_s: 4000.0 };
+        blackout(&mut c, &b, 1.6e9, 1.6e9, 5);
+        assert!(count_non_bg(&c) > W * H / 2);
+    }
+}

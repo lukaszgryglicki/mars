@@ -1,0 +1,641 @@
+//! The 2D maps: map layers (colour, infrared day/night, elevation, slope) drawn from the finest data that covers each
+//! pixel (the 3D terrain around the rover, the 60 km and 420 km windows, then the whole-planet picture), the conversion
+//! between map pixels and longitude/latitude, and the elevation profile along a planned route.
+
+use crate::gfx::Canvas;
+use crate::overview::Overview;
+use crate::render::albedo_to_srgb;
+use crate::terrain::{Terrain, LEVELS};
+use crate::util::*;
+use rayon::prelude::*;
+
+/// Map scales: kilometres across the height of the map; 0 is the whole planet.
+pub const EXTENTS_KM: [f64; 12] = [0.5, 1.0, 2.5, 5.0, 12.0, 30.0, 80.0, 200.0, 500.0, 1500.0, 4000.0, 0.0];
+pub const DEFAULT_ZOOM: usize = 4;
+/// Extra pixels rendered around the visible map so the rover can move a little before a re-render.
+pub const MARGIN: i32 = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layer {
+    Colour,
+    IrDay,
+    IrNight,
+    Elevation,
+    Slope,
+}
+
+impl Layer {
+    pub const ALL: [Layer; 5] = [Layer::Colour, Layer::IrDay, Layer::IrNight, Layer::Elevation, Layer::Slope];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Layer::Colour => "COLOUR",
+            Layer::IrDay => "IR DAY",
+            Layer::IrNight => "IR NIGHT",
+            Layer::Elevation => "ELEVATION",
+            Layer::Slope => "SLOPE",
+        }
+    }
+
+    pub fn next(self) -> Layer {
+        let i = Self::ALL.iter().position(|l| *l == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+}
+
+/// Map geometry: an equirectangular projection around a centre (longitude scaled by the cosine of the centre latitude).
+#[derive(Clone, Copy, Debug)]
+pub struct Geom {
+    pub lon_c: f64,
+    pub lat_c: f64,
+    /// Pixels per degree of latitude.
+    pub ppd: f64,
+    pub cos_c: f64,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Geom {
+    pub fn local(lon_c: f64, lat_c: f64, extent_km: f64, w: i32, h: i32) -> Geom {
+        let lat_c = lat_c.clamp(-88.0, 88.0);
+        let ppd = h as f64 / (extent_km * 1000.0 / M_PER_DEG);
+        Geom { lon_c: wrap180(lon_c), lat_c, ppd, cos_c: (lat_c * DEG).cos().max(0.02), w, h }
+    }
+
+    pub fn global(w: i32, h: i32) -> Geom {
+        Geom { lon_c: 0.0, lat_c: 0.0, ppd: (w as f64 / 360.0).min(h as f64 / 180.0), cos_c: 1.0, w, h }
+    }
+
+    pub fn for_zoom(zoom: usize, lon_c: f64, lat_c: f64, w: i32, h: i32) -> Geom {
+        let e = EXTENTS_KM[zoom.min(EXTENTS_KM.len() - 1)];
+        if e <= 0.0 {
+            Geom::global(w, h)
+        } else {
+            Geom::local(lon_c, lat_c, e, w, h)
+        }
+    }
+
+    pub fn to_px(&self, lon: f64, lat: f64) -> (f64, f64) {
+        (self.w as f64 / 2.0 + wrap180(lon - self.lon_c) * self.cos_c * self.ppd, self.h as f64 / 2.0 - (lat - self.lat_c) * self.ppd)
+    }
+
+    pub fn to_lonlat(&self, px: f64, py: f64) -> (f64, f64) {
+        (wrap180(self.lon_c + (px - self.w as f64 / 2.0) / (self.cos_c * self.ppd)), (self.lat_c - (py - self.h as f64 / 2.0) / self.ppd).clamp(-90.0, 90.0))
+    }
+
+    /// Metres per pixel along a meridian.
+    pub fn m_per_px(&self) -> f64 {
+        M_PER_DEG / self.ppd
+    }
+
+    /// The same projection on a bigger canvas (centre unchanged).
+    pub fn grown(&self, by: i32) -> Geom {
+        Geom { w: self.w + 2 * by, h: self.h + 2 * by, ..*self }
+    }
+}
+
+/// What the layers are made from.
+pub struct Sources<'a> {
+    pub terrain: &'a Terrain,
+    pub overview: Option<&'a Overview>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Src {
+    Terrain,
+    Near,
+    Far,
+    Overview,
+}
+
+impl Sources<'_> {
+    /// The finest source that has data for a place at a map scale (metres per pixel); `None` outside all of them.
+    fn pick(&self, layer: Layer, lon: f64, lat: f64, mpp: f64) -> Option<Src> {
+        let reg = &self.terrain.gen.region;
+        let terrain_ok = |lon: f64, lat: f64| {
+            let (x, y) = self.terrain.gen.world.to_xy(lon, lat);
+            self.terrain.levels[LEVELS - 1].covers(x, y)
+        };
+        if mpp > 1500.0 && self.overview.is_some() {
+            return Some(Src::Overview);
+        }
+        if mpp <= 30.0 && matches!(layer, Layer::Colour | Layer::Elevation | Layer::Slope) && terrain_ok(lon, lat) {
+            return Some(Src::Terrain);
+        }
+        if reg.dem_near.contains(lon, lat) {
+            Some(Src::Near)
+        } else if reg.dem_far.contains(lon, lat) {
+            Some(Src::Far)
+        } else if self.overview.is_some() {
+            Some(Src::Overview)
+        } else {
+            None
+        }
+    }
+
+    /// Native resolution of a source in metres, so shading differences are not taken over less than a post.
+    fn native_m(from: Src) -> f64 {
+        match from {
+            Src::Terrain => 0.5,
+            Src::Near => 200.0,
+            Src::Far => 800.0,
+            Src::Overview => 7400.0,
+        }
+    }
+
+    fn height(&self, from: Src, lon: f64, lat: f64) -> f32 {
+        let reg = &self.terrain.gen.region;
+        match from {
+            Src::Terrain => {
+                let (x, y) = self.terrain.gen.world.to_xy(lon, lat);
+                self.terrain.height(x, y)
+            }
+            Src::Near => reg.dem_near.sample_cubic(0, lon, lat),
+            Src::Far => reg.dem_far.sample_cubic(0, lon, lat),
+            Src::Overview => self.overview.map_or(0.0, |o| o.elevation(lon, lat)),
+        }
+    }
+
+    /// Elevation (m) of a place from the best data (also used for readouts).
+    pub fn elevation(&self, lon: f64, lat: f64) -> f32 {
+        self.pick(Layer::Elevation, lon, lat, 20.0).map_or(0.0, |from| self.height(from, lon, lat))
+    }
+
+    /// Slope in degrees at a place from the best data.
+    pub fn slope(&self, lon: f64, lat: f64) -> f32 {
+        self.pick(Layer::Slope, lon, lat, 20.0).map_or(0.0, |from| self.slope_from(from, lon, lat, 20.0))
+    }
+
+    fn slope_from(&self, from: Src, lon: f64, lat: f64, mpp: f64) -> f32 {
+        let reg = &self.terrain.gen.region;
+        match from {
+            Src::Terrain => {
+                let (x, y) = self.terrain.gen.world.to_xy(lon, lat);
+                self.terrain.slope_deg(x, y, (mpp * 0.7).clamp(0.5, 20.0))
+            }
+            Src::Near => reg.dem_near.slope(0, lon, lat).atan().to_degrees(),
+            Src::Far => reg.dem_far.slope(0, lon, lat).atan().to_degrees(),
+            Src::Overview => self.overview.map_or(0.0, |o| o.slope_deg(lon, lat)),
+        }
+    }
+
+    fn colour(&self, from: Src, lon: f64, lat: f64) -> [u8; 3] {
+        let reg = &self.terrain.gen.region;
+        let lin = |v: f32| (v / 255.0).clamp(0.0, 1.0).powi(2) * 1.12;
+        let from_viking = |r: f32, g: f32, b: f32| albedo_to_srgb([lin(r), lin(g), lin(b) * 0.55]);
+        match from {
+            Src::Terrain => {
+                let (x, y) = self.terrain.gen.world.to_xy(lon, lat);
+                albedo_to_srgb(self.terrain.sample(x, y).albedo)
+            }
+            Src::Near | Src::Far => {
+                let l = if from == Src::Near { reg.rgb_near.as_ref() } else { reg.rgb_far.as_ref() };
+                match l {
+                    Some(l) => from_viking(l.sample(0, lon, lat), l.sample(1, lon, lat), l.sample(2, lon, lat)),
+                    None => [150, 110, 80],
+                }
+            }
+            Src::Overview => match self.overview.and_then(|o| o.colour(lon, lat)) {
+                Some(c) => from_viking(c[0], c[1], c[2]),
+                None => [150, 110, 80],
+            },
+        }
+    }
+
+    fn infrared(&self, from: Src, night: bool, lon: f64, lat: f64) -> Option<f32> {
+        let reg = &self.terrain.gen.region;
+        match from {
+            Src::Terrain | Src::Near | Src::Far => {
+                let (near, far) = if night { (&reg.night_near, &reg.night_far) } else { (&reg.day_near, &reg.day_far) };
+                let l = if from == Src::Far { far } else { near };
+                l.as_ref().map(|l| l.sample(0, lon, lat)).filter(|v| !v.is_nan())
+            }
+            Src::Overview => self.overview.and_then(|o| o.infrared(night, lon, lat)),
+        }
+    }
+
+    /// Colour of one map pixel.
+    fn pixel(&self, layer: Layer, lon: f64, lat: f64, mpp: f64, range: Option<(f32, f32)>) -> [u8; 3] {
+        let Some(from) = self.pick(layer, lon, lat, mpp) else { return [20, 20, 26] };
+        match layer {
+            Layer::Colour => self.colour(from, lon, lat),
+            Layer::IrDay | Layer::IrNight => match self.infrared(from, layer == Layer::IrNight, lon, lat) {
+                Some(v) => {
+                    let g = ((v - 30.0) / 205.0).clamp(0.0, 1.0);
+                    let g = (g.powf(0.9) * 255.0) as u8;
+                    [g, g, g]
+                }
+                None => [24, 24, 30],
+            },
+            Layer::Elevation => {
+                let h = self.height(from, lon, lat);
+                let d = mpp.max(Self::native_m(from));
+                let (dl, dp) = (d / (M_PER_DEG * (lat * DEG).cos().abs().max(0.05)), d / M_PER_DEG);
+                let (hx, hy) = ((self.height(from, lon + dl, lat) - self.height(from, lon - dl, lat)) as f64 / (2.0 * d), (self.height(from, lon, lat + dp) - self.height(from, lon, lat - dp)) as f64 / (2.0 * d));
+                // light from the north-west, 38 degrees up
+                let (la, le) = (315.0 * DEG, 38.0 * DEG);
+                let n = V3::new(-hx, -hy, 1.0).unit();
+                let l = V3::new(la.sin() * le.cos(), la.cos() * le.cos(), le.sin());
+                let shade = (0.45 + 0.75 * (n.dot(l) / le.sin()).clamp(0.0, 1.6)).clamp(0.25, 1.4) as f32;
+                let c = match range {
+                    Some((lo, hi)) => local_elevation_colour((h - lo) / (hi - lo).max(1.0)),
+                    None => elevation_colour(h),
+                };
+                [(c[0] as f32 * shade).min(255.0) as u8, (c[1] as f32 * shade).min(255.0) as u8, (c[2] as f32 * shade).min(255.0) as u8]
+            }
+            Layer::Slope => slope_colour(self.slope_from(from, lon, lat, mpp)),
+        }
+    }
+}
+
+fn ramp(stops: &[(f32, [u8; 3])], v: f32) -> [u8; 3] {
+    if v <= stops[0].0 {
+        return stops[0].1;
+    }
+    for w in stops.windows(2) {
+        if v <= w[1].0 {
+            let t = (v - w[0].0) / (w[1].0 - w[0].0);
+            return [0, 1, 2].map(|k| (w[0].1[k] as f32 + (w[1].1[k] as f32 - w[0].1[k] as f32) * t) as u8);
+        }
+    }
+    stops[stops.len() - 1].1
+}
+
+const ELEVATION_STOPS: [(f32, [u8; 3]); 9] = [
+    (-8000.0, [50, 10, 110]),
+    (-5000.0, [30, 60, 200]),
+    (-2000.0, [30, 170, 190]),
+    (0.0, [60, 190, 90]),
+    (2000.0, [205, 205, 70]),
+    (5000.0, [215, 130, 50]),
+    (10_000.0, [150, 80, 50]),
+    (15_000.0, [205, 185, 175]),
+    (21_000.0, [255, 255, 255]),
+];
+
+const SLOPE_STOPS: [(f32, [u8; 3]); 6] = [(0.0, [25, 110, 45]), (8.0, [70, 190, 70]), (15.0, [230, 220, 60]), (25.0, [240, 140, 40]), (35.0, [230, 60, 50]), (50.0, [150, 0, 60])];
+
+pub fn elevation_colour(m: f32) -> [u8; 3] {
+    ramp(&ELEVATION_STOPS, m)
+}
+
+/// Colours for a local map, spread over the heights it actually shows (0 = lowest, 1 = highest).
+const LOCAL_STOPS: [(f32, [u8; 3]); 7] = [
+    (0.0, [40, 20, 120]),
+    (0.17, [30, 90, 200]),
+    (0.33, [40, 180, 170]),
+    (0.5, [110, 200, 80]),
+    (0.67, [225, 200, 70]),
+    (0.83, [215, 130, 50]),
+    (1.0, [245, 240, 235]),
+];
+
+pub fn local_elevation_colour(t: f32) -> [u8; 3] {
+    ramp(&LOCAL_STOPS, t)
+}
+
+pub fn slope_colour(deg: f32) -> [u8; 3] {
+    ramp(&SLOPE_STOPS, deg)
+}
+
+/// Legend entries (value, colour, label) of a layer, for the side panel.
+pub fn legend(layer: Layer, range: Option<(f32, f32)>) -> Vec<([u8; 3], String)> {
+    match layer {
+        Layer::Elevation => match range {
+            Some((lo, hi)) => (0..5).map(|i| i as f32 / 4.0).map(|t| (local_elevation_colour(t), format!("{:+.0}", lo + (hi - lo) * t))).collect(),
+            None => [-8000.0f32, -4000.0, 0.0, 8000.0, 21_000.0].iter().map(|&v| (elevation_colour(v), format!("{:+.0}", v))).collect(),
+        },
+        Layer::Slope => [0.0f32, 8.0, 15.0, 25.0, 35.0, 50.0].iter().map(|&v| (slope_colour(v), format!("{:.0}\u{b0}", v))).collect(),
+        Layer::IrDay | Layer::IrNight => [("cold", 40u8), ("", 100), ("", 170), ("warm", 235)].iter().map(|&(l, g)| ([g, g, g], l.to_string())).collect(),
+        Layer::Colour => Vec::new(),
+    }
+}
+
+pub struct Raster {
+    pub geom: Geom,
+    pub rgb: Vec<u8>,
+    /// Lowest and highest elevation the colours of a local elevation map are spread over.
+    pub range: Option<(f32, f32)>,
+}
+
+/// Lowest and highest elevation on a coarse grid over the view (None when nothing is covered).
+fn elevation_range(src: &Sources, geom: &Geom) -> Option<(f32, f32)> {
+    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+    for j in 0..18 {
+        for i in 0..24 {
+            let (lon, lat) = geom.to_lonlat((i as f64 + 0.5) / 24.0 * geom.w as f64, (j as f64 + 0.5) / 18.0 * geom.h as f64);
+            if src.pick(Layer::Elevation, lon, lat, geom.m_per_px()).is_some() {
+                let h = src.elevation(lon, lat);
+                lo = lo.min(h);
+                hi = hi.max(h);
+            }
+        }
+    }
+    (lo <= hi).then(|| {
+        let pad = ((hi - lo) * 0.04).max(2.0);
+        (lo - pad, hi + pad)
+    })
+}
+
+/// Draws a layer for a geometry (rows in parallel).
+pub fn render_raster(layer: Layer, geom: Geom, src: &Sources) -> Raster {
+    let (w, h) = (geom.w as usize, geom.h as usize);
+    let mpp = geom.m_per_px();
+    let mut rgb = vec![0u8; w * h * 3];
+    let range = if layer == Layer::Elevation && mpp < 4000.0 { elevation_range(src, &geom) } else { None };
+    rgb.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| {
+        for x in 0..w {
+            let (lon, lat) = geom.to_lonlat(x as f64 + 0.5, y as f64 + 0.5);
+            // above the poles of the picture: black
+            let lat_raw = geom.lat_c - (y as f64 + 0.5 - h as f64 / 2.0) / geom.ppd;
+            let c = if lat_raw.abs() > 90.0 { [0, 0, 0] } else { src.pixel(layer, lon, lat, mpp, range) };
+            row[x * 3..x * 3 + 3].copy_from_slice(&c);
+        }
+    });
+    Raster { geom, rgb, range }
+}
+
+/// Whether a raster rendered for `cached` still shows `view`: the view centre is well inside its margin and the longitude
+/// scale (the cosine of the centre latitude) is the same to a fraction of a pixel at the far edges.
+fn shows(cached: &Geom, view: &Geom) -> bool {
+    let (px, py) = cached.to_px(view.lon_c, view.lat_c);
+    let (dx, dy) = (px - cached.w as f64 / 2.0, py - cached.h as f64 / 2.0);
+    dx.abs() < (MARGIN - 4) as f64 && dy.abs() < (MARGIN - 4) as f64 && (view.cos_c / cached.cos_c - 1.0).abs() < 0.002
+}
+
+/// A rendered map kept while the view stays near it.
+struct Cached {
+    layer: Layer,
+    ppd: f64,
+    key: usize,
+    has_overview: bool,
+    raster: Raster,
+}
+
+pub struct MapState {
+    pub layer: Layer,
+    pub zoom: usize,
+    /// Map centre; `None` follows the rover.
+    pub centre: Option<(f64, f64)>,
+    /// Position under the mouse.
+    pub cursor: Option<(f64, f64)>,
+    pub drag_from: Option<(i32, i32)>,
+    pub drag_moved: bool,
+    /// Geometry of the last drawn map (so mouse positions can be turned into places).
+    pub last: Option<Geom>,
+    cache: Option<Cached>,
+}
+
+impl Default for MapState {
+    fn default() -> Self {
+        MapState { layer: Layer::Colour, zoom: DEFAULT_ZOOM, centre: None, cursor: None, drag_from: None, drag_moved: false, last: None, cache: None }
+    }
+}
+
+impl MapState {
+    pub fn zoom_in(&mut self) {
+        self.zoom = self.zoom.saturating_sub(1);
+    }
+
+    pub fn zoom_out(&mut self) {
+        self.zoom = (self.zoom + 1).min(EXTENTS_KM.len() - 1);
+    }
+
+    pub fn is_global(&self) -> bool {
+        EXTENTS_KM[self.zoom] <= 0.0
+    }
+
+    /// The raster to show for a view: reuses the cached one while the centre is within the margin.
+    pub fn raster(&mut self, view: Geom, src: &Sources) -> &Raster {
+        let key = src.terrain.gen.as_ref() as *const _ as usize;
+        let has_overview = src.overview.is_some();
+        let want = view.grown(MARGIN);
+        let ok = self.cache.as_ref().is_some_and(|c| {
+            c.layer == self.layer && c.key == key && c.has_overview == has_overview && (c.ppd - view.ppd).abs() < 1e-9 && shows(&c.raster.geom, &view)
+        });
+        if !ok {
+            self.cache = Some(Cached { layer: self.layer, ppd: view.ppd, key, has_overview, raster: render_raster(self.layer, want, src) });
+        }
+        &self.cache.as_ref().expect("cache was just filled").raster
+    }
+
+    pub fn forget(&mut self) {
+        self.cache = None;
+    }
+
+    /// The elevation range of the cached local elevation map (for its legend).
+    pub fn range(&self) -> Option<(f32, f32)> {
+        self.cache.as_ref().and_then(|c| c.raster.range)
+    }
+}
+
+/// Copies the part of a raster that shows `view` onto the canvas at (dx, dy), shifting by the centre difference.
+pub fn blit_view(c: &mut Canvas, dx: i32, dy: i32, view: &Geom, r: &Raster) {
+    let (cx, cy) = r.geom.to_px(view.lon_c, view.lat_c);
+    let (ox, oy) = ((cx - view.w as f64 / 2.0).round() as i32, (cy - view.h as f64 / 2.0).round() as i32);
+    for y in 0..view.h {
+        let sy = y + oy;
+        if sy < 0 || sy >= r.geom.h {
+            continue;
+        }
+        for x in 0..view.w {
+            let sx = x + ox;
+            if sx < 0 || sx >= r.geom.w {
+                continue;
+            }
+            let i = (sy as usize * r.geom.w as usize + sx as usize) * 3;
+            c.put(dx + x, dy + y, crate::gfx::rgb(r.rgb[i], r.rgb[i + 1], r.rgb[i + 2]));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ProfilePt {
+    pub dist_m: f64,
+    pub h: f32,
+    /// Slope over the step that ends here, degrees (positive = climbing).
+    pub slope_deg: f32,
+}
+
+/// Elevation along a route (a polyline of lon/lat), about `n` points.
+pub fn profile(src: &Sources, route: &[(f64, f64)], n: usize) -> Vec<ProfilePt> {
+    let mut legs: Vec<(f64, f64)> = Vec::new();
+    let mut total = 0.0;
+    for w in route.windows(2) {
+        let (d, b) = dist_bearing(w[0].0, w[0].1, w[1].0, w[1].1);
+        legs.push((d, b));
+        total += d;
+    }
+    if total < 1.0 || n < 2 {
+        return Vec::new();
+    }
+    let step = total / (n - 1) as f64;
+    let mut out: Vec<ProfilePt> = Vec::with_capacity(n);
+    let mut leg = 0usize;
+    for i in 0..n {
+        let target = i as f64 * step;
+        let mut passed: f64 = legs[..leg].iter().map(|l| l.0).sum();
+        while leg + 1 < legs.len() && passed + legs[leg].0 < target {
+            passed += legs[leg].0;
+            leg += 1;
+        }
+        let into = (target - passed).clamp(0.0, legs[leg].0);
+        let (lon, lat) = destination(route[leg].0, route[leg].1, legs[leg].1, into);
+        let h = src.elevation(lon, lat);
+        let slope = match out.last() {
+            Some(p) if step > 0.0 => ((h - p.h) as f64 / step).atan().to_degrees() as f32,
+            _ => 0.0,
+        };
+        out.push(ProfilePt { dist_m: target, h, slope_deg: slope });
+    }
+    if out.len() > 1 {
+        out[0].slope_deg = out[1].slope_deg;
+    }
+    out
+}
+
+/// Average colour of a raster (for tests and fallbacks).
+pub fn mean_colour(r: &Raster) -> [f32; 3] {
+    let mut s = [0f64; 3];
+    for p in r.rgb.chunks_exact(3) {
+        for k in 0..3 {
+            s[k] += p[k] as f64;
+        }
+    }
+    let n = (r.rgb.len() / 3).max(1) as f64;
+    [(s[0] / n) as f32, (s[1] / n) as f32, (s[2] / n) as f32]
+}
+
+/// Colour as a canvas colour.
+pub fn canvas_colour(c: [u8; 3]) -> crate::gfx::Color {
+    crate::gfx::rgb(c[0], c[1], c[2])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projection_round_trips() {
+        for (lon_c, lat_c, ext) in [(137.44, -4.59, 12.0), (-170.0, 60.0, 500.0), (10.0, -80.0, 80.0)] {
+            let g = Geom::local(lon_c, lat_c, ext, 560, 440);
+            let (px, py) = g.to_px(lon_c, lat_c);
+            assert!((px - 280.0).abs() < 1e-9 && (py - 220.0).abs() < 1e-9);
+            for (x, y) in [(10.0, 20.0), (500.0, 400.0), (280.0, 5.0)] {
+                let (lo, la) = g.to_lonlat(x, y);
+                let (bx, by) = g.to_px(lo, la);
+                assert!((bx - x).abs() < 1e-6 && (by - y).abs() < 1e-6);
+            }
+        }
+        // 12 km across the 440 px height
+        let g = Geom::local(0.0, 0.0, 12.0, 560, 440);
+        assert!((g.m_per_px() - 12_000.0 / 440.0).abs() < 1e-6);
+        // the antimeridian is continuous
+        let g = Geom::local(179.99, 0.0, 12.0, 560, 440);
+        let (px, _) = g.to_px(-179.99, 0.0);
+        assert!((px - (280.0 + 0.02 * g.ppd)).abs() < 1e-6, "{}", px);
+        let g = Geom::global(800, 400);
+        let (px, py) = g.to_px(-180.0, 90.0);
+        assert!(px.abs() < 1e-9 && py.abs() < 1e-9);
+        let (lo, la) = g.to_lonlat(400.0, 200.0);
+        assert!(lo.abs() < 1e-9 && la.abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_cached_map_is_reused_only_while_its_scale_is_still_right() {
+        let at = |lat: f64| Geom::local(100.0, lat, 500.0, 560, 440);
+        let cached = at(82.15).grown(MARGIN);
+        // a pan of 0.15 deg near the pole changes the longitude scale by 1.9%: 5 px at the edges of the view
+        assert!((at(82.0).cos_c - cached.cos_c).abs() < 0.003, "the absolute test used before would have accepted it");
+        assert!(!shows(&cached, &at(82.0)));
+        assert!(shows(&cached, &at(82.15)));
+        assert!(shows(&at(45.02).grown(MARGIN), &at(45.0)), "a tiny pan keeps the map");
+        // at the equator the scale hardly changes: the margin decides
+        let eq = Geom::local(100.0, 0.0, 500.0, 560, 440).grown(MARGIN);
+        assert!(shows(&eq, &Geom::local(100.0, 0.5, 500.0, 560, 440)));
+        assert!(!shows(&eq, &Geom::local(100.0, 5.0, 500.0, 560, 440)));
+        // the same map would be wrong by this many pixels at the far edge when reused
+        let v = at(82.0);
+        let (x_old, _) = cached.to_px(v.lon_c + 250.0 / (v.cos_c * v.ppd), v.lat_c);
+        let (x_new, _) = v.to_px(v.lon_c + 250.0 / (v.cos_c * v.ppd), v.lat_c);
+        assert!((x_old - cached.w as f64 / 2.0 - (x_new - v.w as f64 / 2.0)).abs() > 3.0);
+    }
+
+    #[test]
+    fn the_night_infrared_map_says_no_data_beyond_the_mosaic_and_is_not_black() {
+        use crate::terrain::{Generator, World};
+        let data = std::env::var("MARS_DATA").unwrap_or_else(|_| "data".into());
+        let geo = crate::geo::Geo::open(std::path::Path::new(&data));
+        if geo.dem.is_none() || geo.mdim.is_none() || geo.themis_day.is_none() || geo.themis_night.is_none() {
+            eprintln!("SKIP mapview test: no DEM/MDIM/THEMIS");
+            return;
+        }
+        let at = |lon: f64, lat: f64| {
+            let region = crate::region::Region::load(&geo, lon, lat).unwrap();
+            let gen = std::sync::Arc::new(Generator::new(World::new(lon, lat), region, geo.ctx.clone(), crate::chaos::Chaos::new(1.0, 12345)));
+            Terrain::build(gen, 0.0, 0.0, &|_| {})
+        };
+        let grey = |c: [u8; 3]| c[0] == c[1] && c[1] == c[2] && c != [0, 0, 0];
+        // the night mosaic ends at 60 degrees of latitude, the day mosaic goes on: the map shows where it has no data
+        let north = at(-100.0, 70.0);
+        let src = Sources { terrain: &north, overview: None };
+        assert_eq!(src.pixel(Layer::IrNight, -100.0, 70.0, 200.0, None), [24, 24, 30]);
+        assert_eq!(src.pixel(Layer::IrNight, -100.0, 70.0, 20.0, None), [24, 24, 30]);
+        let day = src.pixel(Layer::IrDay, -100.0, 70.0, 200.0, None);
+        assert!(grey(day), "{:?}", day);
+        // where the mosaic is, the map is made of it
+        let south = at(-100.0, 50.0);
+        let src = Sources { terrain: &south, overview: None };
+        let night = src.pixel(Layer::IrNight, -100.0, 50.0, 200.0, None);
+        assert!(grey(night), "{:?}", night);
+    }
+
+    #[test]
+    fn colour_ramps_follow_their_stops() {
+        assert_eq!(elevation_colour(-9000.0), ELEVATION_STOPS[0].1);
+        assert_eq!(elevation_colour(30_000.0), [255, 255, 255]);
+        assert_eq!(elevation_colour(0.0), [60, 190, 90]);
+        assert_eq!(slope_colour(0.0), [25, 110, 45]);
+        assert_eq!(slope_colour(15.0), [230, 220, 60]);
+        let mid = slope_colour(20.0);
+        assert!(mid[0] > 230 - 1 && mid[1] < 220 && mid[1] > 140, "{:?}", mid);
+        for l in Layer::ALL {
+            assert_eq!(legend(l, None).is_empty(), l == Layer::Colour, "{:?}", l);
+        }
+        assert_eq!(Layer::Slope.next(), Layer::Colour);
+    }
+
+    #[test]
+    fn zoom_steps_stay_inside_the_table() {
+        let mut m = MapState::default();
+        for _ in 0..30 {
+            m.zoom_out();
+        }
+        assert!(m.is_global());
+        for _ in 0..30 {
+            m.zoom_in();
+        }
+        assert_eq!(m.zoom, 0);
+        assert!(EXTENTS_KM.windows(2).take(10).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn blitting_follows_the_centre_shift() {
+        let geom = Geom::local(10.0, 0.0, 1.0, 10, 8).grown(MARGIN);
+        let mut rgb = vec![0u8; (geom.w * geom.h * 3) as usize];
+        // a bright pixel at the raster point that is the view centre
+        let (cx, cy) = (geom.w / 2, geom.h / 2);
+        let i = ((cy * geom.w + cx) * 3) as usize;
+        rgb[i] = 255;
+        let r = Raster { geom, rgb, range: None };
+        let view = Geom::local(10.0, 0.0, 1.0, 10, 8);
+        let mut c = Canvas::new(40, 30);
+        blit_view(&mut c, 5, 3, &view, &r);
+        assert_eq!(c.get(5 + 5, 3 + 4), crate::gfx::rgb(255, 0, 0));
+        // moving the view centre east by 3 pixels moves the bright pixel 3 pixels left
+        let shifted = Geom { lon_c: view.lon_c + 3.0 / (view.cos_c * view.ppd), ..view };
+        let mut c2 = Canvas::new(40, 30);
+        blit_view(&mut c2, 5, 3, &shifted, &r);
+        assert_eq!(c2.get(5 + 2, 3 + 4), crate::gfx::rgb(255, 0, 0));
+    }
+}

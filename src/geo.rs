@@ -1,0 +1,545 @@
+//! Georeferenced global rasters (DEM, Viking colour, THEMIS day/night) read straight from the big TIFF files,
+//! with resampling onto arbitrary lon/lat grids.
+
+use crate::ctx::CtxStore;
+use crate::tiff::Tiff;
+use crate::util::*;
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+
+pub const DEM_FILE: &str = "dem/Mars_HRSC_MOLA_BlendDEM_Global_200mp_v2.tif";
+pub const MDIM_FILE: &str = "imagery/Mars_Viking_MDIM21_ClrMosaic_global_232m.tif";
+pub const THEMIS_DAY_FILE: &str = "imagery/Mars_MO_THEMIS-IR-Day_mosaic_global_100m_v12.tif";
+pub const THEMIS_NIGHT_FILE: &str = "imagery/Mars_MO_THEMIS-IR-Night_mosaic_60N60S_100m_v14.tif";
+
+pub struct GeoRaster {
+    pub tiff: Tiff,
+    pub planes: usize,
+    nodata: Option<f32>,
+    x0: f64,
+    y0: f64,
+    dx: f64,
+    dy: f64,
+    metres: bool,
+    clon: f64,
+    /// Longitude of the left edge of column 0 and the angle one column spans. A raster that goes all the way round the
+    /// planet (to within a column or two, which the products do not agree on) is taken to span exactly 360 degrees, so
+    /// that longitude and column map onto each other periodically: a window that crosses the seam then holds the same
+    /// values as one that does not. The difference is shared out: the middle of the raster keeps its place, its two
+    /// ends move by half of it (at most about half a column, 50 to 60 m).
+    lon_left: f64,
+    lon_step: f64,
+    wraps: bool,
+}
+
+fn bad(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+/// Catmull-Rom weights for a fraction t in [0,1) between samples 1 and 2.
+fn cr_weights(t: f32) -> [f32; 4] {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    [
+        -0.5 * t3 + t2 - 0.5 * t,
+        1.5 * t3 - 2.5 * t2 + 1.0,
+        -1.5 * t3 + 2.0 * t2 + 0.5 * t,
+        0.5 * t3 - 0.5 * t2,
+    ]
+}
+
+impl GeoRaster {
+    /// `clon` is the central meridian of metre-based (equirectangular) rasters, ignored for degree-based ones.
+    pub fn open(path: &Path, clon: f64) -> io::Result<GeoRaster> {
+        let tiff = Tiff::open(path)?;
+        let scale = tiff.pixel_scale.ok_or_else(|| bad("raster is not georeferenced (no pixel scale)"))?;
+        let tie = tiff.tiepoint.ok_or_else(|| bad("raster is not georeferenced (no tiepoint)"))?;
+        let metres = scale[0] > 20.0;
+        let planes = tiff.samples as usize;
+        let x0 = tie[3] - tie[0] * scale[0];
+        let (lon_left, step) = if metres { (clon + x0 / M_PER_DEG, scale[0] / M_PER_DEG) } else { (x0, scale[0]) };
+        let width = tiff.width as f64;
+        let wraps = (width * step - 360.0).abs() <= 2.0 * step;
+        let lon_step = if wraps { 360.0 / width } else { step };
+        let lon_left = if wraps { lon_left + 0.5 * width * (step - lon_step) } else { lon_left };
+        Ok(GeoRaster {
+            nodata: tiff.nodata.map(|v| v as f32),
+            planes,
+            x0,
+            y0: tie[4] + tie[1] * scale[1],
+            dx: scale[0],
+            dy: scale[1],
+            metres,
+            clon,
+            lon_left,
+            lon_step,
+            wraps,
+            tiff,
+        })
+    }
+
+    /// Whether the raster goes all the way round the planet.
+    pub fn wraps(&self) -> bool {
+        self.wraps
+    }
+
+    pub fn width(&self) -> usize {
+        self.tiff.width
+    }
+    pub fn height(&self) -> usize {
+        self.tiff.height
+    }
+
+    /// Native pixel size in degrees of longitude and latitude.
+    pub fn pixel_deg(&self) -> (f64, f64) {
+        (self.lon_step, if self.metres { self.dy / M_PER_DEG } else { self.dy })
+    }
+
+    /// Continuous pixel x coordinate (pixel i spans [i, i+1)) of a longitude, wrapped into the raster.
+    pub fn lon_to_px(&self, lon: f64) -> f64 {
+        let w = self.width() as f64;
+        let px = if self.wraps {
+            wrap360(lon - self.lon_left) / self.lon_step
+        } else if self.metres {
+            (wrap180(lon - self.clon) * M_PER_DEG - self.x0) / self.dx
+        } else {
+            wrap360(lon - self.x0) / self.dx
+        };
+        px.rem_euclid(w)
+    }
+
+    /// Continuous pixel y coordinate of a latitude (may be outside the raster).
+    pub fn lat_to_py(&self, lat: f64) -> f64 {
+        if self.metres {
+            (self.y0 - lat * M_PER_DEG) / self.dy
+        } else {
+            (self.y0 - lat) / self.dy
+        }
+    }
+
+    /// Latitude range [south, north] covered.
+    pub fn lat_range(&self) -> (f64, f64) {
+        let (_, plat) = self.pixel_deg();
+        let top = if self.metres { self.y0 / M_PER_DEG } else { self.y0 };
+        (top - plat * self.height() as f64, top)
+    }
+
+    fn value(&self, bytes: &[u8], idx: usize, plane: usize) -> f32 {
+        let t = &self.tiff;
+        let bps = t.bits as usize / 8;
+        let o = (idx * self.planes + plane) * bps;
+        let v = match (t.bits, t.sample_format) {
+            (8, _) => bytes[o] as f32,
+            (16, 2) => i16::from_le_bytes([bytes[o], bytes[o + 1]]) as f32,
+            (16, _) => u16::from_le_bytes([bytes[o], bytes[o + 1]]) as f32,
+            (32, 3) => f32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]),
+            _ => f32::NAN,
+        };
+        match self.nodata {
+            Some(nd) if v == nd => f32::NAN,
+            _ => v,
+        }
+    }
+
+    /// Reads native row `y`, columns [x, x+n) (wrapping around the raster) into `out` as raw bytes.
+    fn read_wrapped(&self, y: usize, x: i64, n: usize, out: &mut [u8]) -> io::Result<()> {
+        let w = self.width() as i64;
+        let bpp = self.tiff.bytes_per_pixel();
+        let mut x = x.rem_euclid(w);
+        let mut done = 0usize;
+        while done < n {
+            let take = ((w - x) as usize).min(n - done);
+            self.tiff.read_row(y, x as usize, take, &mut out[done * bpp..(done + take) * bpp])?;
+            done += take;
+            x = 0;
+        }
+        Ok(())
+    }
+
+    /// Bilinear value of every plane at one point (slow path: two small reads per row).
+    pub fn sample(&self, lon: f64, lat: f64) -> Option<Vec<f32>> {
+        let py = self.lat_to_py(lat) - 0.5;
+        if py < -0.5 || py > self.height() as f64 - 0.5 {
+            return None;
+        }
+        let px = self.lon_to_px(lon) - 0.5;
+        let (x0, y0) = (px.floor(), py.floor().max(0.0));
+        let (fx, fy) = ((px - x0) as f32, (py - y0) as f32);
+        let y1 = ((y0 as usize) + 1).min(self.height() - 1);
+        let bpp = self.tiff.bytes_per_pixel();
+        let mut rows = [vec![0u8; 2 * bpp], vec![0u8; 2 * bpp]];
+        self.read_wrapped(y0 as usize, x0 as i64, 2, &mut rows[0]).ok()?;
+        self.read_wrapped(y1, x0 as i64, 2, &mut rows[1]).ok()?;
+        let mut out = Vec::with_capacity(self.planes);
+        for p in 0..self.planes {
+            let v = |r: usize, i: usize| self.value(&rows[r], i, p);
+            let (a, b, c, d) = (v(0, 0), v(0, 1), v(1, 0), v(1, 1));
+            let top = lerp(a, b, fx);
+            let bot = lerp(c, d, fx);
+            let r = lerp(top, bot, fy);
+            if r.is_nan() {
+                return None;
+            }
+            out.push(r);
+        }
+        Some(out)
+    }
+
+    /// Resamples the raster onto a regular grid: cell (i, j) is centred on
+    /// lon = lon_left + (i + 0.5) dlon, lat = lat_bottom + (j + 0.5) dlat (j counts northwards).
+    /// Returns one plane (row-major, nx*ny) per sample; NaN marks missing data.
+    pub fn resample(&self, lon_left: f64, dlon: f64, lat_bottom: f64, dlat: f64, nx: usize, ny: usize) -> io::Result<Vec<Vec<f32>>> {
+        let (plon, plat) = self.pixel_deg();
+        self.resample_px(self.lon_to_px(lon_left), dlon / plon, self.lat_to_py(lat_bottom + ny as f64 * dlat), dlat / plat, nx, ny)
+    }
+
+    /// `resample` for a grid given in raster pixels: its left edge is at column `pxl`, its top edge at row `py_top`,
+    /// and a cell is `rx` by `ry` pixels (a window that is cut on whole pixels thus reads exactly those pixels).
+    pub fn resample_px(&self, pxl: f64, rx: f64, py_top: f64, ry: f64, nx: usize, ny: usize) -> io::Result<Vec<Vec<f32>>> {
+        let h = self.height() as i64;
+        let np = self.planes;
+        let mut planes = vec![vec![f32::NAN; nx * ny]; np];
+        let bpp = self.tiff.bytes_per_pixel();
+        if rx < 1.5 && ry < 1.5 {
+            // smooth upsampling: Catmull-Rom over a native window
+            let wx0 = (pxl - 0.5).floor() as i64 - 1;
+            let wx1 = (pxl + nx as f64 * rx).ceil() as i64 + 2;
+            let wy0 = ((py_top - 0.5).floor() as i64 - 1).max(0);
+            let wy1 = ((py_top + ny as f64 * ry).ceil() as i64 + 2).min(h);
+            if wy1 <= wy0 {
+                return Ok(planes);
+            }
+            let ww = (wx1 - wx0) as usize;
+            let wh = (wy1 - wy0) as usize;
+            let mut win = vec![0u8; ww * wh * bpp];
+            for r in 0..wh {
+                self.read_wrapped((wy0 as usize) + r, wx0, ww, &mut win[r * ww * bpp..(r + 1) * ww * bpp])?;
+            }
+            let get = |p: usize, x: i64, y: i64| -> f32 {
+                let xx = (x - wx0).clamp(0, ww as i64 - 1) as usize;
+                let yy = (y - wy0).clamp(0, wh as i64 - 1) as usize;
+                self.value(&win[yy * ww * bpp..(yy + 1) * ww * bpp], xx, p)
+            };
+            for j in 0..ny {
+                let jj = ny - 1 - j;
+                let v = py_top + (jj as f64 + 0.5) * ry - 0.5;
+                if v < -0.5 || v > h as f64 - 0.5 {
+                    continue;
+                }
+                let (vy, fv) = (v.floor() as i64, (v - v.floor()) as f32);
+                let wv = cr_weights(fv);
+                for i in 0..nx {
+                    let u = pxl + (i as f64 + 0.5) * rx - 0.5;
+                    let (ux, fu) = (u.floor() as i64, (u - u.floor()) as f32);
+                    let wu = cr_weights(fu);
+                    for (p, plane) in planes.iter_mut().enumerate() {
+                        let mut acc = 0.0f32;
+                        let mut ok = true;
+                        'outer: for (dj, wvj) in wv.iter().enumerate() {
+                            for (di, wui) in wu.iter().enumerate() {
+                                let s = get(p, ux - 1 + di as i64, vy - 1 + dj as i64);
+                                if s.is_nan() {
+                                    ok = false;
+                                    break 'outer;
+                                }
+                                acc += s * wui * wvj;
+                            }
+                        }
+                        plane[j * nx + i] = if ok { acc } else { get(p, ux, vy) };
+                    }
+                }
+            }
+            return Ok(planes);
+        }
+        // box averaging: every native pixel goes to the output cell that contains its centre
+        let mut sum = vec![vec![0.0f32; nx * ny]; np];
+        let mut cnt = vec![0u16; nx * ny];
+        let x_first = pxl.floor() as i64;
+        let x_last = (pxl + nx as f64 * rx).ceil() as i64;
+        let n_cols = (x_last - x_first).max(1) as usize;
+        let col_cell: Vec<i32> = (0..n_cols)
+            .map(|c| {
+                let centre = (x_first + c as i64) as f64 + 0.5;
+                let cell = ((centre - pxl) / rx).floor();
+                if cell < 0.0 || cell >= nx as f64 {
+                    -1
+                } else {
+                    cell as i32
+                }
+            })
+            .collect();
+        let y_first = (py_top.floor() as i64).max(0);
+        let y_last = ((py_top + ny as f64 * ry).ceil() as i64).min(h);
+        let mut row = vec![0u8; n_cols * bpp];
+        for y in y_first..y_last {
+            let centre = y as f64 + 0.5;
+            let jj = ((centre - py_top) / ry).floor();
+            if jj < 0.0 || jj >= ny as f64 {
+                continue;
+            }
+            let j = ny - 1 - jj as usize;
+            self.read_wrapped(y as usize, x_first, n_cols, &mut row)?;
+            let base = j * nx;
+            for (c, &cell) in col_cell.iter().enumerate() {
+                if cell < 0 {
+                    continue;
+                }
+                let k = base + cell as usize;
+                let first = self.value(&row, c, 0);
+                if first.is_nan() {
+                    continue;
+                }
+                sum[0][k] += first;
+                for (p, s) in sum.iter_mut().enumerate().skip(1) {
+                    s[k] += self.value(&row, c, p);
+                }
+                cnt[k] += 1;
+            }
+        }
+        for k in 0..nx * ny {
+            if cnt[k] > 0 {
+                let inv = 1.0 / cnt[k] as f32;
+                for p in 0..np {
+                    planes[p][k] = sum[p][k] * inv;
+                }
+            }
+        }
+        Ok(planes)
+    }
+}
+
+/// All map data of the game; every part is optional so the game degrades gracefully.
+pub struct Geo {
+    pub dem: Option<GeoRaster>,
+    pub mdim: Option<GeoRaster>,
+    pub themis_day: Option<GeoRaster>,
+    pub themis_night: Option<GeoRaster>,
+    pub ctx: Arc<CtxStore>,
+    pub data_dir: std::path::PathBuf,
+}
+
+impl Geo {
+    pub fn open(data: &Path) -> Geo {
+        let load = |rel: &str, clon: f64| match GeoRaster::open(&data.join(rel), clon) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                eprintln!("note: {} unavailable ({})", rel, e);
+                None
+            }
+        };
+        Geo {
+            dem: load(DEM_FILE, 0.0),
+            mdim: load(MDIM_FILE, 0.0),
+            themis_day: load(THEMIS_DAY_FILE, 180.0),
+            themis_night: load(THEMIS_NIGHT_FILE, 180.0),
+            ctx: Arc::new(CtxStore::new(data)),
+            data_dir: data.to_path_buf(),
+        }
+    }
+
+    /// Elevation in metres above the datum, if the DEM is present.
+    pub fn height(&self, lon: f64, lat: f64) -> Option<f32> {
+        self.dem.as_ref()?.sample(lon, lat).map(|v| v[0])
+    }
+
+    pub fn has_core_data(&self) -> bool {
+        self.dem.is_some() && self.mdim.is_some()
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::tiff::tests::make_tiff;
+
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn synthetic_dem(w: usize, h: usize) -> (std::path::PathBuf, Vec<i16>) {
+        synthetic_raster(w, h, 360.0 / w as f64, (-180.0, 90.0))
+    }
+
+    /// `dx` degrees (or metres, when over 20) per pixel, upper left corner at `corner`.
+    pub(crate) fn synthetic_raster(w: usize, h: usize, dx: f64, corner: (f64, f64)) -> (std::path::PathBuf, Vec<i16>) {
+        // value = 10 * column + row (so bilinear results are exact linear functions)
+        synthetic_raster_with(w, h, dx, corner, |c, r| (10 * c + r) as i16)
+    }
+
+    pub(crate) fn synthetic_raster_with(w: usize, h: usize, dx: f64, corner: (f64, f64), value: impl Fn(usize, usize) -> i16) -> (std::path::PathBuf, Vec<i16>) {
+        let vals: Vec<i16> = (0..w * h).map(|i| value(i % w, i / w)).collect();
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut tif = make_tiff(w, h, 16, 1, &bytes);
+        // append georeferencing: rebuild with extra tags is overkill; patch via a tiny writer instead
+        let path = std::env::temp_dir().join(format!(
+            "marsrover_geo_{}_{}_{}x{}.tif",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            w,
+            h
+        ));
+        tif = add_geo_tags(tif, dx, if dx > 20.0 { dx } else { 180.0 / h as f64 }, corner);
+        std::fs::write(&path, tif).unwrap();
+        (path, vals)
+    }
+
+    /// Rewrites the single IFD of a `make_tiff` file adding ModelPixelScale and ModelTiepoint.
+    fn add_geo_tags(mut t: Vec<u8>, dx: f64, dy: f64, corner: (f64, f64)) -> Vec<u8> {
+        let ifd = u32::from_le_bytes(t[4..8].try_into().unwrap()) as usize;
+        let n = u16::from_le_bytes(t[ifd..ifd + 2].try_into().unwrap()) as usize;
+        let entries: Vec<u8> = t[ifd + 2..ifd + 2 + n * 12].to_vec();
+        let scale_off = t.len() as u32;
+        for v in [dx, dy, 0.0] {
+            t.extend_from_slice(&v.to_le_bytes());
+        }
+        let tie_off = t.len() as u32;
+        for v in [0.0, 0.0, 0.0, corner.0, corner.1, 0.0] {
+            t.extend_from_slice(&f64::to_le_bytes(v));
+        }
+        let new_ifd = t.len() as u32;
+        t[4..8].copy_from_slice(&new_ifd.to_le_bytes());
+        t.extend_from_slice(&((n + 2) as u16).to_le_bytes());
+        t.extend_from_slice(&entries);
+        for (tag, cnt, off) in [(33550u16, 3u32, scale_off), (33922u16, 6u32, tie_off)] {
+            t.extend_from_slice(&tag.to_le_bytes());
+            t.extend_from_slice(&12u16.to_le_bytes());
+            t.extend_from_slice(&cnt.to_le_bytes());
+            t.extend_from_slice(&off.to_le_bytes());
+        }
+        t.extend_from_slice(&0u32.to_le_bytes());
+        t
+    }
+
+    #[test]
+    fn point_sampling_is_bilinear_and_wraps() {
+        let (path, vals) = synthetic_dem(72, 36); // 5 degree pixels
+        let r = GeoRaster::open(&path, 0.0).unwrap();
+        assert_eq!(r.pixel_deg(), (5.0, 5.0));
+        // centre of pixel (10, 5): lon -180 + 10.5*5 = -127.5, lat 90 - 5.5*5 = 62.5
+        let v = r.sample(-127.5, 62.5).unwrap()[0];
+        assert_eq!(v, vals[5 * 72 + 10] as f32);
+        // halfway between pixels 10 and 11 along x
+        let v = r.sample(-125.0, 62.5).unwrap()[0];
+        assert!((v - (vals[5 * 72 + 10] as f32 + 5.0)).abs() < 1e-3, "{}", v);
+        // wrapping across the antimeridian: lon 179.9 and -179.9 are neighbours
+        let a = r.sample(179.9, 62.5).unwrap()[0];
+        let b = r.sample(-179.9, 62.5).unwrap()[0];
+        assert!((a - b).abs() < 400.0 + 1.0);
+        assert!(r.sample(0.0, 95.0).is_none());
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn resample_upsamples_smoothly_and_downsamples_by_averaging() {
+        let (path, vals) = synthetic_dem(72, 36);
+        let r = GeoRaster::open(&path, 0.0).unwrap();
+        // upsample: 1 degree cells inside one native pixel area, values stay a plane
+        let g = r.resample(0.0, 1.0, 10.0, 1.0, 8, 8).unwrap();
+        let want = |lon: f64, lat: f64| {
+            let (px, py) = ((lon + 180.0) / 5.0 - 0.5, (90.0 - lat) / 5.0 - 0.5);
+            10.0 * px + py
+        };
+        for j in 0..8 {
+            for i in 0..8 {
+                let (lon, lat) = (0.5 + i as f64, 10.5 + j as f64);
+                let got = g[0][j * 8 + i];
+                assert!((got as f64 - want(lon, lat)).abs() < 0.05, "{} {} {} {}", i, j, got, want(lon, lat));
+            }
+        }
+        // downsample: 20 degree cells average 4x4 native pixels
+        let d = r.resample(-180.0, 20.0, -90.0, 20.0, 18, 9).unwrap();
+        let bottom_left = d[0][0];
+        let mut s2 = 0.0;
+        for y in 32..36 {
+            for x in 0..4 {
+                s2 += vals[y * 72 + x] as f64;
+            }
+        }
+        assert!((bottom_left as f64 - s2 / 16.0).abs() < 1e-3, "{} {}", bottom_left, s2 / 16.0);
+        std::fs::remove_file(path).ok();
+    }
+
+    /// A grid that runs through the seam of the raster (its last five columns, then the first five) holds what a grid
+    /// that starts just beyond the seam holds.
+    fn assert_seam_grids_agree(r: &GeoRaster, left_deg: f64) {
+        let (plon, plat) = r.pixel_deg();
+        let a = r.resample(left_deg + plon * (r.width() - 5) as f64, plon, 0.0, plat, 10, 4).unwrap();
+        let b = r.resample(left_deg, plon, 0.0, plat, 5, 4).unwrap();
+        for j in 0..4 {
+            for i in 0..5 {
+                let (x, y) = (a[0][j * 10 + 5 + i], b[0][j * 5 + i]);
+                assert!((x - y).abs() < 1e-3, "cell {} {}: {} against {}", i, j, x, y);
+            }
+        }
+    }
+
+    #[test]
+    fn a_raster_that_stops_short_of_the_planet_is_taken_to_go_all_the_way_round() {
+        // 90 columns of 3.98 degrees: the products do not agree on where the last column ends, at the seam or beside it
+        let (path, _) = synthetic_raster(90, 45, 3.98, (-180.0, 90.0));
+        let r = GeoRaster::open(&path, 0.0).unwrap();
+        assert!(r.wraps());
+        assert_eq!(r.pixel_deg().0, 4.0);
+        // the middle of the raster keeps its place (column 45 starts at -180 + 45 * 3.98), the ends move by 0.9 degrees
+        let left = -180.0 + 0.5 * 90.0 * (3.98 - 4.0);
+        assert!((r.lon_to_px(-180.0 + 45.0 * 3.98) - 45.0).abs() < 1e-9);
+        for k in [0usize, 1, 44, 89] {
+            let lon = left + 4.0 * k as f64;
+            for turn in [-360.0, 0.0, 360.0] {
+                assert!((r.lon_to_px(lon + turn) - k as f64).abs() < 1e-9, "column {} at {}", k, lon + turn);
+            }
+        }
+        assert_seam_grids_agree(&r, left);
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn a_raster_in_metres_that_overlaps_itself_at_the_seam_is_periodic_too() {
+        // 100 columns of 213.6 km are 21 360 km round: more than the planet; the central meridian is 180
+        let (path, _) = synthetic_raster(100, 50, 213_600.0, (-10_680_000.0, 5_340_000.0));
+        let r = GeoRaster::open(&path, 180.0).unwrap();
+        assert!(r.wraps());
+        assert_eq!(r.pixel_deg().0, 3.6);
+        let step = 213_600.0 / M_PER_DEG;
+        let left = 180.0 - 10_680_000.0 / M_PER_DEG;
+        assert!((r.lon_to_px(left + 50.0 * step) - 50.0).abs() < 1e-6, "the middle keeps its place");
+        let left = left + 50.0 * (step - 3.6);
+        for k in [0usize, 1, 50, 99] {
+            let lon = left + 3.6 * k as f64;
+            for turn in [-360.0, 0.0, 360.0] {
+                assert!((r.lon_to_px(lon + turn) - k as f64).abs() < 1e-6, "column {} at {}", k, lon + turn);
+            }
+        }
+        assert_seam_grids_agree(&r, left);
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn a_raster_of_one_region_does_not_wrap() {
+        // 20 columns of 3 degrees cover 60 degrees of longitude only
+        let (path, _) = synthetic_raster(20, 10, 3.0, (10.0, 90.0));
+        let r = GeoRaster::open(&path, 0.0).unwrap();
+        assert!(!r.wraps());
+        assert_eq!(r.pixel_deg().0, 3.0);
+        assert!((r.lon_to_px(13.0) - 1.0).abs() < 1e-9);
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn real_dem_spot_checks_when_present() {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("data").join(DEM_FILE);
+        if !p.exists() {
+            eprintln!("skipped: DEM not downloaded yet");
+            return;
+        }
+        let r = GeoRaster::open(&p, 0.0).unwrap();
+        assert_eq!((r.width(), r.height()), (106_694, 53_347));
+        let olympus = r.sample(-133.8, 18.65).unwrap()[0];
+        assert!((19_000.0..22_500.0).contains(&olympus), "olympus {}", olympus);
+        let hellas = r.sample(70.0, -42.0).unwrap()[0];
+        assert!((-9_500.0..-5_000.0).contains(&hellas), "hellas {}", hellas);
+        let jezero = r.sample(77.45, 18.4).unwrap()[0];
+        assert!((-3_500.0..-1_500.0).contains(&jezero), "jezero {}", jezero);
+        let gale = r.sample(137.44, -4.59).unwrap()[0];
+        assert!((-5_200.0..-3_800.0).contains(&gale), "gale {}", gale);
+    }
+}

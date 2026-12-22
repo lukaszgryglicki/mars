@@ -1,1 +1,7 @@
 *.secret
+/data/
+/target/
+/saves/
+/shots/
+*.swp
+*.swo

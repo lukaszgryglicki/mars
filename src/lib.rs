@@ -1,0 +1,203 @@
+//! Offline Mars rover operator game.
+
+// Drawing and generator code passes many plain numbers around; wrapping them in structs would only add noise.
+#![allow(clippy::too_many_arguments, clippy::type_complexity, clippy::manual_is_multiple_of, clippy::chunks_exact_to_as_chunks)]
+
+pub mod app;
+pub mod astro;
+pub mod audio;
+pub mod chaos;
+pub mod charts;
+pub mod cli;
+pub mod clock;
+pub mod comms;
+pub mod ctx;
+pub mod dev;
+pub mod env;
+pub mod font_data;
+pub mod fx;
+pub mod game;
+pub mod geo;
+pub mod gl;
+pub mod gfx;
+pub mod ground;
+pub mod jxl;
+pub mod mappage;
+pub mod mapview;
+pub mod objects;
+pub mod overview;
+pub mod pages;
+pub mod panels;
+pub mod prefs;
+pub mod rayobj;
+pub mod region;
+pub mod rover;
+pub mod render;
+pub mod runner;
+pub mod save;
+pub mod screens;
+pub mod session;
+pub mod setup;
+pub mod sim;
+pub mod sky;
+pub mod spk;
+pub mod stars;
+pub mod telemetry;
+pub mod terrain;
+pub mod tiff;
+pub mod ui;
+pub mod units;
+pub mod util;
+pub mod world;
+
+/// The data directory of a data command: `--data DIR` (removed from `args`), else $MARS_DATA, else ./data.
+fn take_data_option(args: &mut Vec<String>) -> Result<String, String> {
+    let mut data = std::env::var("MARS_DATA").unwrap_or_else(|_| "data".to_string());
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--data" {
+            data = args.get(i + 1).cloned().ok_or("--data needs a value")?;
+            args.drain(i..i + 2);
+        } else if let Some(v) = args[i].strip_prefix("--data=") {
+            data = v.to_string();
+            args.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    Ok(data)
+}
+
+pub fn run_cli() {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().skip(1).any(|a| a == "--help" || a == "-h") {
+        print!("{}", cli::USAGE);
+        return;
+    }
+    let mut data = std::env::var("MARS_DATA").unwrap_or_else(|_| "data".to_string());
+    if matches!(args.first().map(|s| s.as_str()), Some("prepare-sky" | "ctx-import" | "ctx-fetch" | "prepare-overview" | "terrain-map" | "render-test")) {
+        match take_data_option(&mut args) {
+            Ok(d) => data = d,
+            Err(e) => {
+                eprintln!("{}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+    if args.len() == 1 && matches!(args[0].as_str(), "ctx-import" | "ctx-fetch") {
+        eprintln!("{} needs at least one operand\n\n{}", args[0], cli::USAGE);
+        std::process::exit(2);
+    }
+    let mut failed = false;
+    match args.first().map(|s| s.as_str()) {
+        Some("prepare-sky") => match stars::Sky::open(std::path::Path::new(&data)) {
+            Ok(sky) => println!("sky ready: {} stars, milky way {}", sky.catalog.stars.len(), sky.milkyway.is_some()),
+            Err(e) => {
+                eprintln!("prepare-sky failed: {}", e);
+                std::process::exit(1);
+            }
+        },
+        Some("ctx-import") => {
+            let store = ctx::CtxStore::new(std::path::Path::new(&data));
+            for zip in &args[1..] {
+                let Some(tile) = ctx::TileId::parse(zip) else {
+                    eprintln!("not a CTX tile zip name: {}", zip);
+                    failed = true;
+                    continue;
+                };
+                if store.is_ready(tile) {
+                    println!("{} already imported", tile.name());
+                    continue;
+                }
+                let progress = ctx::Progress::new();
+                let t0 = std::time::Instant::now();
+                match store.import_zip(tile, std::path::Path::new(zip), &progress) {
+                    Ok(()) => println!("{} imported in {:.0} s", tile.name(), t0.elapsed().as_secs_f64()),
+                    Err(e) => {
+                        eprintln!("{} failed: {}", tile.name(), e);
+                        failed = true;
+                    }
+                }
+            }
+        }
+        Some("ctx-fetch") => {
+            let store = std::sync::Arc::new(ctx::CtxStore::new(std::path::Path::new(&data)));
+            store.clean_work();
+            let mut tiles: Vec<ctx::TileId> = Vec::new();
+            for a in &args[1..] {
+                if a == "presets" {
+                    for p in setup::PRESETS.iter() {
+                        if let Some(t) = ctx::TileId::containing(p.lon, p.lat) {
+                            if !tiles.contains(&t) {
+                                tiles.push(t);
+                            }
+                        }
+                    }
+                } else if let Some(t) = ctx::TileId::parse(a) {
+                    tiles.push(t);
+                } else {
+                    eprintln!("not a tile name: {} (use a name like E136_N-08, or the word presets)", a);
+                    failed = true;
+                }
+            }
+            for t in tiles {
+                if store.is_ready(t) {
+                    println!("{} ready", t.name());
+                    continue;
+                }
+                let progress = store.ensure(t);
+                let t0 = std::time::Instant::now();
+                let mut last_print = -100.0;
+                while !progress.is_finished() {
+                    let el = t0.elapsed().as_secs_f64();
+                    if el - last_print >= 20.0 {
+                        println!("{} {}", t.name(), progress.label());
+                        last_print = el;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+                println!("{}: {} after {:.0} s", t.name(), progress.label(), t0.elapsed().as_secs_f64());
+                if !store.is_ready(t) {
+                    failed = true;
+                }
+            }
+        }
+        Some("prepare-overview") => {
+            let assets = match session::Assets::open(std::path::Path::new(&data)) {
+                Ok(a) => std::sync::Arc::new(a),
+                Err(e) => {
+                    eprintln!("prepare-overview failed: {}", e);
+                    std::process::exit(1);
+                }
+            };
+            let t0 = std::time::Instant::now();
+            assets.start_overview();
+            let mut last = String::new();
+            loop {
+                match assets.overview_status() {
+                    None => {
+                        println!("global map ready in {:.0} s", t0.elapsed().as_secs_f64());
+                        break;
+                    }
+                    Some(s) if s.contains("unavailable") => {
+                        eprintln!("prepare-overview failed: {}", s);
+                        std::process::exit(1);
+                    }
+                    Some(s) => {
+                        if s != last {
+                            println!("{}", s);
+                            last = s;
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        }
+        Some("terrain-map") => dev::terrain_map(&args[1..], std::path::Path::new(&data)),
+        Some("render-test") => dev::render_test(&args[1..], std::path::Path::new(&data)),
+        _ => std::process::exit(cli::main(&args)),
+    }
+    if failed {
+        std::process::exit(1);
+    }
+}

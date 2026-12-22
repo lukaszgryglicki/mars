@@ -1,0 +1,456 @@
+//! Command line: the game itself, a headless screenshot tool, a self test that walks through the main screens, and
+//! the data tools.
+
+use crate::app::{App, Screen};
+use crate::clock;
+use crate::game::Page;
+use crate::mapview::Layer;
+use crate::render::CamMode;
+use crate::runner::{self, Options};
+use crate::screens::SaveMode;
+use crate::session::{self, Assets, Request};
+use crate::ui::{Ev, Key, Mods};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::sync::Arc;
+
+pub const USAGE: &str = "\
+marsrover: an offline Mars rover operator game (real maps, real light-time delays, real planetary geometry)
+
+USAGE
+  marsrover [play] [options]       play the game (the default)
+  marsrover screenshot --out FILE  render one screen without a window and save it as a PNG
+  marsrover selftest [--out DIR]   walk through the main screens and a blackout, check them and time them
+  marsrover ctx-fetch TILE...|presets   download 5 m CTX tiles now (E136_N-08 ...) instead of on demand
+  marsrover ctx-import ZIP...      import tile zips that were downloaded by hand
+  marsrover prepare-overview       build the global map cache (done automatically when needed)
+  marsrover prepare-sky            build the star cache
+  marsrover help
+
+PLAY OPTIONS
+  --random-level X   randomness of new games, 0 (deterministic) to 2, default 1 (any value, e.g. 0.755)
+  --seed N           seed of the random choices (a number repeats a game)
+  --lon L --lat L    start place: 137.4417 / 137d26m30sE, -4.5895 / 4d35m22sS, or the word random
+  --date D           start moment, UTC \"YYYY-MM-DD HH:MI:SS\" (1970-01-01 .. now), or random or best
+  --new              skip the menu and start the game with these values
+  --fullscreen       full screen (F11 switches while playing)
+  --software         no OpenGL: copy the picture to the window
+  --frames N         leave after N frames        --screenshot FILE   save the last frame as PNG
+  --data DIR         data directory (default $MARS_DATA or ./data)
+  --saves DIR        saved games and preferences (default $MARS_SAVES or ./saves)
+
+SCREENSHOT OPTIONS (besides the place options above)
+  --screen game|menu|setup|help   default game          --overlay pause|help|saves
+  --page 1..8        console page (F1..F8)              --advance SECONDS   let the game run first (0..604800)
+  --mode 1..7        camera: visible night near-IR thermal UV radar lidar
+  --az DEG --el DEG --fov DEG      camera direction and field of view
+  --map-layer 1..5   colour, IR day, IR night, elevation, slope        --map-zoom 0..11
+  --chart N          selected reading on the charts page               --chart-window 1..7
+  (--data DIR also works for ctx-fetch, ctx-import, prepare-overview and prepare-sky)
+";
+
+struct Flags {
+    values: HashMap<String, String>,
+    switches: Vec<String>,
+}
+
+impl Flags {
+    fn parse(args: &[String], valued: &[&str], switches: &[&str]) -> Result<Flags, String> {
+        let mut f = Flags { values: HashMap::new(), switches: Vec::new() };
+        let mut i = 0;
+        while i < args.len() {
+            let Some(name) = args[i].strip_prefix("--") else {
+                return Err(format!("unexpected argument {:?}\n\n{}", args[i], USAGE));
+            };
+            let (name, inline) = match name.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (name, None),
+            };
+            if switches.contains(&name) {
+                f.switches.push(name.to_string());
+            } else if valued.contains(&name) {
+                let v = match inline {
+                    Some(v) => v,
+                    None => {
+                        i += 1;
+                        args.get(i).cloned().ok_or_else(|| format!("--{} needs a value", name))?
+                    }
+                };
+                f.values.insert(name.to_string(), v);
+            } else {
+                return Err(format!("unknown option --{}\n\n{}", name, USAGE));
+            }
+            i += 1;
+        }
+        Ok(f)
+    }
+
+    fn get(&self, k: &str) -> Option<&str> {
+        self.values.get(k).map(|s| s.as_str())
+    }
+
+    fn has(&self, k: &str) -> bool {
+        self.switches.iter().any(|s| s == k)
+    }
+
+    fn num<T: FromStr>(&self, k: &str) -> Result<Option<T>, String> {
+        match self.get(k) {
+            None => Ok(None),
+            Some(v) => v.trim().parse::<T>().map(Some).map_err(|_| format!("--{}: {:?} is not a valid number", k, v)),
+        }
+    }
+
+    fn level(&self) -> Result<Option<f32>, String> {
+        match self.num::<f32>("random-level")? {
+            Some(l) if !(0.0..=crate::chaos::MAX_LEVEL).contains(&l) => Err(format!("--random-level must be between 0 and {}", crate::chaos::MAX_LEVEL)),
+            other => Ok(other),
+        }
+    }
+}
+
+const COMMON: [&str; 7] = ["data", "saves", "random-level", "seed", "lon", "lat", "date"];
+
+fn dirs(f: &Flags) -> (PathBuf, PathBuf) {
+    let data = f.get("data").map(String::from).or_else(|| std::env::var("MARS_DATA").ok()).unwrap_or_else(|| "data".to_string());
+    let saves = f.get("saves").map(String::from).or_else(|| std::env::var("MARS_SAVES").ok()).unwrap_or_else(|| "saves".to_string());
+    (PathBuf::from(data), PathBuf::from(saves))
+}
+
+/// Runs a command; returns the process exit code.
+pub fn main(args: &[String]) -> i32 {
+    let result = match args.first().map(|s| s.as_str()) {
+        None => play(&[]),
+        Some("play") => play(&args[1..]),
+        Some("screenshot") => screenshot(&args[1..]),
+        Some("selftest") => selftest(&args[1..]),
+        Some("help") | Some("--help") | Some("-h") => {
+            print!("{}", USAGE);
+            Ok(())
+        }
+        Some(a) if a.starts_with("--") => play(args),
+        Some(other) => Err(format!("unknown command {:?}\n\n{}", other, USAGE)),
+    };
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{}", e);
+            1
+        }
+    }
+}
+
+fn play(args: &[String]) -> Result<(), String> {
+    let mut valued = COMMON.to_vec();
+    valued.extend(["frames", "screenshot"]);
+    let f = Flags::parse(args, &valued, &["new", "fullscreen", "software"])?;
+    let (data, saves) = dirs(&f);
+    runner::play(Options {
+        data,
+        saves,
+        level: f.level()?,
+        seed: f.get("seed").map(String::from),
+        lon: f.get("lon").map(String::from),
+        lat: f.get("lat").map(String::from),
+        date: f.get("date").map(String::from),
+        new_game: f.has("new"),
+        frames: f.num("frames")?,
+        screenshot: f.get("screenshot").map(PathBuf::from),
+        fullscreen: f.has("fullscreen"),
+        software: f.has("software"),
+    })
+}
+
+/// An app with the form pre-filled from the options.
+fn prepared_app(f: &Flags, assets: Arc<Assets>, saves: PathBuf) -> Result<App, String> {
+    let mut app = App::with_assets(assets, saves);
+    if let Some(l) = f.level()? {
+        app.prefs.level = l;
+    }
+    let level = app.prefs.level;
+    let form = app.setup_form();
+    form.level.set(&crate::prefs::level_text(level));
+    for (name, field) in [("lon", &mut form.lon), ("lat", &mut form.lat), ("date", &mut form.date), ("seed", &mut form.seed)] {
+        if let Some(v) = f.get(name) {
+            field.set(v);
+        }
+    }
+    Ok(app)
+}
+
+fn start_blocking(app: &mut App, assets: &Arc<Assets>) -> Result<(), String> {
+    let choice = app.setup_form().choice(clock::now_unix(), Some(&*assets.astro))?;
+    let loaded = session::load_blocking(assets.clone(), Request::New { spec: choice.spec, chaos: choice.chaos })?;
+    app.install_game(loaded);
+    Ok(())
+}
+
+/// The longest `screenshot --advance` (a week).
+const MAX_ADVANCE_S: f64 = 7.0 * 86_400.0;
+
+fn settle(app: &mut App, frames: usize) {
+    for _ in 0..frames {
+        app.update(0.05);
+        app.draw();
+    }
+}
+
+fn screenshot(args: &[String]) -> Result<(), String> {
+    let mut valued = COMMON.to_vec();
+    valued.extend(["out", "screen", "overlay", "page", "advance", "mode", "az", "el", "fov", "map-layer", "map-zoom", "chart", "chart-window"]);
+    let f = Flags::parse(args, &valued, &[])?;
+    let out = PathBuf::from(f.get("out").ok_or("screenshot needs --out FILE.png")?);
+    let (data, saves) = dirs(&f);
+    let assets = Arc::new(Assets::open(&data)?);
+    // a tile that the game starts to download must not be left downloading when the tool ends, however it ends
+    let _stop = crate::ctx::ShutdownOnDrop(assets.geo.ctx.clone());
+    let mut app = prepared_app(&f, assets.clone(), saves)?;
+    // looking at a game must not write into the saved games
+    app.set_autosave(false);
+    match f.get("screen").unwrap_or("game") {
+        "menu" => {}
+        "setup" => app.open_new_game_screen(),
+        "help" => app.handle(Ev::Key(Key::Char('h'), Mods::NONE)),
+        "game" => {
+            start_blocking(&mut app, &assets)?;
+            if let Some(s) = f.num::<f64>("advance")? {
+                if !(0.0..=MAX_ADVANCE_S).contains(&s) {
+                    return Err(format!("--advance is 0 to {} seconds", MAX_ADVANCE_S));
+                }
+                let mut left = s;
+                while left > 0.0 {
+                    let d = left.min(0.5);
+                    app.update(d);
+                    left -= d;
+                }
+            }
+            let g = app.game_mut().ok_or("no game")?;
+            if let Some(n) = f.num::<u8>("page")? {
+                g.page = Page::from_f(n).ok_or("--page is 1 to 8")?;
+            }
+            if let Some(n) = f.num::<usize>("mode")? {
+                g.cam.mode = *CamMode::ALL.get(n.wrapping_sub(1)).ok_or("--mode is 1 to 7")?;
+            }
+            if let Some(v) = f.num::<f64>("az")? {
+                g.cam.az = v.rem_euclid(360.0);
+            }
+            if let Some(v) = f.num::<f64>("el")? {
+                g.cam.el = v.clamp(-45.0, 85.0);
+            }
+            if let Some(v) = f.num::<f64>("fov")? {
+                g.cam.fov = v.clamp(crate::game::CameraView::FOV_MIN, crate::game::CameraView::FOV_MAX);
+            }
+            if let Some(n) = f.num::<usize>("map-layer")? {
+                g.map.layer = *Layer::ALL.get(n.wrapping_sub(1)).ok_or("--map-layer is 1 to 5")?;
+            }
+            if let Some(n) = f.num::<usize>("map-zoom")? {
+                g.map.zoom = n.min(crate::mapview::EXTENTS_KM.len() - 1);
+            }
+            if let Some(n) = f.num::<usize>("chart")? {
+                g.chart.sel = n.min(crate::telemetry::NCH - 1);
+            }
+            if let Some(n) = f.num::<usize>("chart-window")? {
+                if !(1..=crate::game::CHART_WINDOWS_S.len()).contains(&n) {
+                    return Err(format!("--chart-window is 1 to {}", crate::game::CHART_WINDOWS_S.len()));
+                }
+                g.chart.window = n - 1;
+            }
+            g.dirty = true;
+            match f.get("overlay") {
+                None => {}
+                Some("pause") => app.show_pause_menu(),
+                Some("help") => app.handle(Ev::Key(Key::F(10), Mods::NONE)),
+                Some("saves") => app.open_saves_screen(SaveMode::Save, Screen::Game),
+                Some(o) => return Err(format!("--overlay: unknown {:?} (pause, help or saves)", o)),
+            }
+        }
+        other => return Err(format!("--screen: unknown {:?} (game, menu, setup or help)", other)),
+    }
+    settle(&mut app, 4);
+    app.screenshot(&out)?;
+    println!("screenshot written to {}", out.display());
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// self test
+
+struct Report {
+    lines: Vec<String>,
+    failures: Vec<String>,
+}
+
+impl Report {
+    fn check(&mut self, ok: bool, what: &str) {
+        self.lines.push(format!("  {} {}", if ok { "ok  " } else { "FAIL" }, what));
+        if !ok {
+            self.failures.push(what.to_string());
+        }
+    }
+}
+
+fn lit_pixels(app: &App) -> usize {
+    app.canvas.px.iter().filter(|p| **p != crate::gfx::pal::BG).count()
+}
+
+fn shot(app: &mut App, dir: &std::path::Path, name: &str, rep: &mut Report, min_lit: usize) -> Result<f64, String> {
+    // one warm-up frame (the camera picture is drawn the first time), then the timed ones
+    app.update(0.05);
+    app.draw();
+    let t0 = std::time::Instant::now();
+    let n = 6;
+    for _ in 0..n {
+        app.update(0.1);
+        app.draw();
+    }
+    let ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+    app.screenshot(&dir.join(format!("{}.png", name)))?;
+    let lit = lit_pixels(app);
+    rep.check(lit >= min_lit, &format!("{:<22} {:>7} lit pixels, {:>6.1} ms per frame", name, lit, ms));
+    Ok(ms)
+}
+
+fn selftest(args: &[String]) -> Result<(), String> {
+    let mut valued = COMMON.to_vec();
+    valued.push("out");
+    let f = Flags::parse(args, &valued, &[])?;
+    let (data, _) = dirs(&f);
+    let out = PathBuf::from(f.get("out").unwrap_or("shots/selftest"));
+    std::fs::create_dir_all(&out).map_err(|e| format!("cannot create {}: {}", out.display(), e))?;
+    // a folder of its own, so that nothing in the picture folder is touched
+    let scratch = out.join(format!(".selftest-saves-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let assets = Arc::new(Assets::open(&data)?);
+    let _stop = crate::ctx::ShutdownOnDrop(assets.geo.ctx.clone());
+    let mut rep = Report { lines: Vec::new(), failures: Vec::new() };
+    let mut app = App::with_assets(assets.clone(), scratch.clone());
+    app.set_autosave(false);
+    app.prefs.level = 1.0;
+
+    rep.lines.push("menus".to_string());
+    shot(&mut app, &out, "01_menu", &mut rep, 200_000)?;
+    app.open_new_game_screen();
+    shot(&mut app, &out, "02_setup", &mut rep, 8_000)?;
+    app.handle(Ev::Key(Key::Escape, Mods::NONE));
+    app.handle(Ev::Key(Key::Char('h'), Mods::NONE));
+    shot(&mut app, &out, "03_help", &mut rep, 5_000)?;
+    app.handle(Ev::Key(Key::Escape, Mods::NONE));
+
+    rep.lines.push("a game at Gale crater (afternoon, link up)".to_string());
+    let tile_ready = crate::ctx::TileId::containing(137.4417, -4.5895).is_some_and(|t| assets.geo.ctx.is_ready(t));
+    rep.check(tile_ready, "the 5 m CTX tile of Gale is on this computer");
+    app.open_new_game_screen();
+    app.setup_form().apply_preset(0);
+    app.setup_form().best_date(clock::now_unix(), Some(&*assets.astro));
+    app.setup_form().level.set("1");
+    let t0 = std::time::Instant::now();
+    start_blocking(&mut app, &assets)?;
+    rep.lines.push(format!("  game loaded in {:.1} s", t0.elapsed().as_secs_f64()));
+    let mut camera_ms = 0.0;
+    for (n, name) in [(1u8, "10_camera"), (2, "11_sensors"), (3, "12_map"), (4, "13_charts"), (5, "14_commands"), (6, "15_system"), (7, "16_objects"), (8, "17_settings")] {
+        if let Some(g) = app.game_mut() {
+            g.page = Page::from_f(n).ok_or("page")?;
+        }
+        let ms = shot(&mut app, &out, name, &mut rep, 25_000)?;
+        if n == 1 {
+            camera_ms = ms;
+        }
+    }
+    rep.lines.push("camera modes".to_string());
+    for (i, mode) in CamMode::ALL.iter().enumerate() {
+        if let Some(g) = app.game_mut() {
+            g.page = Page::Camera;
+            g.cam.mode = *mode;
+            g.dirty = true;
+        }
+        shot(&mut app, &out, &format!("20_camera_mode{}", i + 1), &mut rep, 200_000)?;
+    }
+    if let Some(g) = app.game_mut() {
+        g.cam.mode = CamMode::Visible;
+    }
+    rep.lines.push("map layers".to_string());
+    for (i, layer) in Layer::ALL.iter().enumerate() {
+        if let Some(g) = app.game_mut() {
+            g.page = Page::Map;
+            g.map.layer = *layer;
+            g.map.forget();
+        }
+        shot(&mut app, &out, &format!("30_map_layer{}", i + 1), &mut rep, 100_000)?;
+    }
+    if let Some(g) = app.game_mut() {
+        g.map.layer = Layer::Colour;
+        g.map.zoom = crate::mapview::EXTENTS_KM.len() - 1;
+        g.map.forget();
+        g.page = Page::Map;
+    }
+    shot(&mut app, &out, "31_map_global", &mut rep, 100_000)?;
+    app.show_pause_menu();
+    shot(&mut app, &out, "40_pause", &mut rep, 100_000)?;
+    app.handle(Ev::Key(Key::Escape, Mods::NONE));
+    app.open_saves_screen(SaveMode::Save, Screen::Game);
+    shot(&mut app, &out, "41_saves", &mut rep, 5_000)?;
+    app.handle(Ev::Key(Key::Escape, Mods::NONE));
+    rep.check(camera_ms < 400.0, &format!("camera page frame time {:.0} ms is below 400 ms", camera_ms));
+
+    rep.lines.push("a blackout".to_string());
+    match blackout_scenario(&mut app, &assets, &out, &mut rep) {
+        Ok(()) => {}
+        Err(e) => rep.check(false, &format!("blackout scenario: {}", e)),
+    }
+
+    let _ = std::fs::remove_dir_all(&scratch);
+    for l in &rep.lines {
+        println!("{}", l);
+    }
+    if rep.failures.is_empty() {
+        println!("selftest passed; pictures are in {}", out.display());
+        Ok(())
+    } else {
+        Err(format!("selftest failed: {}", rep.failures.join("; ")))
+    }
+}
+
+/// Starts shortly before the rover loses the link (far side of Mars) and checks that the black screen shows, the time
+/// skips ahead and the console comes back with a working link.
+fn blackout_scenario(app: &mut App, assets: &Arc<Assets>, out: &std::path::Path, rep: &mut Report) -> Result<(), String> {
+    let (lon, lat) = (137.4417, -4.5895);
+    let now = clock::now_unix();
+    // the game starts 900 s (plus the light time, at most ~1300 s) before the loss, so the link must be up well before that
+    let loss = crate::setup::first_link_loss(&assets.astro, lon, lat, now - 40.0 * 86_400.0, 30.0 * 86_400.0, 3_000.0).ok_or("no link loss after a long link found in 30 days")?;
+    app.open_new_game_screen();
+    {
+        let form = app.setup_form();
+        form.apply_preset(0);
+        form.date.set(&clock::format_utc((loss - 900.0).floor()));
+        form.level.set("0");
+    }
+    start_blocking(app, assets)?;
+    let mut waited = 0.0;
+    while app.game().is_some_and(|g| g.sim.blackout().is_none()) && waited < 4.0 * 3600.0 {
+        app.update(0.5);
+        waited += 0.5;
+    }
+    let g = app.game().ok_or("no game")?;
+    rep.lines.push(format!(
+        "  link lost at {} (rover time); game started {}; light time {:.0} s; blackout from {} ({})",
+        clock::format_utc(loss),
+        clock::format_utc(loss - 900.0),
+        g.sim.owlt(),
+        g.sim.blackout().map_or("-".to_string(), |b| clock::format_utc(b.from)),
+        g.sim.blackout().map_or("-", |b| b.reason)
+    ));
+    rep.check(g.sim.blackout().is_some() && waited > 60.0, &format!("the blackout began after {:.0} s of game time (not at the start)", waited));
+    let earth_before = g.sim.earth_time();
+    shot(app, out, "50_blackout", rep, 200_000)?;
+    let mut real = 0.0;
+    while app.game().is_some_and(|g| g.sim.blackout().is_some()) && real < 90.0 {
+        app.update(1.0);
+        real += 1.0;
+    }
+    let g = app.game().ok_or("no game")?;
+    rep.check(g.sim.blackout().is_none(), &format!("the blackout ended after {:.0} s of black screen (at most 60 s)", real));
+    rep.check(real <= 62.0, "the black screen lasts at most about a minute");
+    rep.check(g.sim.earth_time() > earth_before + real, &format!("time skipped ahead by {:.0} s while the screen was black", g.sim.earth_time() - earth_before));
+    shot(app, out, "51_after_blackout", rep, 25_000)?;
+    Ok(())
+}

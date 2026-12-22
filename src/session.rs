@@ -1,0 +1,295 @@
+//! Everything the game needs around the simulation: the opened data files (`Assets`), and the background job that
+//! prepares a new or resumed game (fetching CTX imagery on demand, loading map windows, building the terrain).
+
+use crate::astro::Astro;
+use crate::chaos::Chaos;
+use crate::ctx::{self, TileId};
+use crate::geo::Geo;
+use crate::ground::{Ground, PlanetGround};
+use crate::objects::Catalog;
+use crate::overview::Overview;
+use crate::region::Region;
+use crate::save::SimState;
+use crate::sim::{GroundFactory, Sim, StartSpec};
+use crate::stars::Sky;
+use crate::terrain::{Generator, Terrain, World};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+enum OverviewState {
+    Missing,
+    Building(Arc<AtomicU32>),
+    Ready(Arc<Overview>),
+    Failed(String),
+}
+
+/// What a missing data folder says (a fresh clone has none).
+const GET_THE_DATA: &str = "the game data is downloaded with `make data` (python3 tools/fetch_data.py, --data DIR for another folder), see README.md";
+
+/// The opened data files shared by everything.
+pub struct Assets {
+    pub data: PathBuf,
+    pub geo: Arc<Geo>,
+    pub astro: Arc<Astro>,
+    pub sky: Option<Arc<Sky>>,
+    pub catalog: Arc<Catalog>,
+    overview: Mutex<OverviewState>,
+}
+
+impl Assets {
+    pub fn open(data: &Path) -> Result<Assets, String> {
+        let astro = Astro::open(&data.join("spice")).map_err(|e| format!("planetary ephemeris missing in {}: {}; {}", data.join("spice").display(), e, GET_THE_DATA))?;
+        let geo = Geo::open(data);
+        if geo.dem.is_none() {
+            return Err(format!("elevation model missing in {}; {}", data.display(), GET_THE_DATA));
+        }
+        let sky = match Sky::open(data) {
+            Ok(s) => Some(Arc::new(s)),
+            Err(e) => {
+                eprintln!("note: star catalogue unavailable ({}), the night sky will be plain", e);
+                None
+            }
+        };
+        Ok(Assets { data: data.to_path_buf(), geo: Arc::new(geo), astro: Arc::new(astro), sky, catalog: Arc::new(Catalog::load(data)), overview: Mutex::new(OverviewState::Missing) })
+    }
+
+    /// The whole-planet picture if it is ready.
+    pub fn overview(&self) -> Option<Arc<Overview>> {
+        match &*self.overview.lock().ok()? {
+            OverviewState::Ready(o) => Some(o.clone()),
+            _ => None,
+        }
+    }
+
+    /// Text for the map page while the overview is not ready.
+    pub fn overview_status(&self) -> Option<String> {
+        match &*self.overview.lock().ok()? {
+            OverviewState::Missing => Some("global map not started".to_string()),
+            OverviewState::Building(n) => Some(format!("building the global map {}/4", n.load(Ordering::Relaxed))),
+            OverviewState::Ready(_) => None,
+            OverviewState::Failed(e) => Some(format!("global map unavailable: {}", e)),
+        }
+    }
+
+    /// Loads or builds the whole-planet picture in the background (once).
+    pub fn start_overview(self: &Arc<Self>) {
+        let counter = Arc::new(AtomicU32::new(0));
+        {
+            let Ok(mut st) = self.overview.lock() else { return };
+            if !matches!(&*st, OverviewState::Missing) {
+                return;
+            }
+            *st = OverviewState::Building(counter.clone());
+        }
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let file = crate::overview::path(&me.data);
+            let result = Overview::load(&file).or_else(|_| {
+                let o = Overview::build(&me.geo, &counter)?;
+                if let Err(e) = o.save(&file) {
+                    eprintln!("note: cannot cache the global map: {}", e);
+                }
+                Ok::<Overview, std::io::Error>(o)
+            });
+            if let Ok(mut st) = me.overview.lock() {
+                *st = match result {
+                    Ok(o) => OverviewState::Ready(Arc::new(o)),
+                    Err(e) => OverviewState::Failed(e.to_string()),
+                };
+            }
+        });
+    }
+}
+
+/// Farther than this from the anchor of the local frame, the frame gets a new anchor (the flat map stretches with distance).
+pub const REANCHOR_M: f64 = 400_000.0;
+
+/// Map windows around a place and the terrain generator. The procedural detail stays on the frame anchored at `anchor`
+/// (the start of the game), so the ground does not change when the windows follow the rover or a game is loaded.
+pub fn build_generator(geo: &Geo, chaos: Chaos, anchor: (f64, f64), lon: f64, lat: f64) -> Result<Arc<Generator>, String> {
+    let region = Region::load(geo, lon, lat).map_err(|e| format!("cannot load the map windows: {}", e))?;
+    let anchor = if crate::util::dist_bearing(anchor.0, anchor.1, lon, lat).0 > REANCHOR_M { (lon, lat) } else { anchor };
+    Ok(Arc::new(Generator::new(World::new(anchor.0, anchor.1), region, geo.ctx.clone(), chaos)))
+}
+
+pub fn build_ground(geo: &Geo, chaos: Chaos, anchor: (f64, f64), lon: f64, lat: f64) -> Result<Arc<dyn Ground>, String> {
+    let gen = build_generator(geo, chaos, anchor, lon, lat)?;
+    Ok(Arc::new(PlanetGround::new(gen)))
+}
+
+/// The closure the simulation uses to move the map windows to the rover (arguments: longitude, latitude, anchor).
+pub fn ground_factory(assets: &Assets, chaos: Chaos) -> GroundFactory {
+    let geo = assets.geo.clone();
+    Box::new(move |lon, lat, anchor| build_ground(&geo, chaos, anchor, lon, lat).ok())
+}
+
+pub enum Request {
+    New { spec: StartSpec, chaos: Chaos },
+    Resume(Box<SimState>),
+}
+
+pub struct Loaded {
+    pub sim: Sim,
+    pub terrain: Terrain,
+}
+
+/// A game being prepared in a background thread.
+pub struct Job {
+    pub status: Mutex<String>,
+    /// 0..=LOAD_STEPS steps done.
+    pub step: AtomicU32,
+    /// The CTX tile being fetched and its progress.
+    pub ctx: Mutex<Option<(TileId, Arc<ctx::Progress>)>>,
+    pub warnings: Mutex<Vec<String>>,
+    pub cancel: AtomicBool,
+    result: Mutex<Option<Result<Loaded, String>>>,
+    pub finished: AtomicBool,
+    t0: std::time::Instant,
+}
+
+pub const LOAD_STEPS: u32 = 5;
+
+impl Job {
+    fn new() -> Job {
+        Job { status: Mutex::new("starting".to_string()), step: AtomicU32::new(0), ctx: Mutex::new(None), warnings: Mutex::new(Vec::new()), cancel: AtomicBool::new(false), result: Mutex::new(None), finished: AtomicBool::new(false), t0: std::time::Instant::now() }
+    }
+
+    fn say(&self, s: &str) {
+        if std::env::var_os("MARS_TRACE").is_some() {
+            eprintln!("[load {:>7.2}s] {}", self.t0.elapsed().as_secs_f64(), s);
+        }
+        if let Ok(mut g) = self.status.lock() {
+            *g = s.to_string();
+        }
+    }
+
+    pub fn status(&self) -> String {
+        self.status.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    pub fn take(&self) -> Option<Result<Loaded, String>> {
+        self.result.lock().ok()?.take()
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+}
+
+fn run(assets: &Assets, req: Request, job: &Job) -> Result<Loaded, String> {
+    let (lon, lat, chaos) = match &req {
+        Request::New { spec, chaos } => (spec.lon, spec.lat, *chaos),
+        Request::Resume(st) => (st.lon, st.lat, Chaos::new(st.level, st.seed)),
+    };
+    // 1. the 5 m imagery of the tile around the start, downloaded on demand
+    job.say("looking for the 5 m CTX imagery of this place");
+    if let Some(tile) = TileId::containing(lon, lat) {
+        if !assets.geo.ctx.is_ready(tile) {
+            job.say("downloading data...");
+            let p = assets.geo.ctx.ensure(tile);
+            if let Ok(mut g) = job.ctx.lock() {
+                *g = Some((tile, p.clone()));
+            }
+            while !p.is_finished() {
+                if job.cancel.load(Ordering::Relaxed) {
+                    return Err("cancelled".to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            }
+            if p.stage() == ctx::Stage::Failed {
+                if let Ok(mut w) = job.warnings.lock() {
+                    w.push(format!("CTX imagery {} unavailable ({}): using the coarser Viking colour map here", tile.name(), p.message()));
+                }
+            }
+        }
+    }
+    job.step.store(1, Ordering::Relaxed);
+    if job.cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".to_string());
+    }
+    // 2. map windows and terrain generator
+    job.say("reading the elevation and colour maps");
+    let anchor = match &req {
+        Request::New { spec, .. } => (spec.lon, spec.lat),
+        Request::Resume(st) => st.anchor,
+    };
+    let gen = build_generator(&assets.geo, chaos, anchor, lon, lat)?;
+    job.step.store(2, Ordering::Relaxed);
+    job.say("building the 3D terrain");
+    let (cx, cy) = gen.world.to_xy(lon, lat);
+    let terrain = Terrain::build(gen.clone(), cx, cy, &|k| job.say(&format!("building the 3D terrain {}/{}", k, crate::terrain::LEVELS)));
+    job.step.store(3, Ordering::Relaxed);
+    if job.cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".to_string());
+    }
+    // 3. the rover and its first hours of telemetry
+    job.say("simulating the rover's sensor history");
+    let ground: Arc<dyn Ground> = Arc::new(PlanetGround::new(gen));
+    let mut sim = match req {
+        Request::New { spec, chaos } => Sim::new(assets.astro.clone(), assets.catalog.clone(), ground, chaos, &spec)?,
+        Request::Resume(st) => Sim::restore(assets.astro.clone(), assets.catalog.clone(), ground, *st)?,
+    };
+    sim.set_ground_factory(ground_factory(assets, chaos));
+    sim.set_async_rebase(true);
+    job.step.store(LOAD_STEPS, Ordering::Relaxed);
+    Ok(Loaded { sim, terrain })
+}
+
+pub fn start(assets: Arc<Assets>, req: Request) -> Arc<Job> {
+    let job = Arc::new(Job::new());
+    let j = job.clone();
+    std::thread::spawn(move || {
+        let r = run(&assets, req, &j);
+        if let Ok(mut g) = j.result.lock() {
+            *g = Some(r);
+        }
+        j.finished.store(true, Ordering::Release);
+    });
+    job
+}
+
+/// Synchronous version for tools and tests.
+pub fn load_blocking(assets: Arc<Assets>, req: Request) -> Result<Loaded, String> {
+    let job = Job::new();
+    run(&assets, req, &job)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn is_send<T: Send>() {}
+
+    #[test]
+    fn what_a_loading_thread_returns_can_cross_threads() {
+        is_send::<Loaded>();
+        is_send::<Sim>();
+        is_send::<Terrain>();
+    }
+
+    #[test]
+    fn a_missing_data_folder_says_how_to_get_the_data() {
+        let nowhere = std::env::temp_dir().join(format!("marsrover_no_data_{}", std::process::id()));
+        let e = Assets::open(&nowhere).err().expect("there is no data");
+        assert!(e.contains("planetary ephemeris missing") && e.contains("make data") && e.contains("tools/fetch_data.py"), "{}", e);
+    }
+
+    #[test]
+    fn a_game_loads_from_the_real_data_when_it_is_present() {
+        let data = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data");
+        let Ok(assets) = Assets::open(&data) else {
+            eprintln!("SKIP: game data not present");
+            return;
+        };
+        let assets = Arc::new(assets);
+        let spec = StartSpec { lon: 137.4417, lat: -4.5895, unix: crate::clock::unix_from_ymdhms(2021, 3, 10, 12, 0, 0.0), heading_deg: 0.0 };
+        let t0 = std::time::Instant::now();
+        let loaded = load_blocking(assets, Request::New { spec, chaos: Chaos::default() }).expect("loads");
+        eprintln!("game ready in {:.1} s", t0.elapsed().as_secs_f64());
+        assert!(loaded.sim.history.len() > 700);
+        let p = loaded.sim.view_pose();
+        assert!((p.lon - 137.4417).abs() < 1e-3);
+        assert!(p.alt < -3000.0 && p.alt > -6000.0, "Gale crater floor: {}", p.alt);
+    }
+}

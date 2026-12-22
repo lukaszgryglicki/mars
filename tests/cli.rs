@@ -9,12 +9,50 @@ fn marsrover(args: &[&str]) -> Output {
 
 #[test]
 fn help_is_printed_for_every_command_and_is_not_an_error() {
-    for args in [&["help"][..], &["--help"], &["play", "--help"], &["screenshot", "-h"], &["selftest", "--help"], &["ctx-fetch", "--help"], &["ctx-import", "-h"], &["check-data", "--help"]] {
+    for args in [&["help"][..], &["--help"], &["play", "--help"], &["screenshot", "-h"], &["selftest", "--help"], &["ctx-fetch", "--help"], &["ctx-import", "-h"], &["check-data", "--help"], &["convert-data", "--help"]] {
         let out = marsrover(args);
         assert_eq!(out.status.code(), Some(0), "{:?}", args);
         let text = String::from_utf8_lossy(&out.stdout);
-        assert!(text.contains("PLAY OPTIONS") && text.contains("ctx-fetch"), "{:?}: {}", args, text);
+        assert!(text.contains("PLAY OPTIONS") && text.contains("ctx-fetch") && text.contains("convert-data"), "{:?}: {}", args, text);
     }
+}
+
+#[test]
+fn convert_data_lists_what_it_would_do_checks_its_options_and_has_nothing_to_do_in_an_empty_folder() {
+    let dir = std::env::temp_dir().join(format!("marsrover_cli_test_convert_{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(dir.join("dem")).unwrap();
+    // a file that is no picture is only listed, with how it would be stored (the elevation model: every sample kept)
+    std::fs::write(dir.join("dem/Mars_HRSC_MOLA_BlendDEM_Global_200mp_v2.tif"), b"x").unwrap();
+    std::fs::create_dir_all(dir.join("bodies/maps")).unwrap();
+    std::fs::write(dir.join("bodies/maps/mars_vis.png"), b"x").unwrap();
+    let d = dir.to_str().unwrap();
+    let out = marsrover(&["convert-data", "--list", "--data", d]);
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("dem/Mars_HRSC_MOLA_BlendDEM_Global_200mp_v2.tif") && text.contains("lossless"), "{}", text);
+    assert!(text.contains("bodies/maps/mars_vis.png") && text.contains("lossy, distance"), "{}", text);
+    assert!(text.contains("sets (JPEG XL) that are there:"), "{}", text);
+    // a pattern chooses
+    let out = marsrover(&["convert-data", "--list", "--data", d, "mars_vis"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("mars_vis.png") && !text.contains("BlendDEM"), "{}", text);
+    // the options are checked, and nothing is touched by a mistake
+    for bad in [&["--everything"][..], &["--jobs"], &["--jobs", "0"], &["--budget-gb", "many"]] {
+        let mut args = vec!["convert-data", "--data", d];
+        args.extend_from_slice(bad);
+        let out = marsrover(&args);
+        assert_eq!(out.status.code(), Some(2), "{:?}", bad);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("convert-data:"), "{:?}", bad);
+    }
+    assert!(dir.join("dem/Mars_HRSC_MOLA_BlendDEM_Global_200mp_v2.tif").exists() && dir.join("bodies/maps/mars_vis.png").exists());
+    // a folder without rasters: nothing to do, and no failure
+    let empty = dir.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let out = marsrover(&["convert-data", "--data", empty.to_str().unwrap()]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.code() == Some(0) || err.contains("needs the JPEG XL tools"), "{}{}", String::from_utf8_lossy(&out.stdout), err);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]

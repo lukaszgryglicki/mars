@@ -111,6 +111,13 @@ pub fn spawn_encode_q(input: &Path, jxl: &Path, quality: Quality, effort: u8, th
         .spawn()
 }
 
+/// Starts `djxl` on a JXL file; the kind of `out` follows from its name (`.pgm`). `stdin` is the decoder's standard
+/// input, which it never reads (see `spawn_encode`).
+pub fn spawn_decode(jxl: &Path, out: &Path, stdin: Stdio) -> io::Result<Child> {
+    let tool = find_tool("djxl").ok_or_else(|| bad("djxl (libjxl tools) not found"))?;
+    Command::new(tool).arg(jxl).arg(out).arg("--num_threads=1").arg("--quiet").stdin(stdin).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+}
+
 /// Decodes a grayscale JXL to (width, height, pixels) through `djxl`.
 pub fn decode_gray(jxl: &Path) -> io::Result<(usize, usize, Vec<u8>)> {
     let tool = find_tool("djxl").ok_or_else(|| bad("djxl (libjxl tools) not found"))?;
@@ -297,6 +304,81 @@ pub fn decode_to_file(jxl: &Path, out: &Path, threads: u8) -> io::Result<()> {
     Ok(())
 }
 
+/// `cjxl` on a JPEG file, keeping the JPEG's own data: `djxl` gives the file back byte for byte (`decode_to_file` to a
+/// name that ends in `.jpg`).
+pub fn transcode_jpeg(jpeg: &Path, jxl: &Path, effort: u8, threads: u8) -> io::Result<()> {
+    let tool = find_tool("cjxl").ok_or_else(|| bad("cjxl (libjxl tools) not found"))?;
+    let status = Command::new(tool)
+        .arg(jpeg)
+        .arg(jxl)
+        .arg("--lossless_jpeg=1")
+        .arg("-e")
+        .arg(effort.to_string())
+        .arg(format!("--num_threads={}", threads))
+        .arg("--quiet")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if !status.success() {
+        return Err(bad(format!("cjxl failed on {}", jpeg.display())));
+    }
+    Ok(())
+}
+
+/// Writes a picture of 32 bit floating point samples as the grey PFM that `cjxl` reads. `rows` holds the samples
+/// little-endian, the top row first; a PFM has its rows from the bottom up.
+pub fn write_pfm(path: &Path, w: usize, h: usize, rows: &[u8]) -> io::Result<()> {
+    if w == 0 || h == 0 || rows.len() != w * h * 4 {
+        return Err(bad("the samples do not fill the picture"));
+    }
+    let mut f = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(path)?);
+    write!(f, "Pf\n{} {}\n-1.0\n", w, h)?;
+    for row in rows.chunks_exact(w * 4).rev() {
+        f.write_all(row)?;
+    }
+    f.flush()
+}
+
+/// Reads a grey PFM (what `djxl` writes for a floating point picture): (width, height, samples little-endian, the top
+/// row first). The sign of the scale in the header says which way the samples are written.
+pub fn read_pfm(path: &Path) -> io::Result<(usize, usize, Vec<u8>)> {
+    let b = std::fs::read(path)?;
+    let mut at = 0usize;
+    let mut word = || -> io::Result<String> {
+        while at < b.len() && b[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        let s = at;
+        while at < b.len() && !b[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        if s == at {
+            return Err(bad("truncated PFM header"));
+        }
+        Ok(String::from_utf8_lossy(&b[s..at]).to_string())
+    };
+    if word()? != "Pf" {
+        return Err(bad("not a grey PFM picture"));
+    }
+    let w: usize = word()?.parse().map_err(|_| bad("bad PFM width"))?;
+    let h: usize = word()?.parse().map_err(|_| bad("bad PFM height"))?;
+    let scale: f64 = word()?.parse().map_err(|_| bad("bad PFM scale"))?;
+    at += 1;
+    if w == 0 || h == 0 || b.len() != at + w * h * 4 {
+        return Err(bad("the PFM picture does not have the size its header says"));
+    }
+    let mut out = Vec::with_capacity(w * h * 4);
+    for row in b[at..].chunks_exact(w * 4).rev() {
+        if scale < 0.0 {
+            out.extend_from_slice(row);
+        } else {
+            row.chunks_exact(4).for_each(|s| out.extend_from_slice(&[s[3], s[2], s[1], s[0]]));
+        }
+    }
+    Ok((w, h, out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -417,6 +499,36 @@ mod tests {
         let mse = data.iter().zip(&dec).map(|(&a, &b)| (a as f64 - b as f64).powi(2)).sum::<f64>() / (w * h) as f64;
         assert!(mse < 12.0, "mse {}", mse);
         assert!(std::fs::metadata(&jxl).unwrap().len() < (w * h / 4) as u64);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_pfm_keeps_every_bit_pattern_and_both_byte_orders_are_read() {
+        let dir = scratch("pfm");
+        // a NaN with a payload, minus zero, the smallest number, one, minus infinity and noise
+        let bits = [0x7FC1_2345u32, 0x8000_0000, 0x0000_0001, 0x3F80_0000, 0xFF80_0000, 0x1234_5678];
+        let rows: Vec<u8> = bits.iter().flat_map(|b| b.to_le_bytes()).collect();
+        let path = dir.join("a.pfm");
+        write_pfm(&path, 3, 2, &rows).unwrap();
+        let file = std::fs::read(&path).unwrap();
+        assert!(file.starts_with(b"Pf\n3 2\n-1.0\n"));
+        // a PFM has its rows from the bottom up
+        let n = file.len();
+        assert!(file[n - 24..n - 12] == rows[12..] && file[n - 12..] == rows[..12]);
+        assert_eq!(read_pfm(&path).unwrap(), (3, 2, rows.clone()));
+        // what `djxl` writes: a positive scale, big-endian samples
+        let mut big = b"Pf\n3 2\n1.0\n".to_vec();
+        for row in rows.chunks_exact(12).rev() {
+            row.chunks_exact(4).for_each(|s| big.extend_from_slice(&[s[3], s[2], s[1], s[0]]));
+        }
+        std::fs::write(&path, &big).unwrap();
+        assert_eq!(read_pfm(&path).unwrap(), (3, 2, rows.clone()));
+        // a picture that is not what its header says, or is not a grey PFM, is refused
+        std::fs::write(&path, &big[..big.len() - 1]).unwrap();
+        assert!(read_pfm(&path).is_err());
+        std::fs::write(&path, b"PF\n1 1\n-1.0\n123456789012").unwrap();
+        assert!(read_pfm(&path).is_err());
+        assert!(write_pfm(&path, 3, 2, &rows[..20]).is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

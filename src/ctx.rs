@@ -2,6 +2,7 @@
 //! zip download -> TIFF -> lossy JPEG XL chunks. Only the JXL files are kept.
 
 use crate::jxl;
+use crate::mosaic;
 use crate::tiff::Tiff;
 use crate::util::*;
 use std::cell::RefCell;
@@ -130,6 +131,10 @@ pub struct Progress {
     claims: AtomicUsize,
     /// Set when the tile is wanted whatever becomes of those requesters (the running game fetching its surroundings).
     kept: AtomicBool,
+    /// Set when the rover is on the tile: it goes first among the jobs that wait for their turn.
+    urgent: AtomicBool,
+    /// Set while the job waits for its turn to download.
+    queued: AtomicBool,
 }
 
 impl Progress {
@@ -143,6 +148,8 @@ impl Progress {
             ended: AtomicBool::new(false),
             claims: AtomicUsize::new(0),
             kept: AtomicBool::new(false),
+            urgent: AtomicBool::new(false),
+            queued: AtomicBool::new(false),
         }
     }
     /// Fails with `Interrupted` once the job has been cancelled.
@@ -186,7 +193,10 @@ impl Progress {
     }
     pub fn label(&self) -> String {
         match self.stage() {
-            Stage::Idle => "waiting".into(),
+            Stage::Idle => match self.message() {
+                m if m.is_empty() => "waiting".into(),
+                m => m,
+            },
             Stage::Download => format!(
                 "downloading {:.0} / {:.0} MB",
                 self.done.load(Ordering::Relaxed) as f64 / 1e6,
@@ -243,42 +253,156 @@ impl Default for ConvertParams {
     }
 }
 
+/// What decoding a chunk again showed against the picture it was made from. Only pixels with data count: the game takes
+/// a brightness of 2 or less for no data.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Check {
+    pub valid: u64,
+    pub err_sum: u64,
+    pub err_max: u8,
+    /// Bright pixels (over 24) that came back as no data: what a damaged or cut-off file does.
+    pub lost: u64,
+}
+
+/// A chunk comes back as a lossy copy of its source: the mean error is small and few bright pixels are gone. Smaller
+/// pieces of data than this (the edge of a tile) are not judged, their ringing at the border of the data is no damage.
+const MAX_MEAN_ERR: f64 = 12.0;
+const MIN_JUDGED_PX: u64 = 4096;
+
+impl Check {
+    pub fn of(src: &[u8], dec: &[u8]) -> Check {
+        let mut c = Check::default();
+        for (&s, &d) in src.iter().zip(dec) {
+            if s > 2 {
+                c.valid += 1;
+                let e = s.abs_diff(d);
+                c.err_sum += e as u64;
+                c.err_max = c.err_max.max(e);
+                if s > 24 && d <= 2 {
+                    c.lost += 1;
+                }
+            }
+        }
+        c
+    }
+
+    fn merge(&mut self, o: Check) {
+        self.valid += o.valid;
+        self.err_sum += o.err_sum;
+        self.err_max = self.err_max.max(o.err_max);
+        self.lost += o.lost;
+    }
+
+    pub fn mean_err(&self) -> f64 {
+        if self.valid == 0 {
+            0.0
+        } else {
+            self.err_sum as f64 / self.valid as f64
+        }
+    }
+
+    fn verdict(&self, what: &str) -> io::Result<()> {
+        if self.valid >= MIN_JUDGED_PX && (self.mean_err() > MAX_MEAN_ERR || self.lost * 20 > self.valid) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} does not come back as it was made: mean error {:.1}, {} of {} bright pixels lost", what, self.mean_err(), self.lost, self.valid),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The pixels of a PGM file.
+fn read_pgm_pixels(path: &Path) -> io::Result<(usize, usize, Vec<u8>)> {
+    let mut b = fs::read(path)?;
+    let (w, h, off) = jxl::parse_pgm_header(&b)?;
+    if b.len() < off + w * h {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} is cut short", path.display())));
+    }
+    b.drain(..off);
+    b.truncate(w * h);
+    Ok((w, h, b))
+}
+
+/// One chunk on its way: encoded by `cjxl`, then decoded again by `djxl` and compared with its source before it is kept.
+struct Encoding {
+    child: Child,
+    pgm: PathBuf,
+    tmp: PathBuf,
+    dst: PathBuf,
+    /// The decoded copy being made (set once the encoder is done).
+    check: Option<PathBuf>,
+}
+
 struct Pool {
-    running: Vec<(Child, PathBuf, PathBuf, PathBuf)>,
+    running: Vec<Encoding>,
     max: usize,
+    checks: Check,
 }
 
 impl Drop for Pool {
     /// An aborted conversion must not leave encoders running or scratch files behind.
     fn drop(&mut self) {
-        for (mut child, pgm, tmp, _) in self.running.drain(..) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = fs::remove_file(&pgm);
-            let _ = fs::remove_file(&tmp);
+        for mut e in self.running.drain(..) {
+            let _ = e.child.kill();
+            let _ = e.child.wait();
+            let _ = fs::remove_file(&e.pgm);
+            let _ = fs::remove_file(&e.tmp);
+            if let Some(c) = &e.check {
+                let _ = fs::remove_file(c);
+            }
         }
     }
 }
 
 impl Pool {
-    fn reap(&mut self, block: bool, progress: &Progress) -> io::Result<()> {
+    fn reap(&mut self, block: bool, progress: &Progress, p: &ConvertParams) -> io::Result<()> {
         loop {
             let mut i = 0;
             let mut finished = false;
             while i < self.running.len() {
-                if let Some(st) = self.running[i].0.try_wait()? {
-                    let (_, pgm, tmp, dst) = self.running.swap_remove(i);
-                    let _ = fs::remove_file(&pgm);
-                    if !st.success() {
-                        let _ = fs::remove_file(&tmp);
-                        return Err(io::Error::other("cjxl failed"));
-                    }
-                    fs::rename(&tmp, &dst)?;
-                    progress.done.fetch_add(1, Ordering::Relaxed);
-                    finished = true;
-                } else {
+                let Some(st) = self.running[i].child.try_wait()? else {
                     i += 1;
+                    continue;
+                };
+                if !st.success() {
+                    return Err(io::Error::other(if self.running[i].check.is_some() { "djxl failed on a chunk it was to check" } else { "cjxl failed" }));
                 }
+                if self.running[i].check.is_none() {
+                    // encoded: decode it again, to compare it with the picture it was made from before it is kept
+                    let check = self.running[i].tmp.with_extension("check.pgm");
+                    let child = jxl::spawn_decode(&self.running[i].tmp, &check, p.encoder_stdin()?)?;
+                    self.running[i].child = child;
+                    self.running[i].check = Some(check);
+                    i += 1;
+                    continue;
+                }
+                let e = self.running.swap_remove(i);
+                let check = e.check.clone().unwrap_or_default();
+                let compared = read_pgm_pixels(&e.pgm).and_then(|src| read_pgm_pixels(&check).map(|dec| (src, dec)));
+                let _ = fs::remove_file(&e.pgm);
+                let _ = fs::remove_file(&check);
+                let ((sw, sh, src), (dw, dh, dec)) = match compared {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = fs::remove_file(&e.tmp);
+                        return Err(err);
+                    }
+                };
+                let c = Check::of(&src, &dec);
+                let wrong = if (sw, sh) != (dw, dh) {
+                    Some(format!("{} comes back as {} x {}, not {} x {}", e.dst.display(), dw, dh, sw, sh))
+                } else {
+                    c.verdict(&e.dst.display().to_string()).err().map(|x| x.to_string())
+                };
+                if let Some(why) = wrong {
+                    let _ = fs::remove_file(&e.tmp);
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, why));
+                }
+                self.checks.merge(c);
+                fs::rename(&e.tmp, &e.dst)?;
+                progress.done.fetch_add(1, Ordering::Relaxed);
+                finished = true;
             }
             if !block || finished || self.running.is_empty() {
                 return Ok(());
@@ -290,7 +414,7 @@ impl Pool {
 
     fn submit(&mut self, pgm: PathBuf, tmp: PathBuf, dst: PathBuf, p: &ConvertParams, progress: &Progress) -> io::Result<()> {
         while self.running.len() >= self.max {
-            if let Err(e) = self.reap(true, progress) {
+            if let Err(e) = self.reap(true, progress, p) {
                 let _ = fs::remove_file(&pgm);
                 return Err(e);
             }
@@ -302,20 +426,73 @@ impl Pool {
                 return Err(e);
             }
         };
-        self.running.push((child, pgm, tmp, dst));
-        self.reap(false, progress)
+        self.running.push(Encoding { child, pgm, tmp, dst, check: None });
+        self.reap(false, progress, p)
     }
 
-    fn drain(&mut self, progress: &Progress) -> io::Result<()> {
+    fn drain(&mut self, progress: &Progress, p: &ConvertParams) -> io::Result<()> {
         while !self.running.is_empty() {
-            self.reap(true, progress)?;
+            self.reap(true, progress, p)?;
         }
         Ok(())
     }
 }
 
-/// Converts an 8-bit grayscale mosaic TIFF into `out_dir/c_<row>_<col>.jxl` chunks plus `ov.jxl` (1/16 overview).
-pub fn convert_tiff(tif: &Path, out_dir: &Path, work: &Path, p: &ConvertParams, progress: &Progress) -> io::Result<()> {
+/// The manifest of a tile that this program made: where it came from, how it was converted, and that every chunk was
+/// read back and compared with its source. A tile counts as ready by its overview alone (the tiles of earlier versions
+/// have no manifest).
+pub const MANIFEST: &str = "tile.json";
+
+fn write_manifest(dir: &Path, t: TileId, zip: &Path, conv: &Converted, p: &ConvertParams) -> io::Result<()> {
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let manifest = serde_json::json!({
+        "format": 1,
+        "tile": t.name(),
+        "source": { "name": name(zip), "bytes": fs::metadata(zip).map(|m| m.len()).unwrap_or(0) },
+        "kind": "lossy",
+        "why": "the picture is a brightness that the game only uses relatively; it is read back and compared before it is kept",
+        "width": conv.width,
+        "height": conv.height,
+        "chunk": CHUNK,
+        "chunks": conv.chunks,
+        "overview_factor": OV_FACTOR,
+        "distance": p.distance,
+        "effort": p.effort,
+        "no_data": "brightness 2 or less",
+        "verified": true,
+        "checked_pixels": conv.check.valid,
+        "mean_error": conv.check.mean_err(),
+        "max_error": conv.check.err_max,
+        "bright_pixels_lost": conv.check.lost,
+        "peak_memory_bytes": conversion_peak(conv.width, p.procs),
+        "converted_unix": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+    });
+    fs::write(dir.join(MANIFEST), serde_json::to_vec_pretty(&manifest).map_err(io::Error::other)?)
+}
+
+/// What `convert_tiff` made.
+#[derive(Clone, Copy, Debug)]
+pub struct Converted {
+    pub width: usize,
+    pub height: usize,
+    pub chunks: usize,
+    /// All the chunks and the overview, decoded again and compared with their sources.
+    pub check: Check,
+}
+
+/// The most memory a conversion of a mosaic `width` pixels wide holds at once: the rows of one band of chunks, and per
+/// encoder (or the decoder that checks its chunk) the crop and the codec, with the same margin as the sets of
+/// `marsrover convert-data` (see `mosaic::tile_peak`). It does not grow with the height, and it is far below the 32 GB
+/// that conversions may use.
+pub fn conversion_peak(width: usize, procs: usize) -> u64 {
+    let worker = mosaic::tile_peak((CHUNK * CHUNK) as u64, 1, 1, 8) as f64 * 1.25;
+    (width as u64) * CHUNK as u64 + (procs.max(1) as f64 * worker) as u64
+}
+
+/// Converts an 8-bit grayscale mosaic TIFF into `out_dir/c_<row>_<col>.jxl` chunks plus `ov.jxl` (1/16 overview). Every
+/// chunk is decoded again and compared with the picture it was made from before it is kept (see `Check`), so a
+/// conversion that ends well is a conversion that can be read; the memory it needs is `conversion_peak`.
+pub fn convert_tiff(tif: &Path, out_dir: &Path, work: &Path, p: &ConvertParams, progress: &Progress) -> io::Result<Converted> {
     let t = Tiff::open(tif)?;
     if t.bits != 8 || t.samples != 1 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "CTX mosaic must be 8-bit gray"));
@@ -336,6 +513,7 @@ pub fn convert_tiff(tif: &Path, out_dir: &Path, work: &Path, p: &ConvertParams, 
     let mut pool = Pool {
         running: Vec::new(),
         max: p.procs.max(1),
+        checks: Check::default(),
     };
     let mut band = vec![0u8; w * CHUNK];
     let stem = tif.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
@@ -385,7 +563,7 @@ pub fn convert_tiff(tif: &Path, out_dir: &Path, work: &Path, p: &ConvertParams, 
             pool.submit(pgm, out_dir.join(format!("tmp_{}", name)), dst, p, progress)?;
         }
     }
-    pool.drain(progress)?;
+    pool.drain(progress, p)?;
     let ov_pgm = work.join(format!("{}_ov.pgm", stem));
     let tmp = out_dir.join("tmp_ov.jxl");
     let encoded = start_overview_encoder(p, &ov_pgm, &tmp, ovw, ovh, &ov).and_then(|c| wait_unless_cancelled(c, progress));
@@ -394,9 +572,27 @@ pub fn convert_tiff(tif: &Path, out_dir: &Path, work: &Path, p: &ConvertParams, 
         let _ = fs::remove_file(&tmp);
         return Err(encoded.err().unwrap_or_else(|| io::Error::other("cjxl failed on the overview")));
     }
+    let seen = jxl::decode_gray(&tmp).and_then(|(dw, dh, dec)| {
+        if (dw, dh) != (ovw, ovh) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("the overview comes back as {} x {}, not {} x {}", dw, dh, ovw, ovh)));
+        }
+        Ok(Check::of(&ov, &dec))
+    });
+    let seen = match seen {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+    };
+    pool.checks.merge(seen);
+    if let Err(e) = seen.verdict("the overview").and_then(|_| pool.checks.verdict("the tile")) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     fs::rename(&tmp, out_dir.join("ov.jxl"))?;
     progress.done.fetch_add(1, Ordering::Relaxed);
-    Ok(())
+    Ok(Converted { width: w, height: h, chunks: nr * nc, check: pool.checks })
 }
 
 /// Writes the overview picture and starts its encoder, which holds the tile's lock like the chunk encoders do.
@@ -710,6 +906,59 @@ struct TileMeta {
 const OV_KEY: u16 = u16::MAX;
 const CACHE_BYTES: usize = 160 << 20;
 
+/// Within this distance (m) of the place where the rover was when a tile reached the game, the ground stays as it was;
+/// from `FRESH_FULL_M` on the new imagery counts fully, and in between it fades in (see `TileSet::weight`).
+pub const FRESH_KEEP_M: f64 = 50.0;
+pub const FRESH_FULL_M: f64 = 150.0;
+/// Farther from the rover than this the arrival of a tile is forgotten: the ground there has long taken it in.
+const FRESH_FORGET_M: f64 = 2_000.0;
+
+/// A tile that the running game took in after it began, and where the rover was then.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fresh {
+    pub tile: TileId,
+    pub lon: f64,
+    pub lat: f64,
+}
+
+/// The tiles one ground is made from. A generator keeps the set it was built with, so imagery that arrives while the
+/// game runs never changes the ground that is already there (the brightness of the 5 m imagery decides the surface
+/// class, the thermal inertia, the sand and the boulders of a place, not only its colour): the game takes a tile in
+/// (`CtxStore::take_in`) and builds the ground again, and in that ground the new tile counts nowhere within
+/// `FRESH_KEEP_M` of where the rover was when it arrived, so that what the rover stands on and drives over does not
+/// change under it, and fades in over the next `FRESH_FULL_M - FRESH_KEEP_M` metres.
+#[derive(Clone, Debug, Default)]
+pub struct TileSet {
+    tiles: HashSet<TileId>,
+    fresh: Vec<Fresh>,
+}
+
+impl TileSet {
+    pub fn contains(&self, t: TileId) -> bool {
+        self.tiles.contains(&t)
+    }
+
+    pub fn fresh(&self) -> &[Fresh] {
+        &self.fresh
+    }
+
+    pub fn len(&self) -> usize {
+        self.tiles.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tiles.is_empty()
+    }
+
+    /// How much of the imagery of tile `t` counts at a place: 1, except for a tile that arrived while the game ran.
+    pub fn weight(&self, t: TileId, lon: f64, lat: f64) -> f32 {
+        match self.fresh.iter().find(|f| f.tile == t) {
+            None => 1.0,
+            Some(f) => smoothstep(FRESH_KEEP_M as f32, FRESH_FULL_M as f32, dist_bearing(f.lon, f.lat, lon, lat).0 as f32),
+        }
+    }
+}
+
 static DOWNLOAD_LOCK: Mutex<()> = Mutex::new(());
 
 pub struct CtxStore {
@@ -732,6 +981,10 @@ pub struct CtxStore {
     offline: AtomicBool,
     /// The program is closing: jobs are cancelled as they start.
     closing: AtomicBool,
+    /// The tiles the running game's ground is made from (`None` until first asked for: every tile that is here).
+    view: Mutex<Option<Arc<TileSet>>>,
+    /// Where the tiles are fetched from instead of the Murray Lab (tests).
+    base: Mutex<Option<String>>,
 }
 
 /// How long a chunk that failed to decode is left alone.
@@ -739,6 +992,23 @@ const RETRY_DECODE: Duration = Duration::from_secs(60);
 
 /// How long a closing program waits for its downloads and encoders to stop.
 pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
+
+/// A job waiting for its turn to download (see `CtxStore::ensure_first`): the flag is down again when the turn has come
+/// or the job ends.
+struct Queued<'a>(&'a Progress);
+
+impl<'a> Queued<'a> {
+    fn new(p: &'a Progress) -> Queued<'a> {
+        p.queued.store(true, Ordering::Relaxed);
+        Queued(p)
+    }
+}
+
+impl Drop for Queued<'_> {
+    fn drop(&mut self) {
+        self.0.queued.store(false, Ordering::Relaxed);
+    }
+}
 
 /// Shuts the store down when it is dropped, so that a tool stops its downloads whichever way it ends, a failure included.
 pub struct ShutdownOnDrop(pub Arc<CtxStore>);
@@ -788,12 +1058,87 @@ impl CtxStore {
             epoch: AtomicU64::new(0),
             missing: Mutex::new(HashSet::new()),
             closing: AtomicBool::new(false),
+            view: Mutex::new(None),
+            base: Mutex::new(None),
             offline: AtomicBool::new(std::env::var_os("MARS_OFFLINE").is_some_and(|v| !v.is_empty() && v != "0")),
         }
     }
 
     pub fn set_offline(&self, offline: bool) {
         self.offline.store(offline, Ordering::Relaxed);
+    }
+
+    pub fn is_offline(&self) -> bool {
+        self.offline.load(Ordering::Relaxed)
+    }
+
+    /// Fetches the tiles from another server (the tests').
+    #[cfg(test)]
+    pub(crate) fn set_base_url(&self, base: &str) {
+        if let Ok(mut b) = self.base.lock() {
+            *b = Some(base.to_string());
+        }
+    }
+
+    fn url_of(&self, t: TileId) -> String {
+        match self.base.lock().ok().and_then(|b| b.clone()) {
+            Some(base) => format!("{}/MurrayLab_GlobalCTXMosaic_V01_{}.zip", base, t.name()),
+            None => t.url(),
+        }
+    }
+
+    /// The tiles that are ready in `data/ctx`.
+    fn ready_tiles(&self) -> Vec<TileId> {
+        let found: Vec<TileId> = fs::read_dir(&self.root).into_iter().flatten().flatten().filter_map(|e| TileId::parse(&e.file_name().to_string_lossy())).collect();
+        found.into_iter().filter(|t| self.is_ready(*t)).collect()
+    }
+
+    /// The tiles a ground built now is made from: those the running game has taken in. Before any game began, every
+    /// tile that is here.
+    pub fn view(&self) -> Arc<TileSet> {
+        let mut v = self.view.lock().unwrap_or_else(|e| e.into_inner());
+        v.get_or_insert_with(|| Arc::new(TileSet { tiles: self.ready_tiles().into_iter().collect(), fresh: Vec::new() })).clone()
+    }
+
+    /// A new game begins: it is made from every tile that is here, and none of them is an arrival.
+    pub fn begin_game(&self) {
+        let set = Arc::new(TileSet { tiles: self.ready_tiles().into_iter().collect(), fresh: Vec::new() });
+        *self.view.lock().unwrap_or_else(|e| e.into_inner()) = Some(set);
+    }
+
+    /// The running game takes in the tiles that are ready and that it does not have yet, with the rover at (`lon`,
+    /// `lat`): what a ground built from now on is made from. Returns those tiles; the arrival of a tile far behind the
+    /// rover is forgotten (see `FRESH_FORGET_M`).
+    pub fn take_in(&self, lon: f64, lat: f64) -> Vec<TileId> {
+        let ready = self.ready_tiles();
+        let mut v = self.view.lock().unwrap_or_else(|e| e.into_inner());
+        let current = v.get_or_insert_with(|| Arc::new(TileSet { tiles: ready.iter().copied().collect(), fresh: Vec::new() })).clone();
+        let new: Vec<TileId> = ready.into_iter().filter(|t| !current.tiles.contains(t)).collect();
+        let near = |f: &Fresh| dist_bearing(f.lon, f.lat, lon, lat).0 < FRESH_FORGET_M;
+        if new.is_empty() && current.fresh.iter().all(near) {
+            return new;
+        }
+        let mut set = (*current).clone();
+        set.fresh.retain(near);
+        for t in &new {
+            set.tiles.insert(*t);
+            set.fresh.push(Fresh { tile: *t, lon, lat });
+        }
+        *v = Some(Arc::new(set));
+        new
+    }
+
+    /// Moves the place where tiles that were taken in count last to (`lon`, `lat`): the rover has driven on since, and the
+    /// ground made from them has not been put in use yet.
+    pub fn reanchor(&self, tiles: &[TileId], lon: f64, lat: f64) {
+        let mut v = self.view.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(current) = v.as_ref() else { return };
+        let mut set = (**current).clone();
+        for f in set.fresh.iter_mut().filter(|f| tiles.contains(&f.tile)) {
+            f.lon = lon;
+            f.lat = lat;
+        }
+        *v = Some(Arc::new(set));
     }
 
     pub fn tile_dir(&self, t: TileId) -> PathBuf {
@@ -856,14 +1201,35 @@ impl CtxStore {
     /// Starts (once) the background job that makes the tile available and returns its progress. The job runs to its end,
     /// whoever waits for it.
     pub fn ensure(self: &Arc<Self>, t: TileId) -> Arc<Progress> {
-        self.ensure_from(t, &t.url())
+        self.ensure_from(t, &self.url_of(t))
     }
 
     /// Starts (once) the job that makes the tile available for a requester that needs it only for as long as it waits,
     /// such as a game that is being loaded: when the last of such requesters lets go of its claim (the loading was
     /// cancelled) the download stops and its locks are released, unless the tile is wanted otherwise too (`ensure`).
     pub fn claim(self: &Arc<Self>, t: TileId) -> Claim {
-        self.claim_from(t, &t.url())
+        self.claim_from(t, &self.url_of(t))
+    }
+
+    /// `ensure` for the tile the rover is on: it is the next to be fetched, ahead of the tiles that only wait for their
+    /// turn (a download that is running is not stopped).
+    pub fn ensure_first(self: &Arc<Self>, t: TileId) -> Arc<Progress> {
+        let p = self.ensure(t);
+        p.urgent.store(true, Ordering::Relaxed);
+        p
+    }
+
+    /// The rover has come to a tile that was asked for earlier: if its job waits for its turn it goes first now. Nothing is
+    /// started, and a job that failed stays failed.
+    pub fn prioritize(&self, t: TileId) {
+        if let Some(p) = self.job(t).filter(|p| p.stage() != Stage::Failed) {
+            p.urgent.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// A tile that is wanted first waits for its turn.
+    fn urgent_waiting(&self) -> bool {
+        self.jobs.lock().map(|j| j.values().any(|p| p.urgent.load(Ordering::Relaxed) && p.queued.load(Ordering::Relaxed) && !p.cancel.load(Ordering::Relaxed))).unwrap_or(false)
     }
 
     fn claim_from(self: &Arc<Self>, t: TileId, url: &str) -> Claim {
@@ -1000,9 +1366,17 @@ impl CtxStore {
         }
         // One tile at a time in this program, and a tile is locked only on its turn: a job that waits for its turn locks
         // nothing, and a tile that another program works on does not hold up this program's other tiles. A job that is
-        // cancelled does not wait.
+        // cancelled does not wait. The tile the rover is on takes the next turn, ahead of the tiles that wait for the
+        // running one to finish.
+        let queued = Queued::new(progress);
         let (lock, _one_at_a_time) = loop {
             let turn = loop {
+                if !progress.urgent.load(Ordering::Relaxed) && self.urgent_waiting() {
+                    progress.set_message("waiting: the tile under the rover goes first");
+                    progress.check()?;
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
                 match DOWNLOAD_LOCK.try_lock() {
                     Ok(g) => break g,
                     Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
@@ -1029,6 +1403,7 @@ impl CtxStore {
                 }
             }
         };
+        drop(queued);
         progress.check()?;
         if self.is_ready(t) {
             // another program made it while this one waited
@@ -1077,6 +1452,7 @@ impl CtxStore {
         let params = ConvertParams { lock: Some(lock.handle()?), ..ConvertParams::default() };
         let done = extract_mosaic(zip, &tif, progress)
             .and_then(|_| convert_tiff(&tif, &partial, &self.work, &params, progress))
+            .and_then(|conv| write_manifest(&partial, t, zip, &conv, &params))
             .and_then(|_| {
                 // a tile directory without its overview is what an earlier, interrupted run left
                 let _ = fs::remove_dir_all(self.tile_dir(t));
@@ -1242,6 +1618,8 @@ fn overview_value(ov: &Chunk, fx: f64, fy: f64, tile: Option<TileMeta>) -> Optio
 /// only when it crosses into another chunk. One sampler per thread.
 pub struct Sampler<'a> {
     store: StoreRef<'a>,
+    /// The tiles it may read (a generator's, see `TileSet`); `None`: every tile that is ready.
+    set: Option<Arc<TileSet>>,
     /// The tile looked at last: whether it is ready, its size, and the store's epoch when that was found out.
     tile: Option<(TileId, bool, Option<TileMeta>, u64)>,
     /// The chunk used last (None when it could not be decoded) and the store's epoch when it was loaded.
@@ -1266,17 +1644,30 @@ impl std::ops::Deref for StoreRef<'_> {
 
 impl CtxStore {
     pub fn sampler(&self) -> Sampler<'_> {
-        Sampler { store: StoreRef::Borrowed(self), tile: None, chunk: None }
+        Sampler { store: StoreRef::Borrowed(self), set: None, tile: None, chunk: None }
     }
 
     /// A sampler that keeps the store alive itself.
     pub fn sampler_shared(self: &Arc<Self>) -> Sampler<'static> {
-        Sampler { store: StoreRef::Shared(self.clone()), tile: None, chunk: None }
+        Sampler { store: StoreRef::Shared(self.clone()), set: None, tile: None, chunk: None }
+    }
+
+    /// A sampler that reads the tiles of `set` only: a tile that has arrived since is not there for it.
+    pub fn sampler_in(&self, set: &Arc<TileSet>) -> Sampler<'_> {
+        Sampler { store: StoreRef::Borrowed(self), set: Some(set.clone()), tile: None, chunk: None }
+    }
+
+    /// `sampler_in` that keeps the store alive itself.
+    pub fn sampler_shared_in(self: &Arc<Self>, set: &Arc<TileSet>) -> Sampler<'static> {
+        Sampler { store: StoreRef::Shared(self.clone()), set: Some(set.clone()), tile: None, chunk: None }
     }
 }
 
 impl Sampler<'_> {
     fn tile_state(&mut self, t: TileId) -> (bool, Option<TileMeta>) {
+        if self.set.as_ref().is_some_and(|s| !s.contains(t)) {
+            return (false, None);
+        }
         let epoch = self.store.epoch();
         if let Some((id, ready, meta, at)) = self.tile {
             // a tile that was not there (or not readable, or has been replaced) is looked at again once the store has
@@ -1349,6 +1740,12 @@ impl Sampler<'_> {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) mod fixtures;
+
+#[cfg(test)]
+mod arrival_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2627,13 +3024,13 @@ mod tests {
         let noise: Vec<u8> = (0..w * h).map(|i| ((i as u64).wrapping_mul(2_654_435_761) >> 13) as u8).collect();
         let pgm = dir.join("_work").join("noise.pgm");
         jxl::write_pgm(&pgm, w, h, &noise).unwrap();
-        let (mut pool, prog) = (Pool { running: Vec::new(), max: 1 }, Progress::new());
+        let (mut pool, prog) = (Pool { running: Vec::new(), max: 1, checks: Check::default() }, Progress::new());
         pool.submit(pgm, dir.join("ctx").join("tmp_noise.jxl"), dir.join("ctx").join("noise.jxl"), &params, &prog).unwrap();
         // the program is gone (killed): the encoder is all that is left of it
         drop(params);
         drop(lock);
         assert!(TileLock::try_acquire(&path).unwrap().is_none(), "the encoder keeps the lock");
-        pool.drain(&prog).unwrap();
+        pool.drain(&prog, &ConvertParams { distance: 1.5, effort: 7, procs: 1, lock: None }).unwrap();
         assert!(TileLock::try_acquire(&path).unwrap().is_some(), "the lock goes with the encoder");
         assert!(dir.join("ctx").join("noise.jxl").is_file());
         fs::remove_dir_all(&dir).ok();

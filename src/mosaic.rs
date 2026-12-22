@@ -379,15 +379,19 @@ pub fn set_path(original: &Path) -> PathBuf {
     original.with_extension(SUFFIX)
 }
 
-/// The set that stands for `original`, if there is one and it is whole. An original that is still there must be the file
-/// the set was made from (another file of that name or size is a newer one: the set is out of date).
+/// The set that stands for `original`, if there is one and it is whole. It must have been made from a file of that name,
+/// and an original that is still there must be the file the set was made from (another size is a newer file: the set is
+/// out of date).
 pub fn whole_set(original: &Path) -> Option<(PathBuf, Index)> {
     let dir = set_path(original);
     let index = Index::read(&dir).ok()?;
     index.check_whole(&dir).ok()?;
+    let name = original.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    if name != index.source {
+        return None;
+    }
     if let Ok(m) = fs::metadata(original) {
-        let name = original.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        if m.len() != index.source_bytes || name != index.source {
+        if m.len() != index.source_bytes {
             return None;
         }
     }
@@ -474,7 +478,7 @@ impl Mosaic {
         if (img.w, img.h) != (w, h) || img.bits as u16 != l.bits || img.channels != l.channels + alpha as usize {
             return Err(bad(format!("tile {} is not the {}x{} picture the index describes", name, w, h)));
         }
-        Ok(as_rows(img, l.channels, l.nodata, self.index.offset))
+        Ok(as_rows(img, l.channels, l.nodata, self.index.offset, self.index.kind == Kind::Lossy))
     }
 
     /// The decoded tiles `ks` (some are decoded now, several at a time, and the others are found in the cache).
@@ -597,9 +601,9 @@ impl Mosaic {
 }
 
 /// The samples of a decoded tile in the form `Mosaic::read_row` gives them: the alpha channel that marks missing data
-/// is turned back into the no-data value, 16 bit samples are little-endian and have their offset taken off again.
-/// `channels` is what the original has.
-pub(crate) fn as_rows(img: Image, channels: usize, nodata: Option<f64>, offset: i32) -> Vec<u8> {
+/// is turned back into the no-data value, 16 bit samples are little-endian and have their offset taken off again, and
+/// (`lossy`) a pixel that has data never comes back as one that has none. `channels` is what the original has.
+pub(crate) fn as_rows(img: Image, channels: usize, nodata: Option<f64>, offset: i32, lossy: bool) -> Vec<u8> {
     let c = channels;
     let n = img.w * img.h;
     if img.bits == 16 {
@@ -610,8 +614,21 @@ pub(crate) fn as_rows(img: Image, channels: usize, nodata: Option<f64>, offset: 
         }
         return out;
     }
+    // a lossy picture may return a dark pixel that has data as one that has none: the pixel is made a step brighter
+    let missing = if lossy { nodata.filter(|v| (0.0..=255.0).contains(v) && v.fract() == 0.0).map(|v| v as u8) } else { None };
+    let keep_data = |px: &mut [u8]| {
+        if let Some(nd) = missing {
+            if px.iter().all(|&v| v == nd) {
+                px[0] = if nd == 255 { 254 } else { nd + 1 };
+            }
+        }
+    };
     if img.channels == c {
-        return img.data;
+        let mut data = img.data;
+        if missing.is_some() {
+            data.chunks_exact_mut(c).for_each(keep_data);
+        }
+        return data;
     }
     // a lossy tile with an alpha channel: where it is 0 the original had no data
     let nodata = nodata.map_or(0, |v| v as u8);
@@ -622,10 +639,7 @@ pub(crate) fn as_rows(img: Image, channels: usize, nodata: Option<f64>, offset: 
         } else {
             let at = out.len();
             out.extend_from_slice(&px[..c]);
-            // a pixel that has data must not come back looking like one that has none
-            if nodata == 0 && out[at..].iter().all(|&v| v == 0) {
-                out[at] = 1;
-            }
+            keep_data(&mut out[at..]);
         }
     }
     out

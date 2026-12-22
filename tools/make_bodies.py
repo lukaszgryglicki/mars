@@ -37,9 +37,13 @@ from PIL import Image
 from scipy import ndimage
 from scipy.spatial import cKDTree
 
+import jxlset
+
 Image.MAX_IMAGE_PIXELS = None
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.abspath(os.environ.get("MARS_DATA") or os.path.join(ROOT, "data"))
+# where a picture that only exists as a JPEG XL set is made again as a file while it is read (the system's /tmp may be small)
+WORK = os.path.join(DATA, "_work")
 GAMMA = 2.2
 LUM = np.array([0.2126, 0.7152, 0.0722], np.float32)
 BODIES = ["sun", "mercury", "venus", "earth", "moon", "phobos", "deimos", "jupiter", "io", "europa", "ganymede", "callisto",
@@ -67,17 +71,41 @@ def resize(a, w, h):
 
 
 def load_picture(path, w=None, h=None):
-    """A JPEG or PNG as float RGB 0..255; a JPEG is decoded at a reduced size when it is much larger than needed."""
-    im = Image.open(path)
-    if w and im.format == "JPEG":
-        im.draft("RGB", (w, h))
-    a = np.asarray(im.convert("RGB"), np.float32)
+    """A JPEG or PNG as float RGB 0..255; a JPEG is decoded at a reduced size when it is much larger than needed. A picture that
+    was stored as a JPEG XL set (src/convert.rs) is read from the set: a JPEG is made again from it, byte for byte."""
+    if os.path.isfile(path) or os.path.splitext(path)[1].lower() in (".jpg", ".jpeg"):
+        with jxlset.as_file(path, WORK) as real:
+            im = Image.open(real)
+            if w and im.format == "JPEG":
+                im.draft("RGB", (w, h))
+            a = np.asarray(im.convert("RGB"), np.float32)
+    else:
+        a = jxlset.read_array(path)[0].astype(np.float32)
+        a = np.repeat(a[..., :1], 3, axis=2) if a.shape[2] < 3 else a[..., :3]
     return resize(a, w, h) if w and a.shape[1] != w else a
+
+
+def set_small(path, w, h, bands):
+    """gdal_small for a raster that was stored as a JPEG XL set: the same area average, the pixels without data left out."""
+    a, idx = jxlset.read_array(path)
+    nodata = idx.get("nodata")
+    out, mask = [], None
+    for b in bands:
+        band = a[..., b - 1].astype(np.float32)
+        ok = np.isfinite(band) if nodata is None else (np.isfinite(band) & (band != nodata))
+        num = cv2.resize(np.where(ok, band, 0).astype(np.float32), (w, h), interpolation=cv2.INTER_AREA)
+        den = cv2.resize(ok.astype(np.float32), (w, h), interpolation=cv2.INTER_AREA)
+        got = den > 0
+        out.append(np.where(got, num / np.where(got, den, 1), nodata or 0).astype(np.float32))
+        mask = got if mask is None else (mask & got)
+    return np.stack(out), mask
 
 
 def gdal_small(path, w, h, bands=(1,), float_data=False):
     """A raster of any size as float arrays (bands, h, w), area averaged by GDAL (NoData of the file left out), and the
     mask of the pixels that have data in all bands."""
+    if not os.path.isfile(path):
+        return set_small(path, w, h, bands)
     out = []
     mask = None
     for b in bands:
@@ -107,6 +135,13 @@ FITS_MAX_PIXELS = 1 << 28
 
 
 def read_fits(path):
+    """The image of a FITS file written by IDL (BITPIX -32), and its header (`read_fits_file`). A file that was stored as a JPEG XL
+    set (src/convert.rs) is made again from the set, byte for byte, and read."""
+    with jxlset.as_file(path, WORK) as real:
+        return read_fits_file(real)
+
+
+def read_fits_file(path):
     """The image of a FITS file written by IDL (BITPIX -32), and its header.
 
     A file that is cut short, has no END card, is not an image of that kind, or claims more pixels than this tool reads is
@@ -336,6 +371,17 @@ def make_venus(D, w):
     w.reflectance("venus", "nir", 0.85 * (1.0 + 0.04 * (pat - 1.0)), "the UV pattern at a twentieth of its contrast", False)
 
 
+def read_rgba(path):
+    """A PNG as an array (height, width, 4) of RGBA bytes; a PNG that was stored as a JPEG XL set is read from the set."""
+    if os.path.isfile(path):
+        return np.asarray(Image.open(path).convert("RGBA"))
+    a = jxlset.read_array(path)[0]
+    c = a.shape[2]
+    rgb = np.repeat(a[..., :1], 3, axis=2) if c in (1, 2) else a[..., :3]
+    alpha = a[..., 3:4] if c == 4 else (a[..., 1:2] if c == 2 else np.full(a.shape[:2] + (1,), 255, a.dtype))
+    return np.concatenate([rgb, alpha], axis=2)
+
+
 def inverse_palette(png, xml_path):
     """A GIBS brightness temperature picture (a palette with an alpha channel) as kelvin, NaN where there is no data."""
     root = ET.parse(xml_path).getroot()
@@ -348,7 +394,7 @@ def inverse_palette(png, xml_path):
             pal.append([int(c) for c in e.get("rgb").split(",")])
             val.append((float(lo) + float(hi)) / 2.0)
     pal, val = np.array(pal, np.float32), np.array(val, np.float32)
-    im = np.asarray(Image.open(png).convert("RGBA"))
+    im = read_rgba(png)
     ok = im[..., 3] > 0
     _, idx = cKDTree(pal).query(im[..., :3].reshape(-1, 3).astype(np.float32), workers=-1)
     k = val[idx].reshape(im.shape[:2])
@@ -598,10 +644,12 @@ MAKERS = {"sun": make_sun, "mercury": make_mercury, "venus": make_venus, "earth"
 
 
 def main():
+    global WORK
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data", default=DATA)
     ap.add_argument("bodies", nargs="*")
     args = ap.parse_args()
+    WORK = os.path.join(os.path.abspath(args.data), "_work")
     names = args.bodies or BODIES
     bad = [n for n in names if n not in MAKERS]
     if bad:
@@ -611,6 +659,12 @@ def main():
         print(n)
         MAKERS[n](args.data, w)
         w.save_meta()
+    # the maps are pictures like any other raster: stored as JPEG XL (lossy; the temperature maps lossless), the PNG deleted
+    stored = jxlset.convert_data(os.path.abspath(args.data), "bodies/maps/")
+    if stored is None:
+        print("the maps stay PNG files: storing them as JPEG XL needs the game (make release) and the libjxl tools (marsrover convert-data)")
+    elif not stored:
+        sys.exit("the maps could not all be stored as JPEG XL (their PNG files are kept): see above")
 
 
 if __name__ == "__main__":

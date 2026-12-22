@@ -5,7 +5,7 @@
 //! (`Region`) are re-centred on the rover as it drives, without changing the ground.
 
 use crate::chaos::Chaos;
-use crate::ctx::{CtxStore, Sampler};
+use crate::ctx::{CtxStore, Sampler, TileId, TileSet};
 use crate::region::Region;
 use crate::util::*;
 use rayon::prelude::*;
@@ -135,6 +135,8 @@ pub struct Generator {
     pub world: World,
     pub region: Region,
     pub ctx: Arc<CtxStore>,
+    /// The 5 m imagery tiles this ground is made from: the ones that were there when it was built (see `TileSet`).
+    pub tiles: Arc<TileSet>,
     pub chaos: Chaos,
     seed_fbm: u32,
     seed_misc: u32,
@@ -145,6 +147,12 @@ pub struct Generator {
 
 impl Generator {
     pub fn new(world: World, region: Region, ctx: Arc<CtxStore>, chaos: Chaos) -> Generator {
+        let tiles = ctx.view();
+        Generator::with_tiles(world, region, ctx, tiles, chaos)
+    }
+
+    /// A generator made from the given tiles of the imagery store.
+    pub fn with_tiles(world: World, region: Region, ctx: Arc<CtxStore>, tiles: Arc<TileSet>, chaos: Chaos) -> Generator {
         let mut amp = [0.0f32; OCTAVES];
         for (o, a) in amp.iter_mut().enumerate() {
             *a = 1.1 * ((400.0 / 2f64.powi(o as i32) / 100.0) as f32).powf(0.9);
@@ -161,6 +169,7 @@ impl Generator {
             world,
             region,
             ctx,
+            tiles,
             chaos,
             seed_fbm: chaos.feature_seed(0, 0x5300),
             seed_misc: chaos.feature_seed(1, 0x5301),
@@ -168,6 +177,16 @@ impl Generator {
             seed_crater,
             amp,
         }
+    }
+
+    /// A sampler of the imagery this ground is made from, for one thread.
+    pub fn sampler(&self) -> Sampler<'_> {
+        self.ctx.sampler_in(&self.tiles)
+    }
+
+    /// The same for an object that outlives the borrow (the ground the rover drives on).
+    pub fn sampler_shared(&self) -> Sampler<'static> {
+        self.ctx.sampler_shared_in(&self.tiles)
     }
 
     /// Fractal relief between 400 m and the cell size.
@@ -332,7 +351,16 @@ impl Generator {
         let footprint = cell_m.max(0.5);
         let patch = 1.0 + 0.5 * (self.chaos.noise(x / 55.0, y / 55.0, 0x5500) - 0.5);
         let detail = match (sm.sample(lon, lat, footprint), sm.sample(lon, lat, 90.0)) {
-            (Some(v), Some(ov)) => (v / ov.max(8.0)).clamp(0.45, 2.1),
+            (Some(v), Some(ov)) => {
+                let d = (v / ov.max(8.0)).clamp(0.45, 2.1);
+                // imagery that arrived while the game ran fades in with the distance from where the rover was then
+                let w = if self.tiles.fresh().is_empty() { 1.0 } else { TileId::containing(lon, lat).map_or(1.0, |t| self.tiles.weight(t, lon, lat)) };
+                if w < 1.0 {
+                    lerp(patch, d, w)
+                } else {
+                    d
+                }
+            }
             _ => patch,
         };
         let micro = if cell_m < 8.0 { 1.0 + 0.3 * (vnoise(x / 1.7, y / 1.7, self.seed_misc ^ 91) - 0.5) + 0.2 * (vnoise(x / 0.45, y / 0.45, self.seed_misc ^ 92) - 0.5) } else { 1.0 };
@@ -508,7 +536,7 @@ fn new_rects(ox: i64, oy: i64, nx: i64, ny: i64) -> Vec<(i64, i64, usize, usize)
 fn fill_rect(gen: &Generator, cell: f64, ix: i64, iy: i64, w: usize, h: usize) -> Rect {
     let mut cells = vec![Cell::default(); w * h];
     cells.par_chunks_mut(w).enumerate().for_each_init(
-        || gen.ctx.sampler(),
+        || gen.sampler(),
         |sm, (j, row)| {
             let y = (iy + j as i64) as f64 * cell + 0.5 * cell;
             for (i, c) in row.iter_mut().enumerate() {
@@ -613,7 +641,7 @@ impl Terrain {
                 return lv.height(x, y);
             }
         }
-        self.gen.cell(x, y, 512.0, &mut self.gen.ctx.sampler()).h
+        self.gen.cell(x, y, 512.0, &mut self.gen.sampler()).h
     }
 
     /// Terrain slope in degrees (steepest direction) measured over `span` metres.
@@ -629,7 +657,7 @@ impl Terrain {
                 return lv.sample(x, y);
             }
         }
-        let c = self.gen.cell(x, y, 512.0, &mut self.gen.ctx.sampler());
+        let c = self.gen.cell(x, y, 512.0, &mut self.gen.sampler());
         Sample { h: c.h, albedo: [dec_albedo(c.rgb[0]), dec_albedo(c.rgb[1]), dec_albedo(c.rgb[2])], ti: c.ti as f32 * 4.0, rough: c.rough as f32, rock: c.rock as f32 / 255.0, dust: c.dust as f32 / 255.0, mat: c.mat }
     }
 }
@@ -783,7 +811,7 @@ mod tests {
         let patch = |lat: f64| {
             let region = Region::load(&geo, -100.0, lat).unwrap();
             let gen = Generator::new(World::new(-100.0, lat), region, geo.ctx.clone(), Chaos::new(1.0, 12345));
-            let mut sm = gen.ctx.sampler();
+            let mut sm = gen.sampler();
             let (mut ti, mut rock, mut top) = (0.0, 0.0, 0);
             for i in 0..40 {
                 for j in 0..40 {
@@ -902,5 +930,54 @@ mod tests {
         let after = (t.height(30.0, 10.0), t.height(900.0, 400.0));
         assert!((before.0 - after.0).abs() < 0.05, "{} vs {}", before.0, after.0);
         assert!((before.1 - after.1).abs() < 1.0, "{} vs {}", before.1, after.1);
+    }
+
+    #[test]
+    fn imagery_that_arrives_later_changes_the_ground_beyond_the_fade_distance_and_nothing_within_the_keep_distance() {
+        use crate::ctx::fixtures::{checker, install, scratch};
+        use crate::ctx::{FRESH_FULL_M, FRESH_KEEP_M};
+        if !crate::jxl::tools_available() {
+            eprintln!("skipped: cjxl/djxl missing");
+            return;
+        }
+        let dir = scratch("blend");
+        let ctx = Arc::new(CtxStore::new(&dir));
+        let (a, b) = (TileId { lon0: 136, lat0: -8 }, TileId { lon0: 136, lat0: -4 });
+        install(&ctx, &dir, a, 256, 256, &checker(70, 190, 3));
+        ctx.begin_game();
+        let then = ctx.view();
+        // the tile north of the border arrives while the rover is 590 m north of it
+        install(&ctx, &dir, b, 256, 256, &checker(190, 70, 3));
+        let (lon0, lat0) = (138.0, -3.99);
+        assert_eq!(ctx.take_in(lon0, lat0), vec![b]);
+        let now = ctx.view();
+        ctx.begin_game();
+        let always = ctx.view();
+        let world = World::new(lon0, lat0);
+        let make = |set: &Arc<TileSet>| Generator::with_tiles(world, Region::flat(lon0, lat0, 0.0), ctx.clone(), set.clone(), Chaos::new(1.0, 12345));
+        let (g_then, g_now, g_always) = (make(&then), make(&now), make(&always));
+        let cell = |g: &Generator, d: f64, bearing: f64, size: f64| {
+            let (lon, lat) = crate::util::destination(lon0, lat0, bearing, d);
+            let (x, y) = world.to_xy(lon, lat);
+            g.cell(x, y, size, &mut g.sampler())
+        };
+        let mut seen = 0;
+        for bearing in [0.0, 45.0, 90.0, 180.0, 270.0, 315.0] {
+            for size in [0.5, 2.0, 8.0, 25.0] {
+                // nothing changes where the rover is and around it, whatever the imagery says there
+                for d in [0.0, 1.0, 5.0, 20.0, 49.0, FRESH_KEEP_M] {
+                    assert_eq!(cell(&g_now, d, bearing, size), cell(&g_then, d, bearing, size), "{} m at {} degrees, cells of {} m", d, bearing, size);
+                }
+                // far enough, the ground is what it would have been had the tile always been there
+                for d in [FRESH_FULL_M, 151.0, 300.0, 580.0] {
+                    assert_eq!(cell(&g_now, d, bearing, size), cell(&g_always, d, bearing, size), "{} m at {} degrees, cells of {} m", d, bearing, size);
+                    seen += (cell(&g_now, d, bearing, size) != cell(&g_then, d, bearing, size)) as usize;
+                }
+            }
+        }
+        assert!(seen > 24 * 4 / 2, "the imagery changes most of the ground beyond the fade distance (it did at {} of {} places)", seen, 24 * 4);
+        // where the rover is the imagery does not matter, and the two grounds that differ are not the same ground
+        assert_ne!(cell(&g_then, 400.0, 90.0, 2.0), cell(&g_always, 400.0, 90.0, 2.0));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -26,10 +26,16 @@ run: release
 selftest: release
 	./$(BINARY) selftest --out shots/selftest
 
-# Downloads the planetary data (about 63 GB) into ./data (or $MARS_DATA); 5 m CTX tiles are fetched later, on demand, while playing.
-# make data ARGS="--list" shows what is there and what is missing; ARGS="--data DIR" picks the folder; run it again to resume.
-data:
+# Downloads the planetary data (about 63 GB) into ./data (or $MARS_DATA) and stores every raster image as JPEG XL (lossy for the
+# pictures, lossless for the measurements; the original is deleted once its set is proven to give it back), which needs the game:
+# 5 m CTX tiles are fetched later, on demand, while playing. make data ARGS="--list" shows what is there and what is missing;
+# ARGS="--data DIR" picks the folder; ARGS="--no-convert" keeps the rasters as they are downloaded; run it again to resume.
+data: release
 	$(PYTHON) tools/fetch_data.py $(ARGS)
+
+# Stores the raster images that are still in ./data as JPEG XL sets (ARGS="--list" shows which, ARGS="--keep-source" keeps the originals).
+convert: release
+	./$(BINARY) convert-data $(ARGS)
 
 # Which data files and tools are on this computer, what the game does without the missing ones, and how much is still to download.
 check-data: release
@@ -56,4 +62,4 @@ lint:
 clean:
 	PATH="$(BUILD_PATH)" $(CARGO) clean
 
-.PHONY: all build release debug run selftest data check-data test test-real-data test-tools lint clean
+.PHONY: all build release debug run selftest data convert check-data test test-real-data test-tools lint clean

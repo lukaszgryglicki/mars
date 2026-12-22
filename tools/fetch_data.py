@@ -1,21 +1,29 @@
 #!/usr/bin/env python3
-"""Download the Mars data set (about 67 GB) into ./data (resumable, several connections per file).
+"""Download the Mars data set (about 67 GB) into ./data (resumable, several connections per file) and store its raster
+images as JPEG XL.
 
 The game itself needs about 63 GB of it (the files of spice/de440s, spice/mar099s, dem, imagery, sky and objects):
   tools/fetch_data.py dem imagery de440s mar099s naif0012 pck00011 sky objects
 The other 4 GB are the pictures of the Sun, the planets and their moons (data/bodies) and the kernels jup365 and sat441, for the
 sky bodies at the highest zoom (see below); without them the game works as before and the bodies are plain discs.
 
-usage: tools/fetch_data.py [--data DIR] [--conns N] [--list] [name-substring ...]
+usage: tools/fetch_data.py [--data DIR] [--conns N] [--list] [--no-convert] [name-substring ...]
   --data DIR       where the data goes (default: $MARS_DATA, else ./data in this repository)
   --conns N        connections per big file (default 12)
   --list           show every file, where it comes from and whether it is already in DIR; downloads nothing
+  --no-convert     keep the rasters as they were downloaded (see below)
   name-substring   only the files whose path contains one of these words (for example: dem sky spice bodies)
 Run it again after an interruption: finished files are skipped and partial ones are resumed.
 The USGS host limits every connection to about 1 MB/s, so each big file is split in N ranges
 that are fetched in parallel with curl and written in place (sparse .part file + .state file).
 The pictures of the Sun, the planets and their moons (data/bodies, about 4 GB, with the kernels jup365 and sat441)
 are turned into the maps that the game shows at the highest zoom by tools/make_bodies.py (make bodies).
+
+Every raster image (TIFF, PNG, JPEG, FITS, OpenEXR) is stored as JPEG XL once it is downloaded: `marsrover convert-data` (the game,
+built with `make release`, and the libjxl tools cjxl and djxl are needed) cuts it into tiles that fit in 32 GB of memory, lossy for
+the pictures and lossless for the measurements, proves that the tiles give it back, and deletes the original. The result is the
+folder NAME.jxlset next to where the file was; it counts as the file for this tool, so the original is not downloaded again.
+Without the game or the tools the rasters stay as they are, and the game reads them as before.
 """
 import errno
 import hashlib
@@ -25,6 +33,8 @@ import subprocess
 import sys
 import threading
 import time
+
+import jxlset
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.abspath(os.environ.get("MARS_DATA") or os.path.join(ROOT, "data"))
@@ -270,6 +280,10 @@ def sha256(path):
 def fetch(url, rel, conns):
     dest = os.path.join(DATA, rel)
     os.makedirs(os.path.dirname(dest), exist_ok=True)
+    if not os.path.isfile(dest) and jxlset.present(dest):
+        # the original was deleted when its JPEG XL set was proven good: that set is the file
+        log("skip %s (stored as the JPEG XL set %s)" % (rel, os.path.basename(jxlset.set_dir(dest))))
+        return
     size = remote_size(url)
     if size is None:
         raise RuntimeError("no Content-Length for " + url)
@@ -305,7 +319,7 @@ def check_type(path, rel):
 def fetch_small(url, rel):
     dest = os.path.join(DATA, rel)
     os.makedirs(os.path.dirname(dest), exist_ok=True)
-    if os.path.exists(dest) and os.path.getsize(dest) > 0:
+    if (os.path.exists(dest) and os.path.getsize(dest) > 0) or jxlset.present(dest):
         log("skip %s (already present)" % rel)
         return
     part = dest + ".part"
@@ -320,13 +334,50 @@ def fetch_small(url, rel):
     log("done %s %d B" % (rel, size))
 
 
+CONVERTIBLE = (".tif", ".tiff", ".png", ".jpg", ".jpeg", ".fits", ".exr")
+
+
+def note_manifest(rel):
+    """A line in MANIFEST.tsv for the set of rel (the size of its tiles and the hash of its index.json), once."""
+    dest = os.path.join(DATA, rel)
+    size, digest, note = jxlset.manifest_fields(dest)
+    name = os.path.relpath(jxlset.set_dir(dest), DATA)
+    path = os.path.join(DATA, "MANIFEST.tsv")
+    try:
+        with open(path) as f:
+            if any(line.split("\t")[1:4:2] == [name, digest] for line in f):
+                return
+    except OSError:
+        pass
+    with open(path, "a") as m:
+        m.write("\t".join([utc(), name, str(size), digest, note]) + "\n")
+
+
+def convert(rel):
+    """Stores the raster as a JPEG XL set and deletes the original, once the set is proven to give it back (marsrover
+    convert-data). True when there is nothing to do or it is done; False when the conversion failed (the original is kept)."""
+    dest = os.path.join(DATA, rel)
+    if os.path.splitext(rel)[1].lower() not in CONVERTIBLE or not os.path.isfile(dest):
+        return True
+    if jxlset.marsrover() is None or not jxlset.tools_available():
+        log("%s stays as it is: converting it to JPEG XL needs the game (make release) and the libjxl tools cjxl and djxl" % rel)
+        return True
+    log("converting %s to JPEG XL (marsrover convert-data)" % rel)
+    done = jxlset.convert_data(DATA, rel)
+    if jxlset.whole(dest) is not None:
+        note_manifest(rel)
+    if not done:
+        log("FAILED the conversion of %s (the original is kept)" % rel)
+    return done
+
+
 def main():
     global DATA
     args = sys.argv[1:]
     if "-h" in args or "--help" in args:
         print(__doc__.strip())
         return 0
-    conns, listing, words = 12, False, []
+    conns, listing, words, converting = 12, False, [], True
     i = 0
     while i < len(args):
         a = args[i]
@@ -346,6 +397,9 @@ def main():
         elif a == "--list":
             listing = True
             i += 1
+        elif a == "--no-convert":
+            converting = False
+            i += 1
         elif a.startswith("-"):
             print("unknown option %s (see --help)" % a, file=sys.stderr)
             return 2
@@ -362,8 +416,15 @@ def main():
         print("data folder: " + DATA)
         for url, rel in todo:
             path = os.path.join(DATA, rel)
-            print("%-8s %s\n         %s" % ("present" if os.path.isfile(path) and os.path.getsize(path) > 0 else "missing", rel, url))
+            if os.path.isfile(path) and os.path.getsize(path) > 0:
+                state = "present"
+            elif jxlset.present(path):
+                state = "JPEG XL"
+            else:
+                state = "missing"
+            print("%-8s %s\n         %s" % (state, rel, url))
         return 0
+    unconverted = []
     for attempt in range(1, 4):
         failed = []
         for url, rel in todo:
@@ -375,9 +436,14 @@ def main():
             except Exception as e:
                 log("FAILED %s: %s" % (rel, e))
                 failed.append((url, rel))
+                continue
+            if converting and rel not in unconverted and not convert(rel):
+                unconverted.append(rel)
         if not failed:
             log("all %d files complete" % len(todo))
-            return 0
+            if unconverted:
+                log("%d raster files could not be converted to JPEG XL and stay as they are: %s" % (len(unconverted), " ".join(unconverted)))
+            return 1 if unconverted else 0
         todo = failed
         log("pass %d finished, %d failed, retrying in 60 s" % (attempt, len(failed)))
         time.sleep(60)

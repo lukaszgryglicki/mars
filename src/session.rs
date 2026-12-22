@@ -223,6 +223,9 @@ fn run(assets: &Assets, req: Request, job: &Job) -> Result<Loaded, String> {
     }
     // 2. map windows and terrain generator
     job.say("reading the elevation and colour maps");
+    // this game is made from every tile that is here now, the one that was just fetched included: none of them arrives
+    // while it runs (see `TileSet`)
+    assets.geo.ctx.begin_game();
     let anchor = match &req {
         Request::New { spec, .. } => (spec.lon, spec.lat),
         Request::Resume(st) => st.anchor,

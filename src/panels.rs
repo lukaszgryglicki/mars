@@ -331,7 +331,15 @@ pub fn system(d: &mut Draw, g: &mut Game) {
     panel(c, dl, "5 m CTX IMAGERY AND OTHER MAP DATA");
     let here = crate::ctx::TileId::containing(pose.lon, pose.lat);
     let ready = here.is_some_and(|t| g.assets.geo.ctx.is_ready(t));
-    txt(c, dl.x + 8, dl.y + 10, &format!("Tile under the rover: {}  {}", here.map_or("-".to_string(), |t| t.name()), if ready { "5 m imagery available" } else { "not downloaded: using the Viking colour map and procedural detail" }), if ready { pal::GREEN } else { pal::AMBER });
+    let in_use = here.is_some_and(|t| g.terrain.gen.tiles.contains(t));
+    let (state, colour) = if in_use {
+        ("5 m imagery in use", pal::GREEN)
+    } else if ready {
+        ("5 m imagery has arrived: it is worked into the ground as you drive on", pal::CYAN)
+    } else {
+        ("not downloaded: using the Viking colour map and procedural detail", pal::AMBER)
+    };
+    txt(c, dl.x + 8, dl.y + 10, &format!("Tile under the rover: {}  {}", here.map_or("-".to_string(), |t| t.name()), state), colour);
     for (i, (t, text)) in downloads.iter().enumerate().take(5) {
         txt(c, dl.x + 8, dl.y + 28 + i as i32 * 14, &format!("{}  {}", t.name(), text), pal::CYAN);
     }

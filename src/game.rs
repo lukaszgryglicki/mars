@@ -4,7 +4,7 @@
 use crate::astro::{az_el, Astro};
 use crate::audio::SoundParams;
 use crate::chaos::Chaos;
-use crate::ctx::{Stage, TileId};
+use crate::ctx::{Stage, TileId, FRESH_KEEP_M};
 use crate::env::{declination, Site};
 use crate::ground::{Ground, PlanetGround};
 use crate::mapview::MapState;
@@ -40,6 +40,10 @@ pub const MAX_SPEED_KMH: f64 = 25.0;
 pub const MIN_SPEED_KMH: f64 = 0.72;
 /// The drawn terrain is rebuilt around the rover when it is this far (times 1.2) from the centre of its map windows.
 const REBASE_DRAWN_M: f64 = 25_000.0;
+/// A tile whose download failed is asked for again after this long (game seconds).
+const PREFETCH_RETRY_S: f64 = 600.0;
+/// How long the ground takes to build, as long as no ground has been built yet (s).
+const BUILD_SECS_GUESS: f64 = 5.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -240,6 +244,7 @@ struct RebaseJob {
     gen: u64,
     /// The randomness the terrain of the job is built with.
     chaos: Chaos,
+    started: std::time::Instant,
 }
 
 pub struct Game {
@@ -283,9 +288,12 @@ pub struct Game {
     rebase_retry_at: f64,
     prefetch: HashMap<TileId, f64>,
     prefetch_at: f64,
-    /// The imagery store's tile count when last looked at: a new tile means the drawn ground can be refined.
-    ctx_epoch: u64,
     refresh_terrain: bool,
+    /// How long the last ground took to build (s): the rover drives on while it is being built.
+    build_secs: f64,
+    /// How often a finished ground was built again because the rover had driven out of the place where it leaves the
+    /// ground alone (see `ctx::TileSet`).
+    guard_tries: u32,
     slow_frames: u32,
     fast_frames: u32,
 }
@@ -294,7 +302,6 @@ impl Game {
     pub fn new(assets: Arc<Assets>, loaded: Loaded) -> Game {
         let Loaded { sim, terrain } = loaded;
         let heading = sim.view_pose().heading as f64;
-        let ctx_epoch = assets.geo.ctx.epoch();
         Game {
             assets,
             sim,
@@ -329,8 +336,9 @@ impl Game {
             rebase_retry_at: 0.0,
             prefetch: HashMap::new(),
             prefetch_at: -100.0,
-            ctx_epoch,
             refresh_terrain: false,
+            build_secs: BUILD_SECS_GUESS,
+            guard_tries: 0,
             slow_frames: 0,
             fast_frames: 0,
         }
@@ -391,12 +399,30 @@ impl Game {
                 }
                 match job.result.lock().ok().and_then(|mut r| r.take()) {
                     Some(Ok((ground, terrain))) => {
+                        self.build_secs = (0.5 * self.build_secs + 0.5 * job.started.elapsed().as_secs_f64()).clamp(1.0, 60.0);
+                        // The rover has driven on while the ground was built. A tile that this ground takes in must not count
+                        // at the place where the rover is now (see `ctx::TileSet`), or the ground would change under it:
+                        // it is built again around the place the rover is going to be at.
+                        let p = self.sim.truth_pose();
+                        let arrived: Vec<TileId> = ground
+                            .generator()
+                            .map(|g| g.tiles.fresh().iter().filter(|f| !self.terrain.gen.tiles.contains(f.tile) && dist_bearing(f.lon, f.lat, p.lon, p.lat).0 > 0.6 * FRESH_KEEP_M).map(|f| f.tile).collect())
+                            .unwrap_or_default();
+                        if !arrived.is_empty() && self.guard_tries < 3 {
+                            self.guard_tries += 1;
+                            let (lon, lat) = destination(p.lon, p.lat, p.heading as f64, p.speed as f64 * self.build_secs);
+                            self.assets.geo.ctx.reanchor(&arrived, lon, lat);
+                            self.refresh_terrain = true;
+                            return;
+                        }
+                        self.guard_tries = 0;
                         self.sim.install_ground(ground);
                         // this one is the picture's own doing: it is not a reason to build the picture again
                         let _ = self.sim.take_rebased();
                         self.terrain = terrain;
                         self.cond = None;
                         self.map.forget();
+                        self.dirty = true;
                     }
                     Some(Err(e)) => {
                         self.say(&format!("terrain rebuild failed: {}", e));
@@ -432,7 +458,7 @@ impl Game {
         }
         if let Some((lon, lat)) = request {
             let chaos = self.sim.chaos;
-            let job = Arc::new(RebaseJob { result: Mutex::new(None), done: AtomicBool::new(false), gen: self.sim.ground_gen(), chaos });
+            let job = Arc::new(RebaseJob { result: Mutex::new(None), done: AtomicBool::new(false), gen: self.sim.ground_gen(), chaos, started: std::time::Instant::now() });
             let (j, assets) = (job.clone(), self.assets.clone());
             std::thread::spawn(move || {
                 let r = build_world(&assets, chaos, anchor, lon, lat);
@@ -477,19 +503,32 @@ impl Game {
     #[cfg(test)]
     pub(crate) fn inject_finished_rebase(&mut self, built: (Arc<dyn Ground>, Terrain), gen: u64) {
         let chaos = self.sim.chaos;
-        self.rebase = Some(Arc::new(RebaseJob { result: Mutex::new(Some(Ok(built))), done: AtomicBool::new(true), gen, chaos }));
+        self.rebase = Some(Arc::new(RebaseJob { result: Mutex::new(Some(Ok(built))), done: AtomicBool::new(true), gen, chaos, started: std::time::Instant::now() }));
     }
 
-    /// Starts the download of the CTX tiles around the rover when it nears them (or stands on one that is missing).
+    /// Takes in the 5 m imagery that has arrived, and starts the download of the CTX tiles around the rover when it
+    /// nears them (or stands on one that is missing): the tile under the rover first, the others in the order they were
+    /// asked for. The ground is built again for a tile that has arrived, and what the rover stands on does not change
+    /// (see `ctx::TileSet`).
     fn prefetch_neighbours(&mut self) {
         let p = self.sim.truth_pose();
         let ctx = self.assets.geo.ctx.clone();
         ctx.notice_arrivals();
-        if ctx.epoch() != self.ctx_epoch {
-            self.ctx_epoch = ctx.epoch();
+        // the place the ground is going to be put in use at: the rover drives on while it is built
+        let (alon, alat) = destination(p.lon, p.lat, p.heading as f64, p.speed as f64 * self.build_secs);
+        let arrived = ctx.take_in(alon, alat);
+        if !arrived.is_empty() {
             self.refresh_terrain = true;
+            let names: Vec<String> = arrived.iter().map(|t| t.name()).collect();
+            for t in &arrived {
+                self.prefetch.remove(t);
+            }
+            self.say(&format!("5 m imagery {} is here: it shows beyond {:.0} m from you, and nearer as you drive on", names.join(", "), FRESH_KEEP_M));
         }
-        let (dlat, dlon) = (8000.0 / M_PER_DEG, 8000.0 / (M_PER_DEG * (p.lat * DEG).cos().abs().max(0.05)));
+        // how far ahead tiles are asked for: 8 km, and what the rover covers in half an hour when it is fast
+        let reach = (p.speed as f64 * 1800.0).clamp(8_000.0, 25_000.0);
+        let (dlat, dlon) = (reach / M_PER_DEG, reach / (M_PER_DEG * (p.lat * DEG).cos().abs().max(0.05)));
+        let here = TileId::containing(p.lon, p.lat);
         let mut wanted: Vec<TileId> = Vec::new();
         for (a, b) in [(0.0, 0.0), (dlon, 0.0), (-dlon, 0.0), (0.0, dlat), (0.0, -dlat), (dlon, dlat), (-dlon, dlat), (dlon, -dlat), (-dlon, -dlat)] {
             if let Some(t) = TileId::containing(p.lon + a, p.lat + b) {
@@ -502,27 +541,43 @@ impl Game {
             if ctx.is_ready(t) {
                 continue;
             }
+            if ctx.is_offline() {
+                if !self.prefetch.contains_key(&t) {
+                    self.prefetch.insert(t, self.real_t);
+                    self.say(&format!("5 m imagery {} is not here and nothing is downloaded (offline): the 232 m map is used", t.name()));
+                }
+                continue;
+            }
             let retry = match self.prefetch.get(&t) {
                 None => true,
-                Some(at) => ctx.job(t).is_some_and(|j| j.stage() == Stage::Failed) && self.real_t - at > 600.0,
+                Some(at) => ctx.job(t).is_none_or(|j| j.stage() == Stage::Failed) && self.real_t - at > PREFETCH_RETRY_S,
             };
             if retry {
                 self.prefetch.insert(t, self.real_t);
-                let _ = ctx.ensure(t);
+                let _ = if Some(t) == here { ctx.ensure_first(t) } else { ctx.ensure(t) };
                 self.say(&format!("downloading 5 m imagery {} in the background", t.name()));
+            } else if Some(t) == here {
+                // asked for as a neighbour earlier, and the rover is on it now
+                ctx.prioritize(t);
             }
         }
     }
 
-    /// Tiles being fetched in the background with their progress text.
+    /// Tiles that are fetched in the background, or that could not be, with what is going on.
     pub fn downloads(&self) -> Vec<(TileId, String)> {
         let ctx = &self.assets.geo.ctx;
         let mut v: Vec<(TileId, String)> = self
             .prefetch
-            .keys()
-            .filter_map(|t| {
-                let j = ctx.job(*t)?;
-                Some((*t, format!("{} {:.0}%", j.label(), j.fraction() * 100.0)))
+            .iter()
+            .filter(|(t, _)| !ctx.is_ready(**t))
+            .map(|(t, at)| {
+                let text = match ctx.job(*t) {
+                    Some(j) if j.stage() == Stage::Failed => format!("{}, asks again in {:.0} min", j.label(), ((PREFETCH_RETRY_S - (self.real_t - at)).max(0.0) / 60.0).ceil()),
+                    Some(j) => format!("{} {:.0}%", j.label(), j.fraction() * 100.0),
+                    None if ctx.is_offline() => "offline: not downloaded, the 232 m map is used".to_string(),
+                    None => "waiting".to_string(),
+                };
+                (*t, text)
             })
             .collect();
         v.sort_by_key(|(t, _)| t.name());
@@ -855,6 +910,9 @@ pub fn build_world(assets: &Assets, chaos: Chaos, anchor: (f64, f64), lon: f64, 
     let ground: Arc<dyn Ground> = Arc::new(PlanetGround::new(gen));
     Ok((ground, terrain))
 }
+
+#[cfg(test)]
+mod ctx_flow;
 
 #[cfg(test)]
 mod tests {

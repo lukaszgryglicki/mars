@@ -19,7 +19,7 @@ use crate::mosaic::{self, Index, Kind, Layout, Mosaic, Plan, Tile, Verified};
 use crate::stars;
 use crate::tiff::Tiff;
 use std::fs;
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -61,7 +61,10 @@ pub const SKY: Policy = Policy { kind: Kind::Lossy, distance: 0.3, effort: 7, ru
 /// What is done with a raster, by where it is in the data folder (`rel` is the path below it, with `/`).
 pub fn policy(rel: &str) -> Policy {
     let name = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
-    if name.contains("lola_albedo") || name.starts_with("gibs_viirs_bt_") || name.ends_with("_tday.png") || name.ends_with("_tnight.png") {
+    if matches!(extension(Path::new(&name)).as_str(), "jpg" | "jpeg" | "fits" | "fit" | "fts") {
+        // a JPEG file is not decoded and a FITS image is numbers: both are stored without any change
+        DATA
+    } else if name.contains("lola_albedo") || name.starts_with("gibs_viirs_bt_") || name.ends_with("_tday.png") || name.ends_with("_tnight.png") {
         // measurements wherever they lie: the albedo of the Moon, the brightness temperatures of Earth, the maps of
         // the temperatures of the bodies
         DATA
@@ -212,10 +215,14 @@ impl Source for PngSource {
     }
 }
 
+fn extension(path: &Path) -> String {
+    path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default()
+}
+
 fn open_source(path: &Path, budget: u64) -> io::Result<Box<dyn Source>> {
-    match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
-        Some("tif") | Some("tiff") => Ok(Box::new(TiffSource::open(path)?)),
-        Some("png") => Ok(Box::new(PngSource::open(path, budget)?)),
+    match extension(path).as_str() {
+        "tif" | "tiff" => Ok(Box::new(TiffSource::open(path)?)),
+        "png" => Ok(Box::new(PngSource::open(path, budget)?)),
         _ => Err(unsupported("a kind of picture that is not converted")),
     }
 }
@@ -281,7 +288,7 @@ impl Job<'_> {
         if (img.w, img.h, img.bits as u16, img.channels) != (tw, th, l.bits, c + alpha as usize) {
             return Err(bad(format!("tile {} does not decode to the picture it was made from", name)));
         }
-        let back = mosaic::as_rows(img, c, l.nodata, self.offset);
+        let back = mosaic::as_rows(img, c, l.nodata, self.offset, self.policy.kind == Kind::Lossy);
         let (mean_error, max_error) = compare(&crop, &back, l, self.policy.kind)?;
         Ok(Tile { bytes: fs::metadata(&finished)?.len(), alpha, mean_error, max_error })
     }
@@ -383,10 +390,6 @@ fn shown(distance: f32) -> f64 {
 const SKY_MAX_MEAN_ERROR: f64 = 2.5;
 const SKY_MAX_ERROR: u32 = 64;
 
-fn is_exr(path: &Path) -> bool {
-    path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("exr"))
-}
-
 /// Decodes the tile of a star map set and compares the picture the game makes of it (`stars::build_milkyway`) with the
 /// one it makes of the original: the mean and the largest difference of the 8 bit samples must stay within bounds.
 /// `work` is a folder for the pictures that are made on the way.
@@ -417,6 +420,82 @@ fn exr_proof(original: &Path, tile: &Path, work: &Path, threads: u8) -> io::Resu
     Ok(Verified { exact: false, mean_error: mean, max_error: max, samples })
 }
 
+/// What a set of one tile says of itself once its tile is made and proven (see `one_tile_set`).
+struct Made {
+    kind: Kind,
+    distance: f32,
+    effort: u8,
+    layout: Layout,
+    verified: Verified,
+    /// Files that belong to the set besides its tile: their names and what is in them.
+    companions: Vec<(&'static str, Vec<u8>)>,
+}
+
+/// A set of one tile, for the pictures that are not cut up (the star map, a JPEG picture, a floating point image).
+/// `make` is given the path its tile is to be written to, a folder for scratch files and the number of threads, and
+/// returns what it proved of the tile; the folder gets its name only after that, as for any set.
+fn one_tile_set(path: &Path, opts: &Options, make: impl FnOnce(&Path, &Path, u8) -> io::Result<Made>) -> io::Result<Summary> {
+    let set = mosaic::set_path(path);
+    let out = partial_dir(&set);
+    let _ = fs::remove_dir_all(&out);
+    let work = out.join("_work");
+    fs::create_dir_all(&work)?;
+    let threads = opts.jobs.clamp(1, 8) as u8;
+    let finish = (|| -> io::Result<Summary> {
+        let tile = out.join(mosaic::tile_name(0, 0, 0));
+        let made = make(&tile, &work, threads)?;
+        let bytes = fs::metadata(&tile)?.len();
+        for (name, content) in &made.companions {
+            fs::write(out.join(name), content)?;
+        }
+        let index = Index {
+            source: path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+            source_bytes: fs::metadata(path)?.len(),
+            kind: made.kind,
+            distance: shown(made.distance),
+            effort: made.effort,
+            layout: made.layout,
+            offset: 0,
+            depth: 0,
+            tiles: vec![Tile { bytes, alpha: false, mean_error: made.verified.mean_error, max_error: made.verified.max_error }],
+            verified: Some(made.verified.clone()),
+            complete: true,
+            workers: 1,
+            budget: opts.budget,
+        };
+        let _ = fs::remove_dir_all(&work);
+        index.write(&out)?;
+        if set.exists() {
+            fs::remove_dir_all(&set)?;
+        }
+        fs::rename(&out, &set)?;
+        Ok(Summary { source_bytes: index.source_bytes, set_bytes: bytes, kind: made.kind, depth: 0, tiles: 1, verified: made.verified })
+    })();
+    if finish.is_err() {
+        let _ = fs::remove_dir_all(&out);
+    }
+    finish
+}
+
+/// Whether two files are the same, byte for byte.
+fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
+    if fs::metadata(a)?.len() != fs::metadata(b)?.len() {
+        return Ok(false);
+    }
+    let (mut fa, mut fb) = (BufReader::with_capacity(1 << 20, fs::File::open(a)?), BufReader::with_capacity(1 << 20, fs::File::open(b)?));
+    let (mut x, mut y) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+    loop {
+        let n = fa.read(&mut x)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        fb.read_exact(&mut y[..n])?;
+        if x[..n] != y[..n] {
+            return Ok(false);
+        }
+    }
+}
+
 /// The Milky Way map (OpenEXR, 16 bit floating point, 16384 x 8192) is a picture too: `cjxl` makes a lossy JPEG XL of it
 /// straight from the EXR, kept as a set of one tile. Its samples are floating point, so `mosaic` does not read it; the
 /// game reduces it with `stars::build_milkyway` when its own picture is missing. The proof is that reduction (`exr_proof`).
@@ -428,64 +507,197 @@ fn convert_exr(path: &Path, policy: Policy, opts: &Options, log: &dyn Fn(&str)) 
         return Err(unsupported("a picture this big is not converted within the memory budget"));
     }
     let layout = Layout { width: w, height: h, channels: 3, bits: 16, sample_format: 3, nodata: None, pixel_scale: None, tiepoint: None };
-    let set = mosaic::set_path(path);
-    let out = partial_dir(&set);
-    let _ = fs::remove_dir_all(&out);
-    let work = out.join("_work");
-    fs::create_dir_all(&work)?;
-    let threads = opts.jobs.clamp(1, 8) as u8;
-    let started = Instant::now();
-    log(&format!("  {}x{} floating point picture, lossy, distance {}: one tile, {} threads", w, h, policy.distance, threads));
-    let finish = (|| -> io::Result<Summary> {
-        let tile = out.join(mosaic::tile_name(0, 0, 0));
-        let part = out.join("q.part");
+    one_tile_set(path, opts, |tile, work, threads| {
+        let started = Instant::now();
+        log(&format!("  {}x{} floating point picture, lossy, distance {}: one tile, {} threads", w, h, policy.distance, threads));
+        let part = tile.with_extension("part");
         let status = jxl::spawn_encode_q(path, &part, Quality::Distance(policy.distance), policy.effort, threads, Stdio::null())?.wait()?;
         if !status.success() {
             return Err(bad(format!("the encoder failed ({})", status)));
         }
-        fs::rename(&part, &tile)?;
+        fs::rename(&part, tile)?;
         log(&format!("  made in {:.0} s; decoding it and reducing both pictures the way the game does", started.elapsed().as_secs_f64()));
-        let verified = exr_proof(path, &tile, &work, threads)?;
-        let bytes = fs::metadata(&tile)?.len();
-        let index = Index {
-            source: path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
-            source_bytes: fs::metadata(path)?.len(),
-            kind: Kind::Lossy,
-            distance: shown(policy.distance),
-            effort: policy.effort,
-            layout: layout.clone(),
-            offset: 0,
-            depth: 0,
-            tiles: vec![Tile { bytes, alpha: false, mean_error: verified.mean_error, max_error: verified.max_error }],
-            verified: Some(verified.clone()),
-            complete: true,
-            workers: 1,
-            budget: opts.budget,
-        };
-        let _ = fs::remove_dir_all(&work);
-        index.write(&out)?;
-        if set.exists() {
-            fs::remove_dir_all(&set)?;
-        }
-        fs::rename(&out, &set)?;
-        Ok(Summary { source_bytes: index.source_bytes, set_bytes: bytes, kind: Kind::Lossy, depth: 0, tiles: 1, verified })
-    })();
-    if finish.is_err() {
-        let _ = fs::remove_dir_all(&out);
+        let verified = exr_proof(path, tile, work, threads)?;
+        Ok(Made { kind: Kind::Lossy, distance: policy.distance, effort: policy.effort, layout, verified, companions: Vec::new() })
+    })
+}
+
+/// Width, height and number of components of a JPEG picture of 8 bit samples, read from its frame header.
+fn jpeg_size(path: &Path) -> io::Result<(usize, usize, usize)> {
+    let not_read = || unsupported("not a JPEG picture of 8 bit samples, grey or colour");
+    let mut f = BufReader::new(fs::File::open(path)?);
+    let mut soi = [0u8; 2];
+    if f.read_exact(&mut soi).is_err() || soi != [0xFF, 0xD8] {
+        return Err(not_read());
     }
-    finish
+    // the next marker: 0xFF and then its code (more 0xFF bytes are padding)
+    let marker = |f: &mut BufReader<fs::File>| -> Option<u8> {
+        let mut b = [0u8; 1];
+        loop {
+            f.read_exact(&mut b).ok()?;
+            if b[0] == 0xFF {
+                while b[0] == 0xFF {
+                    f.read_exact(&mut b).ok()?;
+                }
+                return Some(b[0]);
+            }
+        }
+    };
+    loop {
+        match marker(&mut f).ok_or_else(not_read)? {
+            0x00 | 0x01 | 0xD0..=0xD8 => continue,
+            // the picture ends, or its data begins, before there was a frame header
+            0xD9 | 0xDA => return Err(not_read()),
+            code => {
+                let mut len = [0u8; 2];
+                f.read_exact(&mut len).map_err(|_| not_read())?;
+                let len = u16::from_be_bytes(len) as usize;
+                let mut seg = vec![0u8; len.checked_sub(2).ok_or_else(not_read)?];
+                f.read_exact(&mut seg).map_err(|_| not_read())?;
+                if matches!(code, 0xC0..=0xC2) {
+                    if seg.len() < 6 || seg[0] != 8 {
+                        return Err(not_read());
+                    }
+                    let (h, w, c) = (u16::from_be_bytes([seg[1], seg[2]]) as usize, u16::from_be_bytes([seg[3], seg[4]]) as usize, seg[5] as usize);
+                    return if w > 0 && h > 0 && (c == 1 || c == 3) { Ok((w, h, c)) } else { Err(not_read()) };
+                }
+            }
+        }
+    }
+}
+
+/// The JPEG file that `djxl` makes from the tile must be the original, byte for byte.
+fn jpeg_proof(original: &Path, tile: &Path, work: &Path, threads: u8) -> io::Result<()> {
+    let back = work.join("back.jpg");
+    jxl::decode_to_file(tile, &back, threads)?;
+    if !same_bytes(original, &back)? {
+        return Err(bad("the JPEG file made from the set is not the original"));
+    }
+    Ok(())
+}
+
+/// A JPEG picture is already compressed, with loss: the JPEG XL file keeps its data as it is (that is a smaller file, not
+/// a different picture) and gives the very same JPEG file back, which is what the proof checks.
+fn convert_jpeg(path: &Path, opts: &Options, log: &dyn Fn(&str)) -> io::Result<Summary> {
+    let (w, h, channels) = jpeg_size(path)?;
+    one_tile_set(path, opts, |tile, work, threads| {
+        log(&format!("  {}x{} JPEG picture of {} channels: stored without a change, one tile", w, h, channels));
+        let part = tile.with_extension("part");
+        jxl::transcode_jpeg(path, &part, 7, threads)?;
+        fs::rename(&part, tile)?;
+        jpeg_proof(path, tile, work, threads)?;
+        let img = jxl::decode_image(tile)?;
+        if (img.w, img.h, img.bits) != (w, h, 8) || img.channels != channels {
+            return Err(unsupported("the picture of the set is not the picture of the JPEG file"));
+        }
+        let layout = Layout { width: w, height: h, channels, bits: 8, sample_format: 1, nodata: None, pixel_scale: None, tiepoint: None };
+        let verified = Verified { exact: true, mean_error: 0.0, max_error: 0, samples: (w * h * channels) as u64 };
+        Ok(Made { kind: Kind::Lossless, distance: 0.0, effort: 7, layout, verified, companions: Vec::new() })
+    })
+}
+
+const FITS_BLOCK: usize = 2880;
+/// The header of a FITS image, as the set keeps it.
+pub const FITS_HEADER: &str = "fits_header.txt";
+
+/// The header of a FITS file that holds one image of 32 bit floating point samples and nothing else: the length of the
+/// header (in whole blocks), the width and the height.
+fn fits_image(bytes: &[u8]) -> io::Result<(usize, usize, usize)> {
+    let (mut simple, mut bitpix, mut naxis, mut n1, mut n2, mut cards, mut ended) = (false, 0i64, -1i64, 0usize, 0usize, 0usize, false);
+    for card in bytes.chunks_exact(80).take(36 * 64) {
+        cards += 1;
+        let key = String::from_utf8_lossy(&card[..8]).trim_end().to_string();
+        if key == "END" {
+            ended = true;
+            break;
+        }
+        if &card[8..10] != b"= " {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&card[10..]).to_string();
+        let value = text.split('/').next().unwrap_or("").trim();
+        match key.as_str() {
+            "SIMPLE" => simple = value == "T",
+            "BITPIX" => bitpix = value.parse().unwrap_or(0),
+            "NAXIS" => naxis = value.parse().unwrap_or(-1),
+            "NAXIS1" => n1 = value.parse().unwrap_or(0),
+            "NAXIS2" => n2 = value.parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+    if !(ended && simple && bitpix == -32 && naxis == 2 && n1 > 0 && n2 > 0) {
+        return Err(unsupported("not a FITS file with one image of 32 bit floating point samples"));
+    }
+    let head = cards.div_ceil(FITS_BLOCK / 80) * FITS_BLOCK;
+    let data = n1.checked_mul(n2).and_then(|n| n.checked_mul(4)).ok_or_else(|| unsupported("a FITS image of this size"))?;
+    if head.checked_add(data.div_ceil(FITS_BLOCK) * FITS_BLOCK) != Some(bytes.len()) {
+        return Err(unsupported("a FITS file that holds more than its first image, or is cut short"));
+    }
+    Ok((head, n1, n2))
+}
+
+/// The file the set stands for, made from the tile again (header, samples as FITS writes them, padding), must be the
+/// original, byte for byte: so every sample, the NaNs and the signs of the zeros included, has come back.
+fn fits_proof(original: &[u8], head: usize, tile: &Path, work: &Path, threads: u8) -> io::Result<()> {
+    let back = work.join("back.pfm");
+    jxl::decode_to_file(tile, &back, threads)?;
+    let (_, _, rows) = jxl::read_pfm(&back)?;
+    let mut file = original[..head].to_vec();
+    rows.chunks_exact(4).for_each(|s| file.extend_from_slice(&[s[3], s[2], s[1], s[0]]));
+    file.resize(original.len(), 0);
+    if file != original {
+        return Err(bad("the FITS file made from the set is not the original"));
+    }
+    Ok(())
+}
+
+/// A FITS image is numbers (a map of reflectances): they are stored as 32 bit floating point, without any change, in a
+/// set of one tile, with the header of the file kept beside it.
+fn convert_fits(path: &Path, opts: &Options, log: &dyn Fn(&str)) -> io::Result<Summary> {
+    if fs::metadata(path)?.len() > opts.budget / 16 {
+        return Err(unsupported("a FITS image this big is not converted within the memory budget"));
+    }
+    let original = fs::read(path)?;
+    let (head, w, h) = fits_image(&original)?;
+    one_tile_set(path, opts, |tile, work, threads| {
+        log(&format!("  {}x{} FITS image of 32 bit floating point samples: lossless, one tile", w, h));
+        let mut rows = Vec::with_capacity(w * h * 4);
+        original[head..head + w * h * 4].chunks_exact(4).for_each(|s| rows.extend_from_slice(&[s[3], s[2], s[1], s[0]]));
+        let pfm = work.join("q.pfm");
+        jxl::write_pfm(&pfm, w, h, &rows)?;
+        let part = tile.with_extension("part");
+        let status = jxl::spawn_encode_q(&pfm, &part, Quality::Lossless, 7, threads, Stdio::null())?.wait()?;
+        if !status.success() {
+            return Err(bad(format!("the encoder failed ({})", status)));
+        }
+        fs::rename(&part, tile)?;
+        fits_proof(&original, head, tile, work, threads)?;
+        let layout = Layout { width: w, height: h, channels: 1, bits: 32, sample_format: 3, nodata: None, pixel_scale: None, tiepoint: None };
+        let verified = Verified { exact: true, mean_error: 0.0, max_error: 0, samples: (w * h) as u64 };
+        Ok(Made { kind: Kind::Lossless, distance: 0.0, effort: 7, layout, verified, companions: vec![(FITS_HEADER, original[..head].to_vec())] })
+    })
 }
 
 /// Reads a set that an earlier run made back against the original once more, as the last check before the original is
 /// deleted.
 fn reverify(path: &Path, set: &Path, index: &Index, opts: &Options) -> io::Result<Verified> {
-    if !is_exr(path) {
+    let ext = extension(path);
+    if !matches!(ext.as_str(), "exr" | "jpg" | "jpeg" | "fits" | "fit" | "fts") {
         return verify(set, &*open_source(path, opts.budget)?, index.kind);
     }
     let work = partial_dir(set).join("_work");
     let _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&work)?;
-    let proof = exr_proof(path, &set.join(mosaic::tile_name(0, 0, 0)), &work, opts.jobs.clamp(1, 8) as u8);
+    let (tile, threads) = (set.join(mosaic::tile_name(0, 0, 0)), opts.jobs.clamp(1, 8) as u8);
+    let proof = match ext.as_str() {
+        "exr" => exr_proof(path, &tile, &work, threads),
+        "jpg" | "jpeg" => jpeg_proof(path, &tile, &work, threads).map(|_| index.verified.clone().unwrap_or(Verified { exact: true, mean_error: 0.0, max_error: 0, samples: 0 })),
+        _ => fs::read(path).and_then(|bytes| {
+            let (head, _, _) = fits_image(&bytes)?;
+            fits_proof(&bytes, head, &tile, &work, threads)?;
+            Ok(index.verified.clone().unwrap_or(Verified { exact: true, mean_error: 0.0, max_error: 0, samples: 0 }))
+        }),
+    };
     let _ = fs::remove_dir_all(partial_dir(set));
     proof
 }
@@ -493,8 +705,11 @@ fn reverify(path: &Path, set: &Path, index: &Index, opts: &Options) -> io::Resul
 /// Converts one raster into the set next to it (`mosaic::set_path`) and proves the set good. The original is not
 /// touched.
 fn convert_one(path: &Path, policy: Policy, opts: &Options, log: &dyn Fn(&str)) -> io::Result<Summary> {
-    if is_exr(path) {
-        return convert_exr(path, policy, opts, log);
+    match extension(path).as_str() {
+        "exr" => return convert_exr(path, policy, opts, log),
+        "jpg" | "jpeg" => return convert_jpeg(path, opts, log),
+        "fits" | "fit" | "fts" => return convert_fits(path, opts, log),
+        _ => {}
     }
     let source = open_source(path, opts.budget)?;
     let l = source.layout().clone();
@@ -635,7 +850,7 @@ pub struct Outcome {
     pub deleted: bool,
 }
 
-const EXTENSIONS: [&str; 4] = ["tif", "tiff", "png", "exr"];
+const EXTENSIONS: [&str; 9] = ["tif", "tiff", "png", "exr", "jpg", "jpeg", "fits", "fit", "fts"];
 
 /// The rasters of the data folder that are converted: files of these kinds outside the folders of the tile stores, the
 /// scratch folder and the sets themselves, as paths below the folder (with `/`), sorted.
@@ -966,7 +1181,7 @@ mod tests {
 
     #[test]
     fn what_the_pixels_mean_decides_between_lossy_and_lossless() {
-        for rel in [DEM_FILE, THEMIS_DAY_FILE, THEMIS_NIGHT_FILE, "bodies/moon/lola_albedo_1064nm_10ppd.tif", "bodies/maps/moon_tday.png", "bodies/maps/earth_tnight.png", "bodies/maps/gibs_viirs_bt_i5_day_20210621.png", "elsewhere/unknown.tif"] {
+        for rel in [DEM_FILE, THEMIS_DAY_FILE, THEMIS_NIGHT_FILE, "bodies/moon/lola_albedo_1064nm_10ppd.tif", "bodies/maps/moon_tday.png", "bodies/maps/earth_tnight.png", "bodies/maps/gibs_viirs_bt_i5_day_20210621.png", "elsewhere/unknown.tif", "bodies/earth/truecolor.jpg", "bodies/jupiter/opal_2017a_f467m.fits"] {
             assert_eq!(policy(rel).kind, Kind::Lossless, "{}", rel);
         }
         for rel in [MDIM_FILE, "bodies/mercury/mercury_color.tif", "bodies/maps/mars_nir.png", "sky/milkyway_4k.png", "sky/milkyway_2020_16k.exr"] {
@@ -985,7 +1200,7 @@ mod tests {
         for rel in ["dem/a.tif", "imagery/B.TIF", "bodies/maps/x.png", "sky/m.exr", "bodies/z.TIFF", "ctx/E1_N1/ov.png", "ctx/c.tif", "dem/a.jxlset/q.png", "bodies/y.jxlset.partial/q.png", "bodies/_work/t.tif", "bodies/note.txt", "bodies/c.jpg", "bodies/atlas.fits"] {
             put(&dir, rel, b"x");
         }
-        assert_eq!(discover(&dir), ["bodies/maps/x.png", "bodies/z.TIFF", "dem/a.tif", "imagery/B.TIF", "sky/m.exr"]);
+        assert_eq!(discover(&dir), ["bodies/atlas.fits", "bodies/c.jpg", "bodies/maps/x.png", "bodies/z.TIFF", "dem/a.tif", "imagery/B.TIF", "sky/m.exr"]);
         fs::create_dir_all(dir.join("bodies/maps/q.jxlset")).unwrap();
         assert_eq!(sets(&dir), ["bodies/maps/q.jxlset", "dem/a.jxlset"]);
         fs::remove_dir_all(dir).ok();
@@ -1086,6 +1301,370 @@ mod tests {
         assert_reads(&set("unknown/lzw_planar.tif"), &lzw(true), (40, 12), 3);
         assert_reads(&set("unknown/lzw_gray16.tif"), &lzw(false), (40, 12), 2);
         assert_eq!(Mosaic::open(&set("imagery/themis_like.tif")).unwrap().layout().nodata, Some(0.0));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_picture_is_stored_lossy_within_bounds_and_the_pixels_without_data_stay_without_data() {
+        if !tools() {
+            return;
+        }
+        let dir = folder("lossy");
+        let (w, h) = (130usize, 97usize);
+        // a map of a body: textured ground, a block with no data (0) and valid pixels of 1 and 2 right beside it
+        let grey: Vec<u8> = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                match (x, y) {
+                    (0..=29, 0..=39) => 0,
+                    (30, _) => 1,
+                    (31, _) => 2,
+                    _ => (60.0 + 80.0 * ((x as f32 / 9.0).sin() * (y as f32 / 7.0).cos()) + (noise(i) % 9) as f32) as u8,
+                }
+            })
+            .collect();
+        let rgb: Vec<u8> = (0..w * h * 3).map(|i| (128.0 + 90.0 * ((i / 3 % w) as f32 / (6 + i % 3) as f32).sin() * ((i / 3 / w) as f32 / 11.0).cos() + (noise(i) % 7) as f32) as u8).collect();
+        put(&dir, "bodies/titan/titan.tif", &with_nodata(make_tiff(w, h, 8, 1, &grey), "0"));
+        put(&dir, "imagery/Mars_Viking_MDIM21_x.tif", &make_tiff(w, h, 8, 3, &rgb));
+        let out = run(&dir, &[], &options(2000), &quiet);
+        assert_eq!(out.len(), 2);
+        for o in &out {
+            let s = summary(o);
+            assert!(s.kind == Kind::Lossy && !s.verified.exact && o.deleted, "{}", o.rel);
+            assert!(s.verified.mean_error <= LOSSY_MAX_MEAN_ERROR && s.verified.max_error <= LOSSY_MAX_ERROR, "{}: {:?}", o.rel, s.verified);
+            assert!(s.set_bytes < s.source_bytes, "{}: the set is not smaller", o.rel);
+        }
+        // the pixels without data are exactly those, and a valid pixel never comes back as one without data
+        let titan = dir.join("bodies/titan/titan.tif");
+        let (set, index) = mosaic::whole_set(&titan).unwrap();
+        let back = Mosaic::open(&set).unwrap().read_all().unwrap();
+        assert!(grey.iter().zip(&back).all(|(a, b)| (*a == 0) == (*b == 0)), "no data and data got mixed up");
+        let err: f64 = grey.iter().zip(&back).filter(|(a, _)| **a != 0).map(|(a, b)| (*a as f64 - *b as f64).abs()).sum::<f64>() / grey.iter().filter(|a| **a != 0).count() as f64;
+        assert!(err < 3.0, "mean error {}", err);
+        // only the tiles that have such pixels carry the alpha channel that marks them
+        assert!(index.tiles.iter().any(|t| t.alpha) && index.tiles.iter().any(|t| !t.alpha), "{:?}", index.tiles);
+        assert_eq!(index.layout.nodata, Some(0.0));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn what_cannot_be_stored_exactly_is_kept_and_a_failed_conversion_leaves_the_original_alone() {
+        if !tools() {
+            return;
+        }
+        let dir = folder("kept");
+        // 32 bit samples, 16 bit colour and a file that is no picture at all: kept as they are, with the reason
+        let wide = put(&dir, "unknown/wide.tif", &make_tiff(8, 6, 32, 1, &[7u8; 8 * 6 * 4]));
+        write_png(&dir.join("unknown/deep.png"), (4, 4), png::ColorType::Rgb, png::BitDepth::Sixteen, &[0u8; 4 * 4 * 6]);
+        let junk = put(&dir, "unknown/junk.tif", b"not a picture at all");
+        let out = run(&dir, &[], &options(u64::MAX), &quiet);
+        assert_eq!(out.len(), 3);
+        for o in &out {
+            assert!(matches!(&o.status, Status::Kept(why) if !why.is_empty()) && !o.deleted, "{}: {:?}", o.rel, o.status);
+        }
+        assert!(wide.exists() && junk.exists() && dir.join("unknown/deep.png").exists());
+        assert!(sets(&dir).is_empty() && !dir.join("unknown/wide.jxlset.partial").exists());
+        // too little memory for any cut: failed, the original is kept and nothing is left behind
+        let small = put(&dir, "other/small.tif", &make_tiff(16, 16, 8, 1, &[3u8; 256]));
+        let out = run(&dir, &["small".to_string()], &Options { budget: 1 << 20, ..options(u64::MAX) }, &quiet);
+        assert!(matches!(&out[0].status, Status::Failed(why) if why.contains("does not fit")), "{:?}", out[0].status);
+        assert!(small.exists() && sets(&dir).is_empty() && !dir.join("other/small.jxlset.partial").exists());
+        // two pictures that would share a set are not mixed up
+        put(&dir, "same/a.tif", &make_tiff(8, 8, 8, 1, &[1u8; 64]));
+        write_png(&dir.join("same/a.png"), (8, 8), png::ColorType::Grayscale, png::BitDepth::Eight, &[2u8; 64]);
+        let out = run(&dir, &["same/".to_string()], &options(u64::MAX), &quiet);
+        assert!(out.iter().filter(|o| matches!(o.status, Status::Failed(_))).count() == 1 && out.iter().filter(|o| matches!(o.status, Status::Converted(_))).count() == 1, "{:?}", out);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_set_counts_only_when_it_is_whole_and_an_interrupted_conversion_is_not_one() {
+        if !tools() {
+            return;
+        }
+        let dir = folder("whole");
+        let (w, h) = (40usize, 30usize);
+        let data: Vec<u8> = (0..w * h).map(|i| (noise(i) % 256) as u8).collect();
+        let path = put(&dir, "unknown/a.tif", &make_tiff(w, h, 8, 1, &data));
+        let set = mosaic::set_path(&path);
+        // what an interrupted run leaves behind: a folder with half a tile and no index
+        let partial = partial_dir(&set);
+        fs::create_dir_all(partial.join("_work")).unwrap();
+        fs::write(partial.join("q.jxl"), b"half a tile").unwrap();
+        assert!(mosaic::whole_set(&path).is_none(), "an unfinished set is no set");
+        assert!(mosaic::present(&path) && GeoRaster::open(&path, 0.0).is_err(), "the original is still the raster (this one has no georeferencing)");
+        let keep = Options { keep_source: true, ..options(u64::MAX) };
+        let out = run(&dir, &[], &keep, &quiet);
+        assert!(matches!(out[0].status, Status::Converted(_)) && !partial.exists() && path.exists());
+        assert!(mosaic::whole_set(&path).is_some());
+        // a tile that is shorter than it was made, one that is missing, and an index that says it did not finish: none is whole
+        let tile = set.join("q.jxl");
+        let good = fs::read(&tile).unwrap();
+        fs::write(&tile, &good[..good.len() - 1]).unwrap();
+        assert!(mosaic::whole_set(&path).is_none());
+        fs::remove_file(&tile).unwrap();
+        assert!(mosaic::whole_set(&path).is_none());
+        fs::write(&tile, &good).unwrap();
+        assert!(mosaic::whole_set(&path).is_some());
+        let mut index = Index::read(&set).unwrap();
+        index.complete = false;
+        index.write(&set).unwrap();
+        assert!(mosaic::whole_set(&path).is_none());
+        index.complete = true;
+        index.write(&set).unwrap();
+        assert!(mosaic::whole_set(&path).is_some());
+        // a file of the name that is not the one the set was made from (a newer download) outdates the set
+        fs::write(&path, make_tiff(w, h + 1, 8, 1, &vec![9u8; w * (h + 1)])).unwrap();
+        assert!(mosaic::whole_set(&path).is_none());
+        // ... and a damaged set with no original is no raster at all, so the downloader fetches it again
+        fs::remove_file(&path).unwrap();
+        assert!(mosaic::whole_set(&path).is_some(), "the set stands for a deleted original");
+        fs::remove_file(&tile).unwrap();
+        assert!(!mosaic::present(&path));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_converted_raster_is_known_on_later_runs_and_the_original_goes_only_after_the_set_reads_back() {
+        if !tools() {
+            return;
+        }
+        let dir = folder("again");
+        let (w, h) = (60usize, 41usize);
+        let data: Vec<u8> = (0..w * h).map(|i| (noise(i) % 256) as u8).collect();
+        let tif = make_tiff(w, h, 8, 1, &data);
+        let path = put(&dir, "unknown/a.tif", &tif);
+        let keep = Options { keep_source: true, ..options(500) };
+        // made, the original kept
+        let out = run(&dir, &[], &keep, &quiet);
+        assert!(matches!(out[0].status, Status::Converted(_)) && !out[0].deleted && path.exists());
+        let stamp = fs::metadata(mosaic::set_path(&path).join(mosaic::INDEX)).unwrap().modified().unwrap();
+        // known: not made again
+        let out = run(&dir, &[], &keep, &quiet);
+        assert!(matches!(out[0].status, Status::Already) && !out[0].deleted);
+        assert_eq!(fs::metadata(mosaic::set_path(&path).join(mosaic::INDEX)).unwrap().modified().unwrap(), stamp);
+        // the original has changed by one sample (the same size): the set does not read back as it, and it is not deleted
+        let mut other = data.clone();
+        other[w * 20 + 7] ^= 0x55;
+        fs::write(&path, make_tiff(w, h, 8, 1, &other)).unwrap();
+        let out = run(&dir, &[], &options(500), &quiet);
+        assert!(matches!(&out[0].status, Status::Failed(why) if why.contains("does not read back")) && !out[0].deleted && path.exists(), "{:?}", out[0].status);
+        // as it was, it is read back once more and then deleted
+        fs::write(&path, &tif).unwrap();
+        let lines = Mutex::new(Vec::new());
+        let out = run(&dir, &[], &options(500), &|m| lines.lock().unwrap().push(m.to_string()));
+        assert!(matches!(out[0].status, Status::Already) && out[0].deleted && !path.exists());
+        assert!(lines.lock().unwrap().iter().any(|l| l.contains("reading the set back against the original")));
+        // nothing is left to convert, and the set is the raster
+        assert!(discover(&dir).is_empty() && run(&dir, &[], &options(500), &quiet).is_empty() && mosaic::present(&path));
+        // a new download of the same name (another size) is converted again and replaces the set
+        let newer = put(&dir, "unknown/a.tif", &make_tiff(w, h + 3, 8, 1, &vec![200u8; w * (h + 3)]));
+        let out = run(&dir, &[], &options(500), &quiet);
+        assert!(matches!(out[0].status, Status::Converted(_)) && !newer.exists());
+        assert_eq!(Mosaic::open(&mosaic::set_path(&path)).unwrap().layout().height, h + 3);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_set_is_read_by_many_threads_at_once_and_still_gives_every_sample() {
+        if !tools() {
+            return;
+        }
+        let dir = folder("threads");
+        let (w, h) = (200usize, 150usize);
+        let vals: Vec<i16> = (0..w * h).map(|i| ((noise(i) % 30000) as i32 - 15000) as i16).collect();
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let path = dir.join("dem/t.tif");
+        write_global_raster(&path, (w, h), 16, 1, &bytes);
+        let out = run(&dir, &[], &Options { keep_source: true, ..options(1500) }, &quiet);
+        assert!(summary(&out[0]).tiles >= 64, "{} tiles", summary(&out[0]).tiles);
+        let m = Mosaic::open(&mosaic::set_path(&path)).unwrap();
+        std::thread::scope(|s| {
+            for t in 0..8usize {
+                let (m, bytes) = (&m, &bytes);
+                s.spawn(move || {
+                    for k in 0..150usize {
+                        let (y, x0) = (noise(t * 1000 + k) as usize % h, noise(t * 1000 + k + 77) as usize % w);
+                        let n = 1 + noise(t * 1000 + k + 99) as usize % (w - x0);
+                        let mut part = vec![0u8; n * 2];
+                        m.read_row(y, x0, n, &mut part).unwrap();
+                        assert!(part == bytes[(y * w + x0) * 2..(y * w + x0 + n) * 2], "thread {} read {}", t, k);
+                    }
+                });
+            }
+        });
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn the_comparison_of_a_tile_with_its_original_holds_lossless_to_every_sample_and_lossy_to_its_bounds() {
+        let l = Layout { width: 4, height: 1, channels: 1, bits: 8, sample_format: 1, nodata: Some(0.0), pixel_scale: None, tiepoint: None };
+        assert_eq!(compare(&[1, 2, 3, 4], &[1, 2, 3, 4], &l, Kind::Lossless).unwrap(), (0.0, 0));
+        assert!(compare(&[1, 2, 3, 4], &[1, 2, 3, 5], &l, Kind::Lossless).is_err(), "one sample off is a failure");
+        assert!(compare(&[1, 2, 3], &[1, 2, 3, 4], &l, Kind::Lossless).is_err());
+        let (mean, max) = compare(&[10, 20, 30, 40], &[11, 20, 28, 40], &l, Kind::Lossy).unwrap();
+        assert!((mean - 0.75).abs() < 1e-9 && max == 2);
+        assert!(compare(&[10, 20, 30, 40], &[10, 20, 30, 40 + LOSSY_MAX_ERROR as u8 + 1], &l, Kind::Lossy).is_err(), "too far");
+        assert!(compare(&[10, 0, 30, 40], &[10, 3, 30, 40], &l, Kind::Lossy).is_err(), "a pixel without data became one with data");
+        assert!(compare(&[10, 20, 30, 40], &[10, 0, 30, 40], &l, Kind::Lossy).is_err(), "a pixel with data became one without");
+        assert_eq!(compare(&[10, 0, 30, 40], &[11, 0, 30, 40], &l, Kind::Lossy).unwrap().1, 1);
+    }
+
+    #[test]
+    fn the_star_map_is_stored_as_a_set_and_the_game_makes_its_sky_from_it() {
+        if !tools() {
+            return;
+        }
+        let dir = folder("sky");
+        fs::create_dir_all(dir.join("sky")).unwrap();
+        let mut gz = flate2::write::GzEncoder::new(fs::File::create(dir.join(stars::CATALOG_CSV)).unwrap(), flate2::Compression::fast());
+        io::Write::write_all(&mut gz, b"id,ra,dec,mag,ci,proper\n2,6.752,-16.716,-1.46,0.0,\"Sirius\"\n").unwrap();
+        gz.finish().unwrap();
+        // a map of 4096 x 2048 (the least the reduction takes): a bright band, a dark sky and some stars
+        let exr = dir.join(stars::MILKYWAY_EXR);
+        exr::prelude::write_rgba_file(&exr, 4096, 2048, |x, y| {
+            let band = (-((y as f32 - 1024.0) / 160.0).powi(2)).exp() * (1.0 + 0.4 * (x as f32 / 250.0).sin());
+            let star = if noise(x * 2048 + y) % 4000 == 0 { 3.0 } else { 0.0 };
+            (0.01 + band + star, 0.01 + 0.8 * band + star, 0.01 + 0.6 * band + star, 1.0)
+        })
+        .unwrap();
+        let first = stars::Sky::open(&dir).unwrap().milkyway.expect("the game reduces the map");
+        // both the map and the picture of the game are stored as sets
+        let out = run(&dir, &[], &options(u64::MAX), &quiet);
+        if out.iter().any(|o| matches!(&o.status, Status::Failed(why) if why.contains("encoder failed"))) {
+            eprintln!("skipped: cjxl cannot read OpenEXR");
+            fs::remove_dir_all(dir).ok();
+            return;
+        }
+        assert_eq!(out.len(), 2);
+        for o in &out {
+            let s = summary(o);
+            assert!(s.kind == Kind::Lossy && o.deleted, "{}", o.rel);
+        }
+        assert!(!exr.exists() && !dir.join(stars::MILKYWAY_FILE).exists() && mosaic::present(&exr) && mosaic::present(&dir.join(stars::MILKYWAY_FILE)));
+        let mean = |a: &stars::MilkyWay, b: &stars::MilkyWay| a.rgb.iter().zip(&b.rgb).map(|(x, y)| (*x as f64 - *y as f64).abs()).sum::<f64>() / a.rgb.len() as f64;
+        // the game reads the picture from its set
+        let second = stars::Sky::open(&dir).unwrap().milkyway.expect("the set of the picture is read");
+        assert_eq!((second.w, second.h), (first.w, first.h));
+        assert!(mean(&first, &second) < 3.0, "mean error {}", mean(&first, &second));
+        // the picture is made again from the set of the map when it is gone
+        fs::remove_dir_all(dir.join("sky/milkyway_4k.jxlset")).unwrap();
+        let third = stars::Sky::open(&dir).unwrap().milkyway.expect("the picture is made from the set of the map");
+        assert!(dir.join(stars::MILKYWAY_FILE).exists() && mean(&first, &third) < SKY_MAX_MEAN_ERROR, "mean error {}", mean(&first, &third));
+        assert!(!dir.join("sky/_milkyway_decoded.exr").exists(), "no scratch file is left");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    // two small baseline JPEG pictures (made with PIL): colour 20 x 12 and grey 13 x 9
+    const JPEG_RGB: &str = "ffd8ffe000104a46494600010100000100010000ffdb0043000a07070807060a0808080b0a0a0b0e18100e0d0d0e1d15161118231f2524221f2221262b372f26293429212230413134393b3e3e3e252e4449433c48373d3e3bffdb0043010a0b0b0e0d0e1c10101c3b2822283b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3bffc0001108000c001403012200021101031101ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000000102030405060708090a0bffc400b51100020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00e16d7c3f9c7c95b36be1dce3e4fd2ba8b3b2838f96b7ecec60e3e4af0e9d7757738b2dcdea2b1c747e1bf907c9fa515e95158dbec1f2515d8a8267d8c73aa9647fffd9";
+    const JPEG_GREY: &str = "ffd8ffe000104a46494600010100000100010000ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffc0000b080009000d01011100ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffda0008010100003f00e6bc0ba57faaf97d2bd1bc53e3f87e1ddb69b6eba5c7a94f768eef18bb11344ab80a48dac70c4b0078fb87af6e63c0bff2cbf0ac9f8d9ff23969ff00f60a8bff0046cd5fffd9";
+
+    /// A FITS file of one image of 32 bit floating point samples (given as bit patterns), with the cards of `extra`.
+    fn make_fits(w: usize, h: usize, samples: &[u32], extra: &[&str]) -> Vec<u8> {
+        let mut cards = vec![format!("{:<8}= {:>20}", "SIMPLE", "T"), format!("{:<8}= {:>20}", "BITPIX", "-32"), format!("{:<8}= {:>20}", "NAXIS", "2"), format!("{:<8}= {:>20}", "NAXIS1", w), format!("{:<8}= {:>20}", "NAXIS2", h)];
+        cards.extend(extra.iter().map(|c| c.to_string()));
+        cards.push("END".to_string());
+        let mut out: Vec<u8> = cards.iter().flat_map(|c| format!("{:<80}", c).into_bytes()).collect();
+        out.resize(out.len().div_ceil(2880) * 2880, b' ');
+        samples.iter().for_each(|s| out.extend_from_slice(&s.to_be_bytes()));
+        out.resize(out.len().div_ceil(2880) * 2880, 0);
+        out
+    }
+
+    #[test]
+    fn a_jpeg_picture_and_a_fits_image_are_stored_without_any_change_and_come_back_byte_for_byte() {
+        if !tools() {
+            return;
+        }
+        let dir = folder("jpegfits");
+        let (rgb, grey) = (unhex(JPEG_RGB), unhex(JPEG_GREY));
+        // every kind of float there is, as bit patterns: NaNs with a payload, infinities, both zeros, the smallest and the
+        // largest numbers, and noise
+        let mut samples: Vec<u32> = (0..61 * 47).map(|i| (noise(i) as f32 / 1e5 - 9000.0).to_bits()).collect();
+        samples[..9].copy_from_slice(&[0x7FC1_2345, 0xFFC0_0001, 0x7F80_0001, 0x7F80_0000, 0xFF80_0000, 0x8000_0000, 0x0000_0001, 0x7F7F_FFFF, 0x0000_0000]);
+        let fits = make_fits(61, 47, &samples, &["BSCALE  =                  1.0 / a scale", "COMMENT a note, with a / slash and = signs"]);
+        put(&dir, "bodies/venus/uv.jpg", &rgb);
+        put(&dir, "bodies/venus/grey.JPEG", &grey);
+        put(&dir, "bodies/jupiter/opal_x.fits", &fits);
+        let keep = Options { keep_source: true, ..options(u64::MAX) };
+        let out = run(&dir, &[], &keep, &quiet);
+        assert_eq!(out.len(), 3);
+        for o in &out {
+            let s = summary(o);
+            assert!(s.kind == Kind::Lossless && s.verified.exact && s.tiles == 1 && !o.deleted, "{}: {:?}", o.rel, s);
+        }
+        // the JPEG files are made again from their sets as they were, and the sets are of the size of the pictures
+        for (rel, original, channels, size) in [("bodies/venus/uv.jpg", &rgb, 3, (20, 12)), ("bodies/venus/grey.JPEG", &grey, 1, (13, 9))] {
+            let (set, index) = mosaic::whole_set(&dir.join(rel)).unwrap();
+            assert_eq!((index.layout.width, index.layout.height, index.layout.channels, index.layout.bits), (size.0, size.1, channels, 8), "{}", rel);
+            let back = dir.join("_work/back.jpg");
+            fs::create_dir_all(dir.join("_work")).unwrap();
+            jxl::decode_to_file(&set.join("q.jxl"), &back, 1).unwrap();
+            assert!(&fs::read(&back).unwrap() == original, "{} does not come back as it was", rel);
+        }
+        // the FITS image: every bit pattern comes back, and the header of the file is kept
+        let (set, index) = mosaic::whole_set(&dir.join("bodies/jupiter/opal_x.fits")).unwrap();
+        assert_eq!((index.layout.width, index.layout.height, index.layout.channels, index.layout.bits, index.layout.sample_format), (61, 47, 1, 32, 3));
+        assert_eq!(fs::read(set.join(FITS_HEADER)).unwrap(), fits[..2880]);
+        let pfm = dir.join("_work/back.pfm");
+        jxl::decode_to_file(&set.join("q.jxl"), &pfm, 1).unwrap();
+        let (w, h, rows) = jxl::read_pfm(&pfm).unwrap();
+        assert_eq!((w, h), (61, 47));
+        assert!(rows.chunks_exact(4).zip(&samples).all(|(s, want)| u32::from_le_bytes([s[0], s[1], s[2], s[3]]) == *want), "a sample came back changed");
+        assert!(Mosaic::open(&set).is_err(), "the game's raster reader does not take floating point samples");
+        // a set that no longer reads back as its original is not trusted: that original stays, the others go
+        let tile = dir.join("bodies/venus/uv.jxlset/q.jxl");
+        let mut bytes = fs::read(&tile).unwrap();
+        let at = bytes.len() * 2 / 3;
+        bytes[at..at + 16].iter_mut().for_each(|b| *b ^= 0x55);
+        fs::write(&tile, &bytes).unwrap();
+        let tile = dir.join("bodies/jupiter/opal_x.jxlset/q.jxl");
+        let mut bytes = fs::read(&tile).unwrap();
+        let at = bytes.len() / 2;
+        bytes[at..at + 16].iter_mut().for_each(|b| *b ^= 0x55);
+        fs::write(&tile, &bytes).unwrap();
+        let out = run(&dir, &[], &options(u64::MAX), &quiet);
+        let state: Vec<(String, bool, bool)> = out.iter().map(|o| (o.rel.clone(), matches!(o.status, Status::Failed(_)), o.deleted)).collect();
+        assert_eq!(state, [("bodies/jupiter/opal_x.fits".to_string(), true, false), ("bodies/venus/grey.JPEG".to_string(), false, true), ("bodies/venus/uv.jpg".to_string(), true, false)], "{:?}", out);
+        assert!(dir.join("bodies/jupiter/opal_x.fits").exists() && dir.join("bodies/venus/uv.jpg").exists() && !dir.join("bodies/venus/grey.JPEG").exists());
+        // and the damaged ones are made again from their originals
+        fs::remove_dir_all(dir.join("bodies/venus/uv.jxlset")).unwrap();
+        fs::remove_dir_all(dir.join("bodies/jupiter/opal_x.jxlset")).unwrap();
+        let out = run(&dir, &[], &options(u64::MAX), &quiet);
+        assert!(out.len() == 2 && out.iter().all(|o| o.deleted && summary(o).verified.exact), "{:?}", out);
+        assert!(discover(&dir).is_empty() && sets(&dir).len() == 3);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn what_is_not_a_jpeg_picture_or_a_plain_fits_image_is_kept_with_the_reason() {
+        if !tools() {
+            return;
+        }
+        let dir = folder("notjpegfits");
+        let good = make_fits(4, 3, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], &[]);
+        let mut ints = good.clone();
+        let at = ints.windows(3).position(|w| w == b"-32").unwrap();
+        ints[at..at + 3].copy_from_slice(b" 16");
+        let mut two = good.clone();
+        two.extend_from_slice(&[b' '; 2880]);
+        // 8 bit samples in four components (CMYK) are not a picture this reads either
+        let mut cmyk = unhex(JPEG_RGB);
+        let sof = cmyk.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+        cmyk[sof + 9] = 4;
+        for (rel, bytes) in [("o/text.jpg", b"not a picture at all".to_vec()), ("o/cmyk.jpg", cmyk), ("o/ints.fits", ints), ("o/two.fits", two), ("o/cut.fits", good[..good.len() - 100].to_vec()), ("o/plain.txt.fits", b"SIMPLE".to_vec())] {
+            put(&dir, rel, &bytes);
+        }
+        let out = run(&dir, &[], &options(u64::MAX), &quiet);
+        assert_eq!(out.len(), 6);
+        for o in &out {
+            assert!(matches!(&o.status, Status::Kept(why) if !why.is_empty()) && !o.deleted && dir.join(&o.rel).exists(), "{}: {:?}", o.rel, o.status);
+        }
+        assert!(sets(&dir).is_empty() && !dir.join("o/text.jxlset.partial").exists());
+        // the same file with a good header is converted
+        put(&dir, "o/good.fits", &good);
+        let out = run(&dir, &["good".to_string()], &options(u64::MAX), &quiet);
+        assert!(out.len() == 1 && summary(&out[0]).verified.exact && out[0].deleted);
         fs::remove_dir_all(dir).ok();
     }
 }

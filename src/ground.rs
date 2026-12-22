@@ -50,7 +50,7 @@ pub struct PlanetGround {
 
 impl PlanetGround {
     pub fn new(gen: Arc<Generator>) -> PlanetGround {
-        let sampler = Mutex::new(gen.ctx.sampler_shared());
+        let sampler = Mutex::new(gen.sampler_shared());
         PlanetGround { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), gen, sampler }
     }
 }

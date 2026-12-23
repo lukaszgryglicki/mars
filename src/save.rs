@@ -22,7 +22,7 @@ const MAGIC: &[u8; 8] = b"MARSSAVE";
 const VERSION: u32 = 9;
 /// Slot 0 is the autosave; the manual slots are 1..=MAX_SLOT.
 pub const MAX_SLOT: u32 = 20;
-const REASONS: [&str; 5] = ["SOLAR CONJUNCTION", "EARTH BELOW HORIZON, NO RELAY IN VIEW", "TERRAIN MASKS EARTH, NO RELAY IN VIEW", "NO SIGNAL", "EARTH TOO LOW, NO RELAY IN VIEW"];
+const REASONS: [&str; 6] = ["SOLAR CONJUNCTION", "EARTH BELOW HORIZON, NO RELAY IN VIEW", "TERRAIN MASKS EARTH, NO RELAY IN VIEW", "NO SIGNAL", "EARTH TOO LOW, NO RELAY IN VIEW", crate::comms::BLINDED_REASON];
 
 /// Everything needed to resume a game.
 #[derive(Clone, Debug)]
@@ -221,7 +221,8 @@ impl Sim {
         };
         let mask_ground = ground.id();
         let grid_deg = ground.convergence(x, y) / DEG;
-        let mut link = crate::comms::link_state(&astro, crate::clock::et_from_unix(st.link_t), st.lon, st.lat, rover.z, st.tau, &|az| mask.at(az - grid_deg)).ok_or("the planetary ephemeris does not cover the saved date")?;
+        let storm = crate::env::solar_storm(st.link_t, &chaos);
+        let mut link = crate::comms::link_state_in(&astro, crate::clock::et_from_unix(st.link_t), st.lon, st.lat, rover.z, st.tau, &storm, &|az| mask.at(az - grid_deg)).ok_or("the planetary ephemeris does not cover the saved date")?;
         // a game saved while the delay of the polar relay was building up or dying away goes on from there
         let (lag, lag_goal) = st.lag.unwrap_or((link.delay_s, link.delay_s));
         link.owlt_s += lag - link.delay_s;

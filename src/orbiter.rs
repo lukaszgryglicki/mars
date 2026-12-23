@@ -8,7 +8,7 @@ use crate::astro::{surface_radius, Astro, BODY_SUN, MARS_A};
 use crate::chaos::Chaos;
 use crate::clock::et_from_unix;
 use crate::comms::{lag_step, orbiter_bf, orbiter_eq, LinkState, Node};
-use crate::env::{light_value, radiation_usv_h, Env, Site, Surface, P_DATUM, SCALE_HEIGHT_M, SOLAR_CONST};
+use crate::env::{light_value, radiation_parts, Env, Site, Surface, P_DATUM, SCALE_HEIGHT_M, SOLAR_CONST};
 use crate::sim::{Stamped, NEVER};
 use crate::telemetry::{rtg_fraction, Pose, Reading, BASE_LOAD_W, NCH};
 use crate::util::*;
@@ -23,6 +23,10 @@ const THERMOSPHERE_SCALE_M: f64 = 20_000.0;
 /// The dose rate of the cosmic rays in open space over that on the ground at the datum: MSL's RAD measured 1.84 mSv a day in
 /// cruise and 0.64 on the ground (Zeitlin et al. 2013, Hassler et al. 2014).
 const CRUISE_OVER_GROUND: f64 = 1.84 / 0.64;
+/// The dose of solar particles in open space over that on the ground at the datum: the air (some 20 g/cm2) stops most of
+/// their protons, which are far softer than the cosmic rays. In big events the dose in orbit (Mars Odyssey's MARIE, 2002-2003)
+/// rose some hundreds of times while the surface saw a few times the cosmic rays.
+pub const SEP_ORBIT_OVER_GROUND: f64 = 30.0;
 
 /// The electric output of an orbiter's own RTG when new, watts. An orbiter carries the rover's cameras, sensors, computers and
 /// radio but no drive, so it needs far less than the rover's 52 kW: its RTG is sized to carry its heaviest load (`load_w` in
@@ -123,8 +127,8 @@ pub fn reading(astro: &Astro, chaos: &Chaos, unix: f64, node: Node, link: LinkSt
     let exo_k = 180.0 + 90.0 * day;
     let pressure = upper_air_pa(f.alt_m);
     // what the ground at the datum gets (the planet blocks half of the sky there) over what open space gets
-    let (dose_ground, sep) = radiation_usv_h(&Site { lon: f.lon, lat: f.lat, alt_m: 0.0 }, P_DATUM, unix, chaos);
-    let dose = dose_ground as f64 * CRUISE_OVER_GROUND * (1.0 - mars_sky_share(f.pos.norm()));
+    let (gcr_ground, sep_ground, sep) = radiation_parts(&Site { lon: f.lon, lat: f.lat, alt_m: 0.0 }, P_DATUM, unix, chaos);
+    let dose = (gcr_ground * CRUISE_OVER_GROUND + sep_ground * SEP_ORBIT_OVER_GROUND) * (1.0 - mars_sky_share(f.pos.norm()));
     let lux = sun_w * crate::sky::LM_PER_W * lit;
     let env = Env {
         pressure_pa: pressure as f32,
@@ -228,6 +232,28 @@ mod tests {
     use crate::sim::tests::{astro, flat_sim};
     use crate::telemetry::{RTG_ELECTRIC_W, RTG_HALF_LIFE_YEARS};
     use crate::chaos::Chaos;
+
+    /// At the height of the X12 flare of May 2024 an orbiter, above the air that shields the rover, takes tens of times the
+    /// rover's dose: some 17 mSv an hour, three hundred times what it takes on a quiet day.
+    #[test]
+    fn an_orbiter_takes_tens_of_times_the_rover_s_dose_in_the_x12_flare_of_2024() {
+        let Some(a) = astro() else { return };
+        let (peak, quiet) = (crate::clock::parse_utc("2024-05-20 07:30:00").unwrap(), crate::clock::parse_utc("2024-05-12 07:30:00").unwrap());
+        let ch = Chaos::deterministic();
+        assert!(!crate::env::solar_storm(quiet, &ch).active);
+        let sim = flat_sim(&a, 137.4417, -4.5895, quiet, ch);
+        let gale = Site { lon: 137.4417, lat: -4.5895, alt_m: -4400.0 };
+        let rover = |t: f64| crate::env::radiation_usv_h(&gale, 750.0, t, &ch).0 as f64;
+        for node in ORBITERS {
+            let dose = |t: f64| {
+                let r = reading(&a, &ch, t, node, sim.orbiter_link_at(t, node).unwrap(), sim.start_e).unwrap();
+                (r.env.dose_usv_h as f64, r.env.sep_event)
+            };
+            let ((hot, on), (calm, off)) = (dose(peak), dose(quiet));
+            assert!(on && !off && hot > 10_000.0 && hot > 200.0 * calm, "{:?}: {:.0} uSv/h at the peak, {:.1} on a quiet day", node, hot, calm);
+            assert!(hot > 20.0 * rover(peak) && rover(peak) > 700.0, "{:?}: {:.0} uSv/h against the rover's {:.0}", node, hot, rover(peak));
+        }
+    }
 
     #[test]
     fn each_orbiter_runs_on_its_own_smaller_rtg_that_decays_like_the_rovers_and_carries_its_load() {

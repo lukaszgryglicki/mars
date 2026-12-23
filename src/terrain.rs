@@ -313,6 +313,17 @@ impl Generator {
         (best_h, tone)
     }
 
+    /// How much rougher and rockier the extreme mode (`Chaos::extreme`) makes the ground at a place: 0 in a normal game, at
+    /// level 2 up to 1 in patches of a few hundred metres (up to 2.2 times the relief and three times the boulders).
+    fn wildness(&self, x: f64, y: f64) -> f32 {
+        let w = self.chaos.extreme();
+        if w > 0.0 {
+            w * self.chaos.noise(x / 400.0, y / 400.0, 0x5503)
+        } else {
+            0.0
+        }
+    }
+
     /// Everything about the ground at one place; `cell_m` is the size of the cell being filled.
     pub fn cell(&self, x: f64, y: f64, cell_m: f64, sm: &mut Sampler) -> Cell {
         let (lon, lat) = self.world.to_lonlat(x, y);
@@ -381,11 +392,13 @@ impl Generator {
         let ice = lat.abs() > 68.0 && lum > 0.4;
 
         // relief
-        let rf = (0.55 + 1.7 * sstep(0.02, 0.22, slope as f64)) as f32 * (0.75 + 0.5 * self.chaos.noise(x / 3000.0, y / 3000.0, 0x5502));
+        let wild = self.wildness(x, y);
+        let rf = (0.55 + 1.7 * sstep(0.02, 0.22, slope as f64)) as f32 * (0.75 + 0.5 * self.chaos.noise(x / 3000.0, y / 3000.0, 0x5502)) * (1.0 + 1.2 * wild);
         let age = 1.0 + 3.0 * sstep(500.0, 3000.0, dem as f64) + 1.5 * sstep(0.04, 0.15, slope as f64);
         let (dh_crater, boulder_boost) = self.craters(x, y, cell_m, 6.0 * age);
         let mut h = dem + self.fractal(x, y, cell_m, rf) + self.aeolian(x, y, cell_m, sandy) + dh_crater;
-        let (rock_h, rock_tone) = self.rocks(x, y, cell_m, (k * boulder_boost).min(0.5));
+        let boulders = k * boulder_boost * (1.0 + 2.0 * wild);
+        let (rock_h, rock_tone) = self.rocks(x, y, cell_m, boulders.min(0.5));
         let mut rock_cover = 0.0f32;
         if rock_tone >= 0.0 {
             h += rock_h;
@@ -402,7 +415,7 @@ impl Generator {
             ag = a * 0.97;
             ab = a * 0.93;
         }
-        let rock_u8 = ((k * boulder_boost * 255.0).min(255.0)) as u8;
+        let rock_u8 = ((boulders * 255.0).min(255.0)) as u8;
         let rough = (30.0 + 420.0 * k as f64 + 600.0 * slope as f64 + if rock_cover > 0.0 { 120.0 } else { 0.0 } - 60.0 * sandy as f64).clamp(0.0, 255.0) as u8;
         let mat = if ice {
             MAT_ICE
@@ -876,6 +889,30 @@ mod tests {
         let region = Region::load(&geo, lon, lat).unwrap();
         let ctx = geo.ctx.clone();
         Some((Arc::new(Generator::new(World::new(lon, lat), region, ctx, Chaos::new(1.0, 12345))), geo))
+    }
+
+    /// The extreme mode strews boulders and roughens the ground in patches: on the plain of Gale there are more boulders at
+    /// level 2 than at 1.95, where the ground is as it always was.
+    #[test]
+    fn the_extreme_mode_strews_more_boulders_over_the_plain() {
+        let Some((_, geo)) = gale() else { return };
+        let (lon, lat) = (137.4417, -4.5895);
+        let gen = |level: f32| Generator::new(World::new(lon, lat), Region::load(&geo, lon, lat).unwrap(), geo.ctx.clone(), Chaos::new(level, 12345));
+        let (calm, wild) = (gen(1.95), gen(2.0));
+        // the patches: none at 1.95; at 2 some wild ground, some hardly touched, in patches of hundreds of metres
+        let grid: Vec<(f64, f64)> = (0..40).flat_map(|i| (0..40).map(move |j| (i as f64 * 97.0, j as f64 * 97.0))).collect();
+        assert!(grid.iter().all(|&(x, y)| calm.wildness(x, y) == 0.0));
+        let w: Vec<f32> = grid.iter().map(|&(x, y)| wild.wildness(x, y)).collect();
+        let mean = w.iter().sum::<f32>() / w.len() as f32;
+        assert!((0.3..0.7).contains(&mean) && w.iter().any(|v| *v > 0.75) && w.iter().any(|v| *v < 0.25), "{} on average", mean);
+        assert!((wild.wildness(0.0, 0.0) - wild.wildness(5.0, 5.0)).abs() < 0.05, "a patch is hundreds of metres across");
+        // the boulders over a stretch of the plain, metre by metre
+        let boulders = |g: &Generator| {
+            let mut sm = g.sampler();
+            (0..200).flat_map(|j| (0..200).map(move |i| (i as f64 + 0.5, j as f64 * 3.0 + 0.5))).map(|(x, y)| g.cell(x, y, 1.0, &mut sm).rock as f64).sum::<f64>()
+        };
+        let (b_calm, b_wild) = (boulders(&calm), boulders(&wild));
+        assert!(b_wild > 1.3 * b_calm, "boulders: {} against {}", b_wild, b_calm);
     }
 
     #[test]

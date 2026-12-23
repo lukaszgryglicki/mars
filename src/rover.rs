@@ -557,7 +557,7 @@ impl Rover {
             if self.crust_cell != Some(cell) {
                 self.crust_cell = Some(cell);
                 let weak = hash2f(cell.0, cell.1, ctx.chaos.feature_seed(cell.0 ^ cell.1, 0xC2A5)) as f64;
-                if weak < CRUST_BREAK_PER_M * CRUST_CELL_M * self.frost * self.thaw * ctx.chaos.boost() as f64 {
+                if weak < CRUST_BREAK_PER_M * CRUST_CELL_M * self.frost * self.thaw * ctx.chaos.boost() as f64 * (1.0 + 3.0 * ctx.chaos.extreme() as f64) {
                     self.halt();
                     self.health = (self.health - 3.0).max(1.0);
                     return DriveOutcome::Aborted("ICE CRUST GAVE WAY: THE WHEELS BROKE THROUGH A THAWING CO2 SLAB - RECOVER (R) OR TRY ANOTHER WAY".to_string());
@@ -1175,5 +1175,9 @@ mod tests {
         let breaks = |chaos: &Chaos, thaw: f64| (0..60).filter(|k| matches!(drive_over_ice(chaos, 1.0, thaw, *k as f64 * 5_000.0).0, DriveOutcome::Aborted(_))).count();
         let (slow, fast, wild) = (breaks(&chaos, 0.1), breaks(&chaos, 1.0), breaks(&Chaos::new(2.0, 11), 0.1));
         assert!(fast >= 55 && slow < fast && wild > slow, "{} breaks in 60 drives with a slow thaw, {} with a fast one, {} with a slow one in a wild world", slow, fast, wild);
+        // the extreme mode of level 2 breaks it far more often than the level 1.95 just below it: the way to a break is shorter
+        let way = |chaos: &Chaos| (0..60).map(|k| (drive_over_ice(chaos, 1.0, 0.1, k as f64 * 5_000.0).1.y - k as f64 * 5_000.0).abs()).sum::<f64>();
+        let (calm, wild) = (way(&Chaos::new(1.95, 11)), way(&Chaos::new(2.0, 11)));
+        assert!(calm > 2.0 * wild, "{} m to the breaks at level 1.95, {} m at 2", calm, wild);
     }
 }

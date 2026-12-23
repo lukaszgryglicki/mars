@@ -344,7 +344,9 @@ pub fn charts(d: &mut Draw, g: &mut Game) {
         } else {
             text[11..16].to_string()
         };
-        c.text_aligned(x, py + ph + 3, &label, pal::DIM, &SMALL, 1, Align::Center);
+        // a label at an edge of the screen stays whole
+        let half = SMALL.width_of(&label, 1) as i32 / 2 + 1;
+        c.text_aligned(x.clamp(half, W as i32 - half), py + ph + 3, &label, pal::DIM, &SMALL, 1, Align::Center);
     }
     // the curve: one min-max bar per pixel column, joined by a line through the means
     c.set_clip(px + 1, py + 1, pw - 2, ph - 2);

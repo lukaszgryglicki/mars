@@ -192,14 +192,18 @@ pub fn busy_rect(paused: bool) -> Rect {
     Rect::new(right - w, LOG_Y + 2, w, 15)
 }
 
+/// Clears the rows between the tabs, the page and the message line, which no page owns, before a page is drawn: the titles of
+/// the boxes at the top of a page reach up into them.
+pub fn clear_gaps(c: &mut Canvas) {
+    c.fill_rect(0, TAB_Y + 20, W as i32, CONTENT_Y - TAB_Y - 20, pal::BG);
+    c.fill_rect(0, CONTENT_Y + CONTENT_H, W as i32, LOG_Y - CONTENT_Y - CONTENT_H, pal::BG);
+}
+
 pub fn frame(d: &mut Draw, g: &mut Game) {
     let reading = g.reading().cloned();
     let c = &mut *d.c;
     c.fill_rect(0, 0, W as i32, TOP_H, pal::PANEL2);
     c.hline(0, TOP_H - 1, W as i32, pal::BORDER);
-    // the rows between the tabs, the page and the message line are not owned by any page
-    c.fill_rect(0, TAB_Y + 20, W as i32, CONTENT_Y - TAB_Y - 20, pal::BG);
-    c.fill_rect(0, CONTENT_Y + CONTENT_H, W as i32, LOG_Y - CONTENT_Y - CONTENT_H, pal::BG);
     let earth = g.sim.earth_time();
     let view = g.view_time();
     txt(c, 6, 3, &format!("EARTH {}", utc(earth)), pal::TEXT);
@@ -255,8 +259,10 @@ pub fn frame(d: &mut Draw, g: &mut Game) {
     } else if g.rebuilding() {
         txt_r(c, W as i32 - 8, LOG_Y + 26, "re-centring the 3D terrain...", pal::DIM);
     }
-    // a slope has stopped the rover and Earth knows it: the panic button is one click away on every page
-    if g.sim.slope_fault_known() {
+    // a slope has stopped the rover and Earth knows it: the panic button is one click away on every page, over the page
+    let alarm = g.sim.slope_fault_known();
+    if alarm {
+        c.overlay();
         let text = "R  RECOVER: A SLOPE STOPPED THE ROVER";
         let w = SMALL.width_of(text, 1) as i32 + 16;
         let r = Rect::new(W as i32 - 6 - w, LOG_Y - 24, w, 20);
@@ -266,12 +272,18 @@ pub fn frame(d: &mut Draw, g: &mut Game) {
         txt(c, r.x + 8, r.y + 4, text, if hot { pal::BLACK } else { pal::WHITE });
         d.ui.add(r, Act::Key(Key::Char('r'), Mods::NONE));
     }
+    // a message of a few seconds over the page (above the panic button when that is there), in lines that fit the screen
     if let Some(t) = g.toast_text() {
-        let w = SMALL.width_of(t, 1) as i32 + 16;
-        let x = (W as i32 - w) / 2;
-        c.fill_rect(x, LOG_Y - 24, w, 20, pal::PANEL2);
-        c.frame(x, LOG_Y - 24, w, 20, pal::AMBER);
-        txt(c, x + 8, LOG_Y - 20, t, pal::AMBER);
+        c.overlay();
+        let lines = wrap(t, (W - 32) / SMALL.w);
+        let w = lines.iter().map(|l| SMALL.width_of(l, 1) as i32).max().unwrap_or(0) + 16;
+        let h = 7 + 13 * lines.len() as i32;
+        let (x, y) = ((W as i32 - w) / 2, LOG_Y - 4 - h - if alarm { 24 } else { 0 });
+        c.fill_rect(x, y, w, h, pal::PANEL2);
+        c.frame(x, y, w, h, pal::AMBER);
+        for (i, l) in lines.iter().enumerate() {
+            txt(c, x + 8, y + 4 + 13 * i as i32, l, pal::AMBER);
+        }
     }
 }
 
@@ -310,6 +322,9 @@ pub fn camera(d: &mut Draw, g: &mut Game) {
             if d.prefs.tv != 0 && d.prefs.radio > 0.0 {
                 fx::apply(&mut rgb, img.w, img.h, &tv);
             }
+            // solar particles hit the sensor itself, whatever the radio does
+            let storm = crate::env::solar_storm(g.view_time(), &g.sim.chaos);
+            fx::particle_hits(&mut rgb, img.w, img.h, d.frame, fx::particle_rate(storm.mag, g.on_orbiter()));
             d.c.blit_rgb_scaled(pic.x, pic.y, pic.w, pic.h, img.w, img.h, &rgb);
         }
         _ => {
@@ -459,7 +474,8 @@ fn camera_overlay(d: &mut Draw, g: &mut Game, reading: &Option<Reading>, pic: Re
         if let Some((x, y, dist)) = project(g, *lon, *lat, pic) {
             c.line(x, y - 14, x, y, *col);
             c.disc(x, y - 16, 5, *col);
-            c.text_aligned(x, y - 22, &format!("{} {:.0} m", n + 1, dist), *col, &SMALL, 1, Align::Center);
+            let label = format!("{} {:.0} m", n + 1, dist);
+            c.text_aligned(inside(x, &label, pic), y - 22, &label, *col, &SMALL, 1, Align::Center);
         }
     }
     let view = g.sim.view_pose();
@@ -469,7 +485,8 @@ fn camera_overlay(d: &mut Draw, g: &mut Game, reading: &Option<Reading>, pic: Re
             let o = &g.sim.catalog.items[p.idx];
             c.frame(x - 6, y - 24, 12, 12, pal::CYAN);
             c.text_aligned(x, y - 23, &o.kind.glyph().to_string(), pal::CYAN, &SMALL, 1, Align::Center);
-            c.text_aligned(x, y - 38, &format!("{} {:.0} m", o.name, dist), pal::CYAN, &SMALL, 1, Align::Center);
+            let label = format!("{} {:.0} m", o.name, dist);
+            c.text_aligned(inside(x, &label, pic), y - 38, &label, pal::CYAN, &SMALL, 1, Align::Center);
         }
     }
     if g.cam.labels && g.cam.mode.is_light() {
@@ -667,6 +684,12 @@ fn waypoint_marks(g: &Game) -> Vec<(f64, f64, Color)> {
 }
 
 /// Screen position and distance of a map point seen from the camera, if it is in the picture.
+/// Where to centre a label of a mark at `x` so that all of it is in the picture (a mark at its edge has its label moved in).
+fn inside(x: i32, text: &str, pic: Rect) -> i32 {
+    let half = SMALL.width_of(text, 1) as i32 / 2 + 1;
+    x.clamp(pic.x + half, (pic.right() - half).max(pic.x + half))
+}
+
 fn project(g: &Game, lon: f64, lat: f64, pic: Rect) -> Option<(i32, i32, f64)> {
     let p = g.sim.view_pose();
     let world = g.terrain.gen.world;
@@ -1004,6 +1027,13 @@ pub fn sensors(d: &mut Draw, g: &mut Game) {
     y += 6;
     if r.env.sep_event {
         say!("SOLAR PARTICLE EVENT: radiation is elevated", pal::RED);
+        let storm = crate::env::solar_storm(r.t, &g.sim.chaos);
+        if let Some(name) = storm.name {
+            say!(&ellipsize(&format!("  the {}", name.to_lowercase()), 60), pal::RED);
+        }
+        if storm.blind {
+            say!("  the relays are blinded: only the direct link to Earth", pal::RED);
+        }
     }
     if r.env.dust_devil {
         say!("dust devil passing the rover", pal::AMBER);

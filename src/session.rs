@@ -171,7 +171,7 @@ pub struct Job {
 pub const LOAD_STEPS: u32 = 5;
 
 impl Job {
-    fn new() -> Job {
+    pub(crate) fn new() -> Job {
         Job { status: Mutex::new("starting".to_string()), step: AtomicU32::new(0), ctx: Mutex::new(None), warnings: Mutex::new(Vec::new()), cancel: AtomicBool::new(false), result: Mutex::new(None), finished: AtomicBool::new(false), t0: std::time::Instant::now() }
     }
 

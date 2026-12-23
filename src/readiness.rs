@@ -36,7 +36,7 @@ const ITEMS: &[Item] = &[
     Item { what: "largest asteroids", files: &["spice/codes_300ast_20100725.bsp"], gb: 0.062, without: Some("Ceres, Vesta, Pallas, Juno and Hygiea are not in the sky") },
     Item { what: "galaxies and nebulae", files: &[crate::stars::NGC_CSV], gb: 0.004, without: Some("no galaxies, nebulae or clusters to find with K") },
     Item { what: "gravity field", files: &[crate::gravity::FILE], gb: 0.001, without: Some("the gravimeters read a smooth planet (the flattening only: no Tharsis, no mascons) and the drive works with it") },
-    Item { what: "faces of the bodies", files: &["bodies/maps/bodies.json"], gb: 3.8, without: Some("the Sun, the planets and the moons are plain discs at the highest zoom (`make data` fetches the pictures, `make bodies` makes the maps)") },
+    Item { what: "faces of the bodies", files: &["bodies/maps/bodies.json"], gb: 4.0, without: Some("the Sun, the planets and the moons are plain discs at the highest zoom (`make data` fetches the pictures, `make bodies` makes the maps)") },
 ];
 
 /// What the check found.

@@ -114,8 +114,11 @@ pub struct CameraView {
     pub labels: bool,
     /// The body in the sky that the camera was last pointed at (empty: none).
     pub body: &'static str,
-    /// How far down the camera turns, degrees: the rover's mast camera 45 below the horizon, an orbiter's straight down.
+    /// How far down the camera turns, degrees: the rover's mast camera 45 below the horizon (straight down from a camera
+    /// mast of `MAST_NADIR_M` or more: `Game::fit_el_min`), an orbiter's straight down.
     pub el_min: f64,
+    /// The camera of an orbiter, which turns freely (`free`).
+    pub orbit: bool,
     /// Two exposures in one picture (`render::Settings::two_exposures`): on at first for the orbiters, whose sky goes black
     /// as soon as some of lit Mars is in the picture, off for the rover; X switches it.
     pub two_exposures: bool,
@@ -134,17 +137,20 @@ impl CameraView {
     pub const FOV_MAX: f64 = 180.0;
     pub const EL_MAX: f64 = 90.0;
     pub const EL_MIN: f64 = -45.0;
+    /// From this height of the camera mast up (metres, as the pictures show it) the rover's camera turns straight down: the
+    /// rover is no longer in the way.
+    pub const MAST_NADIR_M: f64 = 5.0;
     /// Where an orbiter's camera looks at first and after HOME: straight down, with this field of view.
     pub const ORBIT_FOV: f64 = 40.0;
 
     pub fn new(heading: f64) -> CameraView {
-        CameraView { az: heading, el: 0.0, fov: 70.0, mode: CamMode::Visible, ahead: 1, labels: false, body: "", el_min: Self::EL_MIN, roll: 0.0, two_exposures: false }
+        CameraView { az: heading, el: 0.0, fov: 70.0, mode: CamMode::Visible, ahead: 1, labels: false, body: "", el_min: Self::EL_MIN, orbit: false, roll: 0.0, two_exposures: false }
     }
 
     /// The camera of a relay orbiter: it looks straight down at first, north at the top of the picture, and turns all the way
     /// round.
     pub fn orbiter() -> CameraView {
-        CameraView { az: 0.0, el: -90.0, fov: Self::ORBIT_FOV, el_min: -90.0, two_exposures: true, ..CameraView::new(0.0) }
+        CameraView { az: 0.0, el: -90.0, fov: Self::ORBIT_FOV, el_min: -90.0, orbit: true, two_exposures: true, ..CameraView::new(0.0) }
     }
 
     /// Decimals of the degrees of the aim in a readout: a view of a few degrees is aimed in steps of a few thousandths, one of
@@ -183,9 +189,9 @@ impl CameraView {
     }
 
     /// Whether the camera turns freely, all the way round in every direction (an orbiter's), or about the vertical and up
-    /// and down to its limits like the camera of a first-person game (the rover's).
+    /// and down to its limits like the camera of a first-person game (the rover's, also when it may look straight down).
     pub fn free(&self) -> bool {
-        self.el_min <= -90.0
+        self.orbit
     }
 
     /// Turns the camera by what the mouse or an arrow key asks: `right` degrees to the right and `up` degrees up of the
@@ -510,6 +516,7 @@ impl Game {
         }
         self.manage_rebase();
         self.poll_patch();
+        self.fit_el_min();
         let pose = self.sim.view_pose();
         let (x, y) = self.terrain.gen.world.to_xy(pose.lon, pose.lat);
         self.terrain.update(x, y);
@@ -1006,6 +1013,17 @@ impl Game {
     /// How high the cameras of the rover are above the ground in the pictures the operator sees now (m): on the mast.
     pub fn eye_m(&self) -> f64 {
         EYE_M + self.sim.view_mast()
+    }
+
+    /// How far down the rover's camera turns as the pictures show the mast: 45 degrees below the horizon on the rover and a
+    /// mast lower than `CameraView::MAST_NADIR_M`, straight down above it; a camera below the limit (the mast came down)
+    /// tilts up to it. An orbiter's camera always turns all the way.
+    pub fn fit_el_min(&mut self) {
+        if self.on_orbiter() {
+            return;
+        }
+        self.cam.el_min = if self.sim.view_mast() >= CameraView::MAST_NADIR_M { -90.0 } else { CameraView::EL_MIN };
+        self.cam.el = self.cam.el.max(self.cam.el_min);
     }
 
     /// Whether a new camera picture should be drawn now.
@@ -1547,6 +1565,37 @@ mod tests {
         assert_eq!((g.eye_m(), g.sim.truth_mast().0), (EYE_M + 150.0, 0.0));
         let high = mid(&mut g);
         assert!((high - 304.0).abs() < 40.0, "{}", high);
+    }
+
+    /// The rover's camera turns 45 degrees down on the rover and up a mast lower than 5 m (as the pictures show it); from 5 m
+    /// up it turns straight down, still like the camera of a first-person game (no roll), and the ground right under the
+    /// mast is as far as the mast is high. When the mast comes down again the camera tilts up to its limit.
+    #[test]
+    fn from_a_camera_mast_of_5_m_up_the_rover_camera_looks_straight_down() {
+        let Some(mut g) = gale_game(crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0)) else { return };
+        let prefs = Prefs::default();
+        let set_mast = |g: &mut Game, m: f32| {
+            for p in g.sim.ring.iter_mut() {
+                p.mast = m;
+            }
+            g.update(0.01);
+        };
+        for (mast, lowest) in [(0.0, CameraView::EL_MIN), (4.9, CameraView::EL_MIN), (5.0, -90.0), (150.0, -90.0)] {
+            set_mast(&mut g, mast);
+            g.cam.turn(0.0, -180.0);
+            assert_eq!((g.cam.el_min, g.cam.el), (lowest, lowest), "a mast of {} m", mast);
+        }
+        g.cam.el = 0.0;
+        assert!(crate::pages::camera_key(&mut g, crate::ui::Key::Char('u'), crate::ui::Mods::SHIFT), "Shift+U: the lowest");
+        g.cam.steer(30.0, 0.0);
+        assert_eq!((g.cam.el, g.cam.roll, g.cam.free()), (-90.0, 0.0, false), "straight down, turning about the vertical");
+        g.cam.fov = 10.0;
+        assert!(g.render_camera(&prefs));
+        let img = g.picture.as_ref().unwrap();
+        let below = img.depth[(img.h / 2) * img.w + img.w / 2] as f64;
+        assert!((below - g.eye_m()).abs() < 5.0, "the ground under the mast is {} m away from {} m up", below, g.eye_m());
+        set_mast(&mut g, 2.0);
+        assert_eq!((g.cam.el_min, g.cam.el), (CameraView::EL_MIN, CameraView::EL_MIN), "the mast came down: the camera tilts up");
     }
 
     #[test]

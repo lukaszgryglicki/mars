@@ -149,7 +149,7 @@ pub struct When {
 
 /// The dates of the start screen. Landings are the touchdown on the rover's clock to within a few minutes; the rest
 /// is the geometry of the ephemeris and the storms of the environment model (both are checked by tests).
-pub const WHENS: [When; 27] = [
+pub const WHENS: [When; 30] = [
     When { name: "Viking 1 lands", utc: "1976-07-20 11:53:06", place: Some("Chryse Planitia"), note: "the first lander that sent pictures from the ground" },
     When { name: "Viking 2 lands", utc: "1976-09-03 22:37:50", place: Some("Viking 2"), note: "Utopia Planitia, where frost later covered the stones" },
     When { name: "Pathfinder lands", utc: "1997-07-04 16:56:55", place: Some("Pathfinder"), note: "airbags, and the first rover, Sojourner" },
@@ -166,6 +166,9 @@ pub const WHENS: [When; 27] = [
     When { name: "Global dust storm 2001", utc: "2001-07-31 00:00:00", place: None, note: "it began in Hellas in late June and covered the planet within weeks" },
     When { name: "Global dust storm 2007", utc: "2007-07-21 00:00:00", place: None, note: "Spirit and Opportunity ran short of sunlight" },
     When { name: "Global dust storm 2018", utc: "2018-07-05 00:00:00", place: None, note: "the storm that ended Opportunity's mission, a dark orange sky" },
+    When { name: "Halloween solar storm 2003", utc: "2003-10-28 18:00:00", place: None, note: "the particles that ended Mars Odyssey's MARIE: some 15 times the cosmic rays (an estimate)" },
+    When { name: "Solar storm Sept 2017", utc: "2017-09-11 08:00:00", place: Some("Gale crater"), note: "Curiosity's RAD measured 2 to 3 times the dose of the cosmic rays for half a day" },
+    When { name: "X12 solar flare 2024", utc: "2024-05-20 07:45:00", place: Some("Gale crater"), note: "8.1 mGy at Curiosity, the most since its landing; the relays were blinded at 05:45" },
     When { name: "Closest to Earth 2003", utc: "2003-08-27 09:51:00", place: None, note: "55.8 million km, one-way light time 3 min 6 s: the closest in nearly 60 000 years" },
     When { name: "Closest to Earth 2018", utc: "2018-07-31 07:49:00", place: None, note: "57.6 million km, 3 min 12 s, in the middle of a global dust storm" },
     When { name: "Closest to Earth 2020", utc: "2020-10-06 14:18:00", place: None, note: "62.1 million km, 3 min 27 s" },
@@ -812,6 +815,16 @@ mod tests {
             let m = astro.mars_date(t, gale.lon).unwrap();
             (crate::env::dust_tau(&gale, m.ls, m.year, t, &Chaos::new(1.0, 7)), m)
         };
+        // the solar particle events: at their height, as many times the dose of the cosmic rays as RAD measured (2017 and
+        // 2024) or as estimated (2003); in the first hour of the X12 flare the relays were blinded, later they are not
+        for (name, (lo, hi), what) in [("Halloween solar storm 2003", (12.0, 18.0), "HALLOWEEN STORMS OF 2003 (MARIE LOST)"), ("Solar storm Sept 2017", (2.0, 3.0), "SOLAR STORM OF SEPTEMBER 2017"), ("X12 solar flare 2024", (25.0, 35.0), "X12 FLARE OF 20 MAY 2024")] {
+            let t = moment(name);
+            let (gcr, sep, on) = crate::env::radiation_parts(&gale, 750.0, t, &Chaos::new(1.0, 7));
+            assert!(on && ((gcr + sep) / gcr) > lo && ((gcr + sep) / gcr) < hi, "{}: {:.0} + {:.0} uSv/h", name, gcr, sep);
+            let storm = crate::env::solar_storm(t, &Chaos::deterministic());
+            assert_eq!((storm.name, storm.blind), (Some(what), false), "{}", name);
+        }
+        assert!(crate::env::solar_storm(clock::parse_utc("2024-05-20 06:00:00").unwrap(), &Chaos::deterministic()).blind);
         let clear = tau_at(moment("Ls 90, northern summer")).0;
         assert!(clear < 1.0, "the clear season is {:.2}", clear);
         for name in ["Mariner 9 storm 1971", "Global dust storm 1977", "Global dust storm 2001", "Global dust storm 2007", "Global dust storm 2018"] {

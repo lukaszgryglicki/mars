@@ -2,6 +2,7 @@
 //! and a long elliptic one that passes over both poles), solar conjunction, light-time delay and link quality.
 
 use crate::astro::*;
+use crate::env::Storm;
 use crate::util::*;
 
 pub const RELAY_ALT_KM: f64 = 400.0;
@@ -354,9 +355,23 @@ fn relay_view(frame: &MarsFrame, enu: &Enu, rover_bf: V3, sat_eq: V3) -> RelayVi
 /// Everything about the radio geometry at one instant. `mask` returns the terrain horizon elevation
 /// (degrees) towards an azimuth (degrees) as seen from the rover.
 pub fn link_state(astro: &Astro, et: f64, lon: f64, lat: f64, alt_m: f64, tau: f32, mask: &dyn Fn(f64) -> f64) -> Option<LinkState> {
-    let site = RoverSite { lon, lat, alt_m, tau, mask };
-    route_state(astro, et, Node::Rover, Some(&site))
+    link_state_in(astro, et, lon, lat, alt_m, tau, &Storm::QUIET, mask)
 }
+
+/// The link in the solar particles of `storm`: they add noise to every receiver (`SEP_DB_PER_DECADE`), and the strongest
+/// blind the star trackers of the relay orbiters for an hour (`Storm::blind`): an orbiter that cannot tell where it points
+/// passes nothing on and sends nothing of its own.
+#[allow(clippy::too_many_arguments)]
+pub fn link_state_in(astro: &Astro, et: f64, lon: f64, lat: f64, alt_m: f64, tau: f32, storm: &Storm, mask: &dyn Fn(f64) -> f64) -> Option<LinkState> {
+    let site = RoverSite { lon, lat, alt_m, tau, mask };
+    route_state(astro, et, Node::Rover, Some(&site), storm)
+}
+
+/// The noise solar particles add to a link: dB per decade of their intensity (`Storm::mag`, 1 + it): some 6 dB in the
+/// strongest event measured at Mars, which takes a third of the quality of a link.
+pub const SEP_DB_PER_DECADE: f64 = 4.0;
+/// What the rover says of a link that only the solar particles stop.
+pub const BLINDED_REASON: &str = "RELAYS BLINDED BY SOLAR PARTICLES";
 
 /// The rover as one of the three that carry data: where it is, how dusty its air, and what the ground around it hides
 /// (the elevation of the horizon towards an azimuth, degrees).
@@ -384,9 +399,9 @@ pub fn orbiter_bf(frame: &MarsFrame, node: Node) -> Option<V3> {
 
 /// The link of an orbiter's own data to Earth: direct, or through the other orbiter, the rover (`rover`, None when there is
 /// no rover to pass it on) or both.
-pub fn orbiter_link(astro: &Astro, et: f64, from: Node, rover: Option<&RoverSite>) -> Option<LinkState> {
+pub fn orbiter_link(astro: &Astro, et: f64, from: Node, rover: Option<&RoverSite>, storm: &Storm) -> Option<LinkState> {
     debug_assert!(from != Node::Rover);
-    route_state(astro, et, from, rover)
+    route_state(astro, et, from, rover, storm)
 }
 
 /// The rover in the network: its frame and what it sees of Earth and of the two orbiters.
@@ -410,6 +425,9 @@ struct Net {
     pairs: [bool; 3],
     pair_km: [f64; 3],
     rover: Option<RoverGeo>,
+    /// The noise of solar particles (dB), and whether they blind the orbiters.
+    storm_db: f64,
+    blind: bool,
 }
 
 fn pair_index(a: Node, b: Node) -> usize {
@@ -446,7 +464,7 @@ fn clear_of(a: V3, b: V3, r: f64) -> bool {
     (a + d * t).norm() >= r
 }
 
-fn net(astro: &Astro, et: f64, rover: Option<&RoverSite>) -> Option<Net> {
+fn net(astro: &Astro, et: f64, rover: Option<&RoverSite>, storm: &Storm) -> Option<Net> {
     let frame = astro.frame(et);
     let earth = astro.mars_to(BODY_EARTH, et)?;
     let sun_au = astro.sun_distance_au(et)?;
@@ -478,7 +496,8 @@ fn net(astro: &Astro, et: f64, rover: Option<&RoverSite>) -> Option<Net> {
         sees_earth[0] = el_deg > DTE_MIN_ELEVATION_DEG.max(terrain + 1.0);
         RoverGeo { az_deg, el_deg, terrain, views }
     });
-    Some(Net { earth, sep, sun_au, tau: rover.map_or(0.0, |r| r.tau), pos, sees_earth, pairs, pair_km, rover: rover_geo })
+    let storm_db = SEP_DB_PER_DECADE * (1.0 + storm.mag.max(0.0)).log10();
+    Some(Net { earth, sep, sun_au, tau: rover.map_or(0.0, |r| r.tau), pos, sees_earth, pairs, pair_km, rover: rover_geo, storm_db, blind: storm.blind })
 }
 
 impl Net {
@@ -487,6 +506,10 @@ impl Net {
     }
 
     fn open(&self, route: &Route) -> bool {
+        self.open_unless_blind(route) && !(self.blind && route.nodes().iter().any(|n| *n != Node::Rover))
+    }
+
+    fn open_unless_blind(&self, route: &Route) -> bool {
         let nodes = route.nodes();
         self.sep >= CONJUNCTION_DEG
             && nodes.iter().all(|n| self.pos[n.index()].is_some())
@@ -504,7 +527,7 @@ impl Net {
         let earth_km = self.earth_km(last);
         let path = nodes.windows(2).map(|w| self.pair_km[pair_index(w[0], w[1])]).sum::<f64>() + earth_km;
         let sun_noise = if self.sep < 8.0 { (8.0 - self.sep) * 1.6 } else { 0.0 };
-        let mut db = 25.0 - 20.0 * (earth_km / AU_KM).log10() - sun_noise;
+        let mut db = 25.0 - 20.0 * (earth_km / AU_KM).log10() - sun_noise - self.storm_db;
         if nodes.contains(&Node::Rover) {
             db -= 0.9 * self.tau as f64;
         }
@@ -561,8 +584,8 @@ fn candidates(from: Node) -> [Route; 5] {
     ]
 }
 
-fn route_state(astro: &Astro, et: f64, from: Node, rover: Option<&RoverSite>) -> Option<LinkState> {
-    let n = net(astro, et, rover)?;
+fn route_state(astro: &Astro, et: f64, from: Node, rover: Option<&RoverSite>, storm: &Storm) -> Option<LinkState> {
+    let n = net(astro, et, rover, storm)?;
     if from == Node::Rover && n.rover.is_none() {
         return None;
     }
@@ -597,6 +620,8 @@ fn route_state(astro: &Astro, et: f64, from: Node, rover: Option<&RoverSite>) ->
         ""
     } else if conj {
         "SOLAR CONJUNCTION"
+    } else if n.blind && candidates(from).iter().any(|r| n.open_unless_blind(r)) {
+        BLINDED_REASON
     } else if let (Node::Rover, Some(r)) = (from, &n.rover) {
         if r.el_deg <= 0.0 {
             "EARTH BELOW HORIZON, NO RELAY IN VIEW"
@@ -950,6 +975,37 @@ mod tests {
         assert!(qp > 0.1, "but it is a link all the same: {}", qp);
     }
 
+    /// Solar particles add noise to every link and close none of them; the strongest blind the relays for an hour: then only
+    /// the direct link is left, and while Earth is not up there is no way at all, for that reason.
+    #[test]
+    fn the_strongest_solar_particles_blind_the_relays_and_leave_only_the_direct_link() {
+        let Some(a) = astro() else { return };
+        let t0 = unix_from_ymdhms(2021, 3, 10, 0, 0, 0.0);
+        let strong = Storm { mag: 30.0, blind: false, name: None, gcr: 1.0, active: true };
+        let blind = Storm { blind: true, ..strong };
+        let (mut direct, mut cut, mut noisier) = (0, 0, 0);
+        for k in 0..(88775 / 90) {
+            let et = et_from_unix(t0 + k as f64 * 90.0);
+            let quiet = link_state(&a, et, 77.0, 0.0, 0.0, 0.5, &|_| 0.0).unwrap();
+            let noisy = link_state_in(&a, et, 77.0, 0.0, 0.0, 0.5, &strong, &|_| 0.0).unwrap();
+            let blinded = link_state_in(&a, et, 77.0, 0.0, 0.0, 0.5, &blind, &|_| 0.0).unwrap();
+            assert!(noisy.kind == quiet.kind && noisy.quality <= quiet.quality, "minute {}", k * 3 / 2);
+            noisier += (noisy.quality < quiet.quality) as u32;
+            match quiet.kind {
+                LinkKind::Direct => {
+                    assert_eq!(blinded.kind, LinkKind::Direct);
+                    direct += 1;
+                }
+                LinkKind::None => assert_eq!(blinded.kind, LinkKind::None),
+                _ => {
+                    assert_eq!((blinded.kind, blinded.reason), (LinkKind::None, BLINDED_REASON), "minute {}", k * 3 / 2);
+                    cut += 1;
+                }
+            }
+        }
+        assert!(direct > 0 && cut > 0 && noisier > 0, "{} {} {}", direct, cut, noisier);
+    }
+
     #[test]
     fn the_links_are_taken_in_the_order_direct_then_equatorial_then_polar() {
         let Some(a) = astro() else { return };
@@ -1026,7 +1082,7 @@ mod tests {
                     continue;
                 }
                 chains += 1;
-                let net = net(&a, et, Some(&RoverSite { lon, lat, alt_m: 0.0, tau: 0.5, mask: &|_| 0.0 })).unwrap();
+                let net = net(&a, et, Some(&RoverSite { lon, lat, alt_m: 0.0, tau: 0.5, mask: &|_| 0.0 }), &Storm::QUIET).unwrap();
                 let [first, second] = [l.route.via[0].unwrap(), l.route.via[1].unwrap()];
                 // the chain is taken only when Earth, the LMO alone and the MPO alone are all no way
                 assert!(!net.sees_earth[0], "Earth is in view");
@@ -1059,9 +1115,9 @@ mod tests {
             for k in 0..(3 * 88775 / 60) {
                 let et = et_from_unix(t0 + k as f64 * 60.0);
                 let site = RoverSite { lon: 77.0, lat: 0.0, alt_m: 0.0, tau: 0.5, mask: &flat };
-                let l = orbiter_link(&a, et, from, Some(&site)).unwrap();
-                let alone = orbiter_link(&a, et, from, None).unwrap();
-                let net = net(&a, et, Some(&site)).unwrap();
+                let l = orbiter_link(&a, et, from, Some(&site), &Storm::QUIET).unwrap();
+                let alone = orbiter_link(&a, et, from, None, &Storm::QUIET).unwrap();
+                let net = net(&a, et, Some(&site), &Storm::QUIET).unwrap();
                 n += 1;
                 *kinds.entry(format!("{:?}", l.kind)).or_insert(0) += 1;
                 assert_eq!(l.route.from, from);

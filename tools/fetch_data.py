@@ -116,6 +116,18 @@ SMALL += [
     (GIBS % ("VIIRS_SNPP_Brightness_Temp_BandI5_Night", "image/png"), "bodies/earth/gibs_viirs_bt_i5_night_20210621.png"),
     ("https://gibs.earthdata.nasa.gov/colormaps/v1.3/VIIRS_Brightness_Temp_BandI5.xml", "bodies/earth/gibs_viirs_bt_i5_colormap.xml"),
 ]
+# The same four layers at 16384 x 8192 (2.4 km a pixel) for the fine maps of the Earth that the cameras use at their highest zoom:
+# GIBS gives at most 8192 x 4096 at a time, so each layer comes in four quarters (q0 north-west, q1 north-east, q2 south-west,
+# q3 south-east).
+GIBS_QUARTER = ("https://gibs.earthdata.nasa.gov/wms/epsg4326/best/wms.cgi?SERVICE=WMS&REQUEST=GetMap&VERSION=1.1.1&STYLES=&SRS=EPSG:4326"
+                "&BBOX=%s&WIDTH=8192&HEIGHT=4096&TIME=2021-06-21&LAYERS=%s&FORMAT=%s")
+GIBS_QUARTERS = (("q0", "-180,0,0,90"), ("q1", "0,0,180,90"), ("q2", "-180,-90,0,0"), ("q3", "0,-90,180,0"))
+SMALL += [(GIBS_QUARTER % (bbox, layer, fmt), "bodies/earth/gibs_viirs_%s_20210621_16k_%s.%s" % (name, q, ext))
+          for layer, fmt, name, ext in (("VIIRS_SNPP_CorrectedReflectance_TrueColor", "image/jpeg", "truecolor", "jpg"),
+                                        ("VIIRS_SNPP_CorrectedReflectance_BandsM11-I2-I1", "image/jpeg", "swir_nir_red", "jpg"),
+                                        ("VIIRS_SNPP_Brightness_Temp_BandI5_Day", "image/png", "bt_i5_day", "png"),
+                                        ("VIIRS_SNPP_Brightness_Temp_BandI5_Night", "image/png", "bt_i5_night", "png"))
+          for q, bbox in GIBS_QUARTERS]
 # HST WFC3 maps of the giant planets (OPAL, MAST): 360 degrees of longitude, calibrated to I/F by the factors in the README
 for planet, cycle, year, filters in (
         ("jupiter", 24, "2017a", ("f275w", "f395n", "f467m", "f502n", "f547m", "f631n", "f658n", "fq889n")),

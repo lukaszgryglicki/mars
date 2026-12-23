@@ -140,6 +140,7 @@ impl Game {
             self.put_settings(&p);
         }
         self.vehicle = node;
+        self.fit_el_min();
         // the camera of this vehicle follows its target; its auto camera starts again from this camera
         self.aimed = None;
         self.dark = false;

@@ -17,7 +17,7 @@
 use crate::astro::Astro;
 use crate::chaos::Chaos;
 use crate::clock::et_from_unix;
-use crate::comms::{link_state, orbiter_link, LinkState, Node, RoverSite};
+use crate::comms::{link_state_in, orbiter_link, LinkState, Node, RoverSite};
 use crate::orbiter::{OrbiterLog, ORBITERS};
 use crate::env::{Env, Site};
 use crate::ground::{Ground, HorizonMask};
@@ -360,7 +360,8 @@ impl Sim {
         let mask = HorizonMask::build_at(&*ground, x, y, mast);
         let (lon, lat) = ground.to_lonlat(x, y);
         let grid_deg = ground.convergence(x, y) / DEG;
-        let link = link_state(&astro, et_from_unix(spec.unix), lon, lat, rover.z, 0.5, &|az| mask.at(az - grid_deg)).ok_or("the planetary ephemeris does not cover this date")?;
+        let storm = crate::env::solar_storm(spec.unix, &chaos);
+        let link = link_state_in(&astro, et_from_unix(spec.unix), lon, lat, rover.z, 0.5, &storm, &|az| mask.at(az - grid_deg)).ok_or("the planetary ephemeris does not cover this date")?;
         let mask_ground = ground.id();
         let mut sim = Sim {
             astro,
@@ -596,7 +597,7 @@ impl Sim {
         let mask = &self.mask;
         let horizon = |az: f64| mask.at(az - grid_deg);
         let site = RoverSite { lon, lat, alt_m: self.rover.z, tau: self.tau, mask: &horizon };
-        orbiter_link(&self.astro, et_from_unix(t), node, (self.rover.dead.is_none()).then_some(&site))
+        orbiter_link(&self.astro, et_from_unix(t), node, (self.rover.dead.is_none()).then_some(&site), &crate::env::solar_storm(t, &self.chaos))
     }
 
     /// Starts the records of the orbiters at `first` and samples them up to the game time, as the rover's prehistory does.
@@ -703,7 +704,7 @@ impl Sim {
         // the mask is in the azimuths of the grid of the ground, the link in true ones
         let (x, y) = self.ground.to_xy(pose.lon, pose.lat);
         let grid_deg = self.ground.convergence(x, y) / DEG;
-        link_state(&self.astro, et_from_unix(t), pose.lon, pose.lat, pose.alt as f64, self.tau, &|az| self.mask.at(az - grid_deg))
+        link_state_in(&self.astro, et_from_unix(t), pose.lon, pose.lat, pose.alt as f64, self.tau, &crate::env::solar_storm(t, &self.chaos), &|az| self.mask.at(az - grid_deg))
     }
 
     fn reading_for(&self, t: f64, rp: &RingPt, link: LinkState) -> Option<Reading> {
@@ -926,7 +927,8 @@ impl Sim {
         let (lon, lat) = self.ground.to_lonlat(self.rover.x, self.rover.y);
         let grid_deg = self.ground.convergence(self.rover.x, self.rover.y) / DEG;
         let mask = &self.mask;
-        let Some(ls) = link_state(&self.astro, et_from_unix(t), lon, lat, self.rover.z, self.tau, &|az| mask.at(az - grid_deg)) else { return };
+        let storm = crate::env::solar_storm(t, &self.chaos);
+        let Some(ls) = link_state_in(&self.astro, et_from_unix(t), lon, lat, self.rover.z, self.tau, &storm, &|az| mask.at(az - grid_deg)) else { return };
         let was_up = self.link.up();
         // the delay of the polar relay builds up (and dies away) slowly, in `step`: the operator's view keeps moving forward
         self.lag_goal = ls.delay_s;
@@ -1517,6 +1519,7 @@ impl Sim {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::comms::link_state;
     use crate::clock::*;
     use crate::comms::LinkKind;
     use crate::ground::FnGround;

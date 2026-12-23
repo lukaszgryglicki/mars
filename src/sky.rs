@@ -267,14 +267,16 @@ fn geometry(site: &Site, snap: &Snapshot, enu: &Enu, sun_up: bool) -> Geometry {
     let from_local = to_local.transpose();
     let mut globes = Vec::new();
     let mut add = |body: Body, dir: V3, dist_km: f64, sun_from_body: V3, lux: f64, lit: bool| {
+        // a body is seen turned as it was when its light left it: Earth some 3 to 22 minutes earlier, 1 to 5 degrees of its turn
+        let seen = snap.et - dist_km / C_KM_S;
         globes.push(Globe {
             body,
             name: body.name(),
             dir,
             dist_km,
-            to_body: body.rotation(snap.et).mul(&from_local),
+            to_body: body.rotation(seen).mul(&from_local),
             sun: sun_from_body,
-            pole: to_local.mulv(body.pole(snap.et)),
+            pole: to_local.mulv(body.pole(seen)),
             lux,
             lit,
         });
@@ -315,9 +317,12 @@ impl SkyModel {
         let col_day = tint(1.0, 0.74, 0.50);
         let col_low = tint(1.0, 0.60, 0.38);
         let col_tw = tint(0.50, 0.60, 1.0);
-        let dif_col = mix3(col_tw, mix3(col_low, col_day, t_day), smoothstep(-6.0, 0.0, eld));
+        // the gases of the extreme mode turn the sky redder or bluer (`Env::sky_tint`)
+        let k = env.sky_tint.clamp(-1.0, 1.0);
+        let gas = |c: Rgb| [c[0] * (1.0 + 0.3 * k), c[1] * (1.0 - 0.06 * k.abs()), c[2] * (1.0 - 0.3 * k)];
+        let dif_col = gas(mix3(col_tw, mix3(col_low, col_day, t_day), smoothstep(-6.0, 0.0, eld)));
         let dir_col = mix3(tint(1.0, 0.55, 0.26), tint(1.0, 0.93, 0.84), smoothstep(0.0, 30.0, eld));
-        let aur_col = mix3(tint(0.40, 0.58, 1.0), tint(1.0, 0.90, 0.76), smoothstep(6.0, 45.0, eld));
+        let aur_col = gas(mix3(tint(0.40, 0.58, 1.0), tint(1.0, 0.90, 0.76), smoothstep(6.0, 45.0, eld)));
 
         // cos-weighted mean of the hemisphere shape, so that the diffuse illuminance is honoured
         let mut acc = 0.0f32;
@@ -900,8 +905,83 @@ pub fn splat(buf: &mut [Rgb], proj: &Projector, x: f64, y: f64, lux: f64, rgb: R
 pub(crate) mod tests {
     use super::*;
     use crate::astro::{BodyState, MarsFrame, Snapshot};
+    use crate::clock::{et_from_unix, unix_from_ymdhms};
     use crate::chaos::Chaos;
     use crate::env::{orbit_r_au, sample_env, Surface};
+
+    /// Earth and the Moon turn as their IAU rotation elements say, and the Moon goes round Earth, as the real ephemeris has
+    /// them: from above Gale the side of Earth in sight moves 15 degrees west in an hour, turned as it was when its light left
+    /// it (minutes before); half a sidereal month later the Moon is on the far side of Earth and shows its own far side; and a
+    /// picture of Earth a few seconds of arc wide is not the same an hour later.
+    #[test]
+    fn earth_and_the_moon_turn_and_the_moon_goes_round_earth_in_the_sky_of_mars() {
+        let data = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data");
+        let Ok(a) = crate::astro::Astro::open(&data.join("spice")) else {
+            eprintln!("SKIP: the SPICE kernels are not on this computer");
+            return;
+        };
+        let site = Site { lon: 137.4, lat: -4.6, alt_m: 400_000.0 };
+        let e = crate::astro::enu(site.lon, site.lat);
+        let at = |unix: f64| {
+            let snap = a.snapshot(et_from_unix(unix)).unwrap();
+            let m = SkyModel::space(&site, &snap, &e, true, 1);
+            (m, snap)
+        };
+        let globe = |m: &SkyModel, b: Body| m.globes.iter().find(|g| g.body == b).cloned().unwrap();
+        // the longitude on the body of the point that faces the camera (degrees)
+        let facing = |g: &Globe| {
+            let p = g.to_body.mulv(-g.dir);
+            p.y.atan2(p.x) / DEG
+        };
+        let t0 = unix_from_ymdhms(2026, 11, 5, 19, 50, 0.0);
+        let (m0, s0) = at(t0);
+        let (m1, _) = at(t0 + 3600.0);
+        let (earth0, earth1) = (globe(&m0, Body::Earth), globe(&m1, Body::Earth));
+        let turned = wrap180(facing(&earth1) - facing(&earth0));
+        assert!((turned + 360.9856235 / 24.0).abs() < 0.1, "the side of Earth in sight moves west 15 degrees an hour: {}", turned);
+        // as it was when its light left it, not as it is at the moment of the picture: from the direction of Earth in the
+        // ephemeris (from the middle of Mars: 4000 km of parallax are nothing at this distance)
+        let lt = earth0.dist_km / C_KM_S;
+        let to_mars = -s0.planets.iter().find(|b| b.name == "Earth").unwrap().vec.unit();
+        let lon_at = |et: f64| {
+            let p = Body::Earth.rotation(et).mulv(to_mars);
+            p.y.atan2(p.x) / DEG
+        };
+        let (then, now) = (wrap180(facing(&earth0) - lon_at(s0.et - lt)), wrap180(facing(&earth0) - lon_at(s0.et)));
+        assert!(lt > 180.0 && then.abs() < 0.01, "{} s of light time: {} degrees from the side in sight when the light left", lt, then);
+        assert!((now - 360.9856235 * lt / 86_400.0).abs() < 0.01, "and {} degrees east of the one in sight now", now);
+
+        // the Moon on the other side of Earth half a sidereal month later, and its far side turned to Mars
+        let (m2, s2) = at(t0 + 27.321661 / 2.0 * 86_400.0);
+        let moon_from_earth = |s: &Snapshot| {
+            let p = |n: &str| s.planets.iter().find(|b| b.name == n).unwrap().vec;
+            p("Moon") - p("Earth")
+        };
+        let (a0, a2) = (moon_from_earth(&s0), moon_from_earth(&s2));
+        assert!(a0.unit().dot(a2.unit()) < -0.9, "the Moon went half way round Earth: {}", a0.unit().dot(a2.unit()));
+        let moon_turned = wrap180(facing(&globe(&m2, Body::Moon)) - facing(&globe(&m0, Body::Moon)));
+        assert!(moon_turned.abs() > 140.0, "the Moon shows Mars its other side: {} degrees", moon_turned);
+
+        // pictures of Earth filling a field of view of a few seconds of arc, an hour apart
+        let lib = Library::open(&data);
+        if lib.map_now(Body::Earth, Band::Vis).is_err() {
+            eprintln!("SKIP: the map of Earth is not on this computer");
+            return;
+        }
+        let picture = |g: &Globe| {
+            let proj = Projector::new(g.dir.x.atan2(g.dir.y), g.dir.z.asin(), g.angular_radius() * 2.4, 120, 120);
+            assert!(g.angular_radius() * 2.4 / DEG * 3600.0 < 60.0, "a few seconds of arc");
+            let mut buf = vec![[0.0f32; 3]; 120 * 120];
+            crate::globe::paint(g, &mut buf, &proj, &Look { lib: &lib, band: Band::Vis, extinction: 1.0 });
+            buf
+        };
+        let (p0, p1) = (picture(&earth0), picture(&earth1));
+        let lit: Vec<usize> = (0..p0.len()).filter(|&i| p0[i][1] > 0.0 && p1[i][1] > 0.0).collect();
+        assert!(lit.len() > 1000, "Earth fills the picture: {} lit pixels", lit.len());
+        let mean = |p: &[Rgb]| lit.iter().map(|&i| p[i][1] as f64).sum::<f64>() / lit.len() as f64;
+        let changed = lit.iter().filter(|&&i| ((p0[i][1] - p1[i][1]) as f64).abs() > 0.1 * mean(&p0)).count();
+        assert!(changed * 4 > lit.len(), "an hour later other lands and seas are in sight: {} of {} pixels", changed, lit.len());
+    }
 
     fn frame() -> MarsFrame {
         MarsFrame { et: 0.0, m: M3::IDENT, eq: M3::IDENT, ra: 0.0, dec: 0.0, w: 0.0 }
@@ -944,6 +1024,22 @@ pub(crate) mod tests {
 
     fn lum(c: Rgb) -> f32 {
         0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+    }
+
+    /// The gases of the extreme mode (`Env::sky_tint`) turn the daylight sky and its glow round the Sun redder or bluer, and
+    /// leave the sunlight as it is.
+    #[test]
+    fn a_tinted_sky_is_redder_or_bluer_and_the_sunlight_is_not() {
+        let site = Site { lon: 0.0, lat: 0.0, alt_m: 0.0 };
+        let sk = SkyState { unix: 1.6e9, sun_el: 40.0 * DEG, sun_az: PI / 2.0, ltst_h: 9.3, ls_deg: 150.0, sun_au: orbit_r_au(150.0), mars_year: 35, moon_lux: 0.0 };
+        let env = sample_env(&site, &sk, &Surface::default(), &Chaos::deterministic());
+        let tinted = |k: f32| SkyModel::new(&site, &sk, &Env { sky_tint: k, ..env }, &snap(V3::new(0.64, 0.77, 0.0)), &crate::astro::enu(0.0, 0.0), 7);
+        let (plain, red, blue) = (tinted(0.0), tinted(1.0), tinted(-1.0));
+        let warmth = |c: Rgb| c[0] / c[2];
+        for (p, r, b) in [(plain.dif_col, red.dif_col, blue.dif_col), (plain.aur_col, red.aur_col, blue.aur_col)] {
+            assert!(warmth(r) > 1.5 * warmth(p) && warmth(b) < warmth(p) / 1.5, "{:?} {:?} {:?}", r, p, b);
+        }
+        assert_eq!((red.dir_col, blue.dir_col), (plain.dir_col, plain.dir_col));
     }
 
     #[test]

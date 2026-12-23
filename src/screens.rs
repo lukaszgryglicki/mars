@@ -136,13 +136,14 @@ pub fn menu(c: &mut Canvas, ui: &mut Ui, frame: u32, t: f64, sel: usize, items: 
     let h = 12 + 13 * info.len() as i32;
     c.fill_rect_alpha(0, H as i32 - h - 8, W as i32, h + 8, pal::BLACK, 0.55);
     for (i, line) in info.iter().enumerate() {
-        txt(c, 10, H as i32 - h + i as i32 * 13, line, pal::DIM);
+        txt(c, 10, H as i32 - h + i as i32 * 13, &ellipsize(line, (W - 20) / SMALL.w), pal::DIM);
     }
     if let Some(n) = notice {
+        // under the last item (which ends at 214 + 38 * len - 8)
         let w = SMALL.width_of(n, 1) as i32 + 20;
-        c.fill_rect(400 - w / 2, 196 + 38 * items.len() as i32, w, 22, pal::PANEL2);
-        c.frame(400 - w / 2, 196 + 38 * items.len() as i32, w, 22, pal::AMBER);
-        c.text_aligned(400, 201 + 38 * items.len() as i32, n, pal::AMBER, &SMALL, 1, Align::Center);
+        c.fill_rect(400 - w / 2, 210 + 38 * items.len() as i32, w, 22, pal::PANEL2);
+        c.frame(400 - w / 2, 210 + 38 * items.len() as i32, w, 22, pal::AMBER);
+        c.text_aligned(400, 215 + 38 * items.len() as i32, n, pal::AMBER, &SMALL, 1, Align::Center);
     }
 }
 
@@ -156,14 +157,21 @@ const FIELD_HINTS: [&str; FIELDS] = [
     "0 = deterministic, 1 = default, 2 = most random; any value, e.g. 0.755",
     "0 = ideal link, no quality loss, 1 = default, 2 = rescue mode; e.g. 0.5",
     "loose-sand climb, degrees: 4 (hard) .. 14 (default) .. 60 (extreme)",
-    "camera mast, metres: 0 (cameras on the rover) .. 150; a command moves it later",
+    "camera mast, metres: 0 (on the rover) .. 150; later a command moves it",
     "a whole number repeats a game; empty = a new random game",
 ];
 const FIELD_NAMES: [&str; FIELDS] = ["Longitude", "Latitude", "Date and time", "Randomness", "Radio level", "Max slope", "Camera mast", "Random seed"];
 
+/// The rows of the form: a field, and under it its hint (`FIELD_HINTS`) before the next one.
 pub fn field_rect(i: usize) -> Rect {
-    Rect::new(170, 70 + i as i32 * 33, 300, 22)
+    Rect::new(170, 70 + i as i32 * 39, 300, 22)
 }
+
+/// The panel of what the choice means, the line of the message under it, the two lines of the keys and the buttons.
+const PREVIEW: Rect = Rect::new(20, 388, 760, 96);
+const MESSAGE_Y: i32 = 490;
+const KEYS_Y: i32 = 507;
+const BUTTONS_Y: i32 = 538;
 
 /// Where the word for a level starts (after the - and + buttons); the longest word ends before the places panel at 616.
 const LEVEL_WORD_X: i32 = 534;
@@ -253,7 +261,7 @@ pub fn setup(c: &mut Canvas, ui: &mut Ui, s: &Setup, preview: Option<&Preview>, 
     list_panel(c, ui, when_rect(), &format!("WHEN {}/{}  Shift F7/F8", when_mark, WHENS.len()), LIST_WHEN, (s.when_top, WHEN_ROWS, WHENS.len()), s.when_selected(), &|i| WHENS[i].name);
 
     // what the choice means
-    let pv = Rect::new(20, 340, 760, 132);
+    let pv = PREVIEW;
     panel(c, pv, "THIS START");
     let mut y = pv.y + 12;
     match preview {
@@ -290,12 +298,12 @@ pub fn setup(c: &mut Canvas, ui: &mut Ui, s: &Setup, preview: Option<&Preview>, 
         }
     }
     if !s.message.is_empty() {
-        txt(c, 20, 482, &ellipsize(&s.message, 128), pal::AMBER);
+        txt(c, 20, MESSAGE_Y, &ellipsize(&s.message, 128), pal::AMBER);
     }
-    txt(c, 20, 496, "Tab / Up / Down: field    Left / Right / Home / End: edit    F7 / F8 or PageUp / PageDown: places, with Shift: dates", pal::DIM);
-    txt(c, 20, 509, "F5 / F6 randomness    F1 / F12 radio level    F9 / F10 max slope    (Shift: big steps, Ctrl: tiny steps)", pal::DIM);
-    ui.button(c, Rect::new(20, 526, 120, 30), "ESC  BACK", Act::Key(Key::Escape, Mods::NONE), false);
-    ui.button(c, Rect::new(270, 522, 260, 36), "ENTER  START THE GAME", Act::Key(Key::Enter, Mods::NONE), true);
+    txt(c, 20, KEYS_Y, "Tab / Up / Down: field    Left / Right / Home / End: edit    F7 / F8 or PageUp / PageDown: places, with Shift: dates", pal::DIM);
+    txt(c, 20, KEYS_Y + 13, "F5 / F6 randomness    F1 / F12 radio level    F9 / F10 max slope    (Shift: big steps, Ctrl: tiny steps)", pal::DIM);
+    ui.button(c, Rect::new(20, BUTTONS_Y + 4, 120, 30), "ESC  BACK", Act::Key(Key::Escape, Mods::NONE), false);
+    ui.button(c, Rect::new(270, BUTTONS_Y, 260, 36), "ENTER  START THE GAME", Act::Key(Key::Enter, Mods::NONE), true);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -304,7 +312,7 @@ pub fn setup(c: &mut Canvas, ui: &mut Ui, s: &Setup, preview: Option<&Preview>, 
 pub fn loading(c: &mut Canvas, ui: &mut Ui, job: Option<&Job>, title: &str, frame: u32, t: f64, error: Option<&str>) {
     backdrop(c, frame, t);
     c.fill_rect_alpha(0, 0, W as i32, H as i32, pal::BLACK, 0.55);
-    let p = Rect::new(80, 110, 640, 360);
+    let p = Rect::new(80, 80, 640, 440);
     c.fill_rect(p.x, p.y, p.w, p.h, pal::PANEL);
     c.frame(p.x, p.y, p.w, p.h, pal::BORDER);
     big(c, 400, p.y + 14, "PREPARING THE ROVER", pal::AMBER, 2, Align::Center);
@@ -328,7 +336,7 @@ pub fn loading(c: &mut Canvas, ui: &mut Ui, job: Option<&Job>, title: &str, fram
     if let Some((tile, progress)) = ctx {
         if !progress.is_finished() || progress.stage() == crate::ctx::Stage::Failed {
             c.text_aligned(400, y, "downloading data...", pal::AMBER, &LARGE, 2, Align::Center);
-            y += 34;
+            y += 42;
             txt(c, p.x + 20, y, &format!("5 m CTX imagery, tile {} (4\u{b0} x 4\u{b0}):  {}", tile.name(), progress.label()), pal::TEXT);
             bar(c, Rect::new(p.x + 20, y + 18, p.w - 40, 14), progress.fraction(), pal::AMBER);
             y += 44;
@@ -365,7 +373,7 @@ pub fn saves(c: &mut Canvas, ui: &mut Ui, mode: SaveMode, slots: &[SlotInfo], se
     c.clear(pal::BG);
     big(c, 12, 4, if mode == SaveMode::Save { "SAVE GAME" } else { "LOAD GAME" }, pal::AMBER, 2, Align::Left);
     for (x, head) in [(12, "SLOT"), (52, "NAME"), (202, "GAME TIME (UTC)"), (340, "PLACE"), (574, "DISTANCE"), (640, "HEALTH"), (690, "SAVED")] {
-        txt(c, x, 43, head, pal::DIM);
+        txt(c, x, 41, head, pal::DIM);
     }
     for slot in 0..=MAX_SLOT {
         let y = 54 + slot as i32 * 24;
@@ -378,7 +386,7 @@ pub fn saves(c: &mut Canvas, ui: &mut Ui, mode: SaveMode, slots: &[SlotInfo], se
             c.fill_rect(r.x, r.y, r.w, r.h, pal::PANEL);
         }
         ui.add(r, Act::Row(LIST_SLOT, slot as usize));
-        let name = if slot == 0 { "autosave".to_string() } else { slot.to_string() };
+        let name = if slot == 0 { "auto".to_string() } else { slot.to_string() };
         txt(c, 12, y + 5, &format!("{:>4}", name), if slot == 0 { pal::CYAN } else { pal::TEXT });
         match info {
             Some(i) => {
@@ -415,12 +423,12 @@ const HELP: [(&str, &str); 10] = [
     ("CAMERA F1", "Arrows or a drag turn the 360\u{b0} camera, + and - or the wheel zoom from one arc second to 180\u{b0} (F8: deg min sec or decimal degrees). Tab, 1-9 and 0 pick one of 11 pictures: visible, night, near IR, thermal, UV, radar, lidar, multispectrum (R IR, G visible, B UV), thermal triple (R thermal, G IR day, B IR night), 3D elevation and 3D slope (0 toggles). H home, N north, B back, W waypoint ahead, D how far. U up, Shift+U down. K next body, star or galaxy (Shift+K back), L names them. C locks what is under the cross (ground, a body, the stars) and the camera follows it on every vehicle; F stops and starts it; a hand ends it, a zoom does not. A: the auto camera looks round by itself (a key, a drag or the wheel holds it 20 s). X: two exposures, the sky as if the planet were not in the picture (orbiters on, rover off)."),
     ("ORBITERS O", "O looks through the next vehicle: the rover, LMO (a low relay orbiter), MPO (a high polar one); Shift+O back, or click the clock. An orbiter is a viewer only on its fixed orbit: the rover's cameras, sensors and charts, no commands. Each vehicle keeps its own camera, target, map, charts and units; Ctrl+O shares them. It sees Mars in 3D (relief, limb, air, clouds, frost, night side), the rover and its own sky. Its data reach Earth straight or via the other orbiter or the rover (3 vehicles at most, each hop with its light time and losses), else they wait on board."),
     ("MAP F3", "Click the map to add a waypoint (up to 10 per command), drag or arrow keys pan (W: a waypoint at the cross in the middle), wheel or + and - zoom from the whole planet down to 30 m, right click removes one. 1-5 or L change the layer (colour, IR day, IR night, elevation, slope). G global view, C back to the rover, Backspace undoes, Delete clears the plan."),
-    ("COMMANDS F5", "Enter sends the plan. Commands travel at light speed, wait for a link and run in order; AT ROVER and BACK TO OP count down to the rover and back to you. V sets the speed limit ([ and ] change it), S stops the rover and clears its queue, X cancels the selected one. T switches the reductor on or off: 10 degrees more climb, 5 km/h at most, one waypoint up to 1 km. R is the panic key, also a red button after a stop on a slope: it drops all commands and drives one way out, 1 km at most."),
+    ("COMMANDS F5", "Enter sends the plan. Commands travel at light speed, wait for a link and run in order; AT ROVER and BACK TO OP count down to the rover and back to you. V sets the speed limit ([ and ] change it), S stops the rover and clears its queue, X cancels the selected one. T switches the reductor on or off: 10 degrees more climb, 5 km/h at most, one waypoint up to 1 km. R is the panic key, also a red button after a stop on a slope: it drops all commands and drives one way out, 1 km at most. ; and ' set the camera mast (0-150 m), M sends it; from 5 m up the camera looks straight down."),
     ("SENSORS F2, CHARTS F4", "Up and Down pick a reading, U changes its unit. Sensors: S metric / imperial / SI, C coordinate style. Charts: 1-7 choose the window, + and - stretch it, Left and Right scroll back (Home: the start, End: live), L a log scale for readings that are never negative (the light level, say). The first two hours were recorded before you started."),
     ("TIME AND BLACKOUT", "One game second per real second; Earth time is the real one. You see what the rover did one light time ago. No path to Earth (behind the planet and out of reach of both relay orbiters, or the Sun in the way): BLACKOUT for up to a minute, then time skips to the link's return. Pictures of that time are lost; sensors and the track are sent later. No rewind."),
     ("DANGER", "Steep slopes, loose sand, cliffs and rock fields can stop or hurt the rover. A command can abort with a reason and the rover waits for orders. A fall from a cliff can end the mission. Rocks behind a ridge can surprise it."),
     ("OBJECTS F7", "Landers and rovers that reached Mars before the game date are listed with their landing dates. G sends the rover next to one, M shows it on the map, C looks at it with the camera. Clouds, dust devils and frost are real weather."),
-    ("RANDOM LEVEL, RADIO LEVEL, MAX SLOPE", "Random level 0 is the same game every time, 1 the default, 2 the most random. Radio level 0 is an ideal link with no loss of quality, 1 the default, 2 a rescue mode. Max slope, 4 to 60 degrees (14 by default), is the steepest climb on loose sand. The new game form sets all three, a saved game keeps them, F8 changes them in the game only with --allow-params-edit."),
+    ("RANDOM LEVEL, RADIO LEVEL, MAX SLOPE", "Random level 0 is the same game every time, 1 the default, 2 the most random. Radio level 0 is an ideal link with no loss of quality, 1 the default, 2 a rescue mode. Max slope, 4 to 60 degrees (14 by default), is the steepest climb on loose sand. The new game form sets all three, a saved game keeps them, F8 changes them in the game only with --allow-params-edit. Above 1.95: the extreme mode. Solar particle storms speckle pictures, the worst blind relays."),
 ];
 
 /// Columns of the help text: each heading starts the first line of its paragraph.
@@ -522,15 +530,15 @@ pub fn quit_dialog(c: &mut Canvas, ui: &mut Ui, q: crate::app::Quitting, tile: &
     let (bx, bw) = (p.x + 40, p.w - 80);
     if !finishing {
         let finish = if imagery { "ENTER  FINISH THIS TILE, THEN QUIT" } else { "ENTER  FINISH THE DOWNLOADS, THEN QUIT" };
-        ui.button(c, Rect::new(bx, p.y + 116, bw, 30), finish, Act::Key(Key::Enter, Mods::NONE), true);
+        ui.button(c, Rect::new(bx, p.y + 122, bw, 30), finish, Act::Key(Key::Enter, Mods::NONE), true);
     }
     let stop = if imagery { "S  STOP NOW: FINISH IT AT THE NEXT START" } else { "S  STOP NOW: FETCH THEM AGAIN WHEN NEEDED" };
-    ui.button(c, Rect::new(bx, p.y + 156, bw, 30), stop, key('s'), false);
+    ui.button(c, Rect::new(bx, p.y + 162, bw, 30), stop, key('s'), false);
     if !finishing {
-        ui.button(c, Rect::new(bx, p.y + 196, bw, 30), "ESC  BACK, DO NOT QUIT", Act::Key(Key::Escape, Mods::NONE), false);
+        ui.button(c, Rect::new(bx, p.y + 202, bw, 30), "ESC  BACK, DO NOT QUIT", Act::Key(Key::Escape, Mods::NONE), false);
     }
-    c.text_aligned(400, p.y + 240, "A stopped tile keeps its download; the next start completes it before a game can begin.", pal::DIM, &SMALL, 1, Align::Center);
-    c.text_aligned(400, p.y + 256, "Nothing half made is ever used: a tile is put in place only when it is whole.", pal::DIM, &SMALL, 1, Align::Center);
+    c.text_aligned(400, p.y + 244, "A stopped tile keeps its download; the next start completes it before a game can begin.", pal::DIM, &SMALL, 1, Align::Center);
+    c.text_aligned(400, p.y + 260, "Nothing half made is ever used: a tile is put in place only when it is whole.", pal::DIM, &SMALL, 1, Align::Center);
 }
 
 /// The tiles of the 5 m imagery stopped at the last quit, being finished before a game can begin (on the main menu): each
@@ -617,6 +625,49 @@ mod tests {
         assert!(ground[0] > ground[2], "{:?}", ground);
     }
 
+    fn layout_of(draw: impl FnOnce(&mut Canvas, &mut Ui)) -> Vec<String> {
+        let mut c = Canvas::new(W, H);
+        c.marks = Some(Vec::new());
+        draw(&mut c, &mut Ui::default());
+        crate::gfx::layout_faults(&c.marks.take().unwrap())
+    }
+
+    /// The menu (with a notice under all its items and the panel of the imagery stopped at the last quit), every state of the
+    /// quit dialog, the pause menu with a long message and the lost rover write no text over another and hide none.
+    #[test]
+    fn no_text_of_the_menu_and_the_dialogs_is_written_over_another() {
+        let item = |l: &str| MenuItem { label: l.into(), act: key('n'), enabled: true };
+        let info: Vec<String> = (0..4).map(|i| format!("line {} of what the menu says about the data, the saves and the sources", i)).collect();
+        let mut all = Vec::new();
+        for n in [5, 6] {
+            let items: Vec<MenuItem> = (0..n).map(|i| item(&format!("{}  ITEM", i))).collect();
+            all.extend(layout_of(|c, ui| {
+                menu(c, ui, 3, 1.0, 0, &items, &info, Some("volume 70.9 %"));
+                if n == 5 {
+                    let rows: Vec<(String, String, f32, bool)> = (0..3).map(|i| (format!("E13{}_N-08", i), "made 40 % of the tile".to_string(), 0.4, i == 1)).collect();
+                    resume_panel(c, ui, &rows);
+                }
+            }));
+        }
+        let quits = [crate::app::Quitting::Ask, crate::app::Quitting::Finishing(None)];
+        for (q, (tile, waiting, sky)) in quits.iter().flat_map(|q| [("E136_N-08", 0, 0), ("E136_N-08", 3, 2), ("E136_N-08", 1, 1), ("", 0, 4)].map(|v| (*q, v))) {
+            all.extend(layout_of(|c, ui| quit_dialog(c, ui, q, tile, "downloading 128 of 4096 MB of the CTX strips", 0.3, waiting, sky)).into_iter().map(|f| format!("quit {:?} {} {} {}: {}", q, tile, waiting, sky, f)));
+        }
+        all.extend(layout_of(|c, ui| pause_menu(c, ui, 2, &"the game could not be saved: the disk is full. ".repeat(8))));
+        for reason in ["EARTH BELOW HORIZON, NO RELAY IN VIEW", crate::comms::BLINDED_REASON] {
+            let b = Blackout { from: 1.6e9, to: None, shown_s: 3.0, reason, skipped_s: 86_400.0 };
+            all.extend(layout_of(|c, _| blackout(c, &b, 1.6e9 + 900.0, 1.6e9, 3)).into_iter().map(|f| format!("blackout: {}", f)));
+        }
+        let job = Job::new();
+        *job.ctx.lock().unwrap() = Some((TileId::containing(137.4, -4.6).unwrap(), std::sync::Arc::new(crate::ctx::Progress::new())));
+        *job.warnings.lock().unwrap() = vec!["the sky survey tiles of this view are not on this computer yet: they are downloaded when the view needs them".repeat(2); 3];
+        let title = "Gale crater 4\u{b0}35'22\"S 137\u{b0}26'30\"E\n2024-05-20 07:30:00 UTC, randomness 2, radio level 1, camera mast 150 m";
+        all.extend(layout_of(|c, ui| loading(c, ui, Some(&job), title, 0, 0.0, None)).into_iter().map(|f| format!("loading: {}", f)));
+        all.extend(layout_of(|c, ui| loading(c, ui, None, title, 0, 0.0, Some(&"no such file or directory: data/mola/megt90n000eb.img. ".repeat(8)))).into_iter().map(|f| format!("loading error: {}", f)));
+        all.extend(layout_of(|c, ui| game_over(c, ui, &"the rover drove into a crater wall far steeper than its wheels can climb. ".repeat(5), 0)));
+        assert!(all.is_empty(), "{} faults:\n{}", all.len(), all.join("\n"));
+    }
+
     #[test]
     fn the_setup_screen_lists_fields_places_and_buttons() {
         let mut c = Canvas::new(W, H);
@@ -684,7 +735,7 @@ mod tests {
         }
         assert_eq!(lines.iter().filter(|l| !l.1.is_empty()).count(), HELP.len(), "every heading starts a line");
         let all = HELP.iter().map(|(h, b)| format!("{} {}", h, b)).collect::<Vec<_>>().join("\n");
-        for word in ["reductor", "panic", "red button", "log scale", "Max slope", "--allow-params-edit", "Radio level", "multispectrum", "thermal triple", "3D slope", "BACK TO OP", "Ctrl", "one arc second", "deg min sec", "auto camera", "Shift+O", "viewer only", "3 vehicles at most", "galaxy", "Ctrl+O", "Quitting during a 5 m download"] {
+        for word in ["reductor", "panic", "red button", "log scale", "Max slope", "--allow-params-edit", "Radio level", "multispectrum", "thermal triple", "3D slope", "BACK TO OP", "Ctrl", "one arc second", "deg min sec", "auto camera", "Shift+O", "viewer only", "3 vehicles at most", "galaxy", "Ctrl+O", "Quitting during a 5 m download", "camera mast", "Solar particle", "extreme mode"] {
             assert!(all.contains(word), "the help does not mention {:?}", word);
         }
     }

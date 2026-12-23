@@ -79,11 +79,78 @@ pub struct Canvas {
     pub h: usize,
     pub px: Vec<Color>,
     clip: [i32; 4],
+    /// What is drawn, while it is `Some` (the tests of the layout turn it on): the texts and the filled boxes.
+    pub marks: Option<Vec<Mark>>,
+}
+
+/// A text (the box of its ink) or a filled box as drawn, clipped: x0, y0, x1, y1 (the last two not included).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mark {
+    pub text: Option<String>,
+    pub r: [i32; 4],
+    /// Some of it is beyond the edge of the canvas.
+    pub cut: bool,
+}
+
+/// The text of the mark of an overlay (`Canvas::overlay`, and a dimming of the whole canvas): what is drawn after it is a
+/// dialog or a message over what was drawn before.
+pub const LAYER: &str = "\u{0}layer";
+
+/// What is wrong with a layout that was drawn with `Canvas::marks` on: a text drawn over another (a shadow, the same text
+/// up to two pixels away, is not), a text that a box drawn after it hides, and a text that runs off the canvas; a dialog or
+/// a message over the rest (what follows a `Canvas::overlay`) is checked alone, and so is what lies under it.
+#[cfg(test)]
+pub fn layout_faults(marks: &[Mark]) -> Vec<String> {
+    let meet = |a: &[i32; 4], b: &[i32; 4]| a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+    let mut faults = Vec::new();
+    for layer in marks.split(|m| m.text.as_deref() == Some(LAYER)) {
+        faults.extend(layer_faults(layer, meet));
+    }
+    faults
+}
+
+#[cfg(test)]
+fn layer_faults(marks: &[Mark], meet: impl Fn(&[i32; 4], &[i32; 4]) -> bool) -> Vec<String> {
+    let mut faults = Vec::new();
+    for (i, a) in marks.iter().enumerate() {
+        let Some(ta) = &a.text else { continue };
+        if a.cut {
+            faults.push(format!("{:?} at {:?} runs off the screen", ta, a.r));
+        }
+        for b in &marks[i + 1..] {
+            if !meet(&a.r, &b.r) {
+                continue;
+            }
+            match &b.text {
+                Some(tb) if tb == ta && (a.r[0] - b.r[0]).abs() <= 2 && (a.r[1] - b.r[1]).abs() <= 2 => {}
+                Some(tb) => faults.push(format!("{:?} at {:?} and {:?} at {:?} are drawn over each other", ta, a.r, tb, b.r)),
+                None => faults.push(format!("{:?} at {:?} is hidden by a box at {:?} drawn after it", ta, a.r, b.r)),
+            }
+        }
+    }
+    faults
 }
 
 impl Canvas {
     pub fn new(w: usize, h: usize) -> Canvas {
-        Canvas { w, h, px: vec![pal::BG; w * h], clip: [0, 0, w as i32, h as i32] }
+        Canvas { w, h, px: vec![pal::BG; w * h], clip: [0, 0, w as i32, h as i32], marks: None }
+    }
+
+    fn mark(&mut self, text: Option<&str>, r: [i32; 4]) {
+        let cut = r[0] < 0 || r[1] < 0 || r[2] > self.w as i32 || r[3] > self.h as i32;
+        let r = [r[0].max(self.clip[0]), r[1].max(self.clip[1]), r[2].min(self.clip[2]), r[3].min(self.clip[3])];
+        if let Some(m) = self.marks.as_mut() {
+            if r[2] > r[0] && r[3] > r[1] {
+                m.push(Mark { text: text.map(String::from), r, cut });
+            }
+        }
+    }
+
+    /// What is drawn from now on is over the rest (a dialog, a message of a few seconds): `layout_faults` checks it alone.
+    pub fn overlay(&mut self) {
+        if self.marks.is_some() {
+            self.mark(Some(LAYER), [0, 0, self.w as i32, self.h as i32]);
+        }
     }
 
     pub fn bytes(&self) -> &[u8] {
@@ -127,6 +194,9 @@ impl Canvas {
     }
 
     pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: Color) {
+        if self.marks.is_some() {
+            self.mark(None, [x, y, x + w, y + h]);
+        }
         let (x0, y0) = (x.max(self.clip[0]), y.max(self.clip[1]));
         let (x1, y1) = ((x + w).min(self.clip[2]), (y + h).min(self.clip[3]));
         if x1 <= x0 || y1 <= y0 {
@@ -139,6 +209,9 @@ impl Canvas {
     }
 
     pub fn fill_rect_alpha(&mut self, x: i32, y: i32, w: i32, h: i32, c: Color, a: f32) {
+        if x <= 0 && y <= 0 && x + w >= self.w as i32 && y + h >= self.h as i32 {
+            self.overlay();
+        }
         let (x0, y0) = (x.max(self.clip[0]), y.max(self.clip[1]));
         let (x1, y1) = ((x + w).min(self.clip[2]), (y + h).min(self.clip[3]));
         for yy in y0..y1 {
@@ -219,6 +292,22 @@ impl Canvas {
 
     /// Draws text with its top-left corner at (x, y); returns the x position after the last character.
     pub fn text(&mut self, x: i32, y: i32, s: &str, c: Color, font: &Font, scale: i32) -> i32 {
+        // the box of the ink: from the first character that has some to the last, from its highest row to its lowest
+        if self.marks.is_some() {
+            let mut ink: Option<[i32; 4]> = None;
+            for (k, ch) in s.chars().enumerate() {
+                let rows = font.glyph(ch);
+                let (Some(top), Some(bottom)) = (rows.iter().position(|r| *r != 0), rows.iter().rposition(|r| *r != 0)) else { continue };
+                let cx = x + (k * font.w) as i32 * scale;
+                let b = [cx, y + top as i32 * scale, cx + font.w as i32 * scale, y + (bottom as i32 + 1) * scale];
+                ink = Some(ink.map_or(b, |a| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]));
+            }
+            if let Some(b) = ink {
+                self.mark(Some(s), b);
+            }
+        }
+        // the pixels of a large text are small boxes: not boxes of the layout
+        let marks = self.marks.take();
         let mut cx = x;
         for ch in s.chars() {
             let rows = font.glyph(ch);
@@ -238,6 +327,7 @@ impl Canvas {
             }
             cx += font.w as i32 * scale;
         }
+        self.marks = marks;
         cx
     }
 

@@ -61,7 +61,7 @@ OpenGL 1.x/2.1 compatibility; a plain software window is the fallback).
 * **A real sky.** Butterscotch daylight, the blue sunset aureole, twilight, dust storms that dim and tint the view,
   clouds (aphelion belt cirrus, volcano clouds, polar hood, fog, noctilucent clouds), Phobos, Deimos, the planets, Earth and its
   Moon, our two relay orbiters and, at night, the stars and the Milky Way (329 570 stars of the AT-HYG catalogue). The cameras
-  are 360 degree and look up to the zenith (U) and down (Shift+U: an orbiter's nadir, the rover's lowest): by day there are no stars, at dusk the first ones and the planets come out,
+  are 360 degree and look up to the zenith (U) and down (Shift+U: an orbiter's nadir, the rover's lowest: 45 degrees below the horizon, straight down from a camera mast of 5 m or more): by day there are no stars, at dusk the first ones and the planets come out,
   a sunrise or sunset is a matter of waiting for it. K points the camera at the next body (the Sun, Phobos, Deimos, Earth, Jupiter ...
   whatever is above the horizon, Shift+K the previous one; after the bodies of the solar system come the 145 named stars down to magnitude 3
   and the galaxies, nebulae and clusters of the Messier and OpenNGC catalogues, so the sky around them can be looked at and zoomed into: a star stays a
@@ -97,7 +97,14 @@ OpenGL 1.x/2.1 compatibility; a plain software window is the fallback).
   Io, Europa, Ganymede, Callisto and Titan, and the smaller bodies with a map (Ceres and Vesta; Mimas, Enceladus, Tethys, Dione, Rhea, Iapetus and
   Phoebe; Ariel, Umbriel, Titania, Oberon and Miranda; Triton; Pluto and Charon) are turned, lit globes with the face of their map, and so is **the Sun** (limb darkening, spots);
   Pallas, Juno and Hygiea have no map and are discs of their colour. A
-  body is a disc from about two pixels across and a point of light below that, so nothing changes at the usual fields of view. Each camera has a
+  body is a disc from about two pixels across and a point of light below that, so nothing changes at the usual fields of view. Where the
+  map of a body is coarser than the pixels of its disc, its **finer copy** takes over once it is read (a moment later, in the background;
+  the map stands in until then, and the light is the same): the Earth 16384 pixels round (2.4 km a pixel; the VIIRS layers of 21 June 2021
+  in four quarters of 8192 x 4096 and the 21600-pixel Blue Marble), Mercury 16384 (the 665 m MESSENGER mosaic and its relief), the Moon
+  8192 (LROC colour) and 11520 for its radar (Mini-RF at its full 32 pixels a degree); Io, Europa, Ganymede, Callisto, Titan and Ceres have
+  maps of 4096, Venus' radar its full 18775 (Magellan) and Phobos 14400. Finer than that the data on this computer do not go, or a whole
+  map would not fit in memory, and the pixels of the map are drawn bigger (the Earth fills the picture far beyond 16384 pixels round at one
+  arc second: up to 90,000 at its closest; Jupiter's HST maps are 3600). Each camera has a
   map of its own: the visible and the low-light camera the colour map, the near-infrared camera a near-infrared one (the oceans of Earth are black in it), the
   ultraviolet camera an ultraviolet one (Earth is a violet haze with bright clouds, Venus has its cloud pattern), the multispectrum picture all
   three, and **the thermal camera shows temperatures**: Earth's from the infrared brightness temperature that the satellite Suomi NPP measured by day and by night
@@ -253,7 +260,36 @@ OpenGL 1.x/2.1 compatibility; a plain software window is the fallback).
   drive along their real traverses. Find them on the OBJECTS page, on the map and in the camera.
 * **Randomness 0..2.** 1 is the default, 0 is fully deterministic (the same game every time), 2 is the most random;
   any value in between works (`--random-level 0.755`, or typed into the New game form). Weather, storms, terrain detail and
-  hazards follow it. The level belongs to the game and is saved with it.
+  hazards follow it. The level belongs to the game and is saved with it. Above 1 planet-wide dust storms come now and then in
+  years that history did not have them (a chance of a quarter a Mars year at 2). Up to 1.95 the world is otherwise as it always
+  was; from 1.95 to 2 the **extreme mode** comes in (the level is called `extreme` at 2): the pressure jumps by some per cent
+  within minutes, squalls of two to three times the wind come out of nowhere and the wind turns round, walls of dust come and go
+  within the hour, planet-wide storms come in three Mars years of four (up to optical depth 12), clouds of any kind at any height
+  and season, the oxygen, argon and nitrogen swing by tens of per cent and tint the sky redder or bluer, the thaw of the polar
+  caps blows three times as hard and breaks three times as many gas jets out of the ice, a thawing crust gives way four times as
+  often, the ground is rougher and strewn with up to three times the boulders in patches of a few hundred metres, and solar
+  particle events come ten times as often, up to the strength of the X12 flare of 2024 and beyond.
+* **Solar particle events.** Those of the history come at every level: the Halloween storms of October 2003 (the event that
+  ended Mars Odyssey's MARIE, some 15 times the cosmic rays; no instrument measured the surface then, so its levels are an
+  estimate), the storm of September 2017 (Curiosity's RAD saw two to three times the dose of the cosmic rays for half a day,
+  and the shock that followed swept part of the cosmic rays away for days) and the X12 flare of 20 May 2024 (8.1 mGy at
+  Curiosity, the most since its landing, some 30 times the cosmic rays); random ones come as often as the activity of the Sun
+  and the randomness level make them. An event raises the dose of the rover (some 800 uSv/h at the height of the 2024 flare)
+  and far more that of the orbiters above the air (some 17 mSv/h then), adds noise to every radio link, and the strongest (12
+  times the cosmic rays or more) blind the star trackers of the relays for the first hour, as the 2024 flare blinded Mars
+  Odyssey's star camera: the orbiters pass nothing on and the rover has only its direct link to Earth (`RELAYS BLINDED BY SOLAR
+  PARTICLES` while Earth is not up). The particles hit the sensors of the cameras: white specks and short streaks in every
+  picture, as in Curiosity's Navcam pictures of May 2024, thirty times as many on an orbiter. The SENSORS page names the event.
+  The three events are in the list of dates of the New game form (Shift+F7 / F8), each at its height.
+* **Camera mast 0..150 m.** An extremely stiff mast lifts all the cameras and sensors of the rover's view up to 150 m above
+  it (the rover itself is not drawn). The height at the start is `--camera-elevation M` or the **Camera mast** field of the New
+  game form (remembered for the next game); in the game it is a command like a drive: the COMMANDS page sets it (`;` and `'`
+  step it by a metre, Shift by ten, Ctrl by a tenth, E types it), M sends it; it reaches the rover a light time later, the mast
+  moves at 0.15 m/s (0 to 150 m in 1000 s) whether the rover drives or not, and the pictures show it a light time after that. A
+  newer mast command replaces the one that has not finished, CANCEL stops the mast where it is. From 5 m up the camera turns
+  straight down (Shift+U), below it 45 degrees down as on the rover. The radio relays need a **line of sight** from the top of the
+  mast: a ridge or the wall of a crater that hides an orbiter or Earth from the rover may not from 150 m up (the terrain mask
+  is worked out in 2-degree steps, as far as the horizon of the height).
 * **Radio level 0..2.** How much the radio link spoils the picture. 1 (the default) is the game as it was made: the
   picture is as good as the link of the moment, with a slow drift. 0 is an ideal link at every moment (no snow, no torn
   lines, the best that the data can show, for example the faintest stars). 2 is a rescue mode: every link is almost gone,
@@ -341,6 +377,7 @@ make test-tools # the tests of the Python tools (the body-map converter's skip t
 | `--random-level X` | randomness of new games, 0 (deterministic) .. 2, default 1 |
 | `--radio-level X` | radio level of new games, 0 (an ideal link, no picture effects) .. 2 (a rescue mode), default 1; the New game form starts with it, and a saved game keeps its own |
 | `--max-slope DEG` | the steepest slope the rover climbs on loose sand, 4 (a hard game) .. 60 (an extreme climber), default 14; chosen once for a game and saved with it |
+| `--camera-elevation M` | the height of the camera mast at the start, 0 .. 150 m, default 0 (the New game form starts with it); a mast command changes it in the game |
 | `--allow-params-edit` | the SETTINGS page may change the random level, the radio level and the max slope while playing; off by default, fixed for the run |
 | `--seed N` | the same number repeats a random game |
 | `--lon L --lat L` | start place, e.g. `137.4417`, `137d26m30sE`, `-4.5895`, `4d35m22sS` or `random` |
@@ -358,7 +395,7 @@ where a tile is missing), `MARS_SHOTS` (where F12 saves pictures), `MARS_TRACE=1
 
 Without a window, `marsrover screenshot --out F.png --page 3 --map-zoom 3 --lon 137.4417 --lat=-4.5895 --advance 70`
 renders one console page (`--screen menu|setup|help`, `--overlay pause|help|saves`, `--mode 1..11`, `--az --el --fov` with `--el 90`
-the zenith and `--fov` from 0.01 to 180 degrees, `--labels` to name the sky bodies, `--vehicle lmo|mpo` to look through a relay orbiter (straight down
+the zenith and `--fov` from one arc second to 180 degrees (decimal degrees, or degrees, minutes and seconds as in `36s` or `0:0:36`), `--labels` to name the sky bodies, `--vehicle lmo|mpo` to look through a relay orbiter (straight down
 at first, `--el` down to -90; it waits for the close maps of the place it looks at), `--map-layer`, `--map-zoom 0..11` or `--map-km 0.03..4000`,
 `--chart`, `--chart-window 1..7`, `--radio-level`, `--allow-params-edit`); `marsrover selftest` walks through the menus, the eight console pages, every camera mode and map
 layer, the auto camera, the telescope (K at each body that is up, at the highest zoom, five seconds of play, the camera must still follow it), the pause and save screens, a polar cap, the pole, a blackout
@@ -852,14 +889,14 @@ once for a game; with `--allow-params-edit` the SETTINGS page (F8) can change th
 | Where | Keys |
 |---|---|
 | everywhere | F1 camera, F2 sensors, F3 map, F4 charts, F5 commands, F6 system, F7 objects, F8 settings; Esc menu; P pause; **R recover (the panic key; in the pause menu R resumes)**; F9 quick save; F10 help; F11 full screen; F12 screenshot (`shots/`); `,` quieter, `.` louder, `/` mute; **Shift makes the step of any number a big one, Ctrl a tiny one; E types the number of the page** (camera aim, map scale, chart window, speed limit). The top bar has buttons for MENU, PAUSE, the volume and SHOT; a red R RECOVER button shows above the message line when a slope has stopped the rover |
-| camera | arrows turn, + / - or wheel zoom (0.01 to 180 degrees: 3 % a press, Shift 15 %, Ctrl 0.6 %), drag with the mouse, Tab or 1..9 and 0 pick the picture (11 of them: visible, night, near infrared, thermal, ultraviolet, radar, lidar, multispectrum, thermal triple, 3D elevation, 3D slope; 0 goes from one 3D view to the other), E types the azimuth, elevation and field of view, H home, N north, B back, U look at the zenith, Shift+U look down (an orbiter's nadir), K / Shift+K point at the next / previous sky body (Sun, moons, planets, Earth, relay orbiters) and follow it as the sky turns until a key, a drag or an aim moves the camera (zooming does not), C lock what is under the cross (a place, a body, the stars) as the target and follow it, F stop / start following the target, L name the sky bodies, A auto camera on / off on the rover and the orbiters (it looks around by itself; a key, a drag or the wheel holds it for 20 s), W add a waypoint ahead, D distance ahead, Enter send, S stop, T reductor on / off |
+| camera | arrows turn, + / - or wheel zoom (one arc second to 180 degrees: 3 % a press, Shift 15 %, Ctrl 0.6 %), drag with the mouse, Tab or 1..9 and 0 pick the picture (11 of them: visible, night, near infrared, thermal, ultraviolet, radar, lidar, multispectrum, thermal triple, 3D elevation, 3D slope; 0 goes from one 3D view to the other), E types the azimuth, elevation and field of view, H home, N north, B back, U look at the zenith, Shift+U look down (an orbiter's nadir), K / Shift+K point at the next / previous sky body (Sun, moons, planets, Earth, relay orbiters) and follow it as the sky turns until a key, a drag or an aim moves the camera (zooming does not), C lock what is under the cross (a place, a body, the stars) as the target and follow it, F stop / start following the target, L name the sky bodies, A auto camera on / off on the rover and the orbiters (it looks around by itself; a key, a drag or the wheel holds it for 20 s), W add a waypoint ahead, D distance ahead, Enter send, S stop, T reductor on / off |
 | map | click adds a waypoint, drag or arrows pan (a cross marks the middle of a moved map: W adds a waypoint there), wheel or + / - zoom (from the whole planet to 30 m across), E types the scale, right click removes, 1..5 layers, G global, C follow the rover, Backspace undo, Delete clear |
-| commands | Enter send the plan, V send a speed limit, [ and ] change it (E types it), S stop, X cancel the selected command, T reductor on / off (with one waypoint planned it sends the drive too), R recover |
+| commands | Enter send the plan, V send a speed limit, [ and ] change it (E types it, and the mast height), S stop, X cancel the selected command, T reductor on / off (with one waypoint planned it sends the drive too), R recover, ; and ' the height of the camera mast, M send it |
 | sensors | Up/Down pick a reading, U change its unit, S metric/imperial/SI, C coordinate style |
 | charts | Up/Down pick a channel, 1..7 window, + / - stretch or shrink it (E types its length), Left/Right scroll (Shift faster, Ctrl slower), Home oldest, End live, U change the unit, L log scale on / off (readings that are never negative) |
 | objects | Up/Down, G drive next to it, M show on the map, C look at it |
 | settings | Up/Down pick a row, Left/Right, a click or Enter change it (Shift: big steps, Ctrl: tiny ones; E or the TYPE button types a number): unit system, coordinates, old-TV effect, random level, radio level and max slope (all three locked unless the game was started with `--allow-params-edit`), scan lines, camera resolution, volume, sound, window size, full screen, Save game and Load game (Enter opens the slot list), then every display unit |
-| new game | Tab / Up / Down pick a field, F2 random place, F3 random date, F4 best date, F5 / F6 randomness, **F1 / F12 radio level**, F9 / F10 max slope (Shift: big steps, Ctrl: tiny ones), F7 / F8 or PageUp / PageDown the 44 places (the wheel scrolls the list, a click picks), **Shift+F7 / F8 or Shift+PageUp / PageDown the 27 dates** (landing days with their places, dust storms, closest approaches, solar conjunctions, seasons), Enter starts |
+| new game | Tab / Up / Down pick a field, F2 random place, F3 random date, F4 best date, F5 / F6 randomness, **F1 / F12 radio level**, F9 / F10 max slope (Shift: big steps, Ctrl: tiny ones), F7 / F8 or PageUp / PageDown the 44 places (the wheel scrolls the list, a click picks), **Shift+F7 / F8 or Shift+PageUp / PageDown the 30 dates** (landing days with their places, dust storms, the strongest solar particle events, closest approaches, solar conjunctions, seasons), Enter starts |
 
 ## Saving and loading
 
@@ -917,7 +954,7 @@ time, size, SHA-256 and URL of every file in `data/MANIFEST.tsv`. After each dow
 | `make data ARGS="--conns 4"` | connections per big file (default 12) |
 | `make data ARGS="--no-convert"` | downloads only; the images stay as they came, until `make convert` |
 | `make convert` | `marsrover convert-data` on the data folder: stores every raster image as JPEG XL, proves it, deletes the original; `make convert ARGS="--list"` only says what it would do |
-| `make bodies` | makes the maps of the Sun, the planets and the larger moons (`data/bodies/maps`, 50 sets, 26 MB) from the pictures that `make data` fetched into `data/bodies`; `make bodies ARGS="earth jupiter"` only those. It needs Python 3 with numpy, OpenCV, Pillow and SciPy, and is optional: without the maps the bodies stay discs without a face |
+| `make bodies` | makes the maps of the Sun, the planets and the larger moons (`data/bodies/maps`, 130 sets, 0.65 GB: 117 maps and the finer copies of 13 of them, for the Earth, Mercury and the Moon) from the pictures that `make data` fetched into `data/bodies`; `make bodies ARGS="earth jupiter"` only those, `ARGS="--no-fine"` without the finer copies (making the copies of the Earth takes about 25 GB of memory). It needs Python 3 with numpy, OpenCV, Pillow and SciPy, and is optional: without the maps the bodies stay discs without a face |
 
 The game makes the rest of `data/` itself: `ctx/` (the 5 m tiles as lossy JPEG XL, fetched on demand, see below),
 `overview/` (the global map cache), `_work/` (scratch files of downloads and conversions) and the star caches in `sky/`.
@@ -945,7 +982,7 @@ highest zoom and 1.9 GB of sky survey tiles, which the game can do without), and
 | Milky Way 2020, 64k in galactic coordinates | 3.2 GB | lossy JPEG XL, 1.2 GB, and a quarter-size set of 94 MB made from it | the Milky Way zoomed in (79" and 19.8" a pixel) | NASA Scientific Visualization Studio, Gaia (ESA/DPAC), Hipparcos/Tycho |
 | Human hardware on Mars and the real rover traverses | 4 MB | as it is (tables) | objects | azmth.space (CC BY 4.0), from NASA/JPL, HiRISE, NSSDCA, ESA, CNSA |
 | NAIF SPICE: `jup365`, `sat441` (the moons of Jupiter and of Saturn) | 1.8 GB | as it is (kernels) | Io, Europa, Ganymede, Callisto and Titan in the sky | NASA/JPL NAIF |
-| Pictures of the Sun, the planets and their larger moons (about 50 files, see below) | 2.5 GB | JPEG XL sets, 0.34 GB with the maps made from them (`bodies/maps`, 26 MB) | the faces of the bodies at the highest zoom, in the bands of the cameras | NASA, USGS Astrogeology, STScI/MAST, ESA, see [License](#license) |
+| Pictures of the Sun, the planets and their larger moons (about 65 files, see below; the four VIIRS layers of the Earth also in 16 quarters of 8192 x 4096 for its finer maps, 0.2 GB) | 2.7 GB | JPEG XL sets, 2.6 GB with the maps made from them (`bodies/maps`, 0.65 GB, the finer copies 0.38 GB of it) | the faces of the bodies at the highest zoom, in the bands of the cameras | NASA, USGS Astrogeology, STScI/MAST, ESA, see [License](#license) |
 | Sky surveys to HiPS order 4 (2MASS, GALEX, AllWISE W3; Haslam 408 MHz to order 2; NVSS and SUMSS from order 2), `marsrover sky-fetch` | 1.9 GB, 20,592 tiles (17,040 of them, the other 3,552 outside a survey) | JPEG XL, lossless from the JPEG and PNG tiles | the near infrared, ultraviolet, thermal and radio sky | CDS HiPS, see [License](#license) |
 | Finer sky survey tiles (DSS2 to order 9, Pan-STARRS to 11, the others to 6 to 9) | on demand | JPEG XL, lossless from the tiles | the sky zoomed in, down to 0.2" a pixel | CDS HiPS, see [License](#license) |
 | Global CTX mosaic V01, 5 m | on demand | lossy JPEG XL chunks, about 300 MB a tile (140 to 580) | detail from orbit | Caltech Murray Lab; images by MRO CTX, Malin Space Science Systems, NASA/JPL; Earth and Space Science, doi:10.1029/2024EA003555 |
@@ -1115,7 +1152,7 @@ current already), `marsrover prepare-overview --rebuild` makes it again even the
   dust storm is dim instead of blown out.
 * Bodies up close (`bodies`, `globe`, `sky`, `game`): `astro` places the Sun, the planets, the Moon, Phobos, Deimos and, when their kernels are there, the larger
   moons of Jupiter and Saturn; `sky::SkyModel::resolved` picks the bodies that the camera magnifies to a disc (a radius of 0.9 pixel or more, a body that is lit and has
-  a map); `globe::paint` casts a ray at each pixel against the triaxial ellipsoid of the body, turned as the IAU 2009 elements say, lit by the Sun (Lommel-Seeliger for a body without
+  a map); `globe::paint` casts a ray at each pixel against the triaxial ellipsoid of the body, turned as the IAU 2009 elements say at the moment its light left it (Earth seen from Mars is 3 to 22 minutes old, 1 to 5 degrees of its turn: the side in sight and its turn, 15 degrees an hour, are those of that moment; the Moon goes round Earth as the ephemeris has it), lit by the Sun (Lommel-Seeliger for a body without
   air, Minnaert for one with it) and covered with the map of the band of the camera (Saturn's rings with their shadows, the Sun with limb darkening); the thermal camera gets
   temperatures from `globe::paint_thermal` instead. `bodies::Library` reads `bodies.json` and the maps in a thread, so a map that is not loaded yet shows the body in its mean colour.
   The picture of an orbiter is put together by distance (`orbview::render`, `globe::mark_disc`): Phobos crossing Mars is in front of the ground in every
@@ -1167,7 +1204,11 @@ current already), `marsrover prepare-overview --rebuild` makes it again even the
   * Bodies: the maps are single snapshots, only the Earth's thermal map is measured, the librations of the moons and the periodic terms of the IAU rotation models are left out, the moons of Jupiter and Saturn
     are lit by the Sun without the eclipses of their planet or of each other, the Milky Way is not hidden behind a disc, a planet is not seen in a bright daytime sky, small bodies are not included, and a relay orbiter
     that goes into the shadow of Mars while the camera follows it ends the tracking ("has set"); only Phobos and Deimos are followed through it.
-  * `make bodies` needs Python 3 with numpy, OpenCV, Pillow and SciPy; with all the maps loaded the game holds about 275 MB more.
+  * At one arc second the maps of some bodies stay coarser than the pixels of their discs and their pixels are drawn bigger: the Earth
+    (16384 pixels round of up to 90,000; the GIBS layers of one day, the Blue Marble of 21600 under the gaps), the Moon (8192 of up to
+    25,000: the LROC colour map; the 100 m WAC mosaic is shaded by its own low sun and is not used), Venus' clouds (2880) and the giant
+    planets (the HST maps, 3600 for Jupiter). A finer copy, once read, stays in memory.
+  * `make bodies` needs Python 3 with numpy, OpenCV, Pillow and SciPy; with all the maps loaded the game holds about 2.1 GB more, and up to 2.8 GB more with every finer copy (a copy is read only for a body whose disc its map is too coarse for, and stays).
 
 ## Source layout
 

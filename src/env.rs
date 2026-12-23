@@ -98,6 +98,9 @@ pub struct Env {
     /// triple point, where it does not).
     pub water: Water,
     pub boil_k: f32,
+    /// How the gases of the extreme mode turn the colour of the sky (`Chaos::extreme`): redder above 0, bluer below, 0 always
+    /// in a normal game.
+    pub sky_tint: f32,
 }
 
 pub fn dust_class(tau: f32) -> &'static str {
@@ -172,6 +175,26 @@ pub(crate) fn dust_altitude_factor(alt_m: f64, tau_datum: f64) -> f64 {
     (-alt_m / top).exp().clamp(0.02, 2.5)
 }
 
+/// A planet-encircling dust storm that history does not have, above the randomness level 1 (`Chaos::boost`): in a Mars year
+/// one comes with a chance of a quarter at level 2, three quarters in the extreme mode (`Chaos::extreme`), in the dusty
+/// season, as dense as the real ones (optical depth 2 to 6) and in the extreme mode up to 12.
+fn random_global_storm(my: i32, ls: f64, site: &Site, ch: &Chaos) -> f64 {
+    let (boost, x) = (ch.boost() as f64, ch.extreme() as f64);
+    if boost <= 1.0 {
+        return 0.0;
+    }
+    let key = my as i64 * 16 + 15;
+    let fs = ch.feature_seed(key, 911);
+    let h = |n: u32| hash2f(key, n as i64, fs) as f64;
+    if h(1) >= 0.25 * (boost - 1.0) + 0.5 * x {
+        return 0.0;
+    }
+    let start = 170.0 + 110.0 * h(2);
+    let (peak, end) = (start + 12.0 + 20.0 * h(3), start + 50.0 + 60.0 * h(4));
+    let tau = 2.0 + 4.0 * h(5) + 6.0 * x * h(6);
+    tau * bump(ls, start, peak, end) * (0.85 + 0.3 * ch.noise(site.lon / 40.0, site.lat / 40.0, 912) as f64)
+}
+
 /// Visible dust optical depth at a place and time.
 pub fn dust_tau(site: &Site, ls: f64, my: i32, unix: f64, ch: &Chaos) -> f32 {
     let year = hash2f(my as i64, 11, ch.feature_seed(my as i64, 77)) as f64;
@@ -201,8 +224,14 @@ pub fn dust_tau(site: &Site, ls: f64, my: i32, unix: f64, ch: &Chaos) -> f32 {
         let env = (-(r / (28.0 + 22.0 * h(6))).powi(2)).exp();
         tau += amp * env * bump(ls, start, start + len * 0.4, start + len);
     }
+    tau += random_global_storm(my, ls, site, ch);
     // local variability over hours and sub-regional scales
     tau *= 1.0 + boost * (0.08 * ch.tnoise(31, unix, 7200.0) as f64 + 0.1 * (ch.noise(site.lon * 1.3, site.lat * 1.3, 9) as f64 - 0.5));
+    // the extreme mode: walls of dust that come and go within the hour
+    let x = ch.extreme() as f64;
+    if x > 0.0 {
+        tau *= 1.0 + x * 4.0 * (ch.tnoise(36, unix, 2400.0) as f64).max(0.0).powi(2);
+    }
     // the column above the site: less on a summit, more in a basin
     tau *= dust_altitude_factor(site.alt_m, tau);
     tau.clamp(0.02, 12.0) as f32
@@ -345,6 +374,21 @@ pub fn cloud_state(site: &Site, sky: &SkyState, dust_tau: f32, ch: &Chaos) -> Cl
         layers.push(CloudLayer { cover: (noctilucent * (0.8 * local)).min(0.6), tau: 0.02 + 0.05 * local, base: 65_000.0 + 15_000.0 * local, kind: CloudKind::Noctilucent });
     }
 
+    // the extreme mode: clouds of any kind at any height, anywhere and in any season, that come and go within the hour
+    let x = ch.extreme() as f64;
+    if x > 0.0 && ch.tnoise(102, sky.unix, 5400.0) > -0.3 {
+        let local = patch(101, 1500.0, 3.0);
+        let kind = patch(103, 7200.0, 9.0);
+        let (kind, base) = if kind < 0.33 {
+            (CloudKind::Fog, 150.0 + 900.0 * local)
+        } else if kind < 0.66 {
+            (CloudKind::Orographic, 3_000.0 + 6_000.0 * local)
+        } else {
+            (CloudKind::Cirrus, 12_000.0 + 20_000.0 * local)
+        };
+        layers.push(CloudLayer { cover: (x * (0.15 + 0.8 * local)).min(0.97), tau: 0.05 + 1.5 * local, base, kind });
+    }
+
     // a dusty, warm atmosphere holds little ice
     let dust_factor = (-0.3 * (dust_tau as f64 - 1.2).max(0.0)).exp();
     let (mut clear, mut weight, mut tau_sum) = (1.0, 0.0, 0.0);
@@ -389,7 +433,10 @@ pub fn pressure_pa(site: &Site, ls: f64, ltst_h: f64, tau: f32, unix: f64, ch: &
     let amp = 1.0 + 0.4 * (tau as f64).min(4.0);
     let tide = -0.03 * amp * ((ltst_h - 14.0) * TAU / 24.0).cos() + 0.012 * amp * (2.0 * (ltst_h - 8.0) * TAU / 24.0).cos();
     let weather = ch.boost() as f64 * (0.004 * ch.tnoise(5, unix, 5400.0) as f64 + 0.0015 * ch.tnoise(6, unix, 600.0) as f64);
-    (base * (1.0 + tide + weather)) as f32
+    // the extreme mode: the pressure jumps by some per cent within minutes
+    let x = ch.extreme() as f64;
+    let wild = if x > 0.0 { x * (0.035 * ch.tnoise(7, unix, 2400.0) as f64 + 0.015 * ch.tnoise(8, unix, 180.0) as f64) } else { 0.0 };
+    (base * (1.0 + tide + weather + wild)) as f32
 }
 
 /// Dust devil passing the site at `unix`: (pressure drop Pa, extra wind m/s, active).
@@ -422,10 +469,14 @@ pub fn wind(site: &Site, sky: &SkyState, tau: f32, dd_extra: f32, ch: &Chaos) ->
     let mean = 3.6 * diurnal * altitude * storm;
     let b = ch.boost();
     let gust = 1.0 + b * (0.35 * ch.tnoise(21, sky.unix, 40.0) + 0.2 * ch.tnoise(22, sky.unix, 6.0));
-    let speed = (mean * gust.max(0.15) + dd_extra).max(0.0);
+    // the extreme mode: squalls of two to three times the wind that come out of nowhere, and the wind turning round
+    let x = ch.extreme();
+    let (squall, veer) = if x > 0.0 { (x * (2.0 * ch.tnoise(25, sky.unix, 1800.0).max(0.0) + ch.tnoise(26, sky.unix, 20.0).abs()), x as f64 * 120.0 * ch.tnoise(27, sky.unix, 600.0) as f64) } else { (0.0, 0.0) };
+    let speed = (mean * (gust.max(0.15) + squall) + dd_extra).max(0.0);
     let dir = wrap360(
         200.0 + 70.0 * ((sky.ltst_h - 15.0) * TAU / 24.0).cos() + 25.0 * b as f64 * ch.tnoise(23, sky.unix, 900.0) as f64
-            + 35.0 * (ch.noise(site.lon / 15.0, site.lat / 15.0, 24) as f64 - 0.5),
+            + 35.0 * (ch.noise(site.lon / 15.0, site.lat / 15.0, 24) as f64 - 0.5)
+            + veer,
     );
     (speed, dir as f32)
 }
@@ -686,12 +737,15 @@ impl Storm {
 /// activity of the Sun and the randomness of the game make them (`Chaos::sep_rate`).
 pub fn solar_storm(unix: f64, ch: &Chaos) -> Storm {
     let mut st = Storm::QUIET;
+    let mut strongest = 0.0;
     for e in &HISTORIC_SEPS {
         let m = e.mag_at(unix);
         if m > 0.0 {
             st.mag += m;
             st.active = true;
-            st.name = st.name.or(Some(e.name));
+            if m > strongest {
+                (strongest, st.name) = (m, Some(e.name));
+            }
             st.blind |= e.peak >= BLIND_MAG && unix - e.onset < BLIND_S;
         }
         st.gcr *= e.forbush_at(unix);
@@ -842,7 +896,9 @@ pub fn sample_env(site: &Site, sky: &SkyState, surf: &Surface, ch: &Chaos) -> En
     let air_k = air_k.max(frost_point_k(p as f64) - 2.0);
     // the thaw: gas leaving the sunlit ice blows the air outwards, and now and then bursts through it as a jet of gas and dust
     let latent = th.latent as f64;
-    let thaw = polar::thaw_wind_ms(latent, slab.cover);
+    let x = ch.extreme() as f64;
+    // the extreme mode: the gas leaving the ice blows up to three times as hard
+    let thaw = polar::thaw_wind_ms(latent, slab.cover) * (1.0 + 2.0 * x);
     let jet = polar::outburst(site, sky.unix, slab.cover, latent, ch);
     let (jet_wind, jet_dp, jet_tau) = jet.map_or((0.0, 0.0, 0.0), |j| {
         let k = j.shape * j.reach();
@@ -883,7 +939,7 @@ pub fn sample_env(site: &Site, sky: &SkyState, surf: &Surface, ch: &Chaos) -> En
         rel_humidity: rh as f32,
         density: (pressure as f64 / (188.9 * air_k)) as f32,
         sound_speed: (1.289f64 * 188.9 * air_k).sqrt() as f32,
-        comp: composition(sky.ls_deg, site.lat, p as f64, x_h2o),
+        comp: wild_gases(composition(sky.ls_deg, site.lat, p as f64, x_h2o), sky.unix, ch),
         frost: th.frost || slab.cover > 0.2,
         dust_devil: dd,
         sep_event: sep,
@@ -898,7 +954,20 @@ pub fn sample_env(site: &Site, sky: &SkyState, surf: &Surface, ch: &Chaos) -> En
         outburst_id: jet.map_or(0, |j| j.id),
         water: polar::water_phase(pressure as f64, t_ground),
         boil_k: polar::boiling_k(pressure as f64).unwrap_or(0.0) as f32,
+        sky_tint: if x > 0.0 { (x * ch.tnoise(121, sky.unix, 4.0 * 3600.0) as f64) as f32 } else { 0.0 },
     }
+}
+
+/// The extreme mode (`Chaos::extreme`): the oxygen, the argon and the nitrogen swing by tens of per cent over hours, and the
+/// carbon dioxide makes up the rest; in a normal game the gases are as `composition` makes them.
+fn wild_gases(c: Composition, unix: f64, ch: &Chaos) -> Composition {
+    let x = ch.extreme();
+    if x <= 0.0 {
+        return c;
+    }
+    let swing = |v: f32, tag: u32, amp: f32| v * (1.0 + x * amp * ch.tnoise(tag, unix, 7200.0));
+    let (o2, ar, n2) = (swing(c.o2, 111, 0.6), swing(c.ar, 112, 0.4), swing(c.n2, 113, 0.4));
+    Composition { co2: c.co2 + (c.o2 - o2) + (c.ar - ar) + (c.n2 - n2), o2, ar, n2, ..c }
 }
 
 #[cfg(test)]
@@ -1105,13 +1174,15 @@ mod tests {
     #[test]
     fn env_sample_ranges() {
         let site = Site { lon: 137.4, lat: -4.6, alt_m: -4400.0 };
-        for ch in [Chaos::deterministic(), Chaos::default(), Chaos::new(2.0, 77)] {
+        for ch in [Chaos::deterministic(), Chaos::default(), Chaos::new(1.95, 77), Chaos::new(2.0, 77)] {
             let noon = sample_env(&site, &sky(12.0, 150.0, -4.6), &Surface::default(), &ch);
             assert!((-60.0..30.0).contains(&noon.air_temp_c), "air {}", noon.air_temp_c);
             assert!((12.5..14.5).contains(&noon.lv), "lv {}", noon.lv);
             assert!((15.0..60.0).contains(&noon.dose_usv_h) || noon.sep_event, "dose {}", noon.dose_usv_h);
             assert!(noon.uv_wm2 > 10.0 && noon.uv_wm2 < 60.0, "uv {}", noon.uv_wm2);
-            assert!((noon.comp.co2 - 95.0).abs() < 1.5, "co2 {}", noon.comp.co2);
+            // the extreme mode swings the argon, the nitrogen and the oxygen by tens of per cent: the carbon dioxide gives way
+            let co2_reach = if ch.extreme() > 0.0 { 3.5 } else { 1.5 };
+            assert!((noon.comp.co2 - 95.0).abs() < co2_reach, "level {} co2 {}", ch.level(), noon.comp.co2);
             let night = sample_env(&site, &sky(0.0, 150.0, -4.6), &Surface::default(), &ch);
             assert!(night.air_temp_c < noon.air_temp_c - 30.0);
             assert!(night.lv < -9.0, "night lv {}", night.lv);
@@ -1124,11 +1195,12 @@ mod tests {
     #[test]
     fn historical_dust_storms_are_present_at_every_randomness_level() {
         let site = Site { lon: 354.0, lat: -2.0, alt_m: -1400.0 };
-        for ch in [Chaos::deterministic(), Chaos::new(0.755, 5), Chaos::default(), Chaos::new(2.0, 9)] {
-            // 2018 global storm (MY34) at Ls 205 versus a calm MY35 at the same season
+        for ch in [Chaos::deterministic(), Chaos::new(0.755, 5), Chaos::default(), Chaos::new(1.95, 9), Chaos::new(2.0, 9)] {
+            // 2018 global storm (MY34) at Ls 205 versus a calm MY35 at the same season (in the extreme mode a storm that history
+            // did not have may fill that year too: the one of the history is there all the same)
             let storm = dust_tau(&site, 205.0, 34, 1.53e9, &ch);
             let calm = dust_tau(&site, 205.0, 35, 1.6e9, &ch);
-            assert!(storm > 3.0 && storm > calm * 1.8, "level {} storm {} calm {}", ch.level(), storm, calm);
+            assert!(storm > 3.0 && (ch.extreme() > 0.0 || storm > calm * 1.8), "level {} storm {} calm {}", ch.level(), storm, calm);
             assert!(dust_tau(&site, 60.0, 35, 1.6e9, &ch) < 1.5);
         }
     }
@@ -1181,6 +1253,50 @@ mod tests {
         let (dd1, sep1) = count(&Chaos::new(1.0, 3));
         let (dd2, sep2) = count(&Chaos::new(2.0, 3));
         assert!(dd2 > dd1 && sep2 > sep1, "{} {} / {} {}", dd1, dd2, sep1, sep2);
+    }
+
+    /// Up to 1.95 the randomness is as it always was (`Chaos::extreme` adds nothing); at 2 it makes a wild Mars: the pressure
+    /// jumps by per cents within minutes, squalls of twice the wind come and go, the gases swing and tint the sky, clouds come
+    /// in a season that has none, solar particle events are many times as frequent and stronger, and planet-wide dust storms
+    /// come in years that history did not have them (above level 1 already, now and then).
+    #[test]
+    fn the_extreme_mode_at_level_2_makes_a_wild_mars_and_up_to_1_95_mars_is_as_it_was() {
+        let site = Site { lon: 137.4, lat: -4.6, alt_m: -4400.0 };
+        let series = |level: f32| -> Vec<Env> { (0..600).map(|i| sample_env(&site, &SkyState { unix: 1.6e9 + i as f64 * 300.0, ..sky(13.0, 250.0, -4.6) }, &Surface::default(), &Chaos::new(level, 3))).collect() };
+        let (calm, wild) = (series(1.95), series(2.0));
+        let jump = |v: &[Env]| v.windows(2).map(|w| (w[1].pressure_pa - w[0].pressure_pa).abs()).fold(0.0f32, f32::max);
+        let top_wind = |v: &[Env]| v.iter().map(|e| e.wind_ms).fold(0.0f32, f32::max);
+        let o2 = |v: &[Env]| v.iter().map(|e| e.comp.o2).fold(0.0f32, f32::max) / v.iter().map(|e| e.comp.o2).fold(f32::MAX, f32::min);
+        let cover = |v: &[Env]| v.iter().map(|e| e.clouds.cover).sum::<f32>() / v.len() as f32;
+        assert!(jump(&wild) > 3.0 * jump(&calm), "pressure jumps in 5 minutes: {} Pa against {} Pa", jump(&wild), jump(&calm));
+        assert!(top_wind(&wild) > 1.5 * top_wind(&calm), "the strongest wind: {} m/s against {} m/s", top_wind(&wild), top_wind(&calm));
+        assert!(o2(&wild) > 1.4 && o2(&calm) < 1.05, "oxygen from its least to its most: {} against {}", o2(&wild), o2(&calm));
+        assert!(wild.iter().all(|e| (e.comp.co2 + e.comp.n2 + e.comp.ar + e.comp.o2 + e.comp.co + e.comp.h2o - 100.0).abs() < 1e-3), "the gases make up the air");
+        assert!(calm.iter().all(|e| e.sky_tint == 0.0) && wild.iter().any(|e| e.sky_tint.abs() > 0.3), "a sky of another tint");
+        assert!(cover(&wild) > 0.15 && cover(&calm) < 0.02, "clouds in the dusty season: {} against {}", cover(&wild), cover(&calm));
+        let swing = |v: &[Env]| v.iter().map(|e| e.tau).fold(0.0f32, f32::max) / v.iter().map(|e| e.tau).fold(f32::MAX, f32::min);
+        assert!(swing(&wild) > 2.0 && swing(&calm) < 1.5, "walls of dust that come and go: {} against {}", swing(&wild), swing(&calm));
+        // the spring thaw of the northern cap blows three times as hard
+        let thaw = |level: f32| sample_env(&Site { lon: 0.0, lat: 85.0, alt_m: -3000.0 }, &sky(12.0, 45.0, 85.0), &Surface::default(), &Chaos::new(level, 3)).thaw_wind_ms;
+        assert!(thaw(1.95) > 1.0 && (thaw(2.0) / thaw(1.95) - 3.0).abs() < 0.01, "{} m/s against {} m/s", thaw(2.0), thaw(1.95));
+
+        // solar particle events: days with one, and the strongest, over 2000 days
+        let seps = |level: f32| {
+            let ch = Chaos::new(level, 3);
+            let days: Vec<Storm> = (0..2000).map(|d| solar_storm(1.3e9 + d as f64 * 86_400.0 + 43_200.0, &ch)).collect();
+            (days.iter().filter(|s| s.active).count(), days.iter().map(|s| s.mag).fold(0.0, f64::max))
+        };
+        let ((n_calm, top_calm), (n_wild, top_wild)) = (seps(1.95), seps(2.0));
+        assert!(n_wild > 4 * n_calm && top_wild > top_calm && top_wild > BLIND_MAG, "{} events up to {:.1} against {} up to {:.1}", n_wild, top_wild, n_calm, top_calm);
+
+        // planet-wide storms that history did not have: the dust is thick at three places far apart at once
+        let years = |level: f32| {
+            let ch = Chaos::new(level, 5);
+            let sites = [(0.0, 0.0), (120.0, 30.0), (-120.0, -30.0)].map(|(lon, lat)| Site { lon, lat, alt_m: 0.0 });
+            (40..100).filter(|&my| (0..40).any(|i| sites.iter().all(|s| dust_tau(s, 180.0 + i as f64 * 4.0, my, 1.6e9, &ch) > 2.0))).count()
+        };
+        let (y1, y15, y2) = (years(1.0), years(1.5), years(2.0));
+        assert!(y1 == 0 && y15 > 0 && y2 > 2 * y15, "years of 60 with a storm of all Mars: {} at level 1, {} at 1.5, {} at 2", y1, y15, y2);
     }
 
     /// Mean cover and the most frequent dominant kind over many times of one local hour.

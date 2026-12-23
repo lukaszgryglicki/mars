@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests of the FITS reader and the Mini-RF reader of tools/make_bodies.py.
+"""Tests of the FITS reader, the Mini-RF reader and the writer of the finer copies of the maps of tools/make_bodies.py.
 
     python3 -m unittest discover -s tools -p 'test_*.py' -v
 
@@ -167,6 +167,63 @@ class MiniRf(unittest.TestCase):
         self.assertTrue(((gap > 0.08) & (gap < 0.32)).all(), "the gap between the strips takes their echo: %s" % gap[0])
         far = m[:, :8]
         self.assertTrue(((far > 0.08) & (far < 0.32)).all(), "the unseen ground far from the strips is filled too: %s" % far[0])
+
+
+@unittest.skipIf(MISSING, "the converter's dependencies are missing: %s" % MISSING)
+class FineCopies(unittest.TestCase):
+    def read(self, d, name):
+        from PIL import Image
+        return np.asarray(Image.open(os.path.join(d, name)))
+
+    def test_a_finer_copy_is_written_in_the_scale_of_its_map_and_named_by_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = make_bodies.Writer(d)
+            w.reflectance("moon", "vis", np.full((4, 8, 3), 0.5, np.float32), "map", True)
+            w.kelvin("earth", "tday", np.full((4, 8), 255.0, np.float32), 180.0, 330.0, "map")
+            fine = make_bodies.FineWriter(w)
+            # a copy a little darker than the map: the scale of the map
+            fine.reflectance("moon", "vis", np.full((16, 32, 3), 0.25, np.float32), "copy", True)
+            fine.kelvin("earth", "tday", np.full((16, 32), 300.0, np.float32), 180.0, 330.0, "copy")
+            e = w.meta["moon"]["vis"]
+            self.assertEqual((e["file"], e["fine"], e["rmax"]), ("moon_vis.png", "moon_fine_vis.png", 0.51))
+            v = self.read(d, "moon_fine_vis.png")
+            self.assertEqual(v.shape, (16, 32, 3))
+            # decoded as the game does it, with the rmax of the map
+            self.assertAlmostEqual(float((v[0, 0, 0] / 255.0) ** 2.2 * e["rmax"]), 0.25, places=2)
+            self.assertEqual(w.meta["earth"]["tday"]["fine"], "earth_fine_tday.png")
+            self.assertEqual(int(self.read(d, "earth_fine_tday.png")[0, 0]), 204)
+            with self.assertRaises(ValueError):
+                fine.kelvin("earth", "tday", np.full((16, 32), 300.0, np.float32), 150.0, 330.0, "another scale")
+            with self.assertRaises(ValueError):
+                fine.reflectance("mars", "vis", np.ones((2, 4), np.float32), "no map", True)
+
+    def test_a_copy_brighter_or_deeper_than_its_map_writes_the_map_again_in_its_wider_scale(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = make_bodies.Writer(d)
+            w.reflectance("moon", "nir", np.full((4, 8), 0.5, np.float32), "map", True)
+            h = np.zeros((4, 8))
+            h[0, 0], h[3, 7] = -100.0, 100.0
+            w.relief("moon", h, "map")
+            fine = make_bodies.FineWriter(w)
+            # a bright spot the map averaged away
+            refl = np.full((16, 32), 0.5, np.float32)
+            refl[:4, :4] = 2.0
+            fine.reflectance("moon", "nir", refl, "copy", True)
+            e = w.meta["moon"]["nir"]
+            self.assertEqual((e["fine"], e["rmax"]), ("moon_fine_nir.png", 2.04))
+            self.assertAlmostEqual(float((self.read(d, "moon_nir.png")[0, 0] / 255.0) ** 2.2 * e["rmax"]), 0.5, places=2)
+            self.assertEqual(int(self.read(d, "moon_fine_nir.png")[0, 0]), 253)
+            # a deeper crater and a higher peak than the map has
+            hf = np.zeros((16, 32))
+            hf[5, 5], hf[9, 9] = -300.0, 250.0
+            fine.relief("moon", hf, "copy")
+            e = w.meta["moon"]["elev"]
+            self.assertEqual((e["kmin"], e["kmax"], e["fine"]), (-300.0, 250.0, "moon_fine_elev.png"))
+            for name, a in (("moon_elev.png", h), ("moon_fine_elev.png", hf)):
+                import cv2
+                v = cv2.imread(os.path.join(d, name), cv2.IMREAD_UNCHANGED).astype(np.float64)
+                back = e["kmin"] + (e["kmax"] - e["kmin"]) * v / 65535.0
+                self.assertTrue(np.abs(back - a).max() < 0.01, "%s reads back its heights" % name)
 
 
 if __name__ == "__main__":

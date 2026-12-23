@@ -204,7 +204,7 @@ pub fn paint(g: &Globe, buf: &mut [Rgb], proj: &Projector, look: &Look) {
     let scaled = |v: V3| V3::new(v.x / axes[0], v.y / axes[1], v.z / axes[2]);
     let vs = scaled(vb);
     let aa = vs.dot(vs);
-    let map = look.lib.map(g.body, look.band);
+    let map = look.lib.map_for(g.body, look.band, TAU * r_px);
     let mean = look.lib.mean(g.body, look.band);
     let k = look.lib.meta(g.body, look.band).and_then(|m| m.k).unwrap_or(MINNAERT_K);
     let airless = g.body.airless();
@@ -411,10 +411,11 @@ pub fn paint_thermal(g: &Globe, buf: &mut [[f32; 3]], proj: &Projector, lib: &Li
     if g.body == Body::Sun {
         return paint_sun_thermal(g, buf, proj, lib, warm);
     }
-    let (day_map, night_map) = (lib.map(g.body, Band::TDay), lib.map(g.body, Band::TNight));
+    let (day_map, night_map) = (lib.map_for(g.body, Band::TDay, TAU * r_px), lib.map_for(g.body, Band::TNight, TAU * r_px));
     let lod = day_map.as_ref().map_or(0.0, |m| Map::lod_for(m.size().0 as f64 / (TAU * r_px)));
+    let lod_n = night_map.as_ref().map_or(0.0, |m| Map::lod_for(m.size().0 as f64 / (TAU * r_px)));
     let giant = matches!(g.body, Body::Jupiter | Body::Saturn | Body::Uranus | Body::Neptune);
-    let vis = if giant { lib.map(g.body, Band::Vis) } else { None };
+    let vis = if giant { lib.map_for(g.body, Band::Vis, TAU * r_px) } else { None };
     let vis_lod = vis.as_ref().map_or(0.0, |m| Map::lod_for(m.size().0 as f64 / (TAU * r_px)));
     let vis_mean = {
         let m = lib.mean(g.body, Band::Vis);
@@ -447,7 +448,7 @@ pub fn paint_thermal(g: &Globe, buf: &mut [[f32; 3]], proj: &Projector, lib: &Li
                     day = t.lookup(lon, lat, lod)[0];
                 }
                 if let Some(t) = &night_map {
-                    night = t.lookup(lon, lat, lod)[0];
+                    night = t.lookup(lon, lat, lod_n)[0];
                 }
             } else if let (Some(v), true) = (&vis, giant) {
                 // a giant planet in the thermal infrared: its dark belts are holes in the high clouds, warmer than the zones
@@ -657,9 +658,9 @@ pub fn paint_active(g: &Globe, buf: &mut [[f32; 3]], proj: &Projector, lib: &Lib
     let scaled = |v: V3| V3::new(v.x / axes[0], v.y / axes[1], v.z / axes[2]);
     let vs = scaled(vb);
     let aa = vs.dot(vs);
-    let elev = lib.map(g.body, Band::Elev);
+    let elev = lib.map_for(g.body, Band::Elev, TAU * r_px);
     let (kmin, kmax) = lib.meta(g.body, Band::Elev).map_or((0.0, 1.0), |m| (m.kmin, m.kmax));
-    let radar = if kind == Active::Radar { lib.map(g.body, Band::Radar) } else { None };
+    let radar = if kind == Active::Radar { lib.map_for(g.body, Band::Radar, TAU * r_px) } else { None };
     let radar_mean = lib.meta(g.body, Band::Radar).map_or(1.0, |m| { let v = m.mean; (0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2]).max(1e-4) });
     let albedo = radar_albedo(g.body);
     let r_mean_m = (axes[0] + axes[1] + axes[2]) / 3.0 * 1000.0;
@@ -877,6 +878,26 @@ mod tests {
         // nothing outside the disc
         assert_eq!(buf[0], [0.0; 3]);
         assert_eq!(buf[99 * 200 + 199], [0.0; 3]);
+    }
+
+    #[test]
+    fn a_disc_larger_than_its_map_is_painted_from_the_finer_copy_and_a_small_one_from_the_map() {
+        // the map is bright and 64 texels round, its finer copy dark and 1024
+        let proj = view(0.02);
+        let lib = || Library::from_maps(vec![(Body::Moon, Band::Vis, meta(1.0, 0.5), Map::new(64, 32, 1, vec![255; 64 * 32], true, 1.0, 0.0))]);
+        let centre = |lib: &Library, radius: f64| {
+            let mut g = globe(Body::Moon, &proj, radius, -proj.fwd);
+            g.sun = -proj.fwd;
+            let mut buf = vec![[0.0f32; 3]; 200 * 100];
+            paint(&g, &mut buf, &proj, &Look { lib, band: Band::Vis, extinction: 1.0 });
+            lum(buf[50 * 200 + 100])
+        };
+        let both = lib().with_fine(Body::Moon, Band::Vis, Map::new(1024, 512, 1, vec![128; 1024 * 512], true, 1.0, 0.0));
+        let (bright, dark) = (centre(&lib(), 40.0), centre(&both, 40.0));
+        // 40 pixels across a radius is 251 round: more than the map has
+        assert!(dark < 0.3 * bright, "a disc of 40 px: {} with the finer copy, {} without", dark, bright);
+        // 8 pixels across is 50 round: the map is fine enough and the copy is left alone
+        assert_eq!(centre(&both, 8.0), centre(&lib(), 8.0));
     }
 
     #[test]

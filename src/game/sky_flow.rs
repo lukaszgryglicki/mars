@@ -492,6 +492,59 @@ fn every_body_at_the_highest_magnification_shows_a_face_in_every_camera_from_the
     }
 }
 
+/// At the narrowest view the Earth fills far more than the frame: its 4096-pixel map would be blurred five times over, and
+/// it is drawn from the finer copy of each map instead (16384 pixels round, from the 16k quarters of the GIBS layers), with far
+/// more fine detail and the same light, in the visible, the near infrared and the thermal cameras.
+#[test]
+fn the_earth_at_the_highest_magnification_is_drawn_from_the_finer_copies_of_its_maps() {
+    let Some(mut g) = gale_game(earth_before_dawn()) else { return };
+    if !overview_ready(&g) {
+        return;
+    }
+    let lib = |g: &Game| g.assets.bodies.clone();
+    if !lib(&g).has_fine(Body::Earth, Band::Vis) {
+        eprintln!("SKIP: the Earth has no finer maps on this computer (tools/make_bodies.py earth)");
+        return;
+    }
+    let mut found = None;
+    for vehicle in [Node::Rover, Node::Lmo, Node::Mpo] {
+        g.look_through(vehicle);
+        g.cam.mode = CamMode::Visible;
+        assert!(g.render_camera(&prefs()));
+        let n = g.sky_bodies().len();
+        if g.sky_bodies().iter().any(|b| b.name == "Earth") && (0..=n).any(|_| g.point_at_body(1).is_some_and(|(n, _, _)| n == "Earth")) {
+            found = Some(vehicle);
+            break;
+        }
+    }
+    assert!(found.is_some(), "K turns to the Earth from a vehicle");
+    for (mode, band) in [(CamMode::Visible, Band::Vis), (CamMode::Nir, Band::Nir), (CamMode::Thermal, Band::TDay)] {
+        assert!(maps_of(&g, Body::Earth, &[band]));
+        let t0 = std::time::Instant::now();
+        while lib(&g).map_for(Body::Earth, band, 1e9).is_none_or(|m| m.size().0 != 16384) {
+            assert!(t0.elapsed().as_secs() < 180, "the finer {:?} map of the Earth was not read", band);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        g.cam.mode = mode;
+        g.cam.fov = CameraView::FOV_MIN;
+        g.follow_target();
+        let shot = |g: &mut Game, coarse: bool| {
+            lib(g).set_coarse(coarse);
+            g.dirty = true;
+            assert!(g.render_camera(&prefs()));
+            let img = g.picture.as_ref().unwrap();
+            let mean = img.rgb.iter().map(|&c| c as f64).sum::<f64>() / img.rgb.len() as f64;
+            (fine_detail(img), mean, disc_radius(g, "Earth", img.w).unwrap())
+        };
+        let (coarse, coarse_mean, r) = shot(&mut g, true);
+        let (fine, fine_mean, _) = shot(&mut g, false);
+        lib(&g).set_coarse(false);
+        assert!(r * std::f64::consts::TAU > 2.0 * 4096.0, "the disc is {} px across", 2.0 * r);
+        assert!(fine > 1.5 * coarse, "{:?}: fine detail {} with the finer map, {} without", mode, fine, coarse);
+        assert!((fine_mean - coarse_mean).abs() < 0.15 * coarse_mean.max(8.0), "{:?}: the light is the same: {} and {}", mode, fine_mean, coarse_mean);
+    }
+}
+
 /// How much a picture changes from a pixel to the next: the mean difference of each pixel from the four around it.
 fn fine_detail(img: &crate::render::Image) -> f64 {
     let luma = |x: usize, y: usize| img.rgb[(y * img.w + x) * 3..][..3].iter().map(|&c| c as f64).sum::<f64>() / 3.0;

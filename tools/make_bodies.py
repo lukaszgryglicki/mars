@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Make the maps of the Sun, the planets and their larger moons that the game draws at the highest zoom of its cameras.
 
-usage: tools/make_bodies.py [--data DIR] [body ...]     (bodies: sun mercury venus earth moon phobos deimos jupiter io europa
+usage: tools/make_bodies.py [--data DIR] [--no-fine] [body ...]     (bodies: sun mercury venus earth moon phobos deimos jupiter io europa
                                                           ganymede callisto saturn titan uranus neptune ceres vesta pluto charon
                                                           mimas enceladus tethys dione rhea iapetus phoebe ariel umbriel titania
                                                           oberon miranda triton; default all)
@@ -11,6 +11,9 @@ DIR/bodies/maps/bodies.json, which src/bodies.rs reads. Every map is 8 bit, the 
 180 degrees east and the north is up. The bands are the ones the cameras have: vis (RGB), nir, uv, and for the Earth the
 brightness temperature by day and by night (tday, tnight). A reflectance map holds `rmax * (v / 255) ** 2.2` where v is the pixel
 (gamma 2.2 keeps the dark part fine); the Sun's maps are a pattern with a mean of 1.
+
+The Earth, Mercury and the Moon also get finer copies of their maps (<body>_fine_<band>.png, named as "fine" in bodies.json, in
+the scale of the map; FINE says how fine), which the game reads only when a disc is larger than its map (--no-fine: none).
 
 Besides, where the data are downloaded: the radar band (radar: Magellan's mosaic of Venus, Cassini's SAR of Titan, LRO Mini-RF's
 mosaic of the Moon, and for the Earth one derived from its relief; no radar has mapped the giant planets, which give no echo), the relief (elev: a 16 bit map of heights in metres between kmin and kmax, stored lossless;
@@ -216,18 +219,25 @@ def roll_to_signed(a):
 # writing
 
 
+def reflectance_scale(refl):
+    """The rmax of a reflectance map: a little above the brightest thousandth of it."""
+    peak = float(np.percentile(refl.max(axis=-1) if refl.ndim == 3 else refl, 99.9))
+    return float("%.3g" % (float(max(peak, 1e-3)) * 1.02))
+
+
 class Writer:
     def __init__(self, out_dir):
         self.out = out_dir
         os.makedirs(out_dir, exist_ok=True)
         self.meta = {}
+        # what each map was made of, so that a finer copy brighter or deeper than it can have the map written again in its scale
+        self.made = {}
 
-    def reflectance(self, body, band, refl, note, real, k=None):
-        """Stores a reflectance map (gray or RGB, float, linear) as an 8 bit gamma picture."""
+    def reflectance(self, body, band, refl, note, real, k=None, rmax=None):
+        """Stores a reflectance map (gray or RGB, float, linear) as an 8 bit gamma picture (`rmax`: the scale, else its own)."""
         refl = np.maximum(np.asarray(refl, np.float32), 0.0)
-        peak = float(np.percentile(refl.max(axis=-1) if refl.ndim == 3 else refl, 99.9))
-        rmax = float(max(peak, 1e-3))
-        rmax = float("%.3g" % (rmax * 1.02))
+        self.made[(body, band)] = (refl, note, real, k)
+        rmax = reflectance_scale(refl) if rmax is None else rmax
         v = np.clip(refl / rmax, 0, 1) ** (1.0 / GAMMA)
         v8 = (v * 255.0 + 0.5).astype(np.uint8)
         name = "%s_%s.png" % (body, band)
@@ -240,6 +250,7 @@ class Writer:
         print("  %-8s %-3s %5dx%-5d rmax %-6.3g mean %s %s" % (body, band, refl.shape[1], refl.shape[0], rmax, np.round(mean, 3).tolist(), "real" if real else "derived"))
 
     def kelvin(self, body, band, k, kmin, kmax, note):
+        self.made[(body, band)] = (k, note, True, None)
         v = np.clip((k - kmin) / (kmax - kmin), 0, 1)
         name = "%s_%s.png" % (body, band)
         Image.fromarray((v * 255.0 + 0.5).astype(np.uint8), "L").save(os.path.join(self.out, name), optimize=True)
@@ -256,12 +267,12 @@ class Writer:
         self.meta.setdefault(body, {})[band] = {"file": name, "rmax": rmax, "mean": 1.0, "real": real, "note": note}
         print("  %-8s %-3s %5dx%-5d rmax %-6.3g (pattern, mean 1) %s" % (body, band, pat.shape[1], pat.shape[0], rmax, "real" if real else "derived"))
 
-    def relief(self, body, h, note, real=True):
-        """Stores a relief map (heights in m, float) as a 16 bit grey PNG that spans its lowest to its highest point: kmin + (kmax
-        - kmin) * v / 65535 is the height of a pixel v (stored lossless)."""
+    def relief(self, body, h, note, real=True, span=None):
+        """Stores a relief map (heights in m, float) as a 16 bit grey PNG that spans its lowest to its highest point (or `span`):
+        kmin + (kmax - kmin) * v / 65535 is the height of a pixel v (stored lossless)."""
         h = np.asarray(h, np.float64)
-        kmin, kmax = float(np.floor(h.min())), float(np.ceil(h.max()))
-        kmax = max(kmax, kmin + 1.0)
+        self.made[(body, "elev")] = (h, note, real, None)
+        kmin, kmax = relief_span(h) if span is None else span
         v = np.round((h - kmin) / (kmax - kmin) * 65535.0).astype(np.uint16)
         name = "%s_elev.png" % body
         if not cv2.imwrite(os.path.join(self.out, name), v):
@@ -279,6 +290,67 @@ class Writer:
         with open(path, "w") as f:
             json.dump({"version": 1, "gamma": GAMMA, "bodies": old}, f, indent=1, sort_keys=True)
         print("wrote", path)
+
+
+def relief_span(h):
+    kmin, kmax = float(np.floor(h.min())), float(np.ceil(h.max()))
+    return kmin, max(kmax, kmin + 1.0)
+
+
+class FineWriter:
+    """Writes the finer copies of the maps that `base` (a Writer) wrote: <body>_fine_<band>.png, in the scale of the map, which
+    bodies.json names as its "fine" (src/bodies.rs reads a copy only for a disc that the map is too coarse for, and decodes it
+    with the scale of the map). A copy brighter (or a relief higher or deeper) than its map has the map written again in its own
+    wider scale first, so that neither is cut off."""
+
+    def __init__(self, base):
+        self.base = base
+        self.out = base.out
+
+    def entry(self, body, band):
+        e = self.base.meta.get(body, {}).get(band)
+        if e is None or (body, band) not in self.base.made:
+            raise ValueError("a finer copy of the %s map of %s, which was not made" % (band, body))
+        return e
+
+    def reflectance(self, body, band, refl, note, real, k=None):
+        e = self.entry(body, band)
+        refl = np.maximum(np.asarray(refl, np.float32), 0.0)
+        rmax = reflectance_scale(refl)
+        if rmax > e["rmax"]:
+            made, bnote, breal, bk = self.base.made[(body, band)]
+            self.base.reflectance(body, band, made, bnote, breal, bk, rmax=rmax)
+            e = self.entry(body, band)
+        v = np.clip(refl / e["rmax"], 0, 1) ** (1.0 / GAMMA)
+        self.save(body, band, (v * 255.0 + 0.5).astype(np.uint8), refl.shape)
+
+    def kelvin(self, body, band, k, kmin, kmax, note):
+        e = self.entry(body, band)
+        if (e["kmin"], e["kmax"]) != (kmin, kmax):
+            raise ValueError("the finer copy of the %s map of %s has another scale" % (band, body))
+        self.save(body, band, (np.clip((k - kmin) / (kmax - kmin), 0, 1) * 255.0 + 0.5).astype(np.uint8), k.shape)
+
+    def relief(self, body, h, note, real=True):
+        e = self.entry(body, "elev")
+        h = np.asarray(h, np.float64)
+        lo, hi = relief_span(h)
+        if lo < e["kmin"] or hi > e["kmax"]:
+            made, bnote, breal, _ = self.base.made[(body, "elev")]
+            self.base.relief(body, made, bnote, breal, span=(min(lo, e["kmin"]), max(hi, e["kmax"])))
+            e = self.entry(body, "elev")
+        kmin, kmax = e["kmin"], e["kmax"]
+        v = np.round(np.clip((h - kmin) / (kmax - kmin), 0, 1) * 65535.0).astype(np.uint16)
+        name = "%s_fine_elev.png" % body
+        if not cv2.imwrite(os.path.join(self.out, name), v):
+            raise IOError("cannot write %s" % name)
+        e["fine"] = name
+        print("  %-8s %-5s %5dx%-5d fine copy" % (body, "elev", h.shape[1], h.shape[0]))
+
+    def save(self, body, band, v8, shape):
+        name = "%s_fine_%s.png" % (body, band)
+        Image.fromarray(v8, "RGB" if v8.ndim == 3 else "L").save(os.path.join(self.out, name), optimize=True)
+        self.entry(body, band)["fine"] = name
+        print("  %-8s %-5s %5dx%-5d fine copy" % (body, band, shape[1], shape[0]))
 
 
 def scale_to_mean(refl, target):
@@ -363,8 +435,8 @@ def make_sun(D, w):
     w.pattern("sun", "uv", uv, "SDO/AIA 1700 A (limb darkening included)", True)
 
 
-def make_mercury(D, w):
-    rgb, ok = gdal_small(os.path.join(D, "bodies/mercury/messenger_md3_color_665m.tif"), 2048, 1024, bands=(1, 2, 3))
+def make_mercury(D, w, size=(2048, 1024), relief=(4096, 2048)):
+    rgb, ok = gdal_small(os.path.join(D, "bodies/mercury/messenger_md3_color_665m.tif"), size[0], size[1], bands=(1, 2, 3))
     a = np.moveaxis(rgb, 0, -1) / 255.0
     a = fill_nearest(a, ok, blur=8.0)
     r996, g749, b433 = [np.clip(a[..., i], 0, 1) ** 2.0 for i in range(3)]
@@ -378,7 +450,7 @@ def make_mercury(D, w):
     w.reflectance("mercury", "nir", nir, "MESSENGER MDIS 996 nm", True)
     uv = (b433 / max(float(b433.mean()), 1e-9)) ** 1.2
     w.reflectance("mercury", "uv", uv * (0.13 * 0.55 / max(float(uv.mean()), 1e-9)), "derived from the 433 nm band", False)
-    make_relief(D, w, "mercury", "bodies/mercury/dem_messenger_665m.tif", (4096, 2048), "MESSENGER USGS global DEM, 665 m", scale=0.5)
+    make_relief(D, w, "mercury", "bodies/mercury/dem_messenger_665m.tif", relief, "MESSENGER USGS global DEM, 665 m", scale=0.5)
 
 
 def make_venus(D, w):
@@ -603,31 +675,73 @@ def inverse_palette(png, xml_path):
     return k
 
 
-def make_earth(D, w):
+def gibs_quarters(src, name, ext):
+    """The four quarters of a GIBS layer at 16384 x 8192 (tools/fetch_data.py: q0 north-west, q1 north-east, q2 south-west, q3
+    south-east), or None when they are not all downloaded."""
+    paths = [os.path.join(src, "gibs_viirs_%s_20210621_16k_q%d.%s" % (name, i, ext)) for i in range(4)]
+    return paths if all(have(p) for p in paths) else None
+
+
+def joined(quarters, read):
+    q = [read(p) for p in quarters]
+    return np.concatenate([np.concatenate(q[:2], axis=1), np.concatenate(q[2:], axis=1)], axis=0)
+
+
+def make_earth(D, w, W=4096, fine=False):
+    """The maps of the Earth, W pixels round; `fine`: the finer copies from the 16k quarters of the GIBS layers (the relief and the
+    radar derived from it only have their maps)."""
     src = os.path.join(D, "bodies/earth")
-    W, H = 4096, 2048
-    tc = lin(load_picture(os.path.join(src, "gibs_viirs_truecolor_20210621.jpg"), W, H))
-    nr = lin(load_picture(os.path.join(src, "gibs_viirs_swir_nir_red_20210621.jpg"), W, H))
+    H = W // 2
+    f = W / 4096.0
+
+    def picture(name):
+        quarters = gibs_quarters(src, name, "jpg") if fine else None
+        if quarters:
+            return lin(resize(joined(quarters, load_picture), W, H))
+        return lin(load_picture(os.path.join(src, "gibs_viirs_%s_20210621.jpg" % name), W, H))
+
+    def weight(tc, nr):
+        """Where VIIRS saw the ground (1) and where the Blue Marble fills in (0): decided at 4096 pixels round, where the dark sea
+        between small clouds still counts as seen, so that the finer copies blend the two as the maps do."""
+        valid = (tc.max(axis=2) > 0.01) & (nr.max(axis=2) > 0.01)
+        valid = ndimage.binary_opening(valid, iterations=2)
+        return ndimage.gaussian_filter(ndimage.binary_erosion(valid, iterations=4).astype(np.float32), 5.0)
+
+    tc = picture("truecolor")
+    nr = picture("swir_nir_red")
     bm = lin(load_picture(os.path.join(src, "bmng_topo_bathy_200403_21600x10800.jpg"), W, H))
-    valid = (tc.max(axis=2) > 0.01) & (nr.max(axis=2) > 0.01)
-    valid = ndimage.binary_opening(valid, iterations=2)
-    wt = ndimage.gaussian_filter(ndimage.binary_erosion(valid, iterations=4).astype(np.float32), 5.0)
+    if W == 4096:
+        wt = weight(tc, nr)
+    else:
+        coarse = [lin(load_picture(os.path.join(src, "gibs_viirs_%s_20210621.jpg" % n), 4096, 2048)) for n in ("truecolor", "swir_nir_red")]
+        wt = np.clip(resize(weight(*coarse), W, H), 0.0, 1.0)
+        del coarse
     vis = tc * wt[..., None] + bm * (1 - wt[..., None])
     nir_bm = lum(bm) ** 1.0
     nir = nr[..., 1] * wt + nir_bm * (1 - wt)
     w.reflectance("earth", "vis", vis, "Suomi NPP VIIRS true colour 2021-06-21 (NASA GIBS), Blue Marble where it is dark", True)
     w.reflectance("earth", "nir", nir, "Suomi NPP VIIRS 0.865 um (NASA GIBS), Blue Marble where it is dark", True)
     white = np.clip((vis.min(axis=2) - 0.28) / 0.45, 0, 1)
-    uv = ndimage.gaussian_filter(0.10 + 0.62 * white, 1.2, mode="wrap")
+    uv = ndimage.gaussian_filter(0.10 + 0.62 * white, 1.2 * f, mode="wrap")
+    del tc, nr, bm, vis, nir, white
     w.reflectance("earth", "uv", uv, "derived: air scatters the ultraviolet, clouds and ice are bright, the ground is not seen", False)
     cm = os.path.join(src, "gibs_viirs_bt_i5_colormap.xml")
-    day = inverse_palette(os.path.join(src, "gibs_viirs_bt_i5_day_20210621.png"), cm)
-    night = inverse_palette(os.path.join(src, "gibs_viirs_bt_i5_night_20210621.png"), cm)
+
+    def kelvin(name):
+        quarters = gibs_quarters(src, name, "png") if fine else None
+        if quarters:
+            return joined(quarters, lambda p: inverse_palette(p, cm))
+        return inverse_palette(os.path.join(src, "gibs_viirs_%s_20210621.png" % name), cm)
+
+    day = kelvin("bt_i5_day")
+    night = kelvin("bt_i5_night")
     for name, first, second in [("tday", day, night), ("tnight", night, day)]:
         k = np.where(np.isfinite(first), first, second)
         ok = np.isfinite(k)
         k = fill_nearest(np.nan_to_num(k, nan=250.0), ok, blur=10.0)
         w.kelvin("earth", name, k, 180.0, 330.0, "Suomi NPP VIIRS band I5 11.45 um brightness temperature, 2021-06-21 (NASA GIBS)")
+    if fine:
+        return
     etopo = os.path.join(src, "dem_etopo_2022_60s.tif")
     if have(etopo):
         h = dem(etopo, (16384, 8192))
@@ -643,9 +757,9 @@ def make_earth(D, w):
         skipped("earth", "elev", etopo)
 
 
-def make_moon(D, w):
+def make_moon(D, w, size=(2048, 1024), radar=(2048, 1024), relief=True):
     src = os.path.join(D, "bodies/moon")
-    rgb, _ = gdal_small(os.path.join(src, "lroc_color_poles_8k.tif"), 2048, 1024, bands=(1, 2, 3))
+    rgb, _ = gdal_small(os.path.join(src, "lroc_color_poles_8k.tif"), size[0], size[1], bands=(1, 2, 3))
     vis = lin(np.moveaxis(rgb, 0, -1))
     vis = scale_to_mean(vis, 0.12)
     w.reflectance("moon", "vis", vis, "LRO WAC colour map", True)
@@ -662,15 +776,17 @@ def make_moon(D, w):
     ratio = np.where(den > 0.05, num / np.maximum(den, 1e-6) / np.maximum(red, 1e-6), np.nan)
     ratio = fill_nearest(np.nan_to_num(ratio, nan=1.0), np.isfinite(ratio), blur=6.0)
     ratio = np.clip(ratio / float(np.median(ratio)), 0.6, 1.6)
-    ratio = resize(ratio, 2048, 1024)
+    ratio = resize(ratio, size[0], size[1])
     nir = vis[..., 0] * ratio
     w.reflectance("moon", "nir", nir * (0.12 * 1.5 / float(nir.mean())), "LROC 643 nm detail with the LOLA 1064 nm albedo as its large scale colour", True)
     w.reflectance("moon", "uv", derived(vis, 0.5, contrast=1.3, from_blue=True), "derived from the blue of the colour map", False)
     minirf = os.path.join(src, "minirf_s1_32ppd.img")
     if have(minirf):
-        w.reflectance("moon", "radar", minirf_radar(minirf, 2048, 1024), "LRO Mini-RF S-band global mosaic, S1 (PDS Geosciences); the gaps between its strips from the nearest", True)
+        w.reflectance("moon", "radar", minirf_radar(minirf, radar[0], radar[1]), "LRO Mini-RF S-band global mosaic, S1 (PDS Geosciences); the gaps between its strips from the nearest", True)
     else:
         skipped("moon", "radar", minirf)
+    if not relief:
+        return
     ldem = os.path.join(src, "dem_lola_ldem_16.img")
     if os.path.isfile(ldem):
         # LOLA LDEM_16: 16 pixels a degree, 0..360 east from the left, 90 N at the top, little-endian 16 bit, half metres over 1737.4 km
@@ -859,23 +975,23 @@ def make_galilean(D, w, body, path, size, signed, mean_vis, nir_ratio, uv_ratio,
 
 
 def make_io(D, w):
-    make_galilean(D, w, "io", os.path.join(D, "bodies/io/galileo_voyager_clrmerge_1km.tif"), (1024, 512), True, 0.60, 0.95, 0.35)
+    make_galilean(D, w, "io", os.path.join(D, "bodies/io/galileo_voyager_clrmerge_1km.tif"), (4096, 2048), True, 0.60, 0.95, 0.35)
 
 
 def make_europa(D, w):
-    make_galilean(D, w, "europa", os.path.join(D, "bodies/europa/voyager_galileo_500m.tif"), (1024, 512), False, 0.67, 0.90, 0.45, tint=(1.0, 0.97, 0.90), rgb=False)
+    make_galilean(D, w, "europa", os.path.join(D, "bodies/europa/voyager_galileo_500m.tif"), (4096, 2048), False, 0.67, 0.90, 0.45, tint=(1.0, 0.97, 0.90), rgb=False)
 
 
 def make_ganymede(D, w):
-    make_galilean(D, w, "ganymede", os.path.join(D, "bodies/ganymede/voyager_galileo_clr_1435m.tif"), (1024, 512), False, 0.43, 0.90, 0.40)
+    make_galilean(D, w, "ganymede", os.path.join(D, "bodies/ganymede/voyager_galileo_clr_1435m.tif"), (4096, 2048), False, 0.43, 0.90, 0.40)
 
 
 def make_callisto(D, w):
-    make_galilean(D, w, "callisto", os.path.join(D, "bodies/callisto/voyager_galileo_1km.tif"), (1024, 512), False, 0.17, 1.20, 0.55, tint=(1.0, 0.93, 0.85), rgb=False)
+    make_galilean(D, w, "callisto", os.path.join(D, "bodies/callisto/voyager_galileo_1km.tif"), (4096, 2048), False, 0.17, 1.20, 0.55, tint=(1.0, 0.93, 0.85), rgb=False)
 
 
 def make_titan(D, w):
-    g, ok = gdal_small(os.path.join(D, "bodies/titan/cassini_iss_938nm_4km.tif"), 1024, 512)
+    g, ok = gdal_small(os.path.join(D, "bodies/titan/cassini_iss_938nm_4km.tif"), 4096, 2048)
     g = roll_to_signed(fill_nearest(g[0] / 255.0, ok[0] if ok.ndim == 3 else ok, blur=3.0))
     base = g ** GAMMA
     base = base / float(base.mean())
@@ -887,7 +1003,7 @@ def make_titan(D, w):
     sar = os.path.join(D, "bodies/titan/cassini_sar_hisar_128ppd.tif")
     if have(sar):
         # the Cassini RADAR swaths (SAR and HiSAR to T104, about half of Titan); what they did not see takes the mean
-        a, ok = gdal_small(sar, 2048, 1024)
+        a, ok = gdal_small(sar, 4096, 2048)
         a, ok = roll_to_signed(a[0]), roll_to_signed(ok & (a[0] > 0))
         w.reflectance("titan", "radar", fill_unseen(lin(a), ok, reach=6.0), "Cassini RADAR SAR / HiSAR mosaic to T104 (USGS); unseen ground at the mean", True)
     else:
@@ -949,7 +1065,7 @@ def usgs(D, body, name):
 # geometric albedos (visible) and colours of the small bodies; the icy moons of Saturn are close to white, Pluto is reddish tan,
 # Iapetus' map is grey (its dark side is reddish brown, its bright side white: the tint is a compromise)
 SMALL = {
-    "ceres": ("dawn_fc_dlr_global_20ppd.tif", (2048, 1024), 0.090, (1.0, 1.0, 1.03), 1.05, 0.75, "Dawn FC global mosaic (DLR, USGS)", False),
+    "ceres": ("dawn_fc_dlr_global_20ppd.tif", (4096, 2048), 0.090, (1.0, 1.0, 1.03), 1.05, 0.75, "Dawn FC global mosaic (DLR, USGS)", False),
     "vesta": ("dawn_fc_hamo_global_74ppd.tif", (2048, 1024), 0.420, (1.0, 0.95, 0.88), 1.10, 0.55, "Dawn FC HAMO global mosaic (USGS)", True),
     "pluto": ("new_horizons_global_300m.tif", (2048, 1024), 0.520, (1.0, 0.85, 0.70), 1.15, 0.45, "New Horizons LORRI/MVIC global mosaic (USGS); the south was in the dark", False),
     "charon": ("new_horizons_global_300m.tif", (1024, 512), 0.380, (1.0, 0.97, 0.94), 1.05, 0.70, "New Horizons LORRI/MVIC global mosaic (USGS)", True),
@@ -1007,11 +1123,21 @@ MAKERS = {"sun": make_sun, "mercury": make_mercury, "venus": make_venus, "earth"
           "phoebe": make_phoebe, "triton": make_triton}
 MAKERS.update({n: make_small(n) for n in SMALL})
 
+# The finer copies of the maps of the bodies whose discs grow largest at the narrowest view of the cameras (one arc second:
+# a disc of D arc seconds needs pi * D * 640 pixels round, the Earth up to 92,000, the Moon 25,000, Mercury 14,000), as fine as
+# the data on this computer allow and a whole map in memory can be.
+FINE = {
+    "earth": lambda D, w: make_earth(D, w, W=16384, fine=True),
+    "mercury": lambda D, w: make_mercury(D, w, size=(16384, 8192), relief=(16384, 8192)),
+    "moon": lambda D, w: make_moon(D, w, size=(8192, 4096), radar=(11520, 5760), relief=False),
+}
+
 
 def main():
     global WORK
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data", default=DATA)
+    ap.add_argument("--no-fine", action="store_true", help="make only the maps, not their finer copies (%s)" % ", ".join(sorted(FINE)))
     ap.add_argument("bodies", nargs="*")
     args = ap.parse_args()
     WORK = os.path.join(os.path.abspath(args.data), "_work")
@@ -1023,6 +1149,8 @@ def main():
     for n in names:
         print(n)
         MAKERS[n](args.data, w)
+        if n in FINE and not args.no_fine:
+            FINE[n](args.data, FineWriter(w))
         w.save_meta()
     # the maps are pictures like any other raster: stored as JPEG XL (lossy; the temperature maps lossless), the PNG deleted
     stored = jxlset.convert_data(os.path.abspath(args.data), "bodies/maps/")

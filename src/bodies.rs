@@ -387,7 +387,13 @@ enum Slot {
 pub struct Library {
     dir: PathBuf,
     meta: HashMap<(Body, Band), Meta>,
-    slots: Arc<Mutex<HashMap<(Body, Band), Slot>>>,
+    /// The finer copy of a map (`"fine"` in `bodies.json`, with the same scale): read only when a disc is so large that the map
+    /// is coarser than its pixels.
+    fine: HashMap<(Body, Band), String>,
+    /// The maps that are read or being read; `true` for a finer copy.
+    slots: Arc<Mutex<HashMap<(Body, Band, bool), Slot>>>,
+    /// The finer copies are left alone (for the tests that compare the pictures with and without them).
+    coarse: std::sync::atomic::AtomicBool,
 }
 
 fn number(v: &serde_json::Value) -> Option<f32> {
@@ -399,6 +405,7 @@ impl Library {
     pub fn open(data: &Path) -> Library {
         let dir = data.join("bodies").join("maps");
         let mut meta = HashMap::new();
+        let mut fine = HashMap::new();
         let listed = std::fs::read(dir.join("bodies.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
         if let Some(bodies) = listed.as_ref().and_then(|v| v.get("bodies")).and_then(|b| b.as_object()) {
             for body in Body::ALL {
@@ -414,6 +421,9 @@ impl Library {
                         None => [0.1; 3],
                     };
                     let get = |k: &str, d: f32| e.get(k).and_then(number).unwrap_or(d);
+                    if let Some(f) = e.get("fine").and_then(|f| f.as_str()) {
+                        fine.insert((body, band), f.to_string());
+                    }
                     meta.insert(
                         (body, band),
                         Meta { file: file.to_string(), rmax: get("rmax", 1.0), kmin: get("kmin", 0.0), kmax: get("kmax", 1.0), mean, k: e.get("k").and_then(number), real: e.get("real").and_then(|r| r.as_bool()).unwrap_or(false) },
@@ -421,7 +431,7 @@ impl Library {
                 }
             }
         }
-        Library { dir, meta, slots: Arc::new(Mutex::new(HashMap::new())) }
+        Library { dir, meta, fine, slots: Arc::new(Mutex::new(HashMap::new())), coarse: Default::default() }
     }
 
     /// A library of maps that are made at once, for the tests.
@@ -431,9 +441,28 @@ impl Library {
         let mut slots = HashMap::new();
         for (body, band, m, map) in maps {
             meta.insert((body, band), m);
-            slots.insert((body, band), Slot::Ready(Arc::new(map)));
+            slots.insert((body, band, false), Slot::Ready(Arc::new(map)));
         }
-        Library { dir: PathBuf::new(), meta, slots: Arc::new(Mutex::new(slots)) }
+        Library { dir: PathBuf::new(), meta, fine: HashMap::new(), slots: Arc::new(Mutex::new(slots)), coarse: Default::default() }
+    }
+
+    /// Whether the map has a finer copy.
+    pub fn has_fine(&self, body: Body, band: Band) -> bool {
+        self.fine.contains_key(&(body, band))
+    }
+
+    /// Leaves the finer copies alone (`true`) or uses them again, for the tests.
+    #[cfg(test)]
+    pub fn set_coarse(&self, coarse: bool) {
+        self.coarse.store(coarse, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The library with a finer copy of a map that is read already, for the tests.
+    #[cfg(test)]
+    pub fn with_fine(mut self, body: Body, band: Band, map: Map) -> Library {
+        self.fine.insert((body, band), String::new());
+        self.slots.lock().unwrap_or_else(|e| e.into_inner()).insert((body, band, true), Slot::Ready(Arc::new(map)));
+        self
     }
 
     pub fn meta(&self, body: Body, band: Band) -> Option<&Meta> {
@@ -452,31 +481,50 @@ impl Library {
 
     /// The map, when it is read; the first ask starts reading it.
     pub fn map(&self, body: Body, band: Band) -> Option<Arc<Map>> {
+        self.get(body, band, false)
+    }
+
+    /// The map for a disc whose circumference is `need` pixels: its finer copy when there is one, the map is coarser than that
+    /// and the copy is read (the first such ask starts reading it; the map stands in until then), else the map.
+    pub fn map_for(&self, body: Body, band: Band, need: f64) -> Option<Arc<Map>> {
+        let map = self.map(body, band);
+        if self.has_fine(body, band) && !self.coarse.load(std::sync::atomic::Ordering::Relaxed) && map.as_ref().is_some_and(|m| (m.size().0 as f64) < need) {
+            if let Some(fine) = self.get(body, band, true) {
+                return Some(fine);
+            }
+        }
+        map
+    }
+
+    fn get(&self, body: Body, band: Band, fine: bool) -> Option<Arc<Map>> {
         let meta = self.meta.get(&(body, band))?;
+        let meta = if fine { Meta { file: self.fine.get(&(body, band))?.clone(), ..meta.clone() } } else { meta.clone() };
+        let key = (body, band, fine);
         {
             let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-            match slots.get(&(body, band)) {
+            match slots.get(&key) {
                 Some(Slot::Ready(m)) => return Some(m.clone()),
                 Some(Slot::Loading) | Some(Slot::Failed) => return None,
                 None => {
-                    slots.insert((body, band), Slot::Loading);
+                    slots.insert(key, Slot::Loading);
                 }
             }
         }
-        let (slots, meta, dir) = (self.slots.clone(), meta.clone(), self.dir.clone());
-        let spawned = std::thread::Builder::new().name(format!("map-{}-{}", body.key(), band.key())).spawn(move || {
+        let (slots, dir) = (self.slots.clone(), self.dir.clone());
+        let what = if fine { "fine map" } else { "map" };
+        let spawned = std::thread::Builder::new().name(format!("map-{}-{}{}", body.key(), band.key(), if fine { "-fine" } else { "" })).spawn(move || {
             let loaded = load(&dir, &meta, band);
             let slot = match loaded {
                 Ok(m) => Slot::Ready(Arc::new(m)),
                 Err(e) => {
-                    eprintln!("note: the {} map of {} cannot be read ({}): it is drawn in its mean colour", band.key(), body.name(), e);
+                    eprintln!("note: the {} {} of {} cannot be read ({}): {}", band.key(), what, body.name(), e, if fine { "the coarser map stands in" } else { "it is drawn in its mean colour" });
                     Slot::Failed
                 }
             };
-            slots.lock().unwrap_or_else(|e| e.into_inner()).insert((body, band), slot);
+            slots.lock().unwrap_or_else(|e| e.into_inner()).insert(key, slot);
         });
         if spawned.is_err() {
-            self.slots.lock().unwrap_or_else(|e| e.into_inner()).insert((body, band), Slot::Failed);
+            self.slots.lock().unwrap_or_else(|e| e.into_inner()).insert(key, Slot::Failed);
         }
         None
     }
@@ -485,11 +533,11 @@ impl Library {
     pub fn map_now(&self, body: Body, band: Band) -> io::Result<Arc<Map>> {
         let meta = self.meta.get(&(body, band)).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such map"))?;
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(Slot::Ready(m)) = slots.get(&(body, band)) {
+        if let Some(Slot::Ready(m)) = slots.get(&(body, band, false)) {
             return Ok(m.clone());
         }
         let m = Arc::new(load(&self.dir, meta, band)?);
-        slots.insert((body, band), Slot::Ready(m.clone()));
+        slots.insert((body, band, false), Slot::Ready(m.clone()));
         Ok(m)
     }
 }
@@ -681,6 +729,52 @@ mod tests {
         assert_eq!((m.size(), m.channels()), ((8, 4), 3));
         let v = m.lookup_uv(0.5 / 8.0, 0.5 / 4.0, 0.0, true);
         assert!((v[0] - gamma_lut()[pixels[0] as usize] * 0.5).abs() < 1e-6 && (v[2] - gamma_lut()[pixels[2] as usize] * 0.5).abs() < 1e-6, "{:?}", v);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Waits (at most 20 s) for what `get` gives to be there.
+    fn ready(get: impl Fn() -> Option<Arc<Map>>) -> Arc<Map> {
+        let t0 = std::time::Instant::now();
+        loop {
+            if let Some(m) = get() {
+                return m;
+            }
+            assert!(t0.elapsed().as_secs() < 20, "the map was not read");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn the_finer_copy_of_a_map_is_read_only_for_a_disc_that_the_map_is_too_coarse_for_and_has_the_scale_of_the_map() {
+        let dir = std::env::temp_dir().join(format!("marsrover_bodies_fine_{}", std::process::id()));
+        let maps = dir.join("bodies").join("maps");
+        std::fs::create_dir_all(&maps).unwrap();
+        crate::util::write_png(&maps.join("moon_vis.png"), 8, 4, 1, &[200u8; 32]).unwrap();
+        crate::util::write_png(&maps.join("moon_fine_vis.png"), 32, 16, 1, &[100u8; 512]).unwrap();
+        std::fs::write(maps.join("bodies.json"), r#"{"bodies":{"moon":{"vis":{"file":"moon_vis.png","fine":"moon_fine_vis.png","mean":0.1,"rmax":0.5,"real":true}},
+            "mercury":{"vis":{"file":"moon_vis.png","mean":0.1,"rmax":0.5,"real":true}}}}"#).unwrap();
+        let lib = Library::open(&dir);
+        // a disc of 8 pixels round or less: the map, and the finer copy is not even read
+        assert_eq!(ready(|| lib.map_for(Body::Moon, Band::Vis, 8.0)).size(), (8, 4));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!lib.slots.lock().unwrap().contains_key(&(Body::Moon, Band::Vis, true)), "the finer copy was read for a small disc");
+        // a larger one: the map until the copy is read, then the copy, decoded with the scale of the map
+        let fine = ready(|| lib.map_for(Body::Moon, Band::Vis, 9.0).filter(|m| m.size().0 == 32));
+        assert!((fine.lookup_uv(0.3, 0.6, 0.0, true)[0] - gamma_lut()[100] * 0.5).abs() < 1e-6);
+        assert_eq!(lib.map(Body::Moon, Band::Vis).unwrap().size(), (8, 4), "the map itself stays");
+        // a body without a finer copy keeps its map
+        assert_eq!(ready(|| lib.map_for(Body::Mercury, Band::Vis, 1e6)).size(), (8, 4));
+        // a copy that cannot be read leaves the map in its place
+        std::fs::remove_file(maps.join("moon_fine_vis.png")).unwrap();
+        let lib = Library::open(&dir);
+        let _ = ready(|| lib.map(Body::Moon, Band::Vis));
+        assert!(lib.map_for(Body::Moon, Band::Vis, 1e6).is_some());
+        let t0 = std::time::Instant::now();
+        while !matches!(lib.slots.lock().unwrap().get(&(Body::Moon, Band::Vis, true)), Some(Slot::Failed)) {
+            assert!(t0.elapsed().as_secs() < 20);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(lib.map_for(Body::Moon, Band::Vis, 1e6).unwrap().size(), (8, 4));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -48,6 +48,16 @@ pub fn interrupted_tiles(root: &Path) -> Vec<crate::ctx::TileId> {
 }
 
 /// Writes the tiles to finish at the next start (none: the file goes).
+/// A folder as the menu shows it: its whole path, or "..." and as much of its end as fits `cols` characters.
+fn tail(p: &Path, cols: usize) -> String {
+    let s = p.display().to_string();
+    let n = s.chars().count();
+    if n <= cols {
+        return s;
+    }
+    format!("...{}", s.chars().skip(n + 3 - cols).collect::<String>())
+}
+
 fn write_interrupted(root: &Path, tiles: &[crate::ctx::TileId]) -> std::io::Result<()> {
     let path = root.join(INTERRUPTED_FILE);
     if tiles.is_empty() {
@@ -1424,7 +1434,7 @@ impl App {
                 let items = self.menu_items();
                 let ov = self.assets.overview_status().map_or("global map ready".to_string(), |s| format!("global map: {}", s));
                 let info = vec![
-                    format!("data folder {}   saves folder {} ({} saved games)", self.assets.data.display(), self.root.display(), self.slots.len()),
+                    format!("data folder {}   saves folder {} ({} saved games)", tail(&self.assets.data, 44), tail(&self.root, 44), self.slots.len()),
                     format!("{}   units {} / {}   sound {}", ov, self.prefs.units.system().name(), self.prefs.units.coord_style().name(), self.prefs.sound_text()),
                     format!(
                         "new games: randomness {:.3}   radio level {:.3}   max slope {}\u{b0}   (the New game form sets all three)",
@@ -1490,6 +1500,7 @@ impl App {
             return;
         }
         {
+            crate::pages::clear_gaps(&mut self.canvas);
             let mut d = Draw { c: &mut self.canvas, ui: &mut self.ui, prefs: &self.prefs, frame: self.frame, t: self.t };
             match g.page {
                 Page::Camera => camera(&mut d, g),
@@ -2303,6 +2314,11 @@ mod tests {
 
     /// An app with a game running at Gale, or `None` when the data or the Gale tile is not on this computer.
     fn gale_app(level: &str) -> Option<(App, tempdir::Dir)> {
+        gale_app_at(level, "2021-03-10 20:42:00")
+    }
+
+    /// `gale_app` at another moment (the date field of the form).
+    fn gale_app_at(level: &str, date: &str) -> Option<(App, tempdir::Dir)> {
         let (mut a, dir) = app()?;
         let tile = crate::ctx::TileId::containing(setup::PRESETS[0].lon, setup::PRESETS[0].lat).unwrap();
         if !a.assets.geo.ctx.is_ready(tile) {
@@ -2312,7 +2328,7 @@ mod tests {
         a.assets.geo.ctx.set_offline(true);
         a.open_setup(Screen::Menu);
         a.setup.apply_preset(0);
-        a.setup.date.set("2021-03-10 20:42:00");
+        a.setup.date.set(date);
         a.setup.level.set(level);
         press(&mut a, Enter);
         wait_for_game(&mut a, 240.0);
@@ -3039,6 +3055,100 @@ mod tests {
         press(&mut a, Char('e'));
         assert_eq!(a.modal, Modal::None);
         assert!(a.game().unwrap().toast_text().is_some_and(|t| t.contains("E types a value")), "{:?}", a.game().unwrap().toast_text());
+    }
+
+    /// The faults of the layout of what `a` draws now (`gfx::layout_faults`), each with the name of the screen.
+    fn faults(a: &mut App, what: &str) -> Vec<String> {
+        a.canvas.marks = Some(Vec::new());
+        a.draw();
+        let marks = a.canvas.marks.take().unwrap();
+        assert!(marks.iter().any(|m| m.text.is_some()), "{}: something is written", what);
+        crate::gfx::layout_faults(&marks).into_iter().map(|f| format!("{}: {}", what, f)).collect()
+    }
+
+    /// No text of the screens outside a game is written over another or hidden under a box drawn after it: the menu, the new
+    /// game form (with a long message and wrong fields), the help, and the lists of saved games.
+    #[test]
+    fn nothing_on_the_screens_outside_a_game_is_written_over_a_text() {
+        let Some((mut a, _dir)) = app() else { return };
+        let mut all = faults(&mut a, "menu");
+        a.open_setup(Screen::Menu);
+        all.extend(faults(&mut a, "new game"));
+        a.setup.message = "x".repeat(200);
+        for i in 0..setup::FIELDS {
+            a.setup.field(i).set("nonsense that is not a value of any field at all");
+        }
+        all.extend(faults(&mut a, "new game, all wrong"));
+        press(&mut a, Escape);
+        press(&mut a, Char('h'));
+        all.extend(faults(&mut a, "help"));
+        press(&mut a, Escape);
+        for mode in [SaveMode::Load, SaveMode::Save] {
+            a.open_saves(mode, Screen::Menu);
+            all.extend(faults(&mut a, &format!("{:?}", mode)));
+            press(&mut a, Escape);
+        }
+        assert!(all.is_empty(), "{} faults:\n{}", all.len(), all.join("\n"));
+    }
+
+    #[test]
+    fn the_menu_shows_the_end_of_a_long_folder() {
+        assert_eq!(tail(Path::new("/data/mars"), 12), "/data/mars");
+        assert_eq!(tail(Path::new("/a/very/long/path/to/mars/data"), 13), ".../mars/data");
+        assert_eq!(tail(Path::new("/a/very/long/path/to/mars/data"), 12), "...mars/data");
+    }
+
+    /// No text of the pages of a game (F1 .. F8 of the rover and of both orbiters, with the dialog that types a number where
+    /// a page has one) is written over another or hidden under a box drawn after it.
+    #[test]
+    fn nothing_on_the_pages_of_a_game_is_written_over_a_text() {
+        let Some((mut a, _dir)) = gale_app("1") else { return };
+        a.update(0.2);
+        let mut all = Vec::new();
+        for vehicle in 0..3 {
+            for page in 1..=8 {
+                open_page(&mut a, page);
+                let what = format!("{:?} F{}", a.game().unwrap().vehicle, page);
+                all.extend(faults(&mut a, &what));
+                press(&mut a, Char('e'));
+                if a.modal == Modal::Entry {
+                    all.extend(faults(&mut a, &format!("{} typing", what)));
+                    press(&mut a, Escape);
+                }
+                a.game_mut().unwrap().toast = None;
+            }
+            if vehicle < 2 {
+                press(&mut a, Char('o'));
+            }
+        }
+        // the camera of the rover turned all round: the labels of the machines and the places near it stay in the picture
+        // when they are at its edge
+        press(&mut a, Char('o'));
+        open_page(&mut a, 1);
+        a.game_mut().unwrap().toast = None;
+        let mut labels = 0;
+        for az in (0..360).step_by(2) {
+            a.game_mut().unwrap().cam.az = az as f64;
+            a.canvas.marks = Some(Vec::new());
+            a.draw();
+            labels += a.canvas.marks.take().unwrap().into_iter().filter_map(|m| m.text).filter(|t| t.ends_with(" m") && !t.starts_with("D ")).count();
+            let what = format!("{:?} F1 at {} deg", a.game().unwrap().vehicle, az);
+            all.extend(faults(&mut a, &what));
+        }
+        assert!(labels > 0, "no place or machine was labelled round the rover");
+        // in the first hour of the X12 flare of 2024 (as the pictures show Mars, a light time of 16 minutes earlier) the
+        // sensors say what it is and that the relays are blinded
+        drop(a);
+        let Some((mut a, _dir)) = gale_app_at("1", "2024-05-20 06:20:00") else { return };
+        a.update(0.2);
+        open_page(&mut a, 2);
+        let mut texts = Vec::new();
+        a.canvas.marks = Some(Vec::new());
+        a.draw();
+        texts.extend(a.canvas.marks.take().unwrap().into_iter().filter_map(|m| m.text));
+        assert!(texts.iter().any(|t| t.contains("x12 flare")) && texts.iter().any(|t| t.contains("relays are blinded")), "{:?}", texts);
+        all.extend(faults(&mut a, "X12 flare F2"));
+        assert!(all.is_empty(), "{} faults:\n{}", all.len(), all.join("\n"));
     }
 
     /// The new game form raises the camera mast before the start (and remembers it for the next form); in the game the

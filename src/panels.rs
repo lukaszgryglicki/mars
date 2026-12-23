@@ -96,7 +96,7 @@ pub fn commands(d: &mut Draw, g: &mut Game) {
         let max_kmh = if low { LOW_RANGE_SPEED_MS * 3.6 } else { MAX_SPEED_KMH };
         let kmh = g.speed_kmh.min(max_kmh);
         txt(c, PLAN_BOX.x + 8, y, &format!("Route {}   drive time {}", d.prefs.units.fmt(Q::Length, total.max(cum)), fmt_duration(total / (kmh / 3.6))), pal::TEXT);
-        txt(c, PLAN_BOX.x + 8, y + 14, &format!("Speed limit for the command: {} km/h (max {}{})", trim_num(kmh, 2), trim_num(max_kmh, 1), if low { ", reductor" } else { "" }), pal::TEXT);
+        txt(c, PLAN_BOX.x + 8, y + 14, &format!("Speed limit: {} km/h (max {}{})", trim_num(kmh, 2), trim_num(max_kmh, 1), if low { ", reductor" } else { "" }), pal::TEXT);
         bar(c, Rect::new(PLAN_BOX.x + 8, y + 28, 250, 10), (kmh / max_kmh) as f32, pal::CYAN);
         d.ui.button(c, Rect::new(PLAN_BOX.x + 264, y + 24, 24, 18), "-", Act::Key(Key::Char('['), Mods::NONE), false);
         d.ui.button(c, Rect::new(PLAN_BOX.x + 292, y + 24, 24, 18), "+", Act::Key(Key::Char(']'), Mods::NONE), false);
@@ -125,7 +125,7 @@ pub fn commands(d: &mut Draw, g: &mut Game) {
         line(c, "Round trip at least", &fmt_duration(up + owl), pal::AMBER);
         let queue = g.sim.cmds.iter().filter(|cmd| matches!(cmd.state_at(earth), CmdState::InFlight | CmdState::Received | CmdState::Executing)).count();
         line(c, "Commands in flight or running", &format!("{}", queue), pal::TEXT);
-        y += 4;
+        y += 2;
         for t in [
             "Commands travel at the speed of light and wait for a radio",
             "link. AT ROVER: when it gets there. BACK TO OP: when its first",
@@ -142,7 +142,7 @@ pub fn commands(d: &mut Draw, g: &mut Game) {
         }
         // the camera mast: how high the pictures show it, and the height of the next command
         let seen = g.sim.view_mast();
-        let y = TIMES_BOX.bottom() - 40;
+        let y = TIMES_BOX.bottom() - 38;
         txt(c, x, y, &format!("Camera mast seen at {} m, command: {} m", trim_num(seen, 1), trim_num(g.mast_m, 2)), pal::TEXT);
         bar(c, Rect::new(x, y + 18, 150, 10), (g.mast_m / crate::sim::MAST_MAX_M) as f32, pal::CYAN);
         c.vline(x + (seen / crate::sim::MAST_MAX_M * 150.0).round() as i32, y + 15, 16, pal::AMBER);
@@ -865,7 +865,8 @@ mod tests {
         assert_eq!(setting_text(&p, 1.0, ROW_RANDOM), ("Random level (0 fixed, 2 most)".to_string(), "1.000  default".to_string()));
         assert_eq!(setting_text(&p, 0.0, ROW_RANDOM).1, "0.000  deterministic");
         assert_eq!(setting_text(&p, 0.755, ROW_RANDOM).1, "0.755  partly random");
-        assert_eq!(setting_text(&p, 2.0, ROW_RANDOM).1, "2.000  most random");
+        assert_eq!(setting_text(&p, 1.95, ROW_RANDOM).1, "1.950  most random");
+        assert_eq!(setting_text(&p, 2.0, ROW_RANDOM).1, "2.000  extreme");
         let mut q = p.clone();
         for dir in [-1, 0, 1, click_step(1), click_step(3)] {
             change_setting(&mut q, ROW_RANDOM, dir);

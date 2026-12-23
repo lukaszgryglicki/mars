@@ -118,6 +118,39 @@ pub fn apply(rgb: &mut [u8], w: usize, h: usize, tv: &Tv) {
     }
 }
 
+/// The share of the pixels of a picture that solar particles hit (`particle_hits`) in a solar particle event of `mag` times
+/// the cosmic rays at the surface: on an orbiter, above the air that shields the rover, `orbiter::SEP_ORBIT_OVER_GROUND`
+/// times as many. Some specks a picture in the storm of September 2017, hundreds in the X12 flare of May 2024, and an
+/// orbiter's camera snowed under then (Mars Odyssey's star camera was blinded for an hour).
+pub fn particle_rate(mag: f64, orbit: bool) -> f32 {
+    (2e-5 * mag.max(0.0) * if orbit { crate::orbiter::SEP_ORBIT_OVER_GROUND } else { 1.0 }) as f32
+}
+
+/// Solar particles hitting the sensor of the camera, as in the pictures of Curiosity's Navcam in May 2024: bright dots and
+/// short streaks (the particles that cross the sensor at a slant), `rate` of the pixels, others in every frame.
+pub fn particle_hits(rgb: &mut [u8], w: usize, h: usize, frame: u32, rate: f32) {
+    if rate <= 0.0 || w == 0 || h == 0 || rgb.len() < w * h * 3 {
+        return;
+    }
+    let total = (w * h) as f32 * rate.min(0.05);
+    let n = total as usize + usize::from(rnd(frame, 0, 0, 0x9A70) < total.fract());
+    for k in 0..n as i64 {
+        let (x0, y0) = (rnd(frame, k, 1, 0x9A71) * w as f32, rnd(frame, k, 2, 0x9A71) * h as f32);
+        let len = if rnd(frame, k, 3, 0x9A71) < 0.3 { 2 + (rnd(frame, k, 4, 0x9A71) * 6.0) as usize } else { 1 };
+        let a = rnd(frame, k, 5, 0x9A71) * std::f32::consts::TAU;
+        let v = (170.0 + 85.0 * rnd(frame, k, 6, 0x9A71)) as u8;
+        for s in 0..len {
+            let (x, y) = ((x0 + a.cos() * s as f32) as i64, (y0 + a.sin() * s as f32) as i64);
+            if (0..w as i64).contains(&x) && (0..h as i64).contains(&y) {
+                let i = (y as usize * w + x as usize) * 3;
+                for c in &mut rgb[i..i + 3] {
+                    *c = (*c).max(v);
+                }
+            }
+        }
+    }
+}
+
 /// Pure snow: no usable picture.
 pub fn static_screen(rgb: &mut [u8], w: usize, h: usize, frame: u32, level: f32) {
     for y in 0..h {
@@ -134,6 +167,25 @@ pub fn static_screen(rgb: &mut [u8], w: usize, h: usize, frame: u32, level: f32)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Solar particles hit a dark picture in bright specks: none in a quiet time, a few in a weak event, hundreds in the X12
+    /// flare of 2024 on the surface and far more on an orbiter; others in the next frame.
+    #[test]
+    fn solar_particles_speckle_the_pictures_as_strongly_as_the_event_is() {
+        let (w, h) = (640, 352);
+        let hits = |mag: f64, orbit: bool, frame: u32| {
+            let mut rgb = vec![10u8; w * h * 3];
+            particle_hits(&mut rgb, w, h, frame, particle_rate(mag, orbit));
+            let lit: Vec<usize> = (0..w * h).filter(|&i| rgb[i * 3] >= 170 && rgb[i * 3] == rgb[i * 3 + 2]).collect();
+            lit
+        };
+        assert!(hits(0.0, false, 1).is_empty() && hits(0.0, true, 1).is_empty(), "a quiet Sun leaves the picture as it is");
+        let (weak, x12, x12_orbit) = (hits(1.6, false, 1).len(), hits(30.0, false, 1).len(), hits(30.0, true, 1).len());
+        assert!((2..40).contains(&weak), "September 2017 on the surface: {} specks", weak);
+        assert!((100..600).contains(&x12), "May 2024 on the surface: {} specks", x12);
+        assert!(x12_orbit > 20 * x12, "and on an orbiter: {} specks", x12_orbit);
+        assert_ne!(hits(30.0, false, 1), hits(30.0, false, 2), "others in the next frame");
+    }
 
     fn picture(w: usize, h: usize) -> Vec<u8> {
         let mut v = vec![0u8; w * h * 3];

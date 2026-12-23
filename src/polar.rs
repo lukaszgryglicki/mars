@@ -344,7 +344,8 @@ pub fn outburst(site: &Site, unix: f64, cover: f64, latent_w_m2: f64, ch: &Chaos
     let key = slot as i64 * 3 + (site.lon * 7.0 + site.lat * 13.0) as i64;
     let fs = ch.feature_seed(key, 0x1E70);
     let h = |n: i64| hash2f(key, n, fs) as f64;
-    let p = (0.3 * s * ch.boost() as f64).min(0.9);
+    // the extreme mode: jets three times as often
+    let p = (0.3 * s * ch.boost() as f64 * (1.0 + 2.0 * ch.extreme() as f64)).min(0.9);
     if h(1) >= p {
         return None;
     }
@@ -526,6 +527,16 @@ mod tests {
             t += 5.0;
         }
         seen
+    }
+
+    /// The extreme mode breaks three times as many jets out of the thawing ice; up to 1.95 there are as many as there were.
+    #[test]
+    fn the_extreme_mode_breaks_three_times_as_many_jets_out_of_the_ice() {
+        let site = Site { lon: 20.0, lat: 85.0, alt_m: -2000.0 };
+        let jets = |level: f32| jets_over(&site, &Chaos::new(level, 9), 1.0, 20.0, 1.6e9, 72.0).len() as f64;
+        let (calm, wild) = (jets(1.95), jets(2.0));
+        // 0.3 * 2 * (20 / 60) = 0.2 per five minutes at 1.95, three times that at 2: some 170 and 520 in three days
+        assert!((120.0..230.0).contains(&calm) && (wild / calm - 3.0).abs() < 0.5, "{} jets against {}", wild, calm);
     }
 
     #[test]

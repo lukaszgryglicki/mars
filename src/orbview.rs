@@ -14,15 +14,15 @@ use crate::astro::{enu, ltst_hours, surface_radius, Astro, Enu, BODY_SUN, MARS_A
 use crate::bodies::Library;
 use crate::chaos::Chaos;
 use crate::clock::et_from_unix;
-use crate::comms::{RelaySight, RELAY2_NAME, RELAY_NAME};
+use crate::comms::{RELAY2_NAME, RELAY_NAME, ROVER_NAME};
 use crate::env::{cloud_state, declination, dust_tau, thermal_day, Site, SkyState, ThermalParams, P_DATUM};
 use crate::globe;
 use crate::mapview::{local_elevation_colour, slope_colour};
 use crate::orbiter::Fix;
 use crate::overview::Overview;
 use crate::region::Region;
-use crate::render::{active_of, analysis_sky, band_of, hillshade, ironbow, lidar_body, lum, rainbow, tone, CamMode, Image, Settings, NIGHT_SKY_RADIANCE};
-use crate::sky::{mix3, tint, Point, Projector, Rgb, SkyBody, SkyModel};
+use crate::render::{active_of, analysis_sky, band_of, draw_crafts, hillshade, ironbow, lidar_body, lum, rainbow, tone, CamMode, Image, Settings, NIGHT_SKY_RADIANCE};
+use crate::sky::{mix3, tint, Craft, Projector, Rgb, SkyBody, SkyModel, CRAFT_RADIUS_M};
 use crate::stars::{MilkyWay, StarCatalog};
 use crate::ctx::Sampler;
 use crate::terrain::{dec_albedo, Generator, Terrain, LEVELS};
@@ -531,8 +531,8 @@ pub struct OrbitScene<'a> {
     pub stars: Option<&'a StarCatalog>,
     pub milky: Option<&'a MilkyWay>,
     pub bodies: Option<&'a Library>,
-    /// The other relay orbiter, as a point of light when it is in view and lit.
-    pub relay: Vec<Point>,
+    /// The other vehicles in view (the other relay orbiter, the rover), drawn as black spheres (`render::draw_crafts`).
+    pub crafts: Vec<Craft>,
     pub ground: Ground<'a>,
     pub weather: &'a Weather,
     pub thermal: &'a ThermalTable,
@@ -781,38 +781,44 @@ pub fn hidden_from(p: V3, d: V3, dist_km: f64) -> bool {
     }
 }
 
-/// Distances (km) of the bodies of a space sky that are near enough for Mars to stand behind them (its moons, the other
-/// orbiter); the others are as good as infinitely far.
-fn body_dist(sky: &SkyModel, name: &str, relay: &[(&'static str, f64)]) -> f64 {
-    if let Some((_, d)) = relay.iter().find(|(n, _)| *n == name) {
-        return *d;
-    }
+/// Distances (km) of the bodies of a space sky that are near enough for Mars to stand behind them (its moons); the others are
+/// as good as infinitely far.
+fn body_dist(sky: &SkyModel, name: &str) -> f64 {
     sky.globes.iter().find(|g| g.name == name).map_or(f64::INFINITY, |g| g.dist_km)
 }
 
-/// The bodies of the sky that an orbiter sees (not behind Mars): the Sun, the lit moons, the planets and the smaller bodies, the
-/// other orbiter, then the named stars and the deep sky. `relay` is the other orbiter as a point and its distance.
-pub fn visible_bodies(sky: &SkyModel, fix: &Fix, e: &Enu, relay: &[(Point, f64)], cat: Option<&StarCatalog>) -> Vec<SkyBody> {
+/// The bodies of the sky that an orbiter sees (not behind Mars): the other vehicles in view (`crafts`, from `other_orbiter`
+/// and `rover_craft`) first, then the Sun, the lit moons, the planets and the smaller bodies, then the named stars and the
+/// deep sky.
+pub fn visible_bodies(sky: &SkyModel, fix: &Fix, e: &Enu, crafts: &[Craft], cat: Option<&StarCatalog>) -> Vec<SkyBody> {
     let to_bf = |d: V3| (e.e * d.x + e.n * d.y + e.u * d.z).unit();
-    let pts: Vec<Point> = relay.iter().map(|(p, _)| p.clone()).collect();
-    let dists: Vec<(&'static str, f64)> = relay.iter().map(|(p, d)| (p.name, *d)).collect();
-    let mut v: Vec<SkyBody> = sky.all_bodies(&pts).into_iter().filter(|b| !hidden_from(fix.pos, to_bf(b.dir), body_dist(sky, b.name, &dists))).collect();
+    let mut v: Vec<SkyBody> = sky.all_bodies(crafts).into_iter().filter(|b| b.range_km.is_some() || !hidden_from(fix.pos, to_bf(b.dir), body_dist(sky, b.name))).collect();
     if let Some(cat) = cat {
         v.extend(sky.named_all(cat).into_iter().filter(|b| !hidden_from(fix.pos, to_bf(b.dir), f64::INFINITY)));
     }
     v
 }
 
-/// The other relay orbiter seen from one at `fix`: where it is (in the frame `e`), how far, and as what point of light.
-pub fn other_orbiter(sky: &SkyModel, fix: &Fix, other: &Fix, e: &Enu, other_is_polar: bool) -> Option<(Point, f64)> {
+/// The other relay orbiter seen from one at `fix`: where it is (in the frame `e`) and how far, lit or in the shadow of Mars;
+/// None behind Mars.
+pub fn other_orbiter(fix: &Fix, other: &Fix, e: &Enu, other_is_polar: bool) -> Option<Craft> {
     let rel = other.pos - fix.pos;
     let range_km = rel.norm();
-    let dir = e.local(rel.unit());
-    let to_obs = (fix.pos - other.pos).unit();
-    let phase_deg = other.sun.dot(to_obs).clamp(-1.0, 1.0).acos() / DEG;
-    let name = if other_is_polar { RELAY2_NAME } else { RELAY_NAME };
-    let s = RelaySight { name, dir, range_km, phase_deg, sunlit: other.sunlit };
-    sky.relay_point_anywhere(&s).map(|p| (p, range_km))
+    if hidden_from(fix.pos, rel.unit(), range_km) {
+        return None;
+    }
+    Some(Craft { name: if other_is_polar { RELAY2_NAME } else { RELAY_NAME }, dir: e.local(rel.unit()), range_km })
+}
+
+/// The rover seen from the orbiter at `fix` (frame `e`): its sphere sits on the ground at its place (longitude, latitude,
+/// the height of the ground there in m). None when the orbiter is below its horizon.
+pub fn rover_craft(fix: &Fix, e: &Enu, lon: f64, lat: f64, ground_m: f64) -> Option<Craft> {
+    let q = enu(lon, lat).u * ground_r(lat, ground_m + CRAFT_RADIUS_M);
+    if (fix.pos - q).dot(q.unit()) <= 0.0 {
+        return None;
+    }
+    let rel = q - fix.pos;
+    Some(Craft { name: ROVER_NAME, dir: e.local(rel.unit()), range_km: rel.norm() })
 }
 
 /// Where a place on the ground (longitude, latitude, height in m) is in a picture of `w` x `h` of the camera `cam` of the orbiter
@@ -991,7 +997,7 @@ pub fn render(scene: &OrbitScene, cam: &OrbitCam, set: &Settings) -> Image {
     let mut by_band: Vec<(crate::bodies::Band, Vec<Rgb>)> = Vec::new();
     if light {
         let cap = if set.mode == CamMode::LowLight { 9.0 } else { 7.8 };
-        sky.draw_bodies_with(&mut bodies, &proj, scene.stars, gain, cap, &scene.relay, &resolved);
+        sky.draw_bodies_with(&mut bodies, &proj, scene.stars, gain, cap, &resolved);
         if let (Some(l), false) = (lib, resolved.is_empty()) {
             for &m in &modes {
                 let band = band_of(m);
@@ -1160,6 +1166,7 @@ pub fn render(scene: &OrbitScene, cam: &OrbitCam, set: &Settings) -> Image {
             }
         }
     });
+    draw_crafts(&mut rgb, &depth, &proj, &scene.crafts);
     let elevation = set.mode == CamMode::Elevation3d;
     let body_ranges = match lib {
         Some(l) if elevation => globe::elevation_scales(&resolved, &proj, l, &depth),
@@ -1229,6 +1236,26 @@ mod tests {
     const FLAT: Ground = Ground { overview: None, regions: Vec::new(), terrain: None, gens: Vec::new() };
 
     #[test]
+    fn the_other_orbiter_is_in_view_lit_or_not_unless_mars_is_between_and_the_rover_while_the_orbiter_is_above_its_horizon() {
+        let me = fix_at(0.0, 0.0, 400.0);
+        let e = enu(0.0, 0.0);
+        let dark = Fix { sunlit: false, ..fix_at(12.0, 0.0, 400.0) };
+        let near = other_orbiter(&me, &dark, &e, true).expect("in view, in the shadow of Mars too");
+        assert_eq!(near.name, RELAY2_NAME);
+        assert!((near.range_km - (dark.pos - me.pos).norm()).abs() < 1e-9 && near.dir.x > 0.9, "{:?}", near);
+        assert_eq!(other_orbiter(&me, &fix_at(12.0, 0.0, 400.0), &e, false).map(|c| c.name), Some(RELAY_NAME));
+        assert!(other_orbiter(&me, &fix_at(180.0, 0.0, 400.0), &e, false).is_none(), "behind Mars");
+        // the rover right below: its sphere stands on the ground, 1 m up
+        let below = rover_craft(&me, &e, 0.0, 0.0, 250.0).expect("right below");
+        assert_eq!(below.name, ROVER_NAME);
+        assert!(below.dir.z < -0.999_999 && (below.range_km - (400.0 - 0.251)).abs() < 1e-6, "{:?}", below);
+        // the orbiter 400 km up sets for the ground 26.6 degrees away (acos 3396/3796)
+        assert!(rover_craft(&me, &e, 20.0, 0.0, 0.0).is_some());
+        assert!(rover_craft(&me, &e, 30.0, 0.0, 0.0).is_none(), "the orbiter is below its horizon");
+        assert!(rover_craft(&me, &e, 180.0, 0.0, 0.0).is_none());
+    }
+
+    #[test]
     fn a_ray_straight_down_meets_the_ground_at_the_height_of_the_orbit() {
         let f = fix_at(30.0, 10.0, 400.0);
         let hit = cast(&FLAT, f.pos, -f.pos.unit(), 1e-4).hit.expect("the ground below");
@@ -1269,7 +1296,7 @@ mod tests {
         let sky = SkyModel::space(&Site { lon: f.lon, lat: f.lat, alt_m: f.alt_m }, &snap, &e, f.sunlit, 7);
         let w = Weather::new(&a.astro, &Chaos::deterministic(), unix, Some(&r.overview)).unwrap();
         let th = ThermalTable::new(w.ls_deg, w.sun_au, w.mean_tau);
-        let scene = OrbitScene { fix: &f, enu: e, sky: &sky, stars: None, milky: None, bodies: None, relay: Vec::new(), ground: Ground { overview: Some(&r.overview), regions: Vec::new(), terrain: None, gens: Vec::new() }, weather: &w, thermal: &th, seed: 7 };
+        let scene = OrbitScene { fix: &f, enu: e, sky: &sky, stars: None, milky: None, bodies: None, crafts: Vec::new(), ground: Ground { overview: Some(&r.overview), regions: Vec::new(), terrain: None, gens: Vec::new() }, weather: &w, thermal: &th, seed: 7 };
         // the ground on the equator east of the Sun, from mid-afternoon into the night, flat or tilted 30 degrees to the west
         // (towards the Sun) or to the east; the same albedo and thermal inertia everywhere
         let sun_lon = w.sun_bf.y.atan2(w.sun_bf.x) / DEG;
@@ -1397,7 +1424,7 @@ mod tests {
             stars: a.sky.as_ref().map(|s| &s.catalog),
             milky: a.sky.as_ref().and_then(|s| s.milkyway.as_ref()),
             bodies: Some(&a.bodies),
-            relay: Vec::new(),
+            crafts: Vec::new(),
             ground: Ground { overview: Some(&r.overview), regions: Vec::new(), terrain: None, gens: Vec::new() },
             weather: &w,
             thermal: &th,
@@ -1446,7 +1473,7 @@ mod tests {
         let e = enu(f.lon, f.lat);
         let snap = a.astro.snapshot(et_from_unix(t1)).unwrap();
         let sky = SkyModel::space(&Site { lon: f.lon, lat: f.lat, alt_m: f.alt_m }, &snap, &e, f.sunlit, 7);
-        let scene = OrbitScene { fix: &f, enu: e, sky: &sky, stars: None, milky: None, bodies: None, relay: Vec::new(), ground: FLAT, weather: &w, thermal: &th, seed: 7 };
+        let scene = OrbitScene { fix: &f, enu: e, sky: &sky, stars: None, milky: None, bodies: None, crafts: Vec::new(), ground: FLAT, weather: &w, thermal: &th, seed: 7 };
         let look = Look::of(CamMode::Visible);
         // the evening terminator on the equator at the moment of the picture: 90 degrees east of the place under the Sun
         let sunset = f.sun.y.atan2(f.sun.x) / DEG + 90.0;
@@ -1595,7 +1622,7 @@ mod tests {
         let cam = OrbitCam { yaw: g.dir.x.atan2(g.dir.y), pitch: g.dir.z.asin(), fov: fov_deg * DEG, roll: 0.0 };
         let set = Settings { w: 320, h: 168, mode, gain: 1.0, frame: 1, max_range: 0.0, two_exposures: false };
         let shot = |bodies| {
-            let scene = OrbitScene { fix: &f, enu: e, sky: &sky, stars: None, milky: None, bodies, relay: Vec::new(), ground: Ground { overview: Some(&r.overview), regions: Vec::new(), terrain: None, gens: Vec::new() }, weather: &w, thermal: &th, seed: 7 };
+            let scene = OrbitScene { fix: &f, enu: e, sky: &sky, stars: None, milky: None, bodies, crafts: Vec::new(), ground: Ground { overview: Some(&r.overview), regions: Vec::new(), terrain: None, gens: Vec::new() }, weather: &w, thermal: &th, seed: 7 };
             render(&scene, &cam, &set)
         };
         let proj = Projector::new(cam.yaw, cam.pitch, cam.fov, set.w, set.h);

@@ -48,7 +48,7 @@ OpenGL 1.x/2.1 compatibility; a plain software window is the fallback).
 * **A target that the cameras follow (C and F).** C (or the C TARGET button) locks whatever is under the cross in the middle of the
   picture: a place on Mars (where the line of sight meets the ground that the picture shows, worked out from the picture itself, to a
   few centimetres from the rover and to a fraction of a pixel from orbit), a body of the sky (on its disc, or within 12 screen pixels
-  of a point: the Sun, a moon, a planet, the other orbiter, a named star or galaxy) or a point among the stars (an inertial direction:
+  of a point: the Sun, a moon, a planet, another vehicle, a named star or galaxy) or a point among the stars (an inertial direction:
   a star with no name, a patch of the Milky Way). The camera then **follows it**: as the rover drives (the camera turns about the
   place it passes), as an orbiter flies over it (the picture turns the shortest way and does not spin round the nadir) and as the sky
   turns (a star stays where it is in the picture). Only the aim follows: + and - zoom as usual, and every camera (all 11 pictures)
@@ -62,14 +62,22 @@ OpenGL 1.x/2.1 compatibility; a plain software window is the fallback).
   clouds (aphelion belt cirrus, volcano clouds, polar hood, fog, noctilucent clouds), Phobos, Deimos, the planets, Earth and its
   Moon, our two relay orbiters and, at night, the stars and the Milky Way (329 570 stars of the AT-HYG catalogue). The cameras
   are 360 degree and look up to the zenith (U) and down (Shift+U: an orbiter's nadir, the rover's lowest: 45 degrees below the horizon, straight down from a camera mast of 5 m or more): by day there are no stars, at dusk the first ones and the planets come out,
-  a sunrise or sunset is a matter of waiting for it. K points the camera at the next body (the Sun, Phobos, Deimos, Earth, Jupiter ...
-  whatever is above the horizon, Shift+K the previous one; after the bodies of the solar system come the 145 named stars down to magnitude 3
+  a sunrise or sunset is a matter of waiting for it. K points the camera at the next body (the other vehicles first, then the Sun, Phobos, Deimos, Earth, Jupiter ...
+  whatever is above the horizon, Shift+K the previous one; it says how far a vehicle, the Sun, a planet or a moon is; after the bodies of the solar system come the 145 named stars down to magnitude 3
   and the galaxies, nebulae and clusters of the Messier and OpenNGC catalogues, so the sky around them can be looked at and zoomed into: a star stays a
-  point of its colour, a galaxy or a nebula is a soft patch of its size, shape and brightness), **follows it as the sky turns** (see the next item) and L puts names and magnitudes on them. A relay orbiter is a
-  lit sphere: you see it as a moving star-like point only while it is above the horizon and the sky is dark enough. The
-  equatorial one (400 km up) shows for at most about 19 minutes of every 129, and not at all beyond about 26 degrees of
-  latitude; the polar one (see Two relay orbiters) is a slow point in the sky of the high latitudes for a good part of its 18.5 hour orbit. The night
+  point of its colour, a galaxy or a nebula is a soft patch of its size, shape and brightness), **follows it as the sky turns** (see the next item) and L puts names and magnitudes on them (distances on the vehicles). The night
   view needs a night: look at the sun elevation in the corner of the picture.
+* **The vehicles see each other.** The rover and the two relay orbiters are in each other's skies: the relay orbiters in the
+  rover's while they are above its horizon, the other orbiter in an orbiter's while Mars is not between them, and the rover in an
+  orbiter's while the orbiter is above its horizon, lit by the Sun or not. K turns to them first and says how far they are, L
+  names them with their distances, C on one locks it and F follows it, as any body of the sky: the rover can follow MPO across
+  its sky while it drives, and an orbiter can follow the rover over the ground. They are drawn as **black spheres 2 m across**
+  in every picture of the others (the rover's stands on the ground at its place, the ground and Mars hide them where they are
+  nearer): at 400 km a sphere 2 m across is about one arc second, so LMO overhead fills the most magnified picture of the rover,
+  and the rover seen from MPO, some 20 000 km away, is a black disc about 11 pixels across on the lit ground. The equatorial
+  orbiter (400 km up) is above the rover's horizon for at most about 19 minutes of every 129, and never beyond about 26 degrees
+  of latitude; the polar one (see Two relay orbiters) is a slow one in the sky of the high latitudes for a good part of its
+  18.5 hour orbit.
 * **The deep sky, in every band.** Zoomed in, the sky behind the stars is drawn from the most detailed map there is for the size
   of a pixel, from the rover and from the orbiters: the 4k picture of the Milky Way for the wide views, then the NASA SVS Milky Way
   at 79" and 19.8" a pixel (the 64k map), then the photographic plates of DSS2 (12.9" to 0.8") and Pan-STARRS (0.4" and 0.2", north
@@ -284,9 +292,9 @@ OpenGL 1.x/2.1 compatibility; a plain software window is the fallback).
 * **Camera mast 0..150 m.** An extremely stiff mast lifts all the cameras and sensors of the rover's view up to 150 m above
   it (the rover itself is not drawn). The height at the start is `--camera-elevation M` or the **Camera mast** field of the New
   game form (remembered for the next game); in the game it is a command like a drive: the COMMANDS page sets it (`;` and `'`
-  step it by a metre, Shift by ten, Ctrl by a tenth, E types it), M sends it; it reaches the rover a light time later, the mast
-  moves at 0.15 m/s (0 to 150 m in 1000 s) whether the rover drives or not, and the pictures show it a light time after that. A
-  newer mast command replaces the one that has not finished, CANCEL stops the mast where it is. From 5 m up the camera turns
+  step it by a metre, Shift by ten, Ctrl by a tenth, Shift+E or its TYPE button types it), M sends it; it reaches the rover a light time later, the mast
+  moves at 0.15 m/s (0 to 150 m in 1000 s) whether the rover drives or not, and the pictures show it a light time after that
+  (`MAST` after `ALT` on the line under the rover's picture is the height they show). A newer mast command replaces the one that has not finished, CANCEL stops the mast where it is. From 5 m up the camera turns
   straight down (Shift+U), below it 45 degrees down as on the rover. The radio relays need a **line of sight** from the top of the
   mast: a ridge or the wall of a crater that hides an orbiter or Earth from the rover may not from 150 m up (the terrain mask
   is worked out in 2-degree steps, as far as the horizon of the height).
@@ -889,9 +897,9 @@ once for a game; with `--allow-params-edit` the SETTINGS page (F8) can change th
 | Where | Keys |
 |---|---|
 | everywhere | F1 camera, F2 sensors, F3 map, F4 charts, F5 commands, F6 system, F7 objects, F8 settings; Esc menu; P pause; **R recover (the panic key; in the pause menu R resumes)**; F9 quick save; F10 help; F11 full screen; F12 screenshot (`shots/`); `,` quieter, `.` louder, `/` mute; **Shift makes the step of any number a big one, Ctrl a tiny one; E types the number of the page** (camera aim, map scale, chart window, speed limit). The top bar has buttons for MENU, PAUSE, the volume and SHOT; a red R RECOVER button shows above the message line when a slope has stopped the rover |
-| camera | arrows turn, + / - or wheel zoom (one arc second to 180 degrees: 3 % a press, Shift 15 %, Ctrl 0.6 %), drag with the mouse, Tab or 1..9 and 0 pick the picture (11 of them: visible, night, near infrared, thermal, ultraviolet, radar, lidar, multispectrum, thermal triple, 3D elevation, 3D slope; 0 goes from one 3D view to the other), E types the azimuth, elevation and field of view, H home, N north, B back, U look at the zenith, Shift+U look down (an orbiter's nadir), K / Shift+K point at the next / previous sky body (Sun, moons, planets, Earth, relay orbiters) and follow it as the sky turns until a key, a drag or an aim moves the camera (zooming does not), C lock what is under the cross (a place, a body, the stars) as the target and follow it, F stop / start following the target, L name the sky bodies, A auto camera on / off on the rover and the orbiters (it looks around by itself; a key, a drag or the wheel holds it for 20 s), W add a waypoint ahead, D distance ahead, Enter send, S stop, T reductor on / off |
+| camera | arrows turn, + / - or wheel zoom (one arc second to 180 degrees: 3 % a press, Shift 15 %, Ctrl 0.6 %), drag with the mouse, Tab or 1..9 and 0 pick the picture (11 of them: visible, night, near infrared, thermal, ultraviolet, radar, lidar, multispectrum, thermal triple, 3D elevation, 3D slope; 0 goes from one 3D view to the other), E types the azimuth, elevation and field of view, H home, N north, B back, U look at the zenith, Shift+U look down (an orbiter's nadir), K / Shift+K point at the next / previous sky body (the other vehicles first, with their distances, then the Sun, moons, planets, Earth) and follow it as the sky turns until a key, a drag or an aim moves the camera (zooming does not), C lock what is under the cross (a place, a body, the stars) as the target and follow it, F stop / start following the target, L name the sky bodies, A auto camera on / off on the rover and the orbiters (it looks around by itself; a key, a drag or the wheel holds it for 20 s), W add a waypoint ahead, D distance ahead, Enter send, S stop, T reductor on / off |
 | map | click adds a waypoint, drag or arrows pan (a cross marks the middle of a moved map: W adds a waypoint there), wheel or + / - zoom (from the whole planet to 30 m across), E types the scale, right click removes, 1..5 layers, G global, C follow the rover, Backspace undo, Delete clear |
-| commands | Enter send the plan, V send a speed limit, [ and ] change it (E types it, and the mast height), S stop, X cancel the selected command, T reductor on / off (with one waypoint planned it sends the drive too), R recover, ; and ' the height of the camera mast, M send it |
+| commands | Enter send the plan, V send a speed limit, [ and ] change it (E types it), S stop, X cancel the selected command, T reductor on / off (with one waypoint planned it sends the drive too), R recover, ; and ' the height of the camera mast (Shift+E types it), M send it |
 | sensors | Up/Down pick a reading, U change its unit, S metric/imperial/SI, C coordinate style |
 | charts | Up/Down pick a channel, 1..7 window, + / - stretch or shrink it (E types its length), Left/Right scroll (Shift faster, Ctrl slower), Home oldest, End live, U change the unit, L log scale on / off (readings that are never negative) |
 | objects | Up/Down, G drive next to it, M show on the map, C look at it |
@@ -1147,8 +1155,8 @@ current already), `marsrover prepare-overview --rebuild` makes it again even the
   but it is a parameter of the game: the form chooses it, a saved game (version 5) keeps it, and the Old-TV setting only decides how much of the effect is drawn.
 * Sky: the Sun and its aureole, Phobos and Deimos (phase, and eclipsed in Mars' shadow), the planets and the Earth and Moon
   from the ephemeris with phase-dependent magnitudes, the stars and the Milky Way, clouds, and the two relay orbiters, placed from their
-  orbits as sunlit spheres (the equatorial one, 400 km up, is in Mars' shadow for about a third of every orbit and never above the horizon
-  beyond about 26 degrees of latitude; the polar one is a two-body ellipse at the critical inclination), drawn only against a dark sky. The camera exposure looks at the sky as well as the ground, so a sunset or a
+  orbits and drawn as black spheres 2 m across (the equatorial one, 400 km up, is in Mars' shadow for about a third of every orbit and never above the horizon
+  beyond about 26 degrees of latitude; the polar one is a two-body ellipse at the critical inclination). The camera exposure looks at the sky as well as the ground, so a sunset or a
   dust storm is dim instead of blown out.
 * Bodies up close (`bodies`, `globe`, `sky`, `game`): `astro` places the Sun, the planets, the Moon, Phobos, Deimos and, when their kernels are there, the larger
   moons of Jupiter and Saturn; `sky::SkyModel::resolved` picks the bodies that the camera magnifies to a disc (a radius of 0.9 pixel or more, a body that is lit and has
@@ -1202,8 +1210,9 @@ current already), `marsrover prepare-overview --rebuild` makes it again even the
     (a chunk that cannot be decoded is tried again every 60 s while the rover is more than 150 m from it, and fails again): delete the folder of the tile, and it is fetched again.
   * The read-back that proves a lossless set runs on all the cores whatever `--jobs` says; the memory it holds is at most one part of 32 MiB per core.
   * Bodies: the maps are single snapshots, only the Earth's thermal map is measured, the librations of the moons and the periodic terms of the IAU rotation models are left out, the moons of Jupiter and Saturn
-    are lit by the Sun without the eclipses of their planet or of each other, the Milky Way is not hidden behind a disc, a planet is not seen in a bright daytime sky, small bodies are not included, and a relay orbiter
-    that goes into the shadow of Mars while the camera follows it ends the tracking ("has set"); only Phobos and Deimos are followed through it.
+    are lit by the Sun without the eclipses of their planet or of each other, the Milky Way is not hidden behind a disc, a planet is not seen in a bright daytime sky, and small bodies are not included.
+  * The vehicles are black spheres 2 m across, not models of themselves, and they are drawn over whatever is farther in every
+    kind of picture: seen from the rover by day, the air in front of an orbiter would hide its silhouette, and it is drawn all the same.
   * At one arc second the maps of some bodies stay coarser than the pixels of their discs and their pixels are drawn bigger: the Earth
     (16384 pixels round of up to 90,000; the GIBS layers of one day, the Blue Marble of 21600 under the gaps), the Moon (8192 of up to
     25,000: the LROC colour map; the 100 m WAC mosaic is shaded by its own low sun and is not used), Venus' clouds (2880) and the giant

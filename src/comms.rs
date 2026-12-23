@@ -12,9 +12,10 @@ pub const DTE_MIN_ELEVATION_DEG: f64 = 3.0;
 pub const CONJUNCTION_DEG: f64 = 2.0;
 const MARS_MEAN_RADIUS_KM: f64 = 3389.5;
 
-/// The names of the two orbiters in the sky.
-pub const RELAY_NAME: &str = "Relay orbiter";
-pub const RELAY2_NAME: &str = "Polar relay orbiter";
+/// The names of the two orbiters in the sky, and of the rover in theirs.
+pub const RELAY_NAME: &str = "LMO relay orbiter";
+pub const RELAY2_NAME: &str = "MPO polar relay orbiter";
+pub const ROVER_NAME: &str = "Rover";
 
 // The polar relay orbiter has to serve the places where the equatorial one is never in view, around the poles. Its
 // orbit came out of a search for the one that is in view for most of the moments in which neither Earth nor the

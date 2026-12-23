@@ -100,7 +100,7 @@ pub fn commands(d: &mut Draw, g: &mut Game) {
         bar(c, Rect::new(PLAN_BOX.x + 8, y + 28, 250, 10), (kmh / max_kmh) as f32, pal::CYAN);
         d.ui.button(c, Rect::new(PLAN_BOX.x + 264, y + 24, 24, 18), "-", Act::Key(Key::Char('['), Mods::NONE), false);
         d.ui.button(c, Rect::new(PLAN_BOX.x + 292, y + 24, 24, 18), "+", Act::Key(Key::Char(']'), Mods::NONE), false);
-        d.ui.button(c, Rect::new(PLAN_BOX.x + 320, y + 24, 64, 18), "E TYPE", Act::Key(Key::Char('e'), Mods::NONE), false);
+        d.ui.button(c, Rect::new(PLAN_BOX.x + 320, y + 24, 64, 18), "E TYPE", Act::Row(LIST_TYPE, 0), false);
         let by = y + 46;
         d.ui.button(c, Rect::new(PLAN_BOX.x + 8, by, 118, 18), "SEND PLAN  Enter", Act::Key(Key::Enter, Mods::NONE), !g.plan.is_empty());
         d.ui.button(c, Rect::new(PLAN_BOX.x + 130, by, 80, 18), "UNDO  Bksp", Act::Key(Key::Backspace, Mods::NONE), false);
@@ -135,7 +135,7 @@ pub fn commands(d: &mut Draw, g: &mut Game) {
             "REDUCTOR (T): low range, 10 degrees more climb, at most 5",
             "km/h, one waypoint at a time, up to 1 km from the rover.",
             "RECOVER (R): the panic button: stop, find a way out in 1 km.",
-            "MAST (M): lifts all cameras 0..150 m at 0.15 m/s, driving or not.",
+            "MAST (M): all cameras 0..150 m up at 0.15 m/s; Shift+E types it.",
         ] {
             txt(c, x, y, t, pal::DIM);
             y += 13;
@@ -148,7 +148,7 @@ pub fn commands(d: &mut Draw, g: &mut Game) {
         c.vline(x + (seen / crate::sim::MAST_MAX_M * 150.0).round() as i32, y + 15, 16, pal::AMBER);
         d.ui.button(c, Rect::new(x + 156, y + 14, 24, 18), "-", Act::Key(Key::Char(';'), Mods::NONE), false);
         d.ui.button(c, Rect::new(x + 184, y + 14, 24, 18), "+", Act::Key(Key::Char('\''), Mods::NONE), false);
-        d.ui.button(c, Rect::new(x + 212, y + 14, 50, 18), "E TYPE", Act::Key(Key::Char('e'), Mods::NONE), false);
+        d.ui.button(c, Rect::new(x + 212, y + 14, 50, 18), "TYPE", Act::Row(LIST_TYPE, 1), false);
         d.ui.button(c, Rect::new(x + 266, y + 14, 114, 18), "SEND MAST  M", Act::Key(Key::Char('m'), Mods::NONE), false);
     }
     // the command table

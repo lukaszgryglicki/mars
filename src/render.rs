@@ -9,7 +9,7 @@ use crate::globe;
 use crate::mapview::{local_elevation_colour, slope_colour};
 use crate::objects::{Material, Part};
 use crate::rayobj;
-use crate::sky::{mix3, Point, Projector, Rgb, SkyModel};
+use crate::sky::{craft_in_front, mix3, Craft, Projector, Rgb, SkyModel, CRAFT_RADIUS_M};
 use crate::stars::{MilkyWay, StarCatalog};
 use crate::terrain::*;
 use crate::util::*;
@@ -244,8 +244,9 @@ pub struct Scene<'a> {
     pub thermal: &'a ThermalLut,
     /// Metres (east, north) the wind has carried the clouds since the game began.
     pub cloud_shift: (f64, f64),
-    /// The relay orbiters when they are in view and lit; the sky model is too old for them by the time they have moved.
-    pub relay: Vec<Point>,
+    /// The relay orbiters above the horizon, drawn as black spheres (`draw_crafts`); the sky model is too old for them by
+    /// the time they have moved.
+    pub crafts: Vec<Craft>,
     /// The maps of the Sun, the planets and their moons: with them, a body that the camera magnifies into a disc shows its
     /// surface; without them (`None`) it stays the plain disc or point of light of the sky model.
     pub bodies: Option<&'a Library>,
@@ -1307,7 +1308,7 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
     let night = sky.sun_el < (-3.0f32).to_radians();
     if set.mode.is_light() {
         let cap = if set.mode == CamMode::LowLight { 9.0 } else { 7.8 };
-        sky.draw_bodies_with(&mut bodies, &proj, if night || sky.lux_total < 400.0 { scene.stars } else { None }, set.gain, cap, &scene.relay, &resolved);
+        sky.draw_bodies_with(&mut bodies, &proj, if night || sky.lux_total < 400.0 { scene.stars } else { None }, set.gain, cap, &resolved);
     } else {
         bodies.clear();
     }
@@ -1391,12 +1392,90 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
             }
         }
     });
+    draw_crafts(&mut rgb, &depth, &proj, &scene.crafts);
     let elevation = set.mode == CamMode::Elevation3d;
     let body_ranges = match lib {
         Some(l) if elevation => globe::elevation_scales(&resolved, &proj, l, &depth),
         _ => Vec::new(),
     };
     Image { w, h, rgb, depth, mode: set.mode, range: (elevation && ground_seen).then_some(elev), body_ranges }
+}
+
+/// Draws the vehicles of `crafts` into a finished picture as the black spheres they are shown as (`sky::Craft`), in every
+/// kind of picture: over the sky and whatever is behind them, behind the ground that is nearer (`depth`, metres, infinite
+/// where the picture shows the sky). A sphere smaller than a pixel darkens the pixel by the share of it that it covers.
+pub fn draw_crafts(rgb: &mut [u8], depth: &[f32], proj: &Projector, crafts: &[Craft]) {
+    let (w, h) = (proj.w, proj.h);
+    let angle = |a: V3, b: V3| a.cross(b).norm().atan2(a.dot(b));
+    for c in crafts {
+        let u = c.dir.unit();
+        let rho = c.angular_radius();
+        if outside_view(proj, u, rho.sin()) {
+            continue;
+        }
+        let Some((x0, x1, y0, y1)) = cone_box(proj, u, rho.sin()) else { continue };
+        let (i0, i1) = ((x0 - 2.0).floor().max(0.0) as usize, ((x1 + 2.0).ceil().max(0.0) as usize).min(w));
+        let (j0, j1) = ((y0 - 2.0).floor().max(0.0) as usize, ((y1 + 2.0).ceil().max(0.0) as usize).min(h));
+        if i0 >= i1 || j0 >= j1 {
+            continue;
+        }
+        let range_m = c.range_km * 1000.0;
+        // how far the ray `d` meets the sphere (m), None when it misses it
+        let meets = |d: V3| {
+            let a = angle(d, u);
+            let b = range_m * a.sin();
+            (b <= CRAFT_RADIUS_M && a < std::f64::consts::FRAC_PI_2).then(|| range_m * a.cos() - (CRAFT_RADIUS_M * CRAFT_RADIUS_M - b * b).sqrt())
+        };
+        let (mx, my) = (0.5 * (i0 + i1) as f64, 0.5 * (j0 + j1) as f64);
+        let px = angle(proj.dir(mx, my), proj.dir(mx + 1.0, my)).max(1e-15);
+        let r_px = rho / px;
+        let mut darken = |i: usize, j: usize, cover: f64| {
+            let k = (j * w + i) * 3;
+            for v in &mut rgb[k..k + 3] {
+                *v = (*v as f64 * (1.0 - cover.clamp(0.0, 1.0))).round() as u8;
+            }
+        };
+        if r_px < 0.5 {
+            // a dot: the pixel it is in, by the share of it that the disc covers
+            let Some((x, y)) = proj.project(u) else { continue };
+            if x < 0.0 || y < 0.0 || x >= w as f64 || y >= h as f64 {
+                continue;
+            }
+            let (i, j) = (x as usize, y as usize);
+            if craft_in_front(range_m - CRAFT_RADIUS_M, depth[j * w + i] as f64) {
+                darken(i, j, std::f64::consts::PI * r_px * r_px);
+            }
+            continue;
+        }
+        // a few pixels across: 4 x 4 rays a pixel; larger: the edge smoothed over a pixel
+        let n = if r_px < 6.0 { 4 } else { 1 };
+        for j in j0..j1 {
+            for i in i0..i1 {
+                let far = depth[j * w + i] as f64;
+                let cover = if n == 1 {
+                    let d = proj.dir(i as f64 + 0.5, j as f64 + 0.5);
+                    let inside = ((rho - angle(d, u)) / px + 0.5).clamp(0.0, 1.0);
+                    let near = meets(d).unwrap_or(range_m - CRAFT_RADIUS_M);
+                    if craft_in_front(near, far) {
+                        inside
+                    } else {
+                        0.0
+                    }
+                } else {
+                    let hits = (0..n * n)
+                        .filter(|s| {
+                            let d = proj.dir(i as f64 + ((s % n) as f64 + 0.5) / n as f64, j as f64 + ((s / n) as f64 + 0.5) / n as f64);
+                            meets(d).is_some_and(|t| craft_in_front(t, far))
+                        })
+                        .count();
+                    hits as f64 / (n * n) as f64
+                };
+                if cover > 0.0 {
+                    darken(i, j, cover);
+                }
+            }
+        }
+    }
 }
 
 /// Whether a sphere seen under the half-angle `asin(sin_a)` around the unit direction `u` lies wholly outside the view
@@ -1461,6 +1540,44 @@ pub fn albedo_to_srgb(a: [f32; 3]) -> [u8; 3] {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_vehicle_is_a_black_sphere_2_m_across_in_front_of_what_is_farther_and_behind_the_nearer_ground() {
+        use std::f64::consts::PI;
+        let (w, h) = (640, 480);
+        let fov = DEG / 3600.0;
+        let proj = Projector::new(0.3, 40.0 * DEG, fov, w, h);
+        let lmo = Craft { name: crate::sky::RELAY_NAME, dir: proj.dir(proj.cx, proj.cy), range_km: 1200.0 };
+        let px = |c: &Craft| c.angular_radius() / (fov / w as f64);
+        let sky = vec![200u8; w * h * 3];
+        let open = vec![f32::INFINITY; w * h];
+        let drawn = |c: &Craft, depth: &[f32], proj: &Projector| {
+            let mut rgb = sky.clone();
+            draw_crafts(&mut rgb, depth, proj, std::slice::from_ref(c));
+            rgb
+        };
+        // the share of a pixel that the darkening stands for, summed over the picture
+        let covered = |rgb: &[u8]| rgb.chunks(3).map(|p| (200.0 - p[1] as f64) / 200.0).sum::<f64>();
+        let big = drawn(&lmo, &open, &proj);
+        let r = px(&lmo);
+        let dark = big.chunks(3).filter(|p| p[1] < 100).count() as f64;
+        assert!((dark / (PI * r * r) - 1.0).abs() < 0.02, "{} dark pixels for a disc of {:.1} pixels radius", dark, r);
+        let centre = ((h / 2) * w + w / 2) * 3;
+        assert_eq!((big[centre], big[centre + 1], big[centre + 2]), (0, 0, 0), "black");
+        assert_eq!(&big[..3], &[200, 200, 200], "the corner keeps the sky");
+        // the ground in front hides it, the ground behind it does not
+        assert_eq!(drawn(&lmo, &vec![900_000.0; w * h], &proj), sky);
+        assert_eq!(drawn(&lmo, &vec![1_300_000.0; w * h], &proj), big);
+        // a few pixels across: the share of each pixel it covers; smaller than a pixel: the pixel it is in, by that share
+        for range_km in [40_000.0, 400_000.0] {
+            let c = Craft { range_km, ..lmo };
+            let (got, want) = (covered(&drawn(&c, &open, &proj)), PI * px(&c) * px(&c));
+            assert!((got / want - 1.0).abs() < 0.06, "{} km: {:.3} pixels darkened, {:.3} covered", range_km, got, want);
+        }
+        // in a wide picture the sphere 400 km away is a thousandth of a pixel: nothing shows
+        let wide = Projector::new(0.3, 40.0 * DEG, 60.0 * DEG, w, h);
+        assert_eq!(drawn(&Craft { range_km: 400.0, dir: wide.dir(wide.cx, wide.cy), ..lmo }, &open, &wide), sky);
+    }
 
     #[test]
     fn an_object_in_the_picture_is_never_left_out_even_at_the_corner_of_a_fish_eye() {
@@ -1558,7 +1675,7 @@ pub(crate) mod tests {
         /// up and `fov` degrees wide, with each `(parts, north)` standing on the ground `north` metres from the origin.
         pub(crate) fn picture(&self, things: &[(&[Part], f64)], eye: f64, pitch: f64, fov: f64) -> Image {
             let objects: Vec<ObjInst> = things.iter().map(|&(parts, y)| ObjInst { parts, x: 0.0, y, z: self.terrain.height(0.0, y) as f64, heading: 0.0, dust: 0.0, warm: false }).collect();
-            let scene = Scene { terrain: &self.terrain, sky: &self.sky, stars: None, milky: None, objects: &objects, env: &self.env, thermal: &self.thermal, cloud_shift: (0.0, 0.0), relay: vec![], bodies: None };
+            let scene = Scene { terrain: &self.terrain, sky: &self.sky, stars: None, milky: None, objects: &objects, env: &self.env, thermal: &self.thermal, cloud_shift: (0.0, 0.0), crafts: vec![], bodies: None };
             let cam = Camera { x: 0.0, y: 0.0, z: self.terrain.height(0.0, 0.0) as f64 + eye, yaw: 0.0, pitch: pitch * DEG, fov: fov * DEG };
             render(&scene, &cam, &Settings { w: 640, h: 336, mode: CamMode::Elevation3d, gain: 1.0, frame: 1, max_range: 80_000.0, two_exposures: false })
         }
@@ -1571,7 +1688,7 @@ pub(crate) mod tests {
 
         /// `photograph` with `objects` standing about.
         fn photograph_among(&self, lib: Option<&Library>, mode: CamMode, (yaw, pitch, fov): (f64, f64, f64), objects: &[ObjInst]) -> Image {
-            let scene = Scene { terrain: &self.terrain, sky: &self.sky, stars: None, milky: None, objects, env: &self.env, thermal: &self.thermal, cloud_shift: (0.0, 0.0), relay: vec![], bodies: lib };
+            let scene = Scene { terrain: &self.terrain, sky: &self.sky, stars: None, milky: None, objects, env: &self.env, thermal: &self.thermal, cloud_shift: (0.0, 0.0), crafts: vec![], bodies: lib };
             let cam = Camera { x: 0.0, y: 0.0, z: self.terrain.height(0.0, 0.0) as f64 + 2.0, yaw: yaw * DEG, pitch: pitch * DEG, fov: fov * DEG };
             render(&scene, &cam, &Settings { w: 640, h: 336, mode, gain: 1.0, frame: 1, max_range: 80_000.0, two_exposures: false })
         }

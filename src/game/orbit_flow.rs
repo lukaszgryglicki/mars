@@ -210,7 +210,7 @@ fn an_orbiter_draws_mars_below_it_and_k_turns_only_to_what_mars_does_not_hide() 
         let bodies = g.sky_bodies();
         assert!(bodies.len() > 100, "{:?} sees {} bodies, stars and galaxies", n, bodies.len());
         let e = crate::astro::enu(fix.lon, fix.lat);
-        let far = |name: &str| !["Phobos", "Deimos", crate::sky::RELAY_NAME, crate::sky::RELAY2_NAME].contains(&name);
+        let far = |name: &str| !["Phobos", "Deimos", crate::sky::RELAY_NAME, crate::sky::RELAY2_NAME, crate::sky::ROVER_NAME].contains(&name);
         for b in bodies.iter().filter(|b| far(b.name)) {
             let d = (e.e * b.dir.x + e.n * b.dir.y + e.u * b.dir.z).unit();
             assert!(!hidden_from(fix.pos, d, f64::INFINITY), "{:?}: {} is behind Mars", n, b.name);
@@ -218,7 +218,7 @@ fn an_orbiter_draws_mars_below_it_and_k_turns_only_to_what_mars_does_not_hide() 
         // from orbit the sky reaches below the level of the orbiter, down to the limb of Mars
         let dip = (crate::astro::MARS_A / 1000.0 / fix.pos.norm()).acos();
         assert!(bodies.iter().any(|b| b.dir.z < -(0.5 * dip).sin()), "{:?} sees the sky below its level", n);
-        let (name, el, _) = g.point_at_body(1).expect("K turns to the first of them");
+        let (name, el, ..) = g.point_at_body(1).expect("K turns to the first of them");
         assert!((g.cam.el - el).abs() < 1e-9 && g.tracking() == Some(name));
         play(&mut g, 2.0);
         g.render_camera(&prefs);

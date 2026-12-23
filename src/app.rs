@@ -697,6 +697,7 @@ impl App {
                 let before = self.prefs.to_text();
                 let mut saves = None;
                 let mut typed = None;
+                let mut focus = 0;
                 match list {
                     LIST_SENS => {
                         row_click(g, &mut self.prefs, list, i);
@@ -712,6 +713,11 @@ impl App {
                         }
                     }
                     // the buttons of a number of the settings: smaller, larger, type it
+                    // a button of the page that types one of its numbers: the dialog opens on that number
+                    LIST_TYPE if button == 1 => {
+                        typed = Target::of_page(g.page, g.set_sel);
+                        focus = i;
+                    }
                     LIST_SET_BTN if button == 1 => {
                         let row = i / 3;
                         g.set_sel = row;
@@ -732,7 +738,7 @@ impl App {
                     self.open_saves(mode, Screen::Game);
                 }
                 if let Some(target) = typed {
-                    self.open_entry(target);
+                    self.open_entry(target, focus);
                 }
             }
         }
@@ -1299,10 +1305,11 @@ impl App {
             self.user_pause = !self.user_pause;
             return;
         }
-        // E types a value on the page that has one (the aim of the camera, the scale of the map, ...)
+        // E types a value on the page that has one (the aim of the camera, the scale of the map, ...); Shift+E the height of
+        // the camera mast on the commands page, whose E types the speed limit
         if k == Key::Char('e') {
             match self.game.as_ref().and_then(|g| Target::of_page(g.page, g.set_sel)) {
-                Some(target) => self.open_entry(target),
+                Some(target) => self.open_entry(target, usize::from(m.shift && target == Target::Speed)),
                 None => self.say(entry::NOTHING_TO_TYPE),
             }
             return;
@@ -1340,7 +1347,7 @@ impl App {
                 // Enter on a number types it (Space still goes to the next of its usual values)
                 None => match Target::of_row(g.set_sel).filter(|_| k == Key::Enter) {
                     Some(target) => {
-                        self.open_entry(target);
+                        self.open_entry(target, 0);
                         true
                     }
                     None => settings_key(g, &mut self.prefs, k, m),
@@ -1349,11 +1356,12 @@ impl App {
         }
     }
 
-    /// Opens the dialog that types a number (or says why it cannot be typed).
-    fn open_entry(&mut self, target: Target) {
+    /// Opens the dialog that types a number (or says why it cannot be typed), with the focus on its field `focus`.
+    fn open_entry(&mut self, target: Target, focus: usize) {
         let Some(g) = self.game.as_mut() else { return };
         match entry::open(target, g, &self.prefs) {
-            Ok(e) => {
+            Ok(mut e) => {
+                e.set_focus(focus);
                 self.entry = Some(e);
                 self.modal = Modal::Entry;
                 self.drag = Drag::None;
@@ -1682,6 +1690,16 @@ mod tests {
         b.shutdown();
         assert!(maps.transfers() == 0 && t0.elapsed() < Duration::from_secs(5), "stopped in {:?}", t0.elapsed());
         assert!(!server.open.load(Ordering::Relaxed) && server.hits().len() == 1);
+    }
+
+    /// Clicks the region that does `act`; false when the screen has none.
+    fn click_act(a: &mut App, act: Act) -> bool {
+        a.draw();
+        let hit = a.ui.hits.iter().rev().find(|h| h.act == act).copied();
+        if let Some(h) = hit {
+            a.handle(Ev::Click { x: h.rect.x + h.rect.w / 2, y: h.rect.y + h.rect.h / 2, button: 1 });
+        }
+        hit.is_some()
     }
 
     fn click_key(a: &mut App, k: Key) -> bool {
@@ -3003,6 +3021,16 @@ mod tests {
         assert_eq!((a.modal, a.wants_text()), (Modal::None, false));
         let cam = &a.game().unwrap().cam;
         assert_eq!((cam.az, cam.el, cam.fov), (123.5, 12.0, 0.01));
+        // a click on the line under the picture types the number clicked
+        for (field, what) in [(1, "the elevation"), (2, "the field of view")] {
+            assert!(click_act(&mut a, Act::Row(LIST_TYPE, field)), "{} on the line can be clicked", what);
+            assert_eq!(a.entry.as_ref().map(|e| (e.target, e.focus)), Some((Target::Aim, field)), "{}", what);
+            press(&mut a, Escape);
+        }
+        assert!(click_act(&mut a, Act::Row(LIST_TYPE, 2)));
+        type_text(&mut a, "0.5");
+        press(&mut a, Enter);
+        assert_eq!((a.game().unwrap().cam.az, a.game().unwrap().cam.fov), (123.5, 0.5), "the field of view clicked is the one typed");
         // Escape changes nothing, and a wrong value stays in the dialog with its reason
         press(&mut a, Char('e'));
         type_text(&mut a, "300");
@@ -3034,14 +3062,26 @@ mod tests {
         assert_eq!(a.modal, Modal::Entry);
         press(&mut a, Escape);
 
-        // the commands: the speed limit; the charts: the length of the window
+        // the commands: E and its button the speed limit, Shift+E and the button of the mast the height of the camera mast (a
+        // number typed at the mast once went to the speed limit); the charts: the length of the window
         open_page(&mut a, 5);
         press(&mut a, Char('e'));
         type_text(&mut a, "3.25");
         press(&mut a, Enter);
         assert_eq!(a.game().unwrap().speed_kmh, 3.25);
-        assert!(click_key(&mut a, Char('e')), "the commands have a button for it");
+        assert!(click_act(&mut a, Act::Row(LIST_TYPE, 0)), "the speed limit has a button for it");
+        assert_eq!(a.entry.as_ref().map(|e| (e.target, e.focus)), Some((Target::Speed, 0)));
         press(&mut a, Escape);
+        assert!(click_act(&mut a, Act::Row(LIST_TYPE, 1)), "and so has the mast");
+        assert_eq!(a.entry.as_ref().map(|e| (e.target, e.focus)), Some((Target::Speed, 1)));
+        type_text(&mut a, "5.1");
+        press(&mut a, Enter);
+        assert_eq!((a.game().unwrap().mast_m, a.game().unwrap().speed_kmh), (5.1, 3.25), "the mast typed at the mast, the speed limit kept");
+        a.handle(Ev::Key(Char('e'), Mods::SHIFT));
+        assert_eq!(a.entry.as_ref().map(|e| (e.target, e.focus)), Some((Target::Speed, 1)));
+        type_text(&mut a, "7");
+        press(&mut a, Enter);
+        assert_eq!((a.game().unwrap().mast_m, a.game().unwrap().speed_kmh), (7.0, 3.25));
         open_page(&mut a, 4);
         press(&mut a, Char('e'));
         type_text(&mut a, "37");

@@ -12,7 +12,7 @@ use crate::polar;
 use crate::prefs::Prefs;
 use crate::render::{sag, CamMode};
 use crate::sim::Level;
-use crate::sky::{Projector, RELAY2_NAME, RELAY_NAME};
+use crate::sky::{craft_in_front, Projector, CRAFT_RADIUS_M, ROVER_NAME};
 use crate::telemetry::{ch, Pose, Reading, CHANNELS, NCH};
 use crate::ui::*;
 use crate::units::{fmt_duration, Quantity as Q, Units};
@@ -29,6 +29,9 @@ pub const LIST_PLAN: u16 = 6;
 /// 0 smaller, 1 larger, 2 type).
 pub const LIST_ENTRY: u16 = 7;
 pub const LIST_SET_BTN: u16 = 8;
+/// A button (or a part of a line) that opens the dialog of E for its page (`entry::Target::of_page`) with the focus on one of
+/// its numbers: the index of the field.
+pub const LIST_TYPE: u16 = 9;
 pub const AREA_CAMERA: u16 = 1;
 pub const AREA_MAP: u16 = 2;
 pub const AREA_CHART: u16 = 3;
@@ -457,7 +460,7 @@ fn camera_overlay(d: &mut Draw, g: &mut Game, reading: &Option<Reading>, pic: Re
         orbit_overlay(c, g, reading, pic, &d.prefs.units);
         picture_key(c, g, pic);
         if g.cam.labels && g.cam.mode.is_light() {
-            sky_labels(c, g, pic);
+            sky_labels(c, g, pic, &d.prefs.units);
         }
         return;
     }
@@ -490,7 +493,7 @@ fn camera_overlay(d: &mut Draw, g: &mut Game, reading: &Option<Reading>, pic: Re
         }
     }
     if g.cam.labels && g.cam.mode.is_light() {
-        sky_labels(c, g, pic);
+        sky_labels(c, g, pic, &d.prefs.units);
     }
 }
 
@@ -638,29 +641,47 @@ fn free_row(placed: &[Rect], x: i32, y: i32, w: i32, top: i32, bottom: i32) -> i
 }
 
 /// A ring and the name of every body that is in the picture against the sky: the Sun, Phobos, Deimos, planets, and the
-/// relay orbiter. Anything behind a hill is left out. The sky is that of the picture, not of the camera controls.
-fn sky_labels(c: &mut Canvas, g: &Game, pic: Rect) {
+/// other vehicles with their distances (the rover in an orbiter's picture has its own mark, `orbit_overlay`). Anything behind
+/// a hill is left out. The sky is that of the picture, not of the camera controls.
+fn sky_labels(c: &mut Canvas, g: &Game, pic: Rect, u: &Units) {
     let (Some(img), Some(shot)) = (g.picture.as_ref(), g.sky_shot.as_ref()) else { return };
     let proj = Projector::new(shot.az * DEG, shot.el * DEG, shot.fov * DEG, pic.w as usize, pic.h as usize).rolled(shot.roll * DEG);
     let mut placed: Vec<Rect> = Vec::new();
-    for b in &shot.bodies {
+    for b in shot.bodies.iter().filter(|b| b.name != ROVER_NAME) {
         let Some((px, py)) = proj.project(b.dir) else { continue };
         if px < 0.0 || py < 40.0 || px >= pic.w as f64 || py >= pic.h as f64 {
             continue;
         }
         let (ix, iy) = ((px / pic.w as f64 * img.w as f64) as usize, (py / pic.h as f64 * img.h as f64) as usize);
-        if !img.depth[iy * img.w + ix].is_infinite() {
+        // a vehicle in front of the ground of the picture is in sight
+        let ground = img.depth[iy * img.w + ix] as f64;
+        if ground.is_finite() && b.range_km.is_none_or(|d| !craft_in_front(d * 1000.0 - CRAFT_RADIUS_M, ground)) {
             continue;
         }
         let (x, y) = (pic.x + px as i32, pic.y + py as i32);
-        let col = if b.name == RELAY_NAME || b.name == RELAY2_NAME { pal::GREEN } else { pal::WHITE };
-        let text = if b.name == "Sun" { b.name.to_string() } else { format!("{} {:+.1}", b.name, b.mag) };
+        let col = if b.range_km.is_some() { pal::GREEN } else { pal::WHITE };
+        let text = match b.range_km {
+            Some(d) => format!("{} {}", b.name, u.fmt(Q::Length, d * 1000.0)),
+            None if b.name == "Sun" => b.name.to_string(),
+            None => format!("{} {:+.1}", b.name, b.mag),
+        };
         let width = SMALL.width_of(&text, 1) as i32;
         let tx = if x + 14 + width < pic.right() { x + 14 } else { x - 14 - width };
         let ty = free_row(&placed, tx, (y - 6).clamp(pic.y + 40, pic.bottom() - 13), width, pic.y + 40, pic.bottom());
         placed.push(Rect::new(tx, ty, width, 13));
         c.ring(x, y, 9, col);
         c.text_shadow(tx, ty, &text, col, &SMALL);
+    }
+}
+
+/// A distance in the sky (km) in a few figures: "412.3 km", "35786 km", "227.94 million km".
+pub fn sky_distance(km: f64) -> String {
+    if km < 1000.0 {
+        format!("{:.1} km", km)
+    } else if km < 1e6 {
+        format!("{:.0} km", km)
+    } else {
+        format!("{:.2} million km", km / 1e6)
     }
 }
 
@@ -720,10 +741,12 @@ fn mark_at(cam: &CameraView, rel: V3, pic: Rect) -> Option<(i32, i32, f64)> {
 
 /// The first line under the camera picture: where the camera and the rover point, how the rover moves (its speed and its
 /// altitude, in the chosen units). The aim has the decimals that the field of view needs: a narrow view moves in tiny steps.
-fn pose_line(cam: &CameraView, p: &Pose, u: &Units) -> String {
+/// The first line under the rover's picture: where its camera points, how the rover stands and moves, how high the ground is
+/// and how high the cameras are above it on the mast (`mast_m`, as the pictures show it).
+fn pose_line(cam: &CameraView, p: &Pose, mast_m: f64, u: &Units) -> String {
     let dec = cam.aim_decimals();
     format!(
-        "AZ {:0w$.d$}\u{b0} {}  EL {:+.d$}\u{b0}  FOV {}   ROVER HDG {:03.0}\u{b0}  PITCH {:+.1}\u{b0}  ROLL {:+.1}\u{b0}  SPEED {}  ALT {}",
+        "AZ {:0w$.d$}\u{b0} {}  EL {:+.d$}\u{b0}  FOV {}   ROVER HDG {:03.0}\u{b0}  PITCH {:+.1}\u{b0}  ROLL {:+.1}\u{b0}  SPEED {}  ALT {}  MAST {}",
         cam.az,
         compass_point(cam.az),
         cam.el,
@@ -733,6 +756,7 @@ fn pose_line(cam: &CameraView, p: &Pose, u: &Units) -> String {
         p.roll,
         u.fmt(Q::RoverSpeed, p.speed as f64),
         u.fmt(Q::Length, p.alt as f64),
+        u.fmt(Q::Length, mast_m),
         w = 4 + dec,
         d = dec
     )
@@ -805,12 +829,19 @@ fn camera_controls(d: &mut Draw, g: &mut Game, reading: &Option<Reading>) {
     x += 66;
     txt(c, x + 6, y0 + 22, "Shift big  Ctrl tiny", pal::DIM);
     let p = g.sim.view_pose();
-    d.ui.add(Rect::new(0, y0 + 38, W as i32, 14), Act::Key(Key::Char('e'), Mods::NONE));
     let line = match g.orbiter_fix() {
         Some(f) if g.on_orbiter() => orbit_line(&g.cam, g.vehicle.short(), f, &d.prefs.units),
-        _ => pose_line(&g.cam, &p, &d.prefs.units),
+        _ => pose_line(&g.cam, &p, g.sim.view_mast(), &d.prefs.units),
     };
-    txt(c, 6, y0 + 40, &ellipsize(&line, 132), pal::TEXT);
+    let line = ellipsize(&line, 132);
+    // a click on the line types the aim, with the focus on the number clicked: the azimuth, the elevation or the field of view
+    let at = |key: &str| line.find(key).map_or(W as i32, |i| 6 + SMALL.width_of(&line[..i], 1) as i32);
+    let (el_x, fov_x) = (at("EL "), at("FOV "));
+    let fov_end = fov_x + SMALL.width_of(&format!("FOV {}", d.prefs.units.fov(g.cam.fov)), 1) as i32 + 4;
+    d.ui.add(Rect::new(0, y0 + 38, W as i32, 14), Act::Row(LIST_TYPE, 0));
+    d.ui.add(Rect::new(el_x - 4, y0 + 38, (fov_x.min(at("ROLL ")) - el_x).max(0), 14), Act::Row(LIST_TYPE, 1));
+    d.ui.add(Rect::new(fov_x - 4, y0 + 38, (fov_end - fov_x).max(0), 14), Act::Row(LIST_TYPE, 2));
+    txt(c, 6, y0 + 40, &line, pal::TEXT);
     if let Some(r) = reading {
         txt(c, 6, y0 + 53, &ellipsize(&air_line(&r.env, &d.prefs.units), 132), pal::DIM);
     }
@@ -885,10 +916,15 @@ pub fn camera_key(g: &mut Game, k: Key, m: Mods) -> bool {
         }
         Key::Char('l') => {
             g.cam.labels = !g.cam.labels;
-            g.say(if g.cam.labels { "sky labels on: names of the Sun, moons, planets and the relay orbiter" } else { "sky labels off" });
+            g.say(if g.cam.labels { "sky labels on: names of the Sun, moons, planets and the other vehicles with their distances" } else { "sky labels off" });
         }
         Key::Char('k') => match g.point_at_body(if m.shift { -1 } else { 1 }) {
-            Some((name, el, mag)) => g.say(&format!("{}: elevation {:+.0}\u{b0}, magnitude {:+.1} (K next, Shift+K previous; the camera follows it until you turn it or press F)", name, el, mag)),
+            Some((name, el, mag, range)) => {
+                // a vehicle is a black sphere: it has a distance and no magnitude
+                let light = if mag.is_finite() { format!(", magnitude {:+.1}", mag) } else { String::new() };
+                let far = range.map_or(String::new(), |d| format!(", {} away", sky_distance(d)));
+                g.say(&format!("{}: elevation {:+.0}\u{b0}{}{} (K next, Shift+K previous; the camera follows it until you turn it or press F)", name, el, light, far))
+            }
             None => g.say("no sky yet"),
         },
         Key::Char('b') => {

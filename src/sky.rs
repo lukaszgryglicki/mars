@@ -4,7 +4,6 @@
 
 use crate::astro::{surface_radius, Enu, Snapshot};
 use crate::bodies::{Band, Body, Library};
-use crate::comms::RelaySight;
 use crate::env::{CloudKind, Clouds, Env, Site, SkyState, SOLAR_CONST};
 use crate::globe::{self, Globe, Look};
 use crate::stars::{MilkyWay, Named, StarCatalog};
@@ -150,18 +149,47 @@ pub struct Point {
     pub rgb: Rgb,
 }
 
-/// Something to look for in the sky: its name, where it is (east, north, up) and its apparent magnitude.
+/// Something to look for in the sky: its name, where it is (east, north, up) and its apparent magnitude; and how far it is
+/// (km) when it is one of the vehicles of the game.
 #[derive(Clone, Debug)]
 pub struct SkyBody {
     pub name: &'static str,
     pub dir: V3,
     pub mag: f32,
+    pub range_km: Option<f64>,
 }
 
-/// The relay orbiters as spheres of this radius (km, with the panels and the dish) and albedo.
-const RELAY_RADIUS_KM: f64 = 0.004;
-const RELAY_ALBEDO: f64 = 0.35;
-pub use crate::comms::{RELAY2_NAME, RELAY_NAME};
+/// One of the vehicles of the game (the rover, the two relay orbiters) as another one sees it: a black sphere of
+/// `CRAFT_RADIUS_M` (no light of its own, none of the Sun's sent back) where it is (east, north, up) and how far (km).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Craft {
+    pub name: &'static str,
+    pub dir: V3,
+    pub range_km: f64,
+}
+
+/// The radius of the spheres the vehicles are drawn as (m): 2 m across.
+pub const CRAFT_RADIUS_M: f64 = 1.0;
+
+impl Craft {
+    /// The half-angle it is seen under (radians).
+    pub fn angular_radius(&self) -> f64 {
+        (CRAFT_RADIUS_M / (self.range_km * 1000.0)).min(1.0).asin()
+    }
+
+    fn body(&self) -> SkyBody {
+        SkyBody { name: self.name, dir: self.dir, mag: f32::INFINITY, range_km: Some(self.range_km) }
+    }
+}
+
+/// Whether a vehicle whose sphere is met `near_m` away is in front of what a picture shows there `far_m` away (metres,
+/// infinite for the sky). The depths of a picture are kept to some 7 figures, a few metres from a high orbit: the rover that
+/// stands on the ground is not lost under it.
+pub fn craft_in_front(near_m: f64, far_m: f64) -> bool {
+    near_m < far_m + far_m * 4e-7
+}
+
+pub use crate::comms::{RELAY2_NAME, RELAY_NAME, ROVER_NAME};
 /// Display level (linear, before the tone curve) that the sky opposite the Sun is exposed to at most.
 const SKY_DISPLAY_LEVEL: f32 = 0.45;
 
@@ -519,15 +547,14 @@ impl SkyModel {
         out
     }
 
-    /// Adds stars, planets, Phobos, Deimos, the Sun and `extra` (the relay orbiters, which move too fast for the model)
-    /// to a linear radiance buffer.
-    pub fn draw_bodies(&self, buf: &mut [Rgb], proj: &Projector, cat: Option<&StarCatalog>, gain: f32, mag_cap: f32, extra: &[Point]) {
-        self.draw_bodies_with(buf, proj, cat, gain, mag_cap, extra, &[]);
+    /// Adds stars, planets, Phobos, Deimos and the Sun to a linear radiance buffer.
+    pub fn draw_bodies(&self, buf: &mut [Rgb], proj: &Projector, cat: Option<&StarCatalog>, gain: f32, mag_cap: f32) {
+        self.draw_bodies_with(buf, proj, cat, gain, mag_cap, &[]);
     }
 
     /// As `draw_bodies`, but the bodies in `resolved` (see `resolved`) are left out: they are painted as the discs they are
     /// by `paint_globes`.
-    pub fn draw_bodies_with(&self, buf: &mut [Rgb], proj: &Projector, cat: Option<&StarCatalog>, gain: f32, mag_cap: f32, extra: &[Point], resolved: &[&Globe]) {
+    pub fn draw_bodies_with(&self, buf: &mut [Rgb], proj: &Projector, cat: Option<&StarCatalog>, gain: f32, mag_cap: f32, resolved: &[&Globe]) {
         let lim = self.star_limit(gain, proj.f).min(mag_cap);
         if let Some(cat) = cat {
             // dust dims every star by at least 1.086 tau magnitudes (at the zenith)
@@ -548,7 +575,7 @@ impl SkyModel {
                 self.draw_deep(buf, proj, n, lim);
             }
         }
-        for p in self.points.iter().chain(extra) {
+        for p in &self.points {
             if (p.mag > lim + 1.0 && p.mag > 2.0) || resolved.iter().any(|g| g.name == p.name) {
                 continue;
             }
@@ -618,7 +645,7 @@ impl SkyModel {
     /// The named stars and the deep sky in every direction (for a place in space, where Mars hides a part of the sky that is
     /// not below a horizon).
     pub fn named_all(&self, cat: &StarCatalog) -> Vec<SkyBody> {
-        cat.named.iter().map(|n| SkyBody { name: n.name, dir: self.to_local.mulv(V3::new(n.dir[0], n.dir[1], n.dir[2])), mag: n.mag }).collect()
+        cat.named.iter().map(|n| SkyBody { name: n.name, dir: self.to_local.mulv(V3::new(n.dir[0], n.dir[1], n.dir[2])), mag: n.mag, range_km: None }).collect()
     }
 
     /// The bodies that a picture shows as discs with a face: those with maps whose disc is at least `globe::MIN_PX` pixels in
@@ -678,40 +705,20 @@ impl SkyModel {
         self.to_local = to_local;
     }
 
-    /// A relay orbiter as a point of light: a sphere of 4 m radius and albedo 0.35 lit by the Sun, seen under its
-    /// phase angle. `None` in the shadow of Mars and below the horizon.
-    pub fn relay_point(&self, s: &RelaySight) -> Option<Point> {
-        if s.dir.z <= 0.0 {
-            return None;
-        }
-        self.relay_point_anywhere(s)
-    }
-
-    /// `relay_point` without a horizon: what another spacecraft sees of a relay orbiter (Mars itself hides it in the picture
-    /// where it is in front). `None` in the shadow of Mars.
-    pub fn relay_point_anywhere(&self, s: &RelaySight) -> Option<Point> {
-        if !s.sunlit {
-            return None;
-        }
-        let a = s.phase_deg * DEG;
-        let phase = ((a.sin() + (PI - a) * a.cos()) / PI).max(1e-6);
-        let lux = 2.0 / 3.0 * RELAY_ALBEDO * self.e_top as f64 * (RELAY_RADIUS_KM / s.range_km).powi(2) * phase;
-        Some(Point { name: s.name, dir: s.dir, mag: (-2.5 * (lux / LUX_MAG0).log10()) as f32, rgb: tint(1.0, 0.95, 0.85) })
-    }
-
-    /// What there is to look for in the sky, above the horizon: the Sun, Phobos and Deimos (when they are lit), the
-    /// planets, the Earth and its Moon, and the relay orbiters when they are in view.
-    pub fn bodies(&self, relay: &[Point]) -> Vec<SkyBody> {
-        let mut v = self.all_bodies(relay);
+    /// What there is to look for in the sky, above the horizon: the other vehicles first (the quickest to find with K), then
+    /// the Sun, Phobos and Deimos (when they are lit), the planets, the Earth and its Moon.
+    pub fn bodies(&self, crafts: &[Craft]) -> Vec<SkyBody> {
+        let mut v = self.all_bodies(crafts);
         v.retain(|b| b.dir.z > 0.0);
         v
     }
 
     /// `bodies` in every direction, those below the horizon too.
-    pub fn all_bodies(&self, relay: &[Point]) -> Vec<SkyBody> {
-        let mut v = vec![SkyBody { name: "Sun", dir: self.sun, mag: (-2.5 * (self.e_top as f64 / LUX_MAG0).log10()) as f32 }];
-        v.extend(self.discs.iter().filter(|d| d.lit).map(|d| SkyBody { name: d.name, dir: d.dir, mag: d.mag }));
-        v.extend(self.points.iter().chain(relay).map(|p| SkyBody { name: p.name, dir: p.dir, mag: p.mag }));
+    pub fn all_bodies(&self, crafts: &[Craft]) -> Vec<SkyBody> {
+        let mut v: Vec<SkyBody> = crafts.iter().map(Craft::body).collect();
+        v.push(SkyBody { name: "Sun", dir: self.sun, mag: (-2.5 * (self.e_top as f64 / LUX_MAG0).log10()) as f32, range_km: None });
+        v.extend(self.discs.iter().filter(|d| d.lit).map(|d| SkyBody { name: d.name, dir: d.dir, mag: d.mag, range_km: None }));
+        v.extend(self.points.iter().map(|p| SkyBody { name: p.name, dir: p.dir, mag: p.mag, range_km: None }));
         v
     }
 
@@ -1215,7 +1222,7 @@ pub(crate) mod tests {
         let p2 = Projector::new(dir_up.x.atan2(dir_up.y), dir_up.z.asin(), 1.0, 64, 64);
         let mut buf = vec![[0.0f32; 3]; 64 * 64];
         let gain = 0.18 / night.meter();
-        night.draw_bodies(&mut buf, &p2, Some(&cat), gain, 10.0, &[]);
+        night.draw_bodies(&mut buf, &p2, Some(&cat), gain, 10.0);
         let peak = buf.iter().map(|c| lum(*c)).fold(0.0f32, f32::max);
         assert!(peak * gain > 1.0, "a mag 2 star must saturate a night exposure: {}", peak * gain);
         let day = model(60.0, 0.5);
@@ -1223,7 +1230,7 @@ pub(crate) mod tests {
         let gain_d = 0.18 / day.meter();
         let dir_up_d = STAR_LOCAL;
         let p3 = Projector::new(dir_up_d.x.atan2(dir_up_d.y), dir_up_d.z.asin(), 1.0, 64, 64);
-        day.draw_bodies(&mut buf2, &p3, Some(&cat), gain_d, 10.0, &[]);
+        day.draw_bodies(&mut buf2, &p3, Some(&cat), gain_d, 10.0);
         // the daytime buffer may hold planets or moons, never this star
         let peak_d = buf2.iter().map(|c| lum(*c)).fold(0.0f32, f32::max) * gain_d;
         assert!(peak_d < 0.05, "stars must vanish in daylight: {}", peak_d);
@@ -1249,7 +1256,7 @@ pub(crate) mod tests {
         let draw = |n: crate::stars::Named| {
             let cat = StarCatalog { stars: Vec::new(), named: vec![n] };
             let mut buf = vec![[0.0f32; 3]; 256 * 256];
-            night.draw_bodies(&mut buf, &p, Some(&cat), gain, 10.0, &[]);
+            night.draw_bodies(&mut buf, &p, Some(&cat), gain, 10.0);
             buf
         };
         // the whole light of a magnitude is there, spread or not: as a point (smaller than a pixel) and as a 3 degree ellipse
@@ -1314,7 +1321,7 @@ pub(crate) mod tests {
             let up = STAR_LOCAL;
             let p = Projector::new(up.x.atan2(up.y), up.z.asin(), 1.0, 64, 64);
             let mut buf = vec![[0.0f32; 3]; 64 * 64];
-            m.draw_bodies(&mut buf, &p, Some(&cat), 0.18 / clear.meter(), 10.0, &[]);
+            m.draw_bodies(&mut buf, &p, Some(&cat), 0.18 / clear.meter(), 10.0);
             buf.iter().map(|c| lum(*c)).fold(0.0f32, f32::max)
         };
         assert!(peak(&clear) > 1000.0 * peak(&storm).max(1e-30), "clear {} storm {}", peak(&clear), peak(&storm));
@@ -1361,49 +1368,11 @@ pub(crate) mod tests {
         assert!(m.discs[0].radius > m.discs[1].radius);
         let p = Projector::new(PI / 2.0, 30.0 * DEG, 0.6, 200, 150);
         let mut buf = vec![[0.0f32; 3]; 200 * 150];
-        m.draw_bodies(&mut buf, &p, None, 1.0, 10.0, &[]);
+        m.draw_bodies(&mut buf, &p, None, 1.0, 10.0);
         let peak = buf.iter().map(|c| lum(*c)).fold(0.0f32, f32::max);
         assert!(peak > 1.0e6, "the sun disc is far brighter than the sky: {}", peak);
         let centre = buf[75 * 200 + 100];
         assert!(lum(centre) > 1.0e6);
-    }
-
-    fn sight(range_km: f64, phase_deg: f64) -> RelaySight {
-        RelaySight { name: RELAY_NAME, dir: V3::new(0.0, 0.0, 1.0), range_km, phase_deg, sunlit: true }
-    }
-
-    #[test]
-    fn the_relay_orbiter_is_a_sunlit_sphere_that_dims_with_distance_and_phase() {
-        let m = model(-50.0, 0.4);
-        let full = m.relay_point(&sight(393.0, 0.0)).expect("overhead and sunlit").mag;
-        assert!((0.0..1.5).contains(&full), "a 4 m satellite 393 km up at full phase: mag {}", full);
-        let half = m.relay_point(&sight(393.0, 90.0)).unwrap().mag;
-        assert!((half - full - 1.24).abs() < 0.02, "a half-lit sphere gives 1/pi of the light: {} vs {}", half, full);
-        let far = m.relay_point(&sight(786.0, 0.0)).unwrap().mag;
-        assert!((far - full - 1.505).abs() < 0.01, "twice as far is 4 times fainter: {} vs {}", far, full);
-        let back = m.relay_point(&sight(393.0, 170.0)).unwrap().mag;
-        assert!(back > half + 2.0, "nearly all of the lit side faces away: {}", back);
-        assert!(m.relay_point(&RelaySight { sunlit: false, ..sight(393.0, 0.0) }).is_none(), "nothing to see in the shadow of Mars");
-        assert!(m.relay_point(&RelaySight { dir: V3::new(0.9, 0.0, -0.1).unit(), ..sight(1500.0, 0.0) }).is_none(), "below the horizon");
-        assert!(m.relay_point(&RelaySight { dir: V3::new(1.0, 0.0, 0.0), ..sight(2200.0, 0.0) }).is_none(), "exactly on the horizon is out of sight");
-    }
-
-    #[test]
-    fn the_relay_orbiter_shows_against_a_dark_sky_only() {
-        let zenith = Projector::new(0.0, 89.9 * DEG, 0.6, 64, 64);
-        // what the satellite adds to a picture of the zenith, in display units (Phobos is up there too, so look at the difference)
-        let added = |m: &SkyModel| {
-            let r = m.relay_point(&sight(393.0, 60.0)).unwrap();
-            let gain = 0.18 / m.meter();
-            let (mut with, mut without) = (vec![[0.0f32; 3]; 64 * 64], vec![[0.0f32; 3]; 64 * 64]);
-            m.draw_bodies(&mut with, &zenith, None, gain, 10.0, std::slice::from_ref(&r));
-            m.draw_bodies(&mut without, &zenith, None, gain, 10.0, &[]);
-            with.iter().zip(&without).map(|(a, b)| lum(*a) - lum(*b)).fold(0.0f32, f32::max) * gain
-        };
-        let night = added(&model(-50.0, 0.4));
-        assert!(night > 0.5, "the satellite is a clear point in a night exposure: {}", night);
-        let day = added(&model(60.0, 0.5));
-        assert!(day < 0.05, "and it vanishes in daylight: {}", day);
     }
 
     /// Only the Sun (bright, 0.003 rad) or only a moon disc of the same size, at `at`; nothing else in the sky.
@@ -1426,7 +1395,7 @@ pub(crate) mod tests {
 
     fn paint(m: &SkyModel, proj: &Projector) -> Vec<Rgb> {
         let mut buf = vec![[0.0f32; 3]; proj.w * proj.h];
-        m.draw_bodies(&mut buf, proj, None, 1.0, 6.0, &[]);
+        m.draw_bodies(&mut buf, proj, None, 1.0, 6.0);
         buf
     }
 
@@ -1547,14 +1516,17 @@ pub(crate) mod tests {
         assert!((-27.0..-25.0).contains(&sun.mag), "{}", sun.mag);
         let night = model(-50.0, 0.4);
         assert!(!night.bodies(&[]).iter().any(|b| b.name == "Sun"), "the Sun is below the horizon");
-        let relay = night.relay_point(&sight(393.0, 60.0));
-        assert_eq!(night.bodies(relay.as_slice()).last().map(|b| b.name), Some(RELAY_NAME));
+        // the other vehicles come first, under their own names and with their distances, lit or not, above the horizon
+        let lmo = Craft { name: RELAY_NAME, dir: V3::new(0.0, 0.6, 0.8), range_km: 393.0 };
+        let mpo = Craft { name: RELAY2_NAME, dir: V3::new(0.0, 0.8, -0.6), range_km: 8000.0 };
+        let listed: Vec<(&str, Option<f64>)> = night.bodies(&[lmo, mpo]).iter().map(|b| (b.name, b.range_km)).collect();
+        assert_eq!(listed[0], (RELAY_NAME, Some(393.0)), "{:?}", listed);
+        assert!(!listed.iter().any(|b| b.0 == RELAY2_NAME), "below the horizon: {:?}", listed);
+        assert!(listed.len() > 1 && listed[1..].iter().all(|b| b.1.is_none()), "only the vehicles have a distance: {:?}", listed);
+        let all: Vec<&str> = night.all_bodies(&[lmo, mpo]).iter().map(|b| b.name).collect();
+        assert_eq!(&all[..2], [RELAY_NAME, RELAY2_NAME], "{:?}", all);
         assert!(!night.bodies(&[]).iter().any(|b| b.name == RELAY_NAME));
-        // both orbiters are listed, each under its own name
-        let polar = night.relay_point(&RelaySight { name: RELAY2_NAME, ..sight(8000.0, 60.0) }).unwrap();
-        let both = [relay.unwrap(), polar];
-        let names: Vec<&str> = night.bodies(&both).iter().map(|b| b.name).collect();
-        assert_eq!(&names[names.len() - 2..], [RELAY_NAME, RELAY2_NAME], "{:?}", names);
+        assert!((lmo.angular_radius() - 1.0 / 393_000.0).abs() < 1e-12, "a sphere 2 m across");
     }
 
     #[test]

@@ -15,7 +15,7 @@ use crate::render::*;
 use crate::rover::LOW_RANGE_MAX_LEG_M;
 use crate::session::{self, Assets, Loaded};
 use crate::sim::{Sim, MAX_WAYPOINTS};
-use crate::sky::{Point, SkyBody};
+use crate::sky::{Craft, SkyBody};
 use crate::telemetry::{Pose, Reading};
 use crate::terrain::{Terrain, MAT_SAND};
 use crate::ui::Pace;
@@ -1061,9 +1061,9 @@ impl Game {
         }
         self.cloud_t = tv;
         let sky = self.assets.sky.as_ref();
-        let relay = relay_in_sky(&self.assets.astro, &cc.cond, tv, &pose);
-        let bodies = cc.cond.model.bodies(&relay);
-        let scene = Scene { terrain: &self.terrain, sky: &cc.cond.model, stars: sky.map(|s| &s.catalog), milky: sky.and_then(|s| s.milkyway.as_ref()), objects: &insts, env: &cc.cond.env, thermal: &cc.lut, cloud_shift: self.cloud_shift, relay, bodies: Some(&*self.assets.bodies) };
+        let crafts = crafts_in_sky(&self.assets.astro, &cc.cond, tv, &pose, self.eye_m());
+        let bodies = cc.cond.model.bodies(&crafts);
+        let scene = Scene { terrain: &self.terrain, sky: &cc.cond.model, stars: sky.map(|s| &s.catalog), milky: sky.and_then(|s| s.milkyway.as_ref()), objects: &insts, env: &cc.cond.env, thermal: &cc.lut, cloud_shift: self.cloud_shift, crafts, bodies: Some(&*self.assets.bodies) };
         let cam = Camera { x, y, z: self.terrain.height(x, y) as f64 + self.eye_m(), yaw: self.cam.az * DEG, pitch: self.cam.el * DEG, fov: self.cam.fov * DEG };
         self.frame = self.frame.wrapping_add(1);
         let set = Settings { w, h, mode: self.cam.mode, gain: auto_gain(&cc.cond.model, self.cam.mode), frame: self.frame, max_range: CAMERA_RANGE_M, two_exposures: self.cam.two_exposures };
@@ -1109,16 +1109,16 @@ impl Game {
         self.cond.as_ref().map(|c| &c.cond)
     }
 
-    /// What is in view now: the Sun, lit moons, planets, the smaller bodies and the relay orbiters, as seen from the rover
-    /// (above its horizon) or from the orbiter on show (not behind Mars); then the named stars and the galaxies, nebulae and
-    /// clusters.
+    /// What is in view now: the other vehicles first (the relay orbiters seen from the rover, the other orbiter and the
+    /// rover seen from an orbiter), then the Sun, lit moons, planets and the smaller bodies, as seen from the rover (above its
+    /// horizon) or from the orbiter on show (not behind Mars); then the named stars and the galaxies, nebulae and clusters.
     pub fn sky_bodies(&self) -> Vec<SkyBody> {
         if self.on_orbiter() {
             return self.orbit.sky.as_ref().filter(|s| s.node == self.vehicle).map_or_else(Vec::new, |s| s.bodies.clone());
         }
         let Some(cc) = self.cond.as_ref() else { return Vec::new() };
-        let relay = relay_in_sky(&self.assets.astro, &cc.cond, self.sim.view_time(), &self.sim.view_pose());
-        let mut v = cc.cond.model.bodies(&relay);
+        let crafts = crafts_in_sky(&self.assets.astro, &cc.cond, self.sim.view_time(), &self.sim.view_pose(), self.eye_m());
+        let mut v = cc.cond.model.bodies(&crafts);
         if let Some(sky) = self.assets.sky.as_ref() {
             v.extend(cc.cond.model.named_bodies(&sky.catalog));
         }
@@ -1143,8 +1143,9 @@ impl Game {
     }
 
     /// Turns the camera to the next (`step` 1) or previous (-1) body in the sky. Returns what it points at: the name, the
-    /// elevation (degrees) and the magnitude; `None` when the sky is not known yet.
-    pub fn point_at_body(&mut self, step: i32) -> Option<(&'static str, f64, f32)> {
+    /// elevation (degrees), the magnitude and the distance (km, when it is known: a vehicle, the Sun, a planet or a moon);
+    /// `None` when the sky is not known yet.
+    pub fn point_at_body(&mut self, step: i32) -> Option<(&'static str, f64, f32, Option<f64>)> {
         // the camera is aimed where the body is now, not where it was when the sky was made
         self.retime_view(0.0);
         let bodies = self.sky_bodies();
@@ -1155,10 +1156,11 @@ impl Game {
         let at = bodies.iter().position(|b| b.name == self.cam.body).map_or(if step > 0 { -1 } else { 0 }, |i| i as i32);
         let b = &bodies[(at + step).rem_euclid(n) as usize];
         let (name, dir, mag) = (b.name, b.dir, b.mag);
+        let range = b.range_km.or_else(|| self.sky_model().and_then(|m| m.globes.iter().find(|g| g.name == name)).map(|g| g.dist_km));
         self.take_target(Target::Body(name));
         self.aim_at(dir);
         self.dirty = true;
-        Some((name, az_el(dir).1 / DEG, mag))
+        Some((name, az_el(dir).1 / DEG, mag, range))
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -1301,10 +1303,11 @@ impl Game {
     }
 }
 
-/// The relay orbiters as points of light in the sky of the rover at a time, those that are above the horizon and lit by the Sun.
-fn relay_in_sky(astro: &Astro, cond: &Conditions, unix: f64, pose: &Pose) -> Vec<Point> {
-    let sights = crate::comms::relay_sights(astro, crate::clock::et_from_unix(unix), pose.lon, pose.lat, pose.alt as f64);
-    sights.into_iter().filter_map(|s| cond.model.relay_point(&crate::comms::RelaySight { dir: crate::astro::to_grid(s.dir, cond.grid), ..s })).collect()
+/// The relay orbiters in the sky of the rover's cameras (`eye_m` over the ground at `pose`) at a time, those above the
+/// horizon, lit by the Sun or not: where they are (in the grid of the camera) and how far.
+fn crafts_in_sky(astro: &Astro, cond: &Conditions, unix: f64, pose: &Pose, eye_m: f64) -> Vec<Craft> {
+    let sights = crate::comms::relay_sights(astro, crate::clock::et_from_unix(unix), pose.lon, pose.lat, pose.alt as f64 + eye_m);
+    sights.into_iter().filter(|s| s.dir.z > 0.0).map(|s| Craft { name: s.name, dir: crate::astro::to_grid(s.dir, cond.grid), range_km: s.range_km }).collect()
 }
 
 /// Generator, ground and terrain with the map windows centred on a place, in the frame anchored at `anchor` (the heavy
@@ -1499,22 +1502,33 @@ mod tests {
         assert!(g.render_camera(&prefs));
         let bodies = g.sky_bodies();
         let names: Vec<&str> = bodies.iter().map(|b| b.name).collect();
-        assert_eq!(names.first(), Some(&"Sun"), "{:?}", names);
+        // the relay orbiters above the horizon come first, then the Sun
+        let crafts = bodies.iter().take_while(|b| b.range_km.is_some()).count();
+        assert!(crafts <= 2 && bodies[..crafts].iter().all(|b| [crate::sky::RELAY_NAME, crate::sky::RELAY2_NAME].contains(&b.name)), "{:?}", names);
+        assert_eq!(names.get(crafts), Some(&"Sun"), "{:?}", names);
         let sun = g.conditions_at_camera().unwrap().sky.sun_el.to_degrees();
         assert!(sun > 5.0, "the Sun is up: {}", sun);
 
-        let (name, el, mag) = g.point_at_body(1).expect("the sky is known");
+        let mut first = None;
+        for _ in 0..=crafts {
+            first = g.point_at_body(1);
+        }
+        let (name, el, mag, range) = first.expect("the sky is known");
         assert_eq!(name, "Sun");
         assert!((el - sun).abs() < 0.3 && (g.cam.el - sun).abs() < 0.3, "{} {} {}", el, g.cam.el, sun);
         assert!(mag < -20.0, "{}", mag);
+        assert!(range.is_some_and(|d| (2.0e8..2.5e8).contains(&d)), "the Sun is 1.38 to 1.67 AU from Mars: {:?}", range);
         let n = names.len();
         for _ in 0..n {
             g.point_at_body(1);
         }
         assert_eq!(g.cam.body, "Sun", "after {} presses the list is round again", n);
-        let (last, _, _) = g.point_at_body(-1).unwrap();
+        for _ in 0..crafts {
+            g.point_at_body(-1);
+        }
+        let (last, ..) = g.point_at_body(-1).unwrap();
         assert_eq!(last, *names.last().unwrap(), "Shift+K goes backwards from the first body to the last");
-        assert!(g.point_at_body(1).is_some_and(|(first, _, _)| first == "Sun"));
+        assert!(g.point_at_body(1).is_some_and(|(first, ..)| first == names[0]));
 
         g.cam.turn(0.0, 500.0);
         assert_eq!(g.cam.el, 90.0);
@@ -1530,7 +1544,7 @@ mod tests {
         assert!(g.render_camera(&prefs));
         let shot = g.sky_shot.clone().expect("a picture has its sky");
         assert_eq!((shot.az, shot.el, shot.fov), (g.cam.az, g.cam.el, g.cam.fov));
-        assert_eq!(shot.bodies.first().map(|b| b.name), Some("Sun"));
+        assert_eq!(shot.bodies.iter().find(|b| b.range_km.is_none()).map(|b| b.name), Some("Sun"));
         // the controls move on (a paused game does not draw): the picture and its sky stay together
         g.point_at_body(1);
         g.cam.turn(30.0, 10.0);
@@ -1631,7 +1645,11 @@ mod tests {
         // the Sun in the middle of the picture, as a disc that fills a 1 degree view and a point in a fish-eye: a disc that
         // fills the picture is metered for itself (a mid grey with its limb darker), a small one saturates
         g.cam.el = 0.0;
-        g.point_at_body(1);
+        for _ in 0..3 {
+            if g.cam.body != "Sun" {
+                g.point_at_body(1);
+            }
+        }
         assert_eq!(g.cam.body, "Sun");
         for fov in fovs {
             g.cam.fov = fov;
@@ -1725,20 +1743,25 @@ mod tests {
     }
 
     #[test]
-    fn the_relay_orbiter_crosses_the_sky_of_the_rover_every_orbit() {
-        // the first hour of the game is during the day: the orbiter is lit all along
+    fn the_relay_orbiters_cross_the_sky_of_the_rover_lit_or_not_and_the_mast_lifts_the_eye_they_are_seen_from() {
         let Some(mut g) = gale_game(crate::clock::unix_from_ymdhms(2021, 3, 10, 5, 0, 0.0)) else { return };
         assert!(g.render_camera(&Prefs::default()));
         let (cc, pose) = (g.cond.as_ref().unwrap(), g.sim.view_pose());
         let t0 = g.sim.view_time();
-        let seen: Vec<Vec<Point>> = (0..120).map(|k| relay_in_sky(&g.assets.astro, &cc.cond, t0 + k as f64 * 60.0, &pose)).collect();
-        let equatorial: Vec<&Point> = seen.iter().flatten().filter(|p| p.name == crate::sky::RELAY_NAME).collect();
-        let n = seen.iter().filter(|v| v.iter().any(|p| p.name == crate::sky::RELAY_NAME)).count();
-        assert!((8..40).contains(&n), "above the horizon and lit for {} of 120 minutes", n);
-        let best = equatorial.iter().map(|p| p.mag).fold(f32::MAX, f32::min);
-        eprintln!("relay orbiter: up and lit for {} of 120 minutes, brightest magnitude {:+.1}", n, best);
-        assert!((-1.0..4.0).contains(&best), "the best pass is about as bright as a star or a planet: {}", best);
-        assert!(seen.iter().flatten().all(|p| (p.name == crate::sky::RELAY_NAME || p.name == crate::sky::RELAY2_NAME) && p.dir.z > 0.0));
+        let seen: Vec<Vec<Craft>> = (0..360).map(|k| crafts_in_sky(&g.assets.astro, &cc.cond, t0 + k as f64 * 60.0, &pose, EYE_M)).collect();
+        let n = seen.iter().filter(|v| v.iter().any(|c| c.name == crate::sky::RELAY_NAME)).count();
+        assert!((8..120).contains(&n), "the equatorial orbiter is above the horizon for {} of 360 minutes", n);
+        assert!(seen.iter().flatten().all(|c| (c.name == crate::sky::RELAY_NAME || c.name == crate::sky::RELAY2_NAME) && c.dir.z > 0.0));
+        let low: Vec<f64> = seen.iter().flatten().filter(|c| c.name == crate::sky::RELAY_NAME).map(|c| c.range_km).collect();
+        assert!(low.iter().all(|r| (250.0..4000.0).contains(r)), "{:?}", low);
+        assert!(seen.iter().flatten().any(|c| c.name == crate::sky::RELAY2_NAME), "the polar orbiter comes up too");
+        // 150 m up the mast the orbiter overhead is 150 m nearer
+        let k = seen.iter().position(|v| v.iter().any(|c| c.name == crate::sky::RELAY_NAME)).unwrap();
+        let t = t0 + k as f64 * 60.0;
+        let at = |eye: f64| crafts_in_sky(&g.assets.astro, &cc.cond, t, &pose, eye).into_iter().find(|c| c.name == crate::sky::RELAY_NAME).unwrap();
+        let (ground, mast) = (at(EYE_M), at(EYE_M + 150.0));
+        let nearer = (ground.range_km - mast.range_km) * 1000.0;
+        assert!(nearer > 150.0 * ground.dir.z - 1.0 && nearer < 151.0, "{} m nearer at elevation {:.1}", nearer, ground.dir.z.asin() / DEG);
     }
 
     #[test]

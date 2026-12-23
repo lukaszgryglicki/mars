@@ -8,6 +8,7 @@ use super::*;
 use crate::autocam::angle_between;
 use crate::bodies::{Band, Body};
 use crate::env::Surface;
+use crate::sky::{CRAFT_RADIUS_M, RELAY2_NAME, ROVER_NAME};
 
 const LON: f64 = 137.4417;
 const LAT: f64 = -4.5895;
@@ -30,7 +31,7 @@ fn prefs() -> Prefs {
 fn point_at(g: &mut Game, name: &str) -> bool {
     for _ in 0..40 {
         match g.point_at_body(1) {
-            Some((n, _, _)) if n == name => return true,
+            Some((n, ..)) if n == name => return true,
             Some(_) => {}
             None => return false,
         }
@@ -436,7 +437,7 @@ fn every_body_at_the_highest_magnification_shows_a_face_in_every_camera_from_the
             assert!(g.render_camera(&prefs()));
             let mut seen = Vec::new();
             for _ in 0..60 {
-                let Some((name, _, _)) = g.point_at_body(1) else { break };
+                let Some((name, ..)) = g.point_at_body(1) else { break };
                 if seen.contains(&name) {
                     break;
                 }
@@ -512,7 +513,7 @@ fn the_earth_at_the_highest_magnification_is_drawn_from_the_finer_copies_of_its_
         g.cam.mode = CamMode::Visible;
         assert!(g.render_camera(&prefs()));
         let n = g.sky_bodies().len();
-        if g.sky_bodies().iter().any(|b| b.name == "Earth") && (0..=n).any(|_| g.point_at_body(1).is_some_and(|(n, _, _)| n == "Earth")) {
+        if g.sky_bodies().iter().any(|b| b.name == "Earth") && (0..=n).any(|_| g.point_at_body(1).is_some_and(|(n, ..)| n == "Earth")) {
             found = Some(vehicle);
             break;
         }
@@ -590,7 +591,7 @@ fn a_close_look_at_the_night_sky_shows_the_detail_of_the_maps_of_the_milky_way_f
         let target = *deep.iter().find(|n| names.contains(n)).unwrap_or_else(|| panic!("{:?} sees a galaxy or a nebula", vehicle));
         let mut found = false;
         for _ in 0..names.len() + 1 {
-            if g.point_at_body(1).is_some_and(|(n, _, _)| n == target) {
+            if g.point_at_body(1).is_some_and(|(n, ..)| n == target) {
                 found = true;
                 break;
             }
@@ -621,7 +622,7 @@ fn while_the_tiles_of_a_close_look_at_the_sky_download_the_badge_says_so() {
     assert_eq!(crate::pages::badge_of(&g), None, "a wide view needs no tile");
     g.cam.mode = CamMode::Uv;
     let target = "Large Magellanic Cloud";
-    assert!((0..400).any(|_| g.point_at_body(1).is_some_and(|(n, _, _)| n == target)), "K turns to {}", target);
+    assert!((0..400).any(|_| g.point_at_body(1).is_some_and(|(n, ..)| n == target)), "K turns to {}", target);
     g.cam.fov = 0.3;
     let mut badge = None;
     for _ in 0..200 {
@@ -780,4 +781,131 @@ fn the_elevation_key_of_the_rover_gives_the_heights_of_the_ground_and_of_a_body_
     assert!(img.depth.iter().all(|d| d.is_infinite()), "only the Earth");
     assert_eq!((img.range, img.body_ranges.clone()), (None, vec![("Earth", earth)]));
     assert!(earth.1 - earth.0 > 10_000.0);
+}
+
+/// The first moment from `from` (UTC seconds, every minute for three sols) at which the relay orbiter `name` stands more than
+/// `el_deg` up over the rover of `g` while the Sun is more than 20 degrees up there.
+fn orbiter_up_by_day(g: &Game, name: &str, from: f64, el_deg: f64) -> Option<f64> {
+    let p = g.sim.view_pose();
+    let up = crate::astro::enu(p.lon, p.lat).u;
+    (0..3 * 1480).map(|k| from + k as f64 * 60.0).find(|&t| {
+        let day = crate::orbiter::fix(&g.assets.astro, t, Node::Mpo).is_some_and(|f| f.sun.dot(up) > (20.0 * DEG).sin());
+        day && crate::comms::relay_sights(&g.assets.astro, crate::clock::et_from_unix(t), p.lon, p.lat, p.alt as f64).iter().any(|s| s.name == name && s.dir.z > (el_deg * DEG).sin())
+    })
+}
+
+/// K (the key) until the camera follows `name`; the toast it left.
+fn k_until(g: &mut Game, name: &str) -> String {
+    for _ in 0..12 {
+        assert!(crate::pages::camera_key(g, crate::ui::Key::Char('k'), crate::ui::Mods::NONE));
+        if g.tracking() == Some(name) {
+            return g.toast_text().unwrap_or_default().to_string();
+        }
+    }
+    panic!("K never turned to {}: {:?}", name, g.sky_bodies().iter().take(6).map(|b| b.name).collect::<Vec<_>>());
+}
+
+/// How dark the middle of a picture is next to its edges (the mean level of the middle pixels over that of the border), and
+/// how many pixels' worth the pixels within `reach` pixels of the middle are darker than the median of the picture.
+fn black_middle(img: &crate::render::Image, reach: f64) -> (f64, f64) {
+    let lum = |k: usize| img.rgb[k * 3..k * 3 + 3].iter().map(|&v| v as f64).sum::<f64>() / 3.0;
+    let mut all: Vec<f64> = (0..img.w * img.h).map(lum).collect();
+    let (cx, cy) = (img.w / 2, img.h / 2);
+    let mid = (cy - 1..=cy).flat_map(|y| (cx - 1..=cx).map(move |x| (x, y))).map(|(x, y)| lum(y * img.w + x)).sum::<f64>() / 4.0;
+    let border = (0..img.w).map(|x| lum(x) + lum((img.h - 1) * img.w + x)).sum::<f64>() / (2 * img.w) as f64;
+    all.sort_by(f64::total_cmp);
+    let median = all[all.len() / 2].max(1.0);
+    let near = |k: usize| ((k % img.w) as f64 + 0.5 - cx as f64).hypot((k / img.w) as f64 + 0.5 - cy as f64) <= reach;
+    let covered = (0..img.w * img.h).filter(|&k| near(k)).map(|k| ((median - lum(k)) / median).clamp(0.0, 1.0)).sum::<f64>();
+    (mid / border.max(1.0), covered)
+}
+
+#[test]
+fn the_rover_finds_the_polar_orbiter_with_k_sees_it_as_a_black_sphere_2_m_across_and_follows_it_while_it_drives() {
+    let Some(probe) = gale_game(crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0)) else { return };
+    let up = orbiter_up_by_day(&probe, RELAY2_NAME, probe.sim.view_time(), 35.0).expect("MPO stands high over Gale by day within three sols");
+    drop(probe);
+    let Some(mut g) = game_viewing(up + 120.0) else { return };
+    let prefs = prefs();
+    assert!(g.render_camera(&prefs));
+    // the vehicles come first in the list of K, each with its distance and no magnitude: a black sphere sends no light
+    let bodies = g.sky_bodies();
+    let at = bodies.iter().position(|b| b.name == RELAY2_NAME).expect("MPO is in the sky of the rover");
+    assert!(bodies[..=at].iter().all(|b| b.range_km.is_some() && b.mag.is_infinite()), "{:?}", bodies.iter().take(4).collect::<Vec<_>>());
+    let toast = k_until(&mut g, RELAY2_NAME);
+    assert!(toast.starts_with(RELAY2_NAME) && toast.contains(" km away") && !toast.contains("magnitude"), "{}", toast);
+    let range = bodies[at].range_km.unwrap();
+    // at the highest magnification it is a black disc of its size in the middle of the day sky
+    g.cam.fov = CameraView::FOV_MIN;
+    g.update(0.0);
+    assert!(g.render_camera(&prefs));
+    let img = g.picture.as_ref().unwrap();
+    let r_px = CRAFT_RADIUS_M / (range * 1000.0) / (g.cam.fov * DEG / img.w as f64);
+    let (dark, covered) = black_middle(img, 3.0 * r_px);
+    let area = std::f64::consts::PI * r_px * r_px;
+    eprintln!("MPO {:.0} km away: a disc of {:.1} pixels radius at 1\", the middle at {:.3} of the sky, {:.1} pixels covered of {:.1}", range, r_px, dark, covered, area);
+    assert!(r_px > 2.0 && dark < 0.05, "a black disc of {:.1} pixels radius: the middle at {:.3} of the sky", r_px, dark);
+    assert!((covered / area - 1.0).abs() < 0.05, "{:.1} pixels covered, {:.1} expected", covered, area);
+    // C on it locks it by its name
+    assert_eq!(g.under_cross(), Ok(Target::Body(RELAY2_NAME)));
+
+    // the rover drives off: the camera follows MPO all the way and keeps it in the middle of the picture
+    let p0 = g.sim.view_pose();
+    let (wl, wt) = destination(p0.lon, p0.lat, p0.heading as f64, 120.0);
+    g.add_waypoint(wl, wt).expect("a waypoint 120 m ahead");
+    g.send_plan().expect("the plan is sent");
+    let mut driven = 0.0;
+    for _ in 0..800 {
+        g.update(5.0);
+        driven = dist_bearing(p0.lon, p0.lat, g.sim.view_pose().lon, g.sim.view_pose().lat).0;
+        if driven > 30.0 {
+            break;
+        }
+    }
+    assert!(driven > 30.0, "the rover drove {:.1} m", driven);
+    assert_eq!(g.tracking(), Some(RELAY2_NAME), "the camera follows MPO while the rover drives");
+    assert!(g.render_camera(&prefs));
+    let (dark, _) = black_middle(g.picture.as_ref().unwrap(), 0.0);
+    assert!(dark < 0.05, "after {:.0} m of driving MPO is still in the middle: {:.3}", driven, dark);
+}
+
+#[test]
+fn the_polar_orbiter_finds_the_rover_with_k_follows_it_and_c_locks_its_black_sphere_on_the_ground() {
+    let Some(probe) = gale_game(crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0)) else { return };
+    let up = orbiter_up_by_day(&probe, RELAY2_NAME, probe.sim.view_time(), 35.0).expect("MPO stands high over Gale by day within three sols");
+    drop(probe);
+    let Some(mut g) = game_viewing(up + 120.0) else { return };
+    if !overview_ready(&g) {
+        return;
+    }
+    let prefs = prefs();
+    g.look_through(Node::Mpo);
+    assert!(g.render_camera(&prefs));
+    let bodies = g.sky_bodies();
+    let crafts: Vec<&str> = bodies.iter().take_while(|b| b.range_km.is_some()).map(|b| b.name).collect();
+    assert!(crafts.contains(&ROVER_NAME) && !crafts.contains(&RELAY2_NAME), "the rover and not itself, first: {:?}", crafts);
+    let toast = k_until(&mut g, ROVER_NAME);
+    assert!(toast.starts_with("Rover: elevation -") && toast.contains(" km away"), "{}", toast);
+    // at the highest magnification: a black disc on the lit ground, its size for its distance
+    g.cam.fov = CameraView::FOV_MIN;
+    g.update(0.0);
+    assert!(g.render_camera(&prefs));
+    let range = g.sky_bodies().iter().find(|b| b.name == ROVER_NAME).and_then(|b| b.range_km).expect("the rover is in view");
+    let img = g.picture.as_ref().unwrap();
+    assert!(img.depth[(img.h / 2) * img.w + img.w / 2].is_finite(), "the ground is behind it");
+    let r_px = CRAFT_RADIUS_M / (range * 1000.0) / (g.cam.fov * DEG / img.w as f64);
+    let (dark, covered) = black_middle(img, 3.0 * r_px);
+    let area = std::f64::consts::PI * r_px * r_px;
+    eprintln!("the rover {:.0} km below MPO: a disc of {:.1} pixels radius at 1\", the middle at {:.3} of the ground, {:.1} pixels covered of {:.1}", range, r_px, dark, covered, area);
+    assert!(r_px > 2.0 && dark < 0.05, "a black disc of {:.1} pixels radius: the middle at {:.3} of the ground", r_px, dark);
+    assert!((covered / area - 1.0).abs() < 0.05, "{:.1} pixels covered, {:.1} expected", covered, area);
+    assert_eq!(g.under_cross(), Ok(Target::Body(ROVER_NAME)), "C on it locks the rover, not the ground under it");
+    // MPO flies on: the camera stays on the rover
+    for _ in 0..5 {
+        g.update(2.0);
+    }
+    assert_eq!(g.tracking(), Some(ROVER_NAME));
+    assert!(g.render_camera(&prefs));
+    let (dark, _) = black_middle(g.picture.as_ref().unwrap(), 0.0);
+    assert!(dark < 0.05, "10 s later the rover is still in the middle: {:.3}", dark);
 }

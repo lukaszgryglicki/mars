@@ -1,6 +1,7 @@
 //! The target of the cameras. C locks what lies under the cross in the middle of the picture: a place on Mars (where the
-//! line of sight meets the ground of the picture), a body of the sky (the Sun, a moon, a planet, the other orbiter, a named
-//! star or galaxy) or a point among the stars. The camera then follows it while the vehicle moves and the sky turns, F
+//! line of sight meets the ground of the picture), a body of the sky (the Sun, a moon, a planet, another vehicle of the game -
+//! the relay orbiters from the rover, the other orbiter and the rover from an orbiter -, a named star or galaxy) or a point
+//! among the stars. The camera then follows it while the vehicle moves and the sky turns, F
 //! stops the following and starts it again, and K locks the next body of the sky. Only the aim follows: the field of view
 //! (+ and -) and the kind of picture stay in the operator's hand, and a hand that turns the camera ends the following. The
 //! target is one for every vehicle: looked at through another one (O), its camera follows the target too.
@@ -8,7 +9,7 @@
 use super::*;
 use crate::astro::{enu, surface_radius, Enu};
 use crate::orbview::hidden_from;
-use crate::sky::{Projector, SkyModel};
+use crate::sky::{craft_in_front, Craft, Projector, SkyModel, CRAFT_RADIUS_M};
 
 /// Pixels of the screen round the cross within which C takes a body of the sky that shows as a point.
 pub const PICK_PX: f64 = 12.0;
@@ -139,7 +140,7 @@ impl Game {
     }
 
     /// The sky of the vehicle on show, as last placed.
-    fn sky_model(&self) -> Option<&SkyModel> {
+    pub(super) fn sky_model(&self) -> Option<&SkyModel> {
         if self.on_orbiter() {
             return self.orbit.sky.as_ref().filter(|s| s.node == self.vehicle).map(|s| &s.model);
         }
@@ -165,10 +166,14 @@ impl Game {
             .into_iter()
             .filter_map(|b| {
                 let off = angle(dir, b.dir.unit());
-                let r = globe(b.name).map_or(0.0, |g| g.angular_radius());
-                // with ground under the cross, only a body in front of it on whose disc the cross is: a moon of Mars seen from
-                // orbit (from the rover the ground hides whatever is behind it)
-                let seen = if ground { orbit && off <= r && globe(b.name).is_some_and(|g| g.dist_km * 1000.0 < depth) } else { off <= r + pick };
+                // a vehicle is a sphere 2 m across (`sky::Craft`)
+                let craft = b.range_km.map(|range_km| Craft { name: b.name, dir: b.dir, range_km });
+                let r = craft.map_or_else(|| globe(b.name).map_or(0.0, |g| g.angular_radius()), |c| c.angular_radius());
+                let dist_m = craft.map(|c| c.range_km * 1000.0 - CRAFT_RADIUS_M).or_else(|| globe(b.name).map(|g| g.dist_km * 1000.0));
+                // with ground under the cross, only a body in front of it on whose disc the cross is: a moon of Mars or a
+                // vehicle seen from orbit (from the rover the ground hides whatever is behind it)
+                let in_front = |d: f64| if craft.is_some() { craft_in_front(d, depth) } else { d < depth };
+                let seen = if ground { orbit && off <= r && dist_m.is_some_and(in_front) } else { off <= r + pick };
                 seen.then_some((off - r, b.name))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0));

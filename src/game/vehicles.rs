@@ -13,7 +13,7 @@ use crate::orbview::{self, OrbitCam, OrbitScene, ThermalTable, Weather};
 use crate::overview::Overview;
 use crate::region::Region;
 use crate::sim::Stamped;
-use crate::sky::SkyModel;
+use crate::sky::{Craft, SkyModel};
 use crate::telemetry::{NCH, SAMPLE_PERIOD};
 use crate::terrain::{Generator, World};
 
@@ -48,8 +48,11 @@ pub(super) struct OrbitSky {
     pub model: SkyModel,
     /// What it sees of the sky (not behind Mars): the K list.
     pub bodies: Vec<SkyBody>,
-    /// The other orbiter as a point of light, when it is in view and lit.
-    pub relay: Vec<Point>,
+    /// The other vehicles in view (the other orbiter, the rover), drawn as black spheres.
+    pub crafts: Vec<Craft>,
+    /// The field of view of the camera it was made for (degrees): the rover stands on the ground that the picture draws at
+    /// the size of its pixels.
+    pub fov: f64,
 }
 
 #[derive(Default)]
@@ -289,7 +292,7 @@ impl Game {
         if n == Node::Rover {
             return;
         }
-        if !self.orbit.sky.as_ref().is_some_and(|s| s.node == n && (tv - s.t).abs() <= max_age) {
+        if !self.orbit.sky.as_ref().is_some_and(|s| s.node == n && (tv - s.t).abs() <= max_age && s.fov == self.cam.fov) {
             if let Some(s) = self.orbit_sky(n, tv) {
                 self.orbit.sky = Some(s);
             }
@@ -316,15 +319,20 @@ impl Game {
         let e = enu(fix.lon, fix.lat);
         let snap = astro.snapshot(et_from_unix(tv))?;
         let model = SkyModel::space(&Site { lon: fix.lon, lat: fix.lat, alt_m: fix.alt_m }, &snap, &e, fix.sunlit, self.orbit_seed());
-        let other: Vec<(Point, f64)> = ORBITERS
+        // the other vehicles: the other orbiter, and the rover where it is at this moment, on the ground the picture draws there
+        let mut crafts: Vec<Craft> = ORBITERS
             .iter()
             .copied()
             .filter(|o| *o != n)
-            .filter_map(|o| orbiter::fix(astro, tv, o).and_then(|of| orbview::other_orbiter(&model, &fix, &of, &e, o == Node::Mpo)))
+            .filter_map(|o| orbiter::fix(astro, tv, o).and_then(|of| orbview::other_orbiter(&fix, &of, &e, o == Node::Mpo)))
             .collect();
-        let bodies = orbview::visible_bodies(&model, &fix, &e, &other, self.assets.sky.as_ref().map(|s| &s.catalog));
-        let relay = other.into_iter().map(|(p, _)| p).collect();
-        Some(OrbitSky { node: n, t: tv, fix, enu: e, model, bodies, relay })
+        if self.sim.game_over().is_none() {
+            let p = self.sim.pose_at(tv);
+            let near = orbview::rover_craft(&fix, &e, p.lon, p.lat, p.alt as f64).map_or(fix.alt_m, |c| c.range_km * 1000.0);
+            crafts.extend(orbview::rover_craft(&fix, &e, p.lon, p.lat, self.orbit_ground_height(p.lon, p.lat, near)));
+        }
+        let bodies = orbview::visible_bodies(&model, &fix, &e, &crafts, self.assets.sky.as_ref().map(|s| &s.catalog));
+        Some(OrbitSky { node: n, t: tv, fix, enu: e, model, bodies, crafts, fov: self.cam.fov })
     }
 
     fn orbit_seed(&self) -> u32 {
@@ -356,7 +364,7 @@ impl Game {
             stars: sky.map(|s| &s.catalog),
             milky: sky.and_then(|s| s.milkyway.as_ref()),
             bodies: Some(&*self.assets.bodies),
-            relay: os.relay.clone(),
+            crafts: os.crafts.clone(),
             ground: orbview::Ground { overview: overview.as_deref(), regions, terrain: Some(&self.terrain), gens },
             weather: &weather,
             thermal: &thermal,

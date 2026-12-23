@@ -108,8 +108,8 @@ pub fn render_test(args: &[String], data: &Path) {
             ObjInst { parts: &cat.items[p.idx].parts, x, y, z: terrain.height(x, y) as f64, heading: p.heading * DEG, dust: ((p.age_s / (SOL_S * 500.0)).min(1.0) * 0.8) as f32, warm: p.active }
         })
         .collect();
-    let relay: Vec<_> = crate::comms::relay_sights(&astro, crate::clock::et_from_unix(unix), lon, lat, ground.h as f64).iter().filter_map(|s| cond.model.relay_point(s)).collect();
-    for b in cond.model.bodies(&relay) {
+    let crafts: Vec<_> = crate::comms::relay_sights(&astro, crate::clock::et_from_unix(unix), lon, lat, ground.h as f64 + 2.0).iter().filter(|s| s.dir.z > 0.0).map(|s| crate::sky::Craft { name: s.name, dir: s.dir, range_km: s.range_km }).collect();
+    for b in cond.model.bodies(&crafts) {
         let (az, el) = crate::astro::az_el(b.dir);
         println!("  sky {} az {:.1} el {:.1} mag {:.1}", b.name, az / DEG, el / DEG, b.mag);
     }
@@ -123,7 +123,7 @@ pub fn render_test(args: &[String], data: &Path) {
         env: &cond.env,
         thermal: &lut,
         cloud_shift: (0.0, 0.0),
-        relay,
+        crafts,
         bodies: Some(&bodies),
     };
     let cam = Camera { x: 0.0, y: 0.0, z: ground.h as f64 + 2.0, yaw, pitch, fov };

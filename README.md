@@ -176,7 +176,11 @@ OpenGL 1.x/2.1 compatibility; a plain software window is the fallback).
   lidar, the composites and the elevation and slope views), the turn and the zoom down to 0.01 degree, K and L, the SENSORS page (its place, height and speed, the thin exosphere, the
   unfiltered sunlight, ultraviolet and cosmic rays, the radiometer reading the ground below), the CHARTS of its own history and the SYSTEM page
   (its power, its way to Earth, which of the others it reaches) are all there. It takes no commands and never moves off its fixed orbit:
-  sending the plan, the speed limit, the stop, the cancel, the reductor and the panic key R answer `... is a viewer only` there; a plan can be
+  its chemical engines put it there and now fire only to keep it there (station keeping, not the operator's). Its power is an RTG of its own, smaller
+  than the rover's 52 kW because it has no drive: LMO 7.5 kW and MPO 7.2 kW when new, sized for its heaviest load with a margin after 50 years,
+  fading with the same plutonium-238 half-life from the same start. It uses the rover's electronics (3.6 kW: cameras, sensors, computers, radio),
+  250 W to hold its attitude, its relay amplifier (LMO 600 W, the less powerful MPO 350 W) and 300 W of heaters in the shadow of Mars (4.2 to 4.75 kW).
+  Sending the plan, the speed limit, the stop, the cancel, the reductor and the panic key R answer `... is a viewer only` there; a plan can be
   made while looking from orbit (on the map) and is sent once the console is back on the rover. **The view from orbit is 3D**: Mars is the
   reference ellipsoid with the relief of the elevation model, ray-marched for every pixel as from a high mountain (a volcano or a canyon wall stands up
   against the limb, slopes are shaded by the Sun), the curve of the planet, the air as a glowing layer over the limb (dust and a thin high haze of ice)

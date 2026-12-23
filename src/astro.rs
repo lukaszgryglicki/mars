@@ -57,6 +57,8 @@ pub const MARS_ROT_DEG_PER_DAY: f64 = 350.891_982_26;
 
 pub struct Astro {
     pub eph: Ephemeris,
+    /// The gravity field of Mars (`gravity::FILE` beside the kernels' folder; the built-in one of degree 2 without it).
+    pub gravity: crate::gravity::Field,
 }
 
 /// Orientation of Mars at one instant (IAU 2000/2006 linear model).
@@ -178,7 +180,8 @@ impl Astro {
         let mut files: Vec<&Path> = small.iter().map(|p| p.as_path()).collect();
         files.extend([a.as_path(), b.as_path()]);
         files.extend(moons.iter().map(|p| p.as_path()));
-        Ok(Astro { eph: Ephemeris::open(&files)? })
+        let gravity = crate::gravity::Field::open(spice_dir.parent().unwrap_or(spice_dir));
+        Ok(Astro { eph: Ephemeris::open(&files)?, gravity })
     }
 
     pub fn frame(&self, et: f64) -> MarsFrame {

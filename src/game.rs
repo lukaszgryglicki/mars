@@ -56,6 +56,8 @@ const GUARD_WAIT_MAX_S: f64 = 20.0;
 /// rover this often (real seconds).
 const AUTO_LOOK_RANGE_M: f64 = 5_000.0;
 const AUTO_SURROUNDINGS_S: f64 = 1.5;
+/// How far the rover's camera draws the ground (m); the map draws the cone of its view this far, or to the edge of the map.
+pub const CAMERA_RANGE_M: f64 = 80_000.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -702,28 +704,37 @@ impl Game {
             }
         }
         for t in wanted {
-            if ctx.is_ready(t) {
-                continue;
-            }
-            if ctx.is_offline() {
-                if !self.prefetch.contains_key(&t) {
-                    self.prefetch.insert(t, self.real_t);
-                    self.say(&format!("5 m imagery {} is not here and nothing is downloaded (offline): the 232 m map is used", t.name()));
-                }
-                continue;
-            }
-            let retry = match self.prefetch.get(&t) {
-                None => true,
-                Some(at) => ctx.job(t).is_none_or(|j| j.stage() == Stage::Failed) && self.real_t - at > PREFETCH_RETRY_S,
-            };
-            if retry {
+            self.ask_tile(t, Some(t) == here, "");
+        }
+    }
+
+    /// Asks for the CTX tile `t` in the background unless it is here, is being made, or failed less than
+    /// `PREFETCH_RETRY_S` ago; `first` puts it ahead of the tiles that wait for their turn (the one the rover stands on, the
+    /// place an orbiter looks at closely). Offline it says once that nothing is downloaded. `why` ends the message.
+    pub(crate) fn ask_tile(&mut self, t: TileId, first: bool, why: &str) {
+        let ctx = self.assets.geo.ctx.clone();
+        let why = if why.is_empty() { String::new() } else { format!(" {}", why) };
+        if ctx.is_ready(t) {
+            return;
+        }
+        if ctx.is_offline() {
+            if !self.prefetch.contains_key(&t) {
                 self.prefetch.insert(t, self.real_t);
-                let _ = if Some(t) == here { ctx.ensure_first(t) } else { ctx.ensure(t) };
-                self.say(&format!("downloading 5 m imagery {} in the background", t.name()));
-            } else if Some(t) == here {
-                // asked for as a neighbour earlier, and the rover is on it now
-                ctx.prioritize(t);
+                self.say(&format!("5 m imagery {} is not here and nothing is downloaded (offline): the 232 m map is used", t.name()));
             }
+            return;
+        }
+        let retry = match self.prefetch.get(&t) {
+            None => true,
+            Some(at) => ctx.job(t).is_none_or(|j| j.stage() == Stage::Failed) && self.real_t - at > PREFETCH_RETRY_S,
+        };
+        if retry {
+            self.prefetch.insert(t, self.real_t);
+            let _ = if first { ctx.ensure_first(t) } else { ctx.ensure(t) };
+            self.say(&format!("downloading 5 m imagery {} in the background{}", t.name(), why));
+        } else if first {
+            // asked for earlier, and wanted first now
+            ctx.prioritize(t);
         }
     }
 
@@ -744,8 +755,20 @@ impl Game {
                 (*t, text)
             })
             .collect();
+        // and the jobs that something else asked for (a view from afar, a game that is being prepared)
+        for (t, j) in self.background_jobs() {
+            if !self.prefetch.contains_key(&t) {
+                v.push((t, format!("{} {:.0}%", j.label(), j.fraction() * 100.0)));
+            }
+        }
         v.sort_by_key(|(t, _)| t.name());
         v
+    }
+
+    /// The data made in the background right now: the CTX tiles that are downloaded, unpacked or converted to JPEG XL,
+    /// or wait for their turn (the one under the rover first).
+    pub fn background_jobs(&self) -> Vec<(TileId, Arc<crate::ctx::Progress>)> {
+        self.assets.geo.ctx.running()
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -896,7 +919,7 @@ impl Game {
         let scene = Scene { terrain: &self.terrain, sky: &cc.cond.model, stars: sky.map(|s| &s.catalog), milky: sky.and_then(|s| s.milkyway.as_ref()), objects: &insts, env: &cc.cond.env, thermal: &cc.lut, cloud_shift: self.cloud_shift, relay, bodies: Some(&*self.assets.bodies) };
         let cam = Camera { x, y, z: self.terrain.height(x, y) as f64 + EYE_M, yaw: self.cam.az * DEG, pitch: self.cam.el * DEG, fov: self.cam.fov * DEG };
         self.frame = self.frame.wrapping_add(1);
-        let set = Settings { w, h, mode: self.cam.mode, gain: auto_gain(&cc.cond.model, self.cam.mode), frame: self.frame, max_range: 80_000.0 };
+        let set = Settings { w, h, mode: self.cam.mode, gain: auto_gain(&cc.cond.model, self.cam.mode), frame: self.frame, max_range: CAMERA_RANGE_M };
         let t0 = std::time::Instant::now();
         let img = render(&scene, &cam, &set);
         let ms = t0.elapsed().as_secs_f32() * 1000.0;
@@ -1176,7 +1199,7 @@ pub fn build_world(assets: &Assets, tiles: Arc<TileSet>, chaos: Chaos, anchor: (
 #[cfg(test)]
 mod ctx_flow;
 mod vehicles;
-pub use vehicles::LIVE_GAP_S;
+pub use vehicles::{OrbiterOnMap, LIVE_GAP_S};
 
 #[cfg(test)]
 mod orbit_flow;
@@ -1568,5 +1591,32 @@ mod tests {
         let off = g.cam;
         steps(&mut g, 200);
         assert_eq!((g.cam.az, g.cam.el, g.cam.fov, g.cam.mode), (off.az, off.el, off.fov, off.mode));
+    }
+
+    #[test]
+    fn scratch_map_raster_cost() { // SCRATCH
+        let Some(mut g) = gale_game(crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0)) else { return };
+        let p = g.sim.view_pose();
+        let ov = loop {
+            if let Some(o) = g.assets.overview() { break o; }
+            g.assets.start_overview();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        };
+        for layer in crate::mapview::Layer::ALL {
+            g.map.layer = layer;
+            for km in crate::mapview::EXTENTS_KM {
+                g.map.extent_km = km;
+                let mut ms = Vec::new();
+                for k in 0..3 {
+                    let view = g.map.geom(p.lon + 0.01 * k as f64, p.lat, 560, 440);
+                    g.map.forget();
+                    let src = crate::mapview::Sources { terrain: &g.terrain, overview: Some(&ov) };
+                    let t0 = std::time::Instant::now();
+                    let _ = g.map.raster(view, &src);
+                    ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                }
+                eprintln!("SCRATCH {:?} {} km: {:?} ms", layer, km, ms.iter().map(|m| *m as i64).collect::<Vec<_>>());
+            }
+        }
     }
 }

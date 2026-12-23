@@ -7,6 +7,7 @@ use super::*;
 use crate::astro::{enu, Enu};
 use crate::clock::et_from_unix;
 use crate::comms::Node;
+use crate::ctx::TileId;
 use crate::orbiter::{self, Fix, ORBITERS};
 use crate::orbview::{self, OrbitCam, OrbitScene, ThermalTable, Weather};
 use crate::overview::Overview;
@@ -14,6 +15,7 @@ use crate::region::Region;
 use crate::sim::Stamped;
 use crate::sky::SkyModel;
 use crate::telemetry::{NCH, SAMPLE_PERIOD};
+use crate::terrain::{Generator, World};
 
 /// The weather of the planet seen from orbit is worked out again after this much game time (s).
 const WEATHER_AGE_S: f64 = 600.0;
@@ -53,7 +55,8 @@ pub(super) struct OrbitCache {
     /// The random level and whether the global map was there when the weather was made.
     weather_made: Option<(Chaos, bool)>,
     thermal: Option<Arc<ThermalTable>>,
-    patch: Option<Arc<Region>>,
+    /// The ground model over the windows of the global rasters read around where the orbiter looks closely.
+    patch: Option<Arc<Generator>>,
     job: Option<Arc<PatchJob>>,
     patch_retry_at: f64,
     pub sky: Option<OrbitSky>,
@@ -230,8 +233,10 @@ impl Game {
         let (w, h) = self.resolution(prefs);
         let overview = self.assets.overview();
         let patch = self.orbit.patch.clone();
-        let mut regions: Vec<&Region> = patch.as_deref().into_iter().collect();
+        let mut regions: Vec<&Region> = patch.as_deref().map(|g| &g.region).into_iter().collect();
         regions.push(&self.terrain.gen.region);
+        let mut gens: Vec<&Generator> = patch.as_deref().into_iter().collect();
+        gens.push(&self.terrain.gen);
         let sky = self.assets.sky.as_ref();
         let scene = OrbitScene {
             fix: &os.fix,
@@ -241,7 +246,7 @@ impl Game {
             milky: sky.and_then(|s| s.milkyway.as_ref()),
             bodies: Some(&*self.assets.bodies),
             relay: os.relay.clone(),
-            ground: orbview::Ground { overview: overview.as_deref(), regions, terrain: Some(&self.terrain) },
+            ground: orbview::Ground { overview: overview.as_deref(), regions, terrain: Some(&self.terrain), gens },
             weather: &weather,
             thermal: &thermal,
             seed: self.orbit_seed(),
@@ -262,7 +267,18 @@ impl Game {
         self.orbit.aim = aim;
         self.adapt_resolution(prefs);
         self.want_patch(aim);
+        self.want_close_imagery(aim);
         true
+    }
+
+    /// The 5 m imagery (CTX) of the place the orbiter looks at closely is downloaded and made in the background when it is
+    /// not here: the best data for a pixel finer than the 200 m windows can give (`orbview::GEN_FP_M`).
+    fn want_close_imagery(&mut self, aim: Option<(f64, f64, f64)>) {
+        let Some((lon, lat, _)) = aim.filter(|a| a.2 <= orbview::GEN_FP_M) else { return };
+        if let Some(t) = TileId::containing(lon, lat) {
+            let why = format!("for the close look of {}", self.vehicle.short());
+            self.ask_tile(t, true, &why);
+        }
     }
 
     /// Reads the windows of the global rasters around the place the orbiter looks at closely, in the background, when
@@ -273,8 +289,13 @@ impl Game {
         if fp > PATCH_FP_M || self.orbit.job.is_some() || self.real_t < self.orbit.patch_retry_at {
             return;
         }
-        let holds = |r: &Region| if fp <= 600.0 { r.dem_near.contains(lon, lat) } else { r.dem_far.contains(lon, lat) };
-        if holds(&self.terrain.gen.region) || self.orbit.patch.as_deref().is_some_and(holds) {
+        // a close look needs the place in the 200 m part of a ground model (`orbview::within_near`)
+        let holds = |g: &Generator| match fp {
+            f if f <= orbview::GEN_FP_M => orbview::within_near(g, lon, lat),
+            f if f <= 600.0 => g.region.dem_near.contains(lon, lat),
+            _ => g.region.dem_far.contains(lon, lat),
+        };
+        if holds(&self.terrain.gen) || self.orbit.patch.as_deref().is_some_and(holds) {
             return;
         }
         let job = Arc::new(PatchJob { result: Mutex::new(None), done: AtomicBool::new(false) });
@@ -299,7 +320,10 @@ impl Game {
         self.orbit.job = None;
         match result {
             Some(Ok(r)) => {
-                self.orbit.patch = Some(Arc::new(r));
+                // the ground model of the place (the rover's, with every tile of 5 m imagery that is here or comes)
+                let ctx = self.assets.geo.ctx.clone();
+                let tiles = ctx.view();
+                self.orbit.patch = Some(Arc::new(Generator::with_tiles(World::new(r.lon, r.lat), r, ctx, tiles, self.sim.chaos)));
                 self.dirty = true;
             }
             _ => self.orbit.patch_retry_at = self.real_t + PATCH_RETRY_S,
@@ -322,4 +346,41 @@ impl Game {
     pub fn overview_map(&self) -> Option<Arc<Overview>> {
         self.assets.overview()
     }
+
+    /// Where the vehicle on show is over the planet at its moment, for the map that follows it: the rover's place as last
+    /// reported, the place under an orbiter.
+    pub fn vehicle_place(&self) -> (f64, f64) {
+        match self.on_orbiter().then(|| orbiter::fix(&self.assets.astro, self.view_time(), self.vehicle)).flatten() {
+            Some(f) => (f.lon, f.lat),
+            None => {
+                let p = self.sim.view_pose();
+                (p.lon, p.lat)
+            }
+        }
+    }
+
+    /// The orbiter on show at its moment as the map draws it: where it is, the outline of the ground in its picture (`w` x `h`,
+    /// `orbview::footprint`) and the places under it from `track_s` before to `track_s` after its moment, every `step_s`.
+    pub fn orbiter_on_map(&self, w: usize, h: usize, track_s: f64, step_s: f64) -> Option<OrbiterOnMap> {
+        if !self.on_orbiter() {
+            return None;
+        }
+        let (astro, tv, n) = (&self.assets.astro, self.view_time(), self.vehicle);
+        let fix = orbiter::fix(astro, tv, n)?;
+        let cam = OrbitCam { yaw: self.cam.az * DEG, pitch: self.cam.el * DEG, fov: self.cam.fov * DEG };
+        let overview = self.assets.overview();
+        let outline = orbview::footprint(&fix, &enu(fix.lon, fix.lat), &cam, w, h, orbview::FOOTPRINT_PER_SIDE, overview.as_deref());
+        let steps = (track_s / step_s.max(1.0)).ceil() as i64;
+        let track = (-steps..=steps).filter_map(|k| orbiter::fix(astro, tv + k as f64 * step_s, n)).map(|f| (f.lon, f.lat)).collect();
+        Some(OrbiterOnMap { fix, outline, track })
+    }
+}
+
+/// An orbiter as the map draws it (`Game::orbiter_on_map`).
+pub struct OrbiterOnMap {
+    pub fix: Fix,
+    /// The ground in its picture: longitude, latitude, and whether the ray meets the ground there (false: on the limb).
+    pub outline: Vec<(f64, f64, bool)>,
+    /// The places under it before and after its moment, oldest first.
+    pub track: Vec<(f64, f64)>,
 }

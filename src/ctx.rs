@@ -255,7 +255,7 @@ impl Default for ConvertParams {
         ConvertParams {
             distance,
             effort: jxl::DEFAULT_EFFORT,
-            procs: 6,
+            procs: ((6.0 * crate::memcap::scale()) as usize).clamp(1, std::thread::available_parallelism().map_or(6, |n| n.get()).max(6)),
             lock: None,
         }
     }
@@ -1269,6 +1269,21 @@ impl CtxStore {
         self.jobs.lock().ok()?.get(&t).cloned()
     }
 
+    /// The jobs that download, unpack or convert a tile right now or wait for their turn, whoever asked for them: the
+    /// tile under the rover first, then the furthest along. A job that was cancelled and only lets go is not one of them.
+    pub fn running(&self) -> Vec<(TileId, Arc<Progress>)> {
+        let mut v: Vec<(TileId, Arc<Progress>)> = self
+            .jobs
+            .lock()
+            .map(|j| j.iter().filter(|(_, p)| !p.is_finished() && !p.cancel.load(Ordering::Relaxed)).map(|(t, p)| (*t, p.clone())).collect())
+            .unwrap_or_default();
+        v.sort_by(|a, b| {
+            let urgent = |p: &Progress| p.urgent.load(Ordering::Relaxed);
+            urgent(&b.1).cmp(&urgent(&a.1)).then(b.1.fraction().total_cmp(&a.1.fraction())).then_with(|| a.0.name().cmp(&b.0.name()))
+        });
+        v
+    }
+
     /// Starts (once) the background job that makes the tile available and returns its progress. The job runs to its end,
     /// whoever waits for it.
     pub fn ensure(self: &Arc<Self>, t: TileId) -> Arc<Progress> {
@@ -1582,7 +1597,7 @@ impl CtxStore {
         if let Some((old, _)) = cache.map.insert(key, (ch.clone(), tick)) {
             cache.bytes -= old.data.len();
         }
-        while cache.bytes > CACHE_BYTES && cache.map.len() > 1 {
+        while cache.bytes > crate::memcap::scaled(CACHE_BYTES) && cache.map.len() > 1 {
             let oldest = cache.map.iter().min_by_key(|(_, v)| v.1).map(|(k, _)| *k)?;
             if let Some((old, _)) = cache.map.remove(&oldest) {
                 cache.bytes -= old.data.len();

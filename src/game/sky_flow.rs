@@ -379,3 +379,35 @@ fn a_moon_that_goes_dark_in_the_shadow_of_mars_is_followed_through_it_and_is_los
     assert!(said, "the eclipse is said");
     assert!(truth(&g, "Phobos").is_none() && g.toast_text().is_some_and(|t| t.contains("has set")), "it ended when Phobos set: {:?}", g.toast_text());
 }
+
+#[test]
+fn scratch_sun_and_venus_close() { // SCRATCH
+    let out = std::path::PathBuf::from(std::env::var("TMPDIR").unwrap_or("/tmp".into()));
+    let Some(mut g) = gale_game(crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0)) else { return };
+    let p = Prefs { quality: 3, ..Prefs::default() };
+    for body in ["Sun", "Venus"] {
+        g.cam.fov = 1.0;
+        assert!(g.render_camera(&p));
+        if !point_at(&mut g, body) {
+            eprintln!("SCRATCH {} not up", body);
+            continue;
+        }
+        for mode in [CamMode::Visible, CamMode::Uv, CamMode::Nir, CamMode::Thermal, CamMode::Radar, CamMode::Multispectrum] {
+            for fov in [1.0, 0.35, 0.1, 0.03, 0.01] {
+                g.cam.fov = fov;
+                g.cam.mode = mode;
+                g.follow_body();
+                assert!(g.render_camera(&p));
+                let img = g.picture.as_ref().unwrap();
+                let lum: Vec<f64> = img.rgb.chunks(3).map(|c| (c[0] as f64 + c[1] as f64 + c[2] as f64) / 3.0).collect();
+                let n = lum.len() as f64;
+                let mean = lum.iter().sum::<f64>() / n;
+                let sd = (lum.iter().map(|l| (l - mean).powi(2)).sum::<f64>() / n).sqrt();
+                let sat = lum.iter().filter(|l| **l >= 250.0).count() as f64 / n;
+                let name = format!("{}_{:?}_{}.png", body, mode, fov);
+                crate::util::write_png(&out.join(&name), img.w, img.h, 3, &img.rgb).unwrap();
+                eprintln!("SCRATCH {} {:?} fov {}: mean {:.1} sd {:.1} saturated {:.3}", body, mode, fov, mean, sd, sat);
+            }
+        }
+    }
+}

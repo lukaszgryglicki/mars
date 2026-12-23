@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""Download the Mars data set (about 67 GB) into ./data (resumable, several connections per file) and store its raster
+"""Download the Mars data set (about 69 GB) into ./data (resumable, several connections per file) and store its raster
 images as JPEG XL.
 
-The game itself needs about 63 GB of it (the files of spice/de440s, spice/mar099s, dem, imagery, sky and objects):
-  tools/fetch_data.py dem imagery de440s mar099s naif0012 pck00011 sky objects
+The game itself needs about 63 GB of it (the files of spice/de440s, spice/mar099s, dem, imagery, sky, objects and gravity):
+  tools/fetch_data.py dem imagery de440s mar099s naif0012 pck00011 sky objects gravity
 The other 6 GB are the pictures of the Sun, the planets, the dwarf planets, the asteroids Ceres and Vesta and the moons (data/bodies),
 the kernels jup365, sat441, ura184 (part 3), nep097, plu060 and codes_300ast for their orbits, and the OpenNGC catalogue of
 galaxies, for the sky bodies at the highest zoom of the cameras and the telescopes (see below); without them the game works as
 before and the bodies are plain discs.
 
-usage: tools/fetch_data.py [--data DIR] [--conns N] [--list] [--no-convert] [name-substring ...]
+usage: tools/fetch_data.py [--data DIR] [--conns N] [--memory-cap GB] [--list] [--no-convert] [name-substring ...]
   --data DIR       where the data goes (default: $MARS_DATA, else ./data in this repository)
   --conns N        connections per big file (default 12)
+  --memory-cap GB  the most memory the conversions to JPEG XL may use (default: $MARS_MEMORY_CAP, else 32; at least 1):
+                   a computer with less memory cuts the big rasters into more, smaller tiles
   --list           show every file, where it comes from and whether it is already in DIR; downloads nothing
   --no-convert     keep the rasters as they were downloaded (see below)
   name-substring   only the files whose path contains one of these words (for example: dem sky spice bodies)
@@ -22,8 +24,9 @@ The pictures of the Sun, the planets and their moons (data/bodies, about 6 GB wi
 are turned into the maps that the game shows at the highest zoom by tools/make_bodies.py (make bodies).
 
 Every raster image (TIFF, PNG, JPEG, FITS, OpenEXR) is stored as JPEG XL once it is downloaded: `marsrover convert-data` (the game,
-built with `make release`, and the libjxl tools cjxl and djxl are needed) cuts it into tiles that fit in 32 GB of memory, lossy for
-the pictures and lossless for the measurements, proves that the tiles give it back, and deletes the original. The result is the
+built with `make release`, and the libjxl tools cjxl and djxl are needed) cuts it into tiles that fit in the memory cap (32 GB unless
+--memory-cap says otherwise), lossy for the pictures and lossless for the measurements, proves that the tiles give it back, and
+deletes the original. The result is the
 folder NAME.jxlset next to where the file was; it counts as the file for this tool, so the original is not downloaded again.
 Without the game or the tools the rasters stay as they are, and the game reads them as before.
 """
@@ -51,6 +54,9 @@ FILES = [
     (NAIF + "/spk/satellites/mar099s.bsp", "spice/mar099s.bsp"),
     ("https://codeberg.org/astronexus/athyg/media/branch/main/data/athyg_40.csv.gz", "sky/athyg_40.csv.gz"),
     (SVS + "/milkyway_2020_16k.exr", "sky/milkyway_2020_16k.exr"),
+    # the same Milky Way at 65536 x 32768 (20 arcseconds a pixel), in galactic coordinates (the equatorial 64k map is not
+    # published); the game samples it through the rotation from equatorial to galactic coordinates, without resampling it
+    (SVS + "/milkyway_2020_64k_gal.exr", "sky/milkyway_2020_64k_gal.exr"),
     (USGS + "/Mars/HRSC_MOLA_Blend/Mars_HRSC_MOLA_BlendDEM_Global_200mp_v2.tif",
      "dem/Mars_HRSC_MOLA_BlendDEM_Global_200mp_v2.tif"),
     (USGS + "/Mars_Viking_MDIM21_ClrMosaic_global_232m.tif",
@@ -423,13 +429,23 @@ def main():
     i = 0
     while i < len(args):
         a = args[i]
-        if a in ("--conns", "--data"):
+        if a in ("--conns", "--data", "--memory-cap"):
             if i + 1 >= len(args):
                 print("%s needs a value (see --help)" % a, file=sys.stderr)
                 return 2
             v = args[i + 1]
             if a == "--data":
                 DATA = os.path.abspath(v)
+            elif a == "--memory-cap":
+                try:
+                    gb = float(v)
+                except ValueError:
+                    gb = 0.0
+                if not gb >= 1.0 or gb != gb or gb == float("inf"):
+                    print("--memory-cap needs a number of GB, at least 1", file=sys.stderr)
+                    return 2
+                # the conversions (marsrover convert-data) read it from the environment
+                os.environ["MARS_MEMORY_CAP"] = v
             elif v.isdigit() and int(v) > 0:
                 conns = int(v)
             else:

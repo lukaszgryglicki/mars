@@ -455,7 +455,7 @@ pub struct MapState {
     pub layer: Layer,
     /// Kilometres across the height of the map; 0 is the whole planet.
     pub extent_km: f64,
-    /// Map centre; `None` follows the rover.
+    /// Map centre; `None` follows the vehicle on show (the rover, or the place under an orbiter).
     pub centre: Option<(f64, f64)>,
     /// Position under the mouse.
     pub cursor: Option<(f64, f64)>,

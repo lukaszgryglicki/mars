@@ -34,8 +34,9 @@ USAGE
   marsrover prepare-sky            build the star cache
   marsrover convert-data [--list] [--keep-source] [--budget-gb N] [--jobs N] [PATTERN...]
                                    store the raster images of the data folder as JPEG XL (pictures lossy, measurements
-                                   lossless, big ones in 2x2 tiles within the memory budget, default 32 GB), prove each
-                                   set good, and only then delete the original; --list says what would be done
+                                   lossless, big ones in 2x2 tiles within the memory cap, default 32 GB; --budget-gb is
+                                   the --memory-cap of this command), prove each set good, and only then delete the
+                                   original; --list says what would be done
   marsrover check-data [--all]     say which data files and tools are there, what the game does without the missing ones and
                                    how much is still to download; exit status 1 when the game cannot start (--all: when
                                    anything at all is missing)
@@ -63,6 +64,9 @@ PLAY OPTIONS
   --frames N         leave after N frames        --screenshot FILE   save the last frame as PNG
   --data DIR         data directory (default $MARS_DATA or ./data)
   --saves DIR        saved games and preferences (default $MARS_SAVES or ./saves)
+  --memory-cap GB    the most memory the data conversions and the caches of the game may use, in GB (at least 1; default
+                     $MARS_MEMORY_CAP or 32): more lets the caches keep more decoded data and the conversions run more
+                     parts at once, less makes the conversions cut big rasters into more, smaller parts
 
 SCREENSHOT OPTIONS (besides the place options above)
   --screen game|menu|setup|help   default game          --overlay pause|help|saves
@@ -73,7 +77,8 @@ SCREENSHOT OPTIONS (besides the place options above)
   --labels           name the Sun, moons, planets and the relay orbiters in the picture
   --map-layer 1..5   colour, IR day, IR night, elevation, slope        --map-zoom 0..11   --map-km KM (0.03 .. 4000, 0 = planet)
   --chart N          selected reading on the charts page               --chart-window 1..7
-  (--data DIR also works for ctx-fetch, ctx-import, prepare-overview, prepare-sky, convert-data and check-data)
+  (--data DIR also works for ctx-fetch, ctx-import, prepare-overview, prepare-sky, convert-data and check-data;
+   --memory-cap GB works for every command)
 ";
 
 struct Flags {

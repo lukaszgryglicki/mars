@@ -25,10 +25,12 @@ pub mod geo;
 pub mod globe;
 pub mod gl;
 pub mod gfx;
+pub mod gravity;
 pub mod ground;
 pub mod jxl;
 pub mod mappage;
 pub mod mapview;
+pub mod memcap;
 pub mod mosaic;
 pub mod objects;
 pub mod orbiter;
@@ -85,6 +87,10 @@ pub fn run_cli() {
     if args.iter().skip(1).any(|a| a == "--help" || a == "-h") {
         print!("{}", cli::USAGE);
         return;
+    }
+    if let Err(e) = memcap::take_option(&mut args) {
+        eprintln!("{}", e);
+        std::process::exit(2);
     }
     let mut data = std::env::var("MARS_DATA").unwrap_or_else(|_| "data".to_string());
     if matches!(args.first().map(|s| s.as_str()), Some("prepare-sky" | "ctx-import" | "ctx-fetch" | "prepare-overview" | "check-data" | "convert-data" | "terrain-map" | "render-test")) {

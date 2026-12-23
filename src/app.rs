@@ -2008,6 +2008,98 @@ mod tests {
     }
 
     #[test]
+    fn no_key_is_hidden_every_key_has_a_button_a_row_or_a_drag_on_some_screen_for_every_vehicle() {
+        let Some((mut a, _dir)) = gale_app("0") else { return };
+        a.update(0.2);
+        let mut cands: Vec<Key> = ('a'..='z').chain('0'..='9').chain("+-=_[];'\\`,./".chars()).map(Char).collect();
+        cands.extend([Up, Down, Left, Right, PageUp, PageDown, Home, End, Tab, Enter, Backspace, Delete, Space]);
+        // a key that does what a button labelled with another key does, on that page
+        let aliases = [
+            (Page::Camera, Char('='), Char('+')),
+            (Page::Camera, Char('_'), Char('-')),
+            (Page::Camera, PageUp, Char('+')),
+            (Page::Camera, PageDown, Char('-')),
+            (Page::Camera, Home, Char('h')),
+            (Page::Camera, Tab, Char('1')),
+            (Page::Map, Char('='), Char('+')),
+            (Page::Map, Char('_'), Char('-')),
+            (Page::Map, PageUp, Char('+')),
+            (Page::Map, PageDown, Char('-')),
+            (Page::Map, Home, Char('c')),
+            (Page::Map, Tab, Char('1')),
+            (Page::Map, Char('l'), Char('1')),
+            (Page::Map, Char('x'), Delete),
+            (Page::Charts, Char('='), Char('+')),
+            (Page::Charts, Char('_'), Char('-')),
+        ];
+        // keys that move a selection or a view that the mouse moves by itself: a click on a row, a drag, the wheel
+        let pointer = [Up, Down, Left, Right, PageUp, PageDown, Home, End, Enter, Space];
+        // a command in the table, so that its rows are there to click
+        a.game_mut().unwrap().send_stop().unwrap();
+        // the buttons of every vehicle: on an orbiter the rover's own keys (W, D, A, the commands) only say it is a viewer
+        let mut everywhere: Vec<Key> = Vec::new();
+        for vehicle in [Node::Rover, Node::Lmo, Node::Mpo] {
+            while a.game().unwrap().vehicle != vehicle {
+                press(&mut a, Char('o'));
+            }
+            let mut pages = Vec::new();
+            for n in 1..=8u8 {
+                press(&mut a, F(n));
+                a.update(0.05);
+                a.draw();
+                let page = a.game().unwrap().page;
+                let hits: Vec<Act> = a.ui.hits.iter().map(|h| h.act).collect();
+                everywhere.extend(hits.iter().filter_map(|h| if let Act::Key(k, _) = h { Some(*k) } else { None }));
+                pages.push((page, hits));
+            }
+            // the top bar on every page: the vehicle on show is a framed button (its clock), O turns to the next one
+            let clock = format!("{} {}", vehicle.short(), utc(a.game().unwrap().view_time()));
+            let r = vehicle_button(&clock);
+            assert!(a.ui.hits.iter().any(|h| h.rect == r && h.act == Act::Key(Char('o'), Mods::NONE)), "{:?}: the vehicle clock is a button", vehicle);
+            assert_eq!(a.canvas.get(r.x, r.y + r.h / 2), pal::BORDER, "{:?}: the vehicle button has a frame", vehicle);
+            // the camera page has the vehicle buttons on every vehicle, the next and the previous one
+            let camera = &pages.iter().find(|(p, _)| *p == Page::Camera).unwrap().1;
+            for m in [Mods::NONE, Mods::SHIFT] {
+                assert!(camera.contains(&Act::Key(Char('o'), m)), "{:?}: the camera page has a button for O {:?}", vehicle, m);
+            }
+            for (page, hits) in &pages {
+                let pointing = hits.iter().any(|h| matches!(h, Act::Row(..) | Act::Area(_)));
+                for &k in &cands {
+                    a.game_mut().unwrap().page = *page;
+                    a.modal = Modal::None;
+                    a.screen = Screen::Game;
+                    let before = a.game().unwrap().vehicle;
+                    if !a.page_key(k, Mods::NONE) {
+                        continue;
+                    }
+                    a.modal = Modal::None;
+                    a.screen = Screen::Game;
+                    assert_eq!(a.game().unwrap().vehicle, before);
+                    let shown = everywhere.contains(&k)
+                        || aliases.iter().any(|&(p, key, to)| p == *page && key == k && everywhere.contains(&to))
+                        || (pointing && pointer.contains(&k));
+                    assert!(shown, "{:?} on {:?}: {:?} works but no screen shows it (no button, row or drag)", vehicle, page, k);
+                }
+            }
+        }
+        // the keys of the app itself: Esc, P, the volume, F12, R and E have buttons; F9, F10 and F11 are rows of a menu
+        let rover_pages = [F(1), F(5), F(8)];
+        let mut all = Vec::new();
+        for f in rover_pages {
+            press(&mut a, f);
+            a.update(0.05);
+            a.draw();
+            all.extend(a.ui.hits.iter().filter_map(|h| if let Act::Key(k, _) = h.act { Some(k) } else { None }));
+        }
+        for k in [Escape, Char('p'), Char(','), Char('.'), Char('/'), F(12), Char('r'), Char('e'), Char('o')] {
+            assert!(all.contains(&k), "{:?} has a button", k);
+        }
+        assert!(setting_text(&a.prefs, 1.0, 30.0, ROW_FULLSCREEN).0.contains("F11"));
+        assert!(setting_text(&a.prefs, 1.0, 30.0, ROW_SAVE).1.contains("F9"));
+        assert!(PAUSE_ITEMS.iter().any(|i| i.label.contains("HELP")), "F10 is the menu's HELP");
+    }
+
+    #[test]
     fn the_console_can_be_run_with_the_mouse_and_every_button_of_a_page_is_a_key_that_page_handles() {
         let Some((mut a, dir)) = gale_app("0") else { return };
         a.update(0.2);
@@ -2026,6 +2118,10 @@ mod tests {
         assert!(std::fs::read_dir(dir.path().join("shots")).is_ok_and(|rd| rd.count() == 1), "the screenshot button writes a picture");
         assert!(click_key(&mut a, Escape) && a.modal == Modal::Pause, "the menu button opens the pause menu");
         press(&mut a, Escape);
+        // the vehicle's clock in the top bar turns to the next vehicle, Shift+O back
+        assert!(click_key(&mut a, Char('o')) && a.game().unwrap().vehicle == Node::Lmo, "the clock of the vehicle turns to the next one");
+        a.handle(Ev::Key(Char('o'), Mods::SHIFT));
+        assert_eq!(a.game().unwrap().vehicle, Node::Rover);
 
         // every button of every page is a key the page handles (the tabs and the top bar belong to the app)
         for n in 1..=8u8 {
@@ -2035,7 +2131,7 @@ mod tests {
             let page = a.game().unwrap().page;
             let buttons: Vec<(Key, Mods)> = a.ui.hits.iter().filter_map(|h| if let Act::Key(k, m) = h.act { Some((k, m)) } else { None }).collect();
             for (k, m) in buttons {
-                if matches!(k, F(_) | Escape | Char('p' | ',' | '.' | '/' | 'r' | 'e')) {
+                if matches!(k, F(_) | Escape | Char('p' | ',' | '.' | '/' | 'r' | 'e' | 'o')) {
                     continue;
                 }
                 a.game_mut().unwrap().page = page;

@@ -570,6 +570,21 @@ fn a_download_that_fails_is_shown_with_its_next_try_and_is_not_asked_for_again_b
     assert!(fx.server.hits().len() > asked && fx.leftovers().is_empty(), "{:?}", fx.leftovers());
 }
 
+/// What the badge of the background work says on the message line of every page, which is a button to the list of the
+/// SYSTEM page (F6) exactly while something runs.
+fn badge(g: &mut Game) -> Option<String> {
+    let prefs = crate::prefs::Prefs::default();
+    let mut canvas = crate::gfx::Canvas::new(crate::gfx::W, crate::gfx::H);
+    let mut ui = crate::ui::Ui::default();
+    let mut d = crate::pages::Draw { c: &mut canvas, ui: &mut ui, prefs: &prefs, frame: 0, t: 0.0 };
+    crate::pages::frame(&mut d, g);
+    let r = crate::pages::busy_rect(g.paused);
+    let button = ui.hits.iter().any(|h| h.rect == r && h.act == crate::ui::Act::Key(crate::ui::Key::F(6), crate::ui::Mods::NONE));
+    let text = crate::pages::busy_badge(&g.background_jobs()).map(|b| b.0);
+    assert_eq!(button, text.is_some(), "the badge is a button exactly while something runs: {:?}", text);
+    text
+}
+
 #[test]
 fn a_tile_that_takes_long_to_convert_shows_each_stage_while_the_game_stays_quick_and_keeps_its_ground() {
     let Some(fx) = Fx::new("flow_slow") else { return };
@@ -583,12 +598,28 @@ fn a_tile_that_takes_long_to_convert_shows_each_stage_while_the_game_stays_quick
     g.update(0.5);
     let job = ctx.job(B).expect("the tile is asked for");
     let (mut samples, mut slowest, t0) = (Vec::<(Stage, f32)>::new(), Duration::ZERO, Instant::now());
+    // every page tells that the tile is being made in the background, and in which stage it is
+    let mut told = Vec::<Stage>::new();
     while !g.terrain.gen.tiles.contains(B) {
         assert!(t0.elapsed() < Duration::from_secs(240), "the tile was not worked in: {} ({})", job.label(), job.message());
         assert_ne!(job.stage(), Stage::Failed, "{}", job.message());
         samples.push((job.stage(), job.fraction()));
         if job.stage() == Stage::Convert {
             assert!(job.label().starts_with("converting to JPEG XL "), "{}", job.label());
+        }
+        let (s0, text, s1) = (job.stage(), badge(&mut g), job.stage());
+        if s0 == s1 && !job.is_finished() {
+            let word = match s0 {
+                Stage::Download => "downloading",
+                Stage::Extract => "unpacking",
+                Stage::Convert => "converting",
+                _ => "queued",
+            };
+            let text = text.expect("a tile that is being made has its badge");
+            assert!(text.starts_with(&format!("DATA: CTX {} {} ", B.name(), word)), "{} ({:?})", text, s0);
+            if told.last() != Some(&s0) {
+                told.push(s0);
+            }
         }
         if !ctx.is_ready(B) {
             assert!(Arc::ptr_eq(g.sim.ground(), &before) && !ctx.tile_dir(B).exists() && !g.rebuilding(), "until the tile is whole the ground is the one the rover has");
@@ -606,6 +637,9 @@ fn a_tile_that_takes_long_to_convert_shows_each_stage_while_the_game_stays_quick
         v
     });
     assert!(stages.contains(&Stage::Convert), "the stages that were seen: {:?}", stages);
+    assert!(told.contains(&Stage::Convert), "the badge told of the conversion: {:?}", told);
+    assert!(g.background_jobs().iter().all(|(t, _)| *t != B), "the tile that is in is no longer made");
+    assert!(badge(&mut g).is_none_or(|t| !t.contains(&B.name())));
     let order = |s: &Stage| [Stage::Idle, Stage::Download, Stage::Extract, Stage::Convert, Stage::Done].iter().position(|x| x == s).unwrap();
     assert!(stages.windows(2).all(|w| order(&w[0]) < order(&w[1])), "the stages follow each other: {:?}", stages);
     // within a stage the progress only grows (the first and last look of a stage may be torn by the switch to the next one)

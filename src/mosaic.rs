@@ -28,8 +28,9 @@ pub const SUFFIX: &str = "jxlset";
 pub const INDEX: &str = "index.json";
 const FORMAT: u64 = 1;
 
-/// The memory that converting a raster may use, tools and buffers of every worker together.
-pub const DEFAULT_BUDGET: u64 = 32 << 30;
+/// The memory that converting a raster may use, tools and buffers of every worker together, at the default memory cap
+/// (`memcap`; a conversion uses the cap that is set).
+pub const DEFAULT_BUDGET: u64 = crate::memcap::DEFAULT_GB * crate::memcap::GB;
 /// A raster that the game samples while it runs is cut until a tile holds no more pixels than this (a tile is decoded
 /// as a whole, so smaller tiles make reading a small window cheaper).
 pub const RUNTIME_TILE_PIXELS: u64 = 8_000_000;
@@ -490,7 +491,7 @@ impl Mosaic {
         }
         let (bx, by) = (bounds(l.width, n), bounds(l.height, n));
         let band = (0..n).map(|j| l.width * (by[j + 1] - by[j]) * l.bytes_per_pixel()).max().unwrap_or(0);
-        Ok(Mosaic { dir: dir.to_path_buf(), bx, by, band, min_cache: MIN_CACHE, decoded: AtomicUsize::new(0), index, cache: Mutex::new(Cache::default()), arrived: Condvar::new(), broken: AtomicBool::new(false) })
+        Ok(Mosaic { dir: dir.to_path_buf(), bx, by, band, min_cache: crate::memcap::scaled(MIN_CACHE), decoded: AtomicUsize::new(0), index, cache: Mutex::new(Cache::default()), arrived: Condvar::new(), broken: AtomicBool::new(false) })
     }
 
     /// A reader whose cache keeps no more than a row of tiles (and the tiles of one read), for the tests of the cache.
@@ -585,7 +586,7 @@ impl Mosaic {
                     }
                 }
                 self.arrived.notify_all();
-                let room = self.min_cache.max(cache.span + cache.span / 2).max((self.band + self.band / 4).min(MAX_BAND_CACHE));
+                let room = self.min_cache.max(cache.span + cache.span / 2).max((self.band + self.band / 4).min(crate::memcap::scaled(MAX_BAND_CACHE)));
                 while cache.bytes > room && cache.tiles.len() > 1 {
                     let Some(oldest) = cache.tiles.iter().filter(|(k, _)| !ks.contains(k)).min_by_key(|(_, e)| e.1).map(|(k, _)| *k) else { break };
                     if let Some((gone, _)) = cache.tiles.remove(&oldest) {

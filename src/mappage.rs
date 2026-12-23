@@ -4,6 +4,7 @@
 use crate::game::*;
 use crate::gfx::*;
 use crate::mapview::*;
+use crate::orbview::FOOTPRINT_PER_SIDE;
 use crate::pages::*;
 use crate::ui::*;
 use crate::units::{fmt_duration, Quantity as Q};
@@ -114,14 +115,12 @@ fn draw_seg(c: &mut Canvas, a: (f64, f64), b: (f64, f64), col: Color, r: Rect, h
     }
 }
 
-/// The map geometry for the current state (centred on the rover unless the operator panned away).
+/// The map geometry for the current state (centred on the vehicle on show, the rover or the place under an orbiter, unless the
+/// operator panned away).
 pub fn view_geom(g: &mut Game) -> Geom {
     let (lon, lat) = match g.map.centre {
         Some(c) => c,
-        None => {
-            let p = g.sim.view_pose();
-            (p.lon, p.lat)
-        }
+        None => g.vehicle_place(),
     };
     g.map.geom(lon, lat, MAP.w, MAP.h)
 }
@@ -211,22 +210,59 @@ pub fn map(d: &mut Draw, g: &mut Game) {
             }
         }
     }
-    // the rover as the operator sees it
-    let (rx, ry) = to_screen(pose.lon, pose.lat);
-    let true_heading = pose.heading as f64 + g.grid_deg(pose.lon, pose.lat);
-    let (s, co) = if view.pole != 0.0 {
-        let (dx, dy) = view.bearing_dir(pose.lon, pose.lat, true_heading);
-        (dx, -dy)
+    // where the camera on show looks (the picture of F1): the cone of the rover's view, or the ground in an orbiter's picture
+    let orbiter = if g.on_orbiter() {
+        let (w, h) = g.resolution(d.prefs);
+        g.orbiter_on_map(w, h, ORBIT_TRACK_S, ORBIT_TRACK_STEP_S)
     } else {
-        (true_heading * DEG).sin_cos()
+        None
     };
-    let tip = (rx + 11.0 * s, ry - 11.0 * co);
-    let (l1, l2) = ((rx - 7.0 * co - 6.0 * s, ry - 7.0 * s + 6.0 * co), (rx + 7.0 * co - 6.0 * s, ry + 7.0 * s + 6.0 * co));
-    for (a, b) in [(tip, l1), (l1, l2), (l2, tip)] {
-        draw_line(c, a, b, pal::WHITE, MAP);
-        draw_line(c, (a.0 + 1.0, a.1), (b.0 + 1.0, b.1), pal::RED, MAP);
+    let reach = cone_reach(&view);
+    match &orbiter {
+        None => {
+            let bearing = g.cam.az + g.grid_deg(pose.lon, pose.lat);
+            let pts: Vec<(f64, f64)> = cone(&view, pose.lon, pose.lat, bearing, g.cam.fov, reach).iter().map(|p| (p.0 + MAP.x as f64, p.1 + MAP.y as f64)).collect();
+            draw_cone(c, &pts);
+        }
+        Some(o) => {
+            let mut prev: Option<(f64, f64)> = None;
+            for &(lo, la) in &o.track {
+                let s = to_screen(lo, la);
+                if let Some(q) = prev {
+                    draw_seg(c, q, s, ORBIT_TRACK_COL, MAP, half_world);
+                }
+                prev = Some(s);
+            }
+            let under = to_screen(o.fix.lon, o.fix.lat);
+            if o.outline.iter().any(|p| p.2) {
+                let pts: Vec<(f64, f64)> = o.outline.iter().map(|p| to_screen(p.0, p.1)).collect();
+                fill_poly(c, &pts, pal::WHITE, CONE_ALPHA, MAP);
+                for k in 0..pts.len() {
+                    let (a, b) = (k, (k + 1) % pts.len());
+                    draw_seg(c, pts[a], pts[b], if o.outline[a].2 && o.outline[b].2 { pal::WHITE } else { pal::DIM }, MAP, half_world);
+                }
+                // the edges of the view, from the orbiter to the corners of its picture
+                if pts.len() == 4 * FOOTPRINT_PER_SIDE {
+                    for k in 0..4 {
+                        draw_seg(c, under, pts[k * FOOTPRINT_PER_SIDE], pal::WHITE, MAP, half_world);
+                    }
+                }
+            } else {
+                // only the sky in its picture: which way it looks, from the place under it
+                let pts: Vec<(f64, f64)> = cone(&view, o.fix.lon, o.fix.lat, g.cam.az, g.cam.fov, reach).iter().map(|p| (p.0 + MAP.x as f64, p.1 + MAP.y as f64)).collect();
+                draw_cone(c, &pts);
+            }
+        }
     }
-    c.disc(rx as i32, ry as i32, 2, pal::RED);
+    // the rover as the operator sees it: the sharp corner of its marker is where it heads
+    let at = to_screen(pose.lon, pose.lat);
+    draw_dart(c, at, view.bearing_dir(pose.lon, pose.lat, pose.heading as f64 + g.grid_deg(pose.lon, pose.lat)), pal::RED);
+    // the orbiter on show, heading along its ground track
+    if let Some(o) = &orbiter {
+        let at = to_screen(o.fix.lon, o.fix.lat);
+        draw_dart(c, at, view.bearing_dir(o.fix.lon, o.fix.lat, o.fix.heading_deg), pal::GREEN);
+        c.text_shadow(at.0 as i32 + 12, at.1 as i32 - 6, g.vehicle.short(), pal::GREEN, &SMALL);
+    }
     // the mouse
     if let Some((lon, lat)) = g.map.cursor {
         let (x, y) = to_screen(lon, lat);
@@ -433,6 +469,123 @@ fn polar_graticule(c: &mut Canvas, view: &Geom, step: f64, labels: &mut Labels) 
             }
         }
         k += 1.0;
+    }
+}
+
+/// The cone of the camera's view is drawn this transparent over the map, at least this many pixels long.
+const CONE_ALPHA: f32 = 0.16;
+const CONE_MIN_PX: f64 = 40.0;
+/// The ground track of an orbiter on show is drawn from this long before its moment to this long after it (s), a point
+/// every `ORBIT_TRACK_STEP_S`.
+const ORBIT_TRACK_S: f64 = 600.0;
+const ORBIT_TRACK_STEP_S: f64 = 20.0;
+const ORBIT_TRACK_COL: Color = rgb(60, 150, 90);
+
+/// Fills a polygon (given by its corners on the screen, any shape, even-odd) where it is inside `clip`, blended with `alpha`.
+pub fn fill_poly(c: &mut Canvas, pts: &[(f64, f64)], col: Color, alpha: f32, clip: Rect) {
+    if pts.len() < 3 || pts.iter().any(|p| !p.0.is_finite() || !p.1.is_finite()) {
+        return;
+    }
+    let (lo, hi) = pts.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.1), b.max(p.1)));
+    let (y0, y1) = ((lo.floor() as i64).max(clip.y as i64), (hi.ceil() as i64).min(clip.bottom() as i64 - 1));
+    let mut xs: Vec<f64> = Vec::new();
+    for y in y0..=y1 {
+        let yc = y as f64 + 0.5;
+        xs.clear();
+        for k in 0..pts.len() {
+            let (a, b) = (pts[k], pts[(k + 1) % pts.len()]);
+            if (a.1 <= yc) != (b.1 <= yc) {
+                xs.push(a.0 + (yc - a.1) / (b.1 - a.1) * (b.0 - a.0));
+            }
+        }
+        xs.sort_by(f64::total_cmp);
+        for span in xs.chunks_exact(2) {
+            let (xa, xb) = ((span[0].round() as i64).max(clip.x as i64), (span[1].round() as i64).min(clip.right() as i64));
+            for x in xa..xb {
+                if alpha >= 1.0 {
+                    c.put(x as i32, y as i32, col);
+                } else {
+                    c.blend(x as i32, y as i32, col, alpha);
+                }
+            }
+        }
+    }
+}
+
+/// The corners of a vehicle's marker: a narrow triangle round its place `at` whose sharp corner (32 degrees, the other two 74)
+/// points `fwd` (a unit vector on the screen: right, down), where the vehicle heads.
+pub fn dart(at: (f64, f64), fwd: (f64, f64)) -> [(f64, f64); 3] {
+    let side = (-fwd.1, fwd.0);
+    let back = (at.0 - 7.0 * fwd.0, at.1 - 7.0 * fwd.1);
+    [(at.0 + 14.0 * fwd.0, at.1 + 14.0 * fwd.1), (back.0 + 6.0 * side.0, back.1 + 6.0 * side.1), (back.0 - 6.0 * side.0, back.1 - 6.0 * side.1)]
+}
+
+/// A vehicle's marker, filled, with a white rim (the triangle shrunk round the centre of its inner circle by the width of the
+/// rim, painted over the white one) and a black dot on its very place.
+fn draw_dart(c: &mut Canvas, at: (f64, f64), fwd: (f64, f64), fill: Color) {
+    let p = dart(at, fwd);
+    fill_poly(c, &p, pal::WHITE, 1.0, MAP);
+    let side = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1);
+    let (la, lb, lc) = (side(p[1], p[2]), side(p[2], p[0]), side(p[0], p[1]));
+    let per = la + lb + lc;
+    let centre = ((la * p[0].0 + lb * p[1].0 + lc * p[2].0) / per, (la * p[0].1 + lb * p[1].1 + lc * p[2].1) / per);
+    let area = ((p[1].0 - p[0].0) * (p[2].1 - p[0].1) - (p[2].0 - p[0].0) * (p[1].1 - p[0].1)).abs() / 2.0;
+    let r = 2.0 * area / per;
+    let k = ((r - 1.4) / r).max(0.0);
+    let inner = p.map(|q| (centre.0 + (q.0 - centre.0) * k, centre.1 + (q.1 - centre.1) * k));
+    fill_poly(c, &inner, fill, 1.0, MAP);
+    if MAP.contains(at.0 as i32, at.1 as i32) {
+        c.put(at.0 as i32, at.1 as i32, pal::BLACK);
+    }
+}
+
+/// The cone of a camera's view on the map (pixels of the map): the camera's place, then the places `reach_m` away along the
+/// bearings of its field of view (`fov` degrees round the true bearing `bearing`), the edges first and last and the arc
+/// between them every 3 degrees or less.
+pub fn cone(view: &Geom, lon: f64, lat: f64, bearing: f64, fov: f64, reach_m: f64) -> Vec<(f64, f64)> {
+    let n = ((fov / 3.0).ceil() as usize).max(1);
+    std::iter::once(view.to_px(lon, lat))
+        .chain((0..=n).map(|i| {
+            let (lo, la) = destination(lon, lat, bearing - fov / 2.0 + fov * i as f64 / n as f64, reach_m);
+            view.to_px(lo, la)
+        }))
+        .collect()
+}
+
+/// How far the cone of the rover's view reaches on a map (m): as far as the camera draws the ground, or across the whole map
+/// when that is nearer, and never shorter than `CONE_MIN_PX` (a map of the whole planet still shows which way it looks).
+pub fn cone_reach(view: &Geom) -> f64 {
+    let mpp = view.m_per_px();
+    CAMERA_RANGE_M.min((view.w as f64).hypot(view.h as f64) * mpp).max(CONE_MIN_PX * mpp)
+}
+
+/// The cone (screen pixels, `cone`): filled faintly, its edges in white, the middle of the view dashed.
+fn draw_cone(c: &mut Canvas, pts: &[(f64, f64)]) {
+    if pts.len() < 3 {
+        return;
+    }
+    fill_poly(c, pts, pal::WHITE, CONE_ALPHA, MAP);
+    let (apex, last) = (pts[0], pts[pts.len() - 1]);
+    draw_line(c, apex, pts[1], pal::WHITE, MAP);
+    draw_line(c, apex, last, pal::WHITE, MAP);
+    for w in pts[1..].windows(2) {
+        faint_line(c, w[0], w[1]);
+    }
+    let arc = &pts[1..];
+    let mid = if arc.len() % 2 == 1 { arc[arc.len() / 2] } else { let (a, b) = (arc[arc.len() / 2 - 1], arc[arc.len() / 2]); ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0) };
+    dashed_line(c, apex, mid, pal::WHITE);
+}
+
+/// A dashed line over the map: 4 pixels drawn, 4 left out.
+fn dashed_line(c: &mut Canvas, a: (f64, f64), b: (f64, f64), col: Color) {
+    let Some((p, q)) = clip_segment(a, b, MAP) else { return };
+    let len = (q.0 - p.0).hypot(q.1 - p.1);
+    let n = len.ceil() as usize;
+    for i in 0..n {
+        if (i / 4) % 2 == 0 {
+            let t = i as f64 / len.max(1.0);
+            c.put((p.0 + (q.0 - p.0) * t).round() as i32, (p.1 + (q.1 - p.1) * t).round() as i32, col);
+        }
     }
 }
 

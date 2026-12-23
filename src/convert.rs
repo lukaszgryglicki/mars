@@ -102,7 +102,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Options {
-        Options { budget: mosaic::DEFAULT_BUDGET, jobs: std::thread::available_parallelism().map_or(4, |n| n.get()).min(16), keep_source: false, tile_pixels: u64::MAX }
+        Options { budget: crate::memcap::bytes(), jobs: std::thread::available_parallelism().map_or(4, |n| n.get()).min(16), keep_source: false, tile_pixels: u64::MAX }
     }
 }
 
@@ -1082,16 +1082,26 @@ pub fn command(args: &[String], data: &Path) -> i32 {
         match a.as_str() {
             "--list" => list = true,
             "--keep-source" => opts.keep_source = true,
-            "--budget-gb" | "--jobs" => {
+            "--budget-gb" => {
+                // the memory cap of this command (`--memory-cap`), under its older name
+                match it.next().map(|v| crate::memcap::parse_gb(v)) {
+                    Some(Ok(b)) => opts.budget = b,
+                    Some(Err(e)) => {
+                        eprintln!("convert-data: {}: {}\n\n{}", a, e, crate::cli::USAGE);
+                        return 2;
+                    }
+                    None => {
+                        eprintln!("convert-data: {} needs a number of GB, at least {}\n\n{}", a, crate::memcap::MIN_GB, crate::cli::USAGE);
+                        return 2;
+                    }
+                }
+            }
+            "--jobs" => {
                 let Some(v) = it.next().and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 1.0) else {
                     eprintln!("convert-data: {} needs a number, at least 1\n\n{}", a, crate::cli::USAGE);
                     return 2;
                 };
-                if a == "--jobs" {
-                    opts.jobs = v as usize;
-                } else {
-                    opts.budget = (v * (1u64 << 30) as f64) as u64;
-                }
+                opts.jobs = v as usize;
             }
             o if o.starts_with("--") => {
                 eprintln!("convert-data: unknown option {}\n\n{}", o, crate::cli::USAGE);

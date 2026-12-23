@@ -10,7 +10,7 @@ use crate::clock::et_from_unix;
 use crate::comms::{lag_step, orbiter_bf, orbiter_eq, LinkState, Node};
 use crate::env::{light_value, radiation_usv_h, Env, Site, Surface, P_DATUM, SCALE_HEIGHT_M, SOLAR_CONST};
 use crate::sim::{Stamped, NEVER};
-use crate::telemetry::{rtg_fraction, Pose, Reading, BASE_LOAD_W, NCH, RTG_ELECTRIC_W};
+use crate::telemetry::{rtg_fraction, Pose, Reading, BASE_LOAD_W, NCH};
 use crate::util::*;
 use crate::world;
 
@@ -23,6 +23,40 @@ const THERMOSPHERE_SCALE_M: f64 = 20_000.0;
 /// The dose rate of the cosmic rays in open space over that on the ground at the datum: MSL's RAD measured 1.84 mSv a day in
 /// cruise and 0.64 on the ground (Zeitlin et al. 2013, Hassler et al. 2014).
 const CRUISE_OVER_GROUND: f64 = 1.84 / 0.64;
+
+/// The electric output of an orbiter's own RTG when new, watts. An orbiter carries the rover's cameras, sensors, computers and
+/// radio but no drive, so it needs far less than the rover's 52 kW: its RTG is sized to carry its heaviest load (`load_w` in
+/// the shadow of Mars: the rover's electronics, its attitude control, its relay amplifier and its heaters) with a 5 % margin
+/// after 50 years of decay. Its Pu-238 is as old as the rover's (the same platform, sent together) and decays the same way.
+/// The chemical engines that put it on its orbit only fire to keep it there (station keeping, not under the operator's
+/// control); they burn propellant, not electric power.
+pub fn rtg_new_w(node: Node) -> f64 {
+    match node {
+        Node::Rover => crate::telemetry::RTG_ELECTRIC_W,
+        Node::Lmo => 7_500.0,
+        Node::Mpo => 7_200.0,
+    }
+}
+
+/// The reaction wheels, gyros and star trackers that hold an orbiter's attitude, watts.
+pub const ATTITUDE_W: f64 = 250.0;
+/// The heaters that keep an orbiter's propellant, engines and electronics warm while it is in the shadow of Mars, watts.
+pub const SHADOW_HEATERS_W: f64 = 300.0;
+
+/// The amplifier of an orbiter's relay radio, watts: the polar relay's equipment is less powerful.
+fn relay_amplifier_w(node: Node) -> f64 {
+    match node {
+        Node::Rover => 0.0,
+        Node::Lmo => 600.0,
+        Node::Mpo => 350.0,
+    }
+}
+
+/// What an orbiter uses, watts: the rover's electronics, its attitude control and its relay radio, and its heaters in the
+/// shadow of Mars.
+pub fn load_w(node: Node, sunlit: bool) -> f64 {
+    BASE_LOAD_W + ATTITUDE_W + relay_amplifier_w(node) + if sunlit { 0.0 } else { SHADOW_HEATERS_W }
+}
 
 /// Where an orbiter is at a moment, as its sensors and cameras need it.
 #[derive(Clone, Copy, Debug)]
@@ -107,19 +141,21 @@ pub fn reading(astro: &Astro, chaos: &Chaos, unix: f64, node: Node, link: LinkSt
         ..Env::default()
     };
     let rtg_frac = rtg_fraction(unix - start_e);
+    let pose = Pose { t: unix, lon: f.lon, lat: f.lat, alt: f.alt_m as f32, heading: f.heading_deg as f32, pitch: 0.0, roll: 0.0, speed: (f.speed_kms * 1000.0) as f32, link_up: link.up() };
     Some(Reading {
         t: unix,
-        pose: Pose { t: unix, lon: f.lon, lat: f.lat, alt: f.alt_m as f32, heading: f.heading_deg as f32, pitch: 0.0, roll: 0.0, speed: (f.speed_kms * 1000.0) as f32, link_up: link.up() },
+        pose,
         env,
         sky: crate::env::SkyState { moon_lux: 0.0, ..below.sky },
         link,
         earth_km: link.distance_km,
         slope_deg: 0.0,
-        use_w: BASE_LOAD_W,
-        rtg_w: RTG_ELECTRIC_W * rtg_frac,
+        use_w: load_w(node, f.sunlit),
+        rtg_w: rtg_new_w(node) * rtg_frac,
         rtg_frac,
         health: 100.0,
         odometer: 0.0,
+        gravity: crate::telemetry::gravity_at(&astro.gravity, crate::gravity::Gauge::Orbit, &pose),
     })
 }
 
@@ -183,5 +219,53 @@ impl OrbiterLog {
     pub fn visible(&self, earth: f64) -> &[Stamped<[f32; NCH]>] {
         let n = self.history.partition_point(|s| s.known <= earth);
         &self.history[..n]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::tests::{astro, flat_sim};
+    use crate::telemetry::{RTG_ELECTRIC_W, RTG_HALF_LIFE_YEARS};
+    use crate::chaos::Chaos;
+
+    #[test]
+    fn each_orbiter_runs_on_its_own_smaller_rtg_that_decays_like_the_rovers_and_carries_its_load() {
+        let year = 365.25 * 86_400.0;
+        for node in ORBITERS {
+            let new = rtg_new_w(node);
+            assert!(new < RTG_ELECTRIC_W / 5.0, "{:?}: an orbiter has no drive, so its RTG is far smaller than the rover's: {}", node, new);
+            // the heaviest load (in the shadow) fits with a margin after 50 years of decay
+            let worst = load_w(node, false);
+            assert!(worst > BASE_LOAD_W + ATTITUDE_W, "{:?}: it runs the rover's electronics, its attitude control and its radio", node);
+            assert!(worst < new * rtg_fraction(50.0 * year) * 0.95, "{:?}: {} W against {} W", node, worst, new * rtg_fraction(50.0 * year));
+            assert!(worst - load_w(node, true) == SHADOW_HEATERS_W, "{:?}: the heaters run in the shadow only", node);
+        }
+        assert!(rtg_new_w(Node::Mpo) < rtg_new_w(Node::Lmo) && load_w(Node::Mpo, true) < load_w(Node::Lmo, true), "the polar relay's equipment is less powerful");
+        let Some(a) = astro() else { return };
+        let start = 1_615_356_000.0;
+        let sim = flat_sim(&a, 137.4417, -4.5895, start, Chaos::deterministic());
+        for node in ORBITERS {
+            let (mut lit, mut dark) = (false, false);
+            for (i, age) in [0.0, 10.0 * year, RTG_HALF_LIFE_YEARS * year].into_iter().enumerate() {
+                // across a whole polar orbit (0.75 sol): samples in sunlight and in the shadow of Mars
+                for k in 0..48 {
+                    let t = sim.start_e + age + k as f64 * 1_400.0;
+                    let link = sim.orbiter_link_at(t, node).unwrap();
+                    let r = reading(&a, &sim.chaos, t, node, link, sim.start_e).unwrap();
+                    let f = fix(&a, t, node).unwrap();
+                    assert_eq!(r.rtg_frac, rtg_fraction(t - sim.start_e));
+                    assert_eq!(r.rtg_w, rtg_new_w(node) * r.rtg_frac, "{:?}: its own RTG, decaying with the same Pu-238 clock", node);
+                    assert_eq!(r.use_w, load_w(node, f.sunlit));
+                    let rover_w = RTG_ELECTRIC_W * r.rtg_frac;
+                    assert!(r.rtg_w < rover_w / 5.0 && (i == 2 || r.use_w < r.rtg_w), "{:?} {} {} {}", node, r.use_w, r.rtg_w, rover_w);
+                    if i == 2 {
+                        assert!((r.rtg_w / rtg_new_w(node) - 0.5).abs() < 1e-3, "half the output after a half-life: {}", r.rtg_w);
+                    }
+                    (lit, dark) = (lit || f.sunlit, dark || !f.sunlit);
+                }
+            }
+            assert!(lit && dark, "{:?}: the samples cover both the sunlit and the shadowed part of the orbit", node);
+        }
     }
 }

@@ -3,6 +3,7 @@
 
 use crate::clock;
 use crate::comms::LinkKind;
+use crate::ctx::{Progress, Stage, TileId};
 use crate::env::{dust_class, Env};
 use crate::fx;
 use crate::game::*;
@@ -16,6 +17,7 @@ use crate::telemetry::{ch, Pose, Reading, CHANNELS, NCH};
 use crate::ui::*;
 use crate::units::{fmt_duration, Quantity as Q, Units};
 use crate::util::*;
+use std::sync::Arc;
 
 pub const LIST_SENS: u16 = 1;
 pub const LIST_CHART: u16 = 2;
@@ -154,6 +156,32 @@ pub fn system_pad(c: &mut Canvas, ui: &mut Ui, prefs: &Prefs, paused: Option<boo
     ui.button(c, Rect::new(PAD_X + 156, 2, 32, 16), "SHOT", Act::Key(Key::F(12), Mods::NONE), false);
 }
 
+/// Where the top bar draws the clock of the vehicle on show as the button that turns to the next vehicle (O).
+pub fn vehicle_button(clock: &str) -> Rect {
+    Rect::new(ROVER_CLOCK_X - 3, 1, SMALL.width_of(clock, 1) as i32 + 6, TOP_H - 2)
+}
+
+/// What the message line says of the data made in the background, with how far the first job is (None when nothing
+/// runs): "DATA: CTX E136_N-08 downloading 42% +1" (the tile that goes first, its stage, and how many more there are).
+pub fn busy_badge(jobs: &[(TileId, Arc<Progress>)]) -> Option<(String, f32)> {
+    let (t, p) = jobs.first()?;
+    let what = match p.stage() {
+        Stage::Download => "downloading",
+        Stage::Extract => "unpacking",
+        Stage::Convert => "converting",
+        _ => "queued",
+    };
+    let more = if jobs.len() > 1 { format!(" +{}", jobs.len() - 1) } else { String::new() };
+    Some((format!("DATA: CTX {} {} {:.0}%{}", t.name(), what, p.fraction() * 100.0, more), p.fraction()))
+}
+
+/// The badge of the background work at the right of the first message line, left of "PAUSED" when the game is paused.
+pub fn busy_rect(paused: bool) -> Rect {
+    let w = 244;
+    let right = if paused { W as i32 - 88 } else { W as i32 - 6 };
+    Rect::new(right - w, LOG_Y + 2, w, 15)
+}
+
 pub fn frame(d: &mut Draw, g: &mut Game) {
     let reading = g.reading().cloned();
     let c = &mut *d.c;
@@ -165,10 +193,13 @@ pub fn frame(d: &mut Draw, g: &mut Game) {
     let earth = g.sim.earth_time();
     let view = g.view_time();
     txt(c, 6, 3, &format!("EARTH {}", utc(earth)), pal::TEXT);
-    // the clock of the vehicle on show: a click on it (or O) turns to the next one
+    // the clock of the vehicle on show is a button on every page: a click on it (or O) turns to the next vehicle
     let clock = format!("{} {}", g.vehicle.short(), utc(view));
+    let r = vehicle_button(&clock);
+    c.fill_rect(r.x, r.y, r.w, r.h, if d.ui.hovered(r) { pal::BORDER } else { pal::PANEL });
+    c.frame(r.x, r.y, r.w, r.h, pal::BORDER);
     txt(c, ROVER_CLOCK_X, 3, &clock, if g.on_orbiter() { pal::GREEN } else { pal::AMBER });
-    d.ui.add(Rect::new(ROVER_CLOCK_X - 2, 0, SMALL.width_of(&clock, 1) as i32 + 4, TOP_H - 1), Act::Key(Key::Char('o'), Mods::NONE));
+    d.ui.add(r, Act::Key(Key::Char('o'), Mods::NONE));
     if let Some(r) = &reading {
         let lc = link_colour(r.link.kind);
         let rq = g.radio_of(d.prefs, r.link.quality);
@@ -189,10 +220,24 @@ pub fn frame(d: &mut Draw, g: &mut Game) {
     // message line
     c.fill_rect(0, LOG_Y, W as i32, H as i32 - LOG_Y, pal::PANEL);
     c.hline(0, LOG_Y, W as i32, pal::BORDER);
+    // data made in the background (a CTX tile downloaded or converted): a badge on every page, a click shows the list (F6)
+    let busy = busy_badge(&g.background_jobs()).map(|b| (b, busy_rect(g.paused)));
     let lines = g.sim.log_recent(3);
     for (i, l) in lines.iter().rev().enumerate() {
         let text = format!("{} {}", &utc(l.t)[11..], l.v.text);
-        txt(c, 6, LOG_Y + 2 + i as i32 * 13, &ellipsize(&text, 130), level_colour(l.v.level));
+        let chars = match &busy {
+            Some((_, r)) if i == 0 => ((r.x - 14) / SMALL.w as i32) as usize,
+            _ => 130,
+        };
+        txt(c, 6, LOG_Y + 2 + i as i32 * 13, &ellipsize(&text, chars), level_colour(l.v.level));
+    }
+    if let Some(((text, done), r)) = busy {
+        c.fill_rect(r.x, r.y, r.w, r.h, if d.ui.hovered(r) { pal::BORDER } else { pal::PANEL2 });
+        c.fill_rect(r.x + 1, r.y + r.h - 3, ((r.w - 2) as f32 * done) as i32, 2, pal::CYAN);
+        // the frame pulses while the work goes on, so that a stalled percentage still shows that something runs
+        c.frame(r.x, r.y, r.w, r.h, if (d.t * 2.0) as i64 % 2 == 0 { pal::CYAN } else { pal::BORDER });
+        txt(c, r.x + 4, r.y + 1, &ellipsize(&text, ((r.w - 8) / SMALL.w as i32) as usize), pal::CYAN);
+        d.ui.add(r, Act::Key(Key::F(6), Mods::NONE));
     }
     if g.paused {
         big(c, W as i32 - 8, LOG_Y + 8, "PAUSED", pal::AMBER, 2, Align::Right);
@@ -669,7 +714,11 @@ fn camera_controls(d: &mut Draw, g: &mut Game, reading: &Option<Reading>) {
         d.ui.button(c, Rect::new(x, y0 + 19, w, 16), label, Act::Key(Key::Char(key), Mods::NONE), key == 'a' && g.auto.on);
         x += w + 2;
     }
-    txt(c, x + 6, y0 + 22, "arrows turn  +/- zoom  Shift coarse  Ctrl finest  click AZ/EL/FOV to type", pal::DIM);
+    // the vehicle the operator looks through, on every vehicle: the rover and the two relay orbiters
+    d.ui.button(c, Rect::new(x, y0 + 19, 64, 16), "O NEXT VEH", Act::Key(Key::Char('o'), Mods::NONE), false);
+    d.ui.button(c, Rect::new(x + 66, y0 + 19, 54, 16), "PREV VEH", Act::Key(Key::Char('o'), Mods::SHIFT), false);
+    x += 122;
+    txt(c, x + 6, y0 + 22, "arrows turn  Shift big  Ctrl tiny  click AZ/EL/FOV: type", pal::DIM);
     let p = g.sim.view_pose();
     d.ui.add(Rect::new(0, y0 + 38, W as i32, 14), Act::Key(Key::Char('e'), Mods::NONE));
     let line = match g.orbiter_fix() {
@@ -684,9 +733,8 @@ fn camera_controls(d: &mut Draw, g: &mut Game, reading: &Option<Reading>) {
     let (w, wd) = (176, 116);
     let by = y0 + 67;
     if g.on_orbiter() {
-        let text = format!("VIEWER ONLY: {} KEEPS TO ITS ORBIT, TAKES NO COMMANDS   SHIFT+O PREVIOUS", g.vehicle.short());
-        d.ui.button(c, Rect::new(2, by, 66, 16), "O NEXT", Act::Key(Key::Char('o'), Mods::NONE), false);
-        txt(c, 74, by + 3, &text, pal::GREEN);
+        let text = format!("VIEWER ONLY: {} KEEPS TO ITS ORBIT, TAKES NO COMMANDS (O: NEXT VEHICLE)", g.vehicle.short());
+        txt(c, 6, by + 3, &text, pal::GREEN);
     } else {
         d.ui.button(c, Rect::new(2, by, w, 16), &format!("W add waypoint {:.0} m ahead", ahead), Act::Key(Key::Char('w'), Mods::NONE), false);
         d.ui.button(c, Rect::new(2 + w + 4, by, wd, 16), &format!("D distance {:.0} m", ahead), Act::Key(Key::Char('d'), Mods::NONE), false);
@@ -795,7 +843,7 @@ pub fn sensors(d: &mut Draw, g: &mut Game) {
     let values = r.values();
     let left = Rect::new(4, CONTENT_Y + 6, 400, 508);
     panel(c, left, &format!("{} SENSOR READINGS (as received)", g.vehicle.short()));
-    let row_h = 14;
+    let row_h = ((left.h - 12) / NCH as i32).min(14);
     for i in 0..NCH {
         let y = left.y + 8 + i as i32 * row_h;
         let rect = Rect::new(left.x + 2, y - 1, left.w - 4, row_h);
@@ -803,7 +851,11 @@ pub fn sensors(d: &mut Draw, g: &mut Game) {
             c.fill_rect(rect.x, rect.y, rect.w, rect.h, pal::PANEL2);
         }
         d.ui.add(rect, Act::Row(LIST_SENS, i));
-        txt(c, left.x + 8, y, CHANNELS[i].name, if i == g.sens_sel { pal::WHITE } else { pal::DIM });
+        let name = match i {
+            ch::HEALTH if g.on_orbiter() => format!("{} health", g.vehicle.short()),
+            _ => CHANNELS[i].name.to_string(),
+        };
+        txt(c, left.x + 8, y, &name, if i == g.sens_sel { pal::WHITE } else { pal::DIM });
         // the RTG readings are shown at full precision, as on the system page: the stored sample would round their decay away
         let v = match i {
             ch::POWER_RTG => r.rtg_w,

@@ -262,9 +262,10 @@ pub fn charts(d: &mut Draw, g: &mut Game) {
     let c = &mut *d.c;
     c.fill_rect(0, CONTENT_Y, W as i32, CONTENT_H, pal::BG);
     panel(c, LIST, &format!("{} CHANNELS", g.vehicle.short()));
+    let row_h = ((LIST.h - 12) / NCH as i32).min(14);
     for (i, channel) in CHANNELS.iter().enumerate().take(NCH) {
-        let y = LIST.y + 8 + i as i32 * 14;
-        let r = Rect::new(LIST.x + 2, y - 1, LIST.w - 4, 14);
+        let y = LIST.y + 8 + i as i32 * row_h;
+        let r = Rect::new(LIST.x + 2, y - 1, LIST.w - 4, row_h);
         if i == g.chart.sel {
             c.fill_rect(r.x, r.y, r.w, r.h, pal::PANEL2);
         }

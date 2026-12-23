@@ -304,6 +304,10 @@ pub struct Rover {
     pub thaw: f64,
     /// The cell of the ground where the crust was last looked at (saved with the game, see `save::Held`).
     pub(crate) crust_cell: Option<(i64, i64)>,
+    /// The pull of gravity where the rover is, m/s^2: what its gravimeter read at the last sensor sample (held in between,
+    /// like `frost`; a loaded game takes it from its last sample). The drive works with it: what a climb takes, how far
+    /// the rover needs to stop on the way down.
+    pub g: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -340,9 +344,17 @@ impl Rover {
             frost: 0.0,
             thaw: 0.0,
             crust_cell: None,
+            g: MARS_G,
         };
         r.settle(g);
         r
+    }
+
+    /// Takes the gravimeter's reading of a sensor sample (one that is not a number leaves the pull as it was).
+    pub fn hold_gravity(&mut self, g: f32) {
+        if g.is_finite() && g > 0.0 {
+            self.g = g as f64;
+        }
     }
 
     /// What the ground may be like for the rover now.
@@ -402,9 +414,10 @@ impl Rover {
         (worst, at)
     }
 
-    /// Highest speed from which the rover can still stop inside its sensing range.
-    pub fn safe_speed(sensing_m: f64, mat: u8, slope_down_deg: f64) -> f64 {
-        let a = 1.5 * traction(mat) - MARS_G * slope_down_deg.max(0.0).to_radians().sin() * 0.5;
+    /// Highest speed from which the rover can still stop inside its sensing range, where gravity pulls with `g` (m/s^2):
+    /// on the way down it pulls the rover on while the brakes hold it back.
+    pub fn safe_speed(sensing_m: f64, mat: u8, slope_down_deg: f64, g: f64) -> f64 {
+        let a = 1.5 * traction(mat) - g * slope_down_deg.max(0.0).to_radians().sin() * 0.5;
         (2.0 * a.max(0.25) * sensing_m).sqrt().min(MAX_SPEED_MS)
     }
 
@@ -470,7 +483,7 @@ impl Rover {
         let up = here.along.atan() / DEG;
         let health_k = 0.4 + 0.6 * (self.health / 100.0).clamp(0.0, 1.0);
         let mut v_t = cmd_speed.min(if ctx.low_range { LOW_RANGE_SPEED_MS } else { MAX_SPEED_MS }) * health_k;
-        v_t = v_t.min(Self::safe_speed(ctx.sensing_m, mat, (-up).max(0.0)));
+        v_t = v_t.min(Self::safe_speed(ctx.sensing_m, mat, (-up).max(0.0), self.g));
         if mat == MAT_SAND {
             v_t = v_t.min(3.6);
         }
@@ -481,7 +494,7 @@ impl Rover {
         v_t = v_t.max(CREEP_MS.min(flat_speed));
         // power: what the RTGs leave after the base load
         let avail = (ctx.rtg_w - BASE_LOAD_W).max(500.0);
-        let force = MASS_KG * MARS_G * (rolling_resistance(mat) * up.to_radians().cos() + up.to_radians().sin());
+        let force = MASS_KG * self.g * (rolling_resistance(mat) * up.to_radians().cos() + up.to_radians().sin());
         if force > 1.0 {
             v_t = v_t.min(avail * 0.55 / force);
         }
@@ -502,7 +515,7 @@ impl Rover {
         // wheels slip when the climb is beyond the limit: no progress, and after a while the rover gives up
         if climbing_too_steep {
             self.struggle += dt * (1.0 + (up - limit) / 4.0);
-            self.power_use_w = BASE_LOAD_W + drive_power_w(MASS_KG, 0.5, up, rolling_resistance(mat)).min(avail);
+            self.power_use_w = BASE_LOAD_W + drive_power_w(MASS_KG, self.g, 0.5, up, rolling_resistance(mat)).min(avail);
             if self.struggle >= GIVE_UP_S {
                 self.halt();
                 self.settle(g);
@@ -551,7 +564,7 @@ impl Rover {
                 }
             }
         }
-        let p_drive = drive_power_w(MASS_KG, self.speed, up, rolling_resistance(mat));
+        let p_drive = drive_power_w(MASS_KG, self.g, self.speed, up, rolling_resistance(mat));
         self.power_use_w = BASE_LOAD_W + p_drive.min(avail);
         DriveOutcome::Driving
     }
@@ -829,10 +842,42 @@ mod tests {
 
     #[test]
     fn stopping_distance_bounds_the_speed() {
-        assert!(Rover::safe_speed(20.0, MAT_ROCK, 0.0) > Rover::safe_speed(20.0, MAT_SAND, 0.0));
-        assert!(Rover::safe_speed(8.0, MAT_REGOLITH, 0.0) < Rover::safe_speed(20.0, MAT_REGOLITH, 0.0));
-        assert!(Rover::safe_speed(20.0, MAT_REGOLITH, 25.0) < Rover::safe_speed(20.0, MAT_REGOLITH, 0.0));
-        assert!(Rover::safe_speed(1000.0, MAT_ROCK, 0.0) <= MAX_SPEED_MS);
+        let g = MARS_G;
+        assert!(Rover::safe_speed(20.0, MAT_ROCK, 0.0, g) > Rover::safe_speed(20.0, MAT_SAND, 0.0, g));
+        assert!(Rover::safe_speed(8.0, MAT_REGOLITH, 0.0, g) < Rover::safe_speed(20.0, MAT_REGOLITH, 0.0, g));
+        assert!(Rover::safe_speed(20.0, MAT_REGOLITH, 25.0, g) < Rover::safe_speed(20.0, MAT_REGOLITH, 0.0, g));
+        assert!(Rover::safe_speed(1000.0, MAT_ROCK, 0.0, g) <= MAX_SPEED_MS);
+    }
+
+    #[test]
+    fn the_pull_of_gravity_where_the_rover_is_sets_what_a_climb_takes_and_how_fast_it_may_go_down() {
+        let g = FnGround::flat(10.0, 0.0, 0.0);
+        let chaos = Chaos::deterministic();
+        let ctx = DriveCtx { ground: &g, chaos: &chaos, rtg_w: BASE_LOAD_W + 3000.0, sensing_m: 20.0, low_range: false };
+        // with power to spare for 3 kW only, the speed is what the power can push against gravity: by the poles (3.758 m/s^2)
+        // slower than on top of Olympus Mons (3.661)
+        let top = |pull: f32| {
+            let mut r = Rover::new(&g, 0.0, 0.0, 0.0);
+            r.hold_gravity(pull);
+            let mut vmax = 0.0f64;
+            for _ in 0..1200 {
+                r.drive_step(0.1, (0.0, 500.0), MAX_SPEED_MS, &ctx);
+                vmax = vmax.max(r.speed);
+            }
+            vmax
+        };
+        let (pole, summit) = (top(3.758), top(3.661));
+        assert!((summit / pole - 3.758 / 3.661).abs() < 2e-3, "the speed goes with 1/g: {} {}", pole, summit);
+        // on the way down gravity pulls the rover on while it brakes: where it pulls harder the rover goes down slower
+        assert!(Rover::safe_speed(20.0, MAT_REGOLITH, 12.0, 3.758) < Rover::safe_speed(20.0, MAT_REGOLITH, 12.0, 3.661));
+        assert_eq!(Rover::safe_speed(20.0, MAT_REGOLITH, 0.0, 3.758), Rover::safe_speed(20.0, MAT_REGOLITH, 0.0, 3.661), "not on the flat");
+        // a reading that is not a number (or none) leaves the pull as it was
+        let mut r = Rover::new(&g, 0.0, 0.0, 0.0);
+        assert_eq!(r.g, MARS_G);
+        r.hold_gravity(3.7);
+        r.hold_gravity(f32::NAN);
+        r.hold_gravity(0.0);
+        assert_eq!(r.g, 3.7f32 as f64);
     }
 
     fn climbs(lim: &Limits) -> [f64; 4] {

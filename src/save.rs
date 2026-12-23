@@ -287,6 +287,12 @@ impl Sim {
         if st.held.is_none() {
             sim.hold_last_sample();
         }
+        // a save holds no gravity: it is worked out again from the positions, and the rover holds what its last sample read
+        let astro = sim.astro.clone();
+        regravitate(&astro.gravity, crate::gravity::Gauge::Ground, &mut sim.history);
+        if let Some(last) = sim.history.last() {
+            sim.rover.hold_gravity(last.v[ch::GRAVITY]);
+        }
         // the link was down when the game was saved and is up now: what was stored arrives before anything new is stamped
         if sim.link.up() && sim.has_unsent() {
             sim.flush_downlink(sim.earth);
@@ -300,7 +306,9 @@ impl Sim {
                     link.owlt_s += lag - link.delay_s;
                     link.delay_s = lag;
                     let unsent = first_pending(&o.history.iter().map(|s| s.known).collect::<Vec<_>>());
-                    let mut log = OrbiterLog { node: o.node, history: o.history, unsent, link, link_t: o.link_t, lag_goal, next_sample_t: o.next_sample_t };
+                    let mut history = o.history;
+                    regravitate(&astro.gravity, crate::gravity::Gauge::Orbit, &mut history);
+                    let mut log = OrbiterLog { node: o.node, history, unsent, link, link_t: o.link_t, lag_goal, next_sample_t: o.next_sample_t };
                     // as for the rover: stored data whose way is open now arrive before anything new
                     log.flush(sim.earth);
                     sim.orbiters.push(log);
@@ -647,7 +655,7 @@ pub fn encode(s: &SimState) -> Vec<u8> {
     for h in &s.history {
         w.f64(h.t);
         w.f64(h.known);
-        for &v in h.v.iter() {
+        for &v in h.v[..SAVED].iter() {
             w.f32(v);
         }
     }
@@ -780,7 +788,7 @@ fn put_orbiters(w: &mut W, orbiters: &Option<Vec<OrbiterState>>) {
         for h in &o.history {
             w.f64(h.t);
             w.f64(h.known);
-            for &v in h.v.iter() {
+            for &v in h.v[..SAVED].iter() {
                 w.f32(v);
             }
         }
@@ -800,19 +808,43 @@ fn get_orbiters(r: &mut R) -> Res<Option<Vec<OrbiterState>>> {
             _ => return Err("damaged save: not an orbiter".to_string()),
         };
         let (next_sample_t, link_t, lag, goal) = (r.f64()?, r.f64()?, r.f64()?, r.f64()?);
-        let nh = r.len(16 + 4 * NCH)?;
+        let nh = r.len(16 + 4 * SAVED)?;
         let mut history = Vec::with_capacity(nh);
         for _ in 0..nh {
             let (t, known) = (r.f64()?, r.f64()?);
-            let mut v = [0f32; NCH];
-            for x in v.iter_mut() {
-                *x = r.f32()?;
-            }
+            let v = get_sample(r)?;
             history.push(Stamped { t, known, v });
         }
         list.push(OrbiterState { node, history, next_sample_t, link_t, lag: (lag, goal) });
     }
     Ok(Some(list))
+}
+
+/// The channels of one sample that a save holds (`SAVED`); the gravity is worked out again by `Sim::restore`.
+fn get_sample(r: &mut R) -> Res<[f32; NCH]> {
+    let mut v = [f32::NAN; NCH];
+    for x in v[..SAVED].iter_mut() {
+        *x = r.f32()?;
+    }
+    Ok(v)
+}
+
+/// The gravimeter's reading of every sample of a history, from its position (see `telemetry::gravity_of`): what a save
+/// does not hold. A rover that stands still has many samples at one place; they are worked out once.
+fn regravitate(field: &crate::gravity::Field, gauge: crate::gravity::Gauge, history: &mut [Stamped<[f32; NCH]>]) {
+    use rayon::prelude::*;
+    history.par_chunks_mut(256).for_each(|part| {
+        let mut last: Option<([u32; 3], f32)> = None;
+        for s in part.iter_mut() {
+            let key = [s.v[ch::LON].to_bits(), s.v[ch::LAT].to_bits(), s.v[ch::ALTITUDE].to_bits()];
+            let g = match last {
+                Some((k, g)) if k == key => g,
+                _ => gravity_of(field, gauge, &s.v),
+            };
+            last = Some((key, g));
+            s.v[ch::GRAVITY] = g;
+        }
+    });
 }
 
 pub fn decode(bytes: &[u8]) -> Res<SimState> {
@@ -893,14 +925,11 @@ pub fn decode(bytes: &[u8]) -> Res<SimState> {
     let [inflight, queue, seen, ignored] = lists;
     let has_exec = r.bool()?;
     let (ec, ew) = (r.u32()? as usize, r.u32()? as usize);
-    let nh = r.len(16 + 4 * NCH)?;
+    let nh = r.len(16 + 4 * SAVED)?;
     let mut history = Vec::with_capacity(nh);
     for _ in 0..nh {
         let (t, known) = (r.f64()?, r.f64()?);
-        let mut v = [0.0f32; NCH];
-        for x in v.iter_mut() {
-            *x = r.f32()?;
-        }
+        let v = get_sample(&mut r)?;
         history.push(Stamped { t, known, v });
     }
     let np = r.len(53)?;
@@ -1323,6 +1352,22 @@ mod tests {
         assert_eq!(b.log.len(), sim.log.len());
         assert_eq!(b.track.len(), sim.track.len());
         assert!((b.rover().odometer - sim.rover().odometer).abs() < 1e-9);
+        // the save holds no gravity (35 channels a sample): it is worked out again from the positions, the same to the bit,
+        // for the rover and the orbiters, and the rover drives on with the pull its last sample read
+        let g = |s: &Stamped<[f32; NCH]>| s.v[ch::GRAVITY];
+        assert!(sim.history.iter().all(|s| (3.6..3.8).contains(&g(s))), "the rover's gravimeter reads about 3.7 m/s^2");
+        assert!(b.history.iter().zip(&sim.history).all(|(p, q)| g(p).to_bits() == g(q).to_bits()));
+        for (o, p) in b.orbiters.iter().zip(&sim.orbiters) {
+            assert!(o.history.iter().zip(&p.history).all(|(x, y)| g(x).to_bits() == g(y).to_bits() && (0.05..3.2).contains(&g(x))), "{:?}", o.node);
+        }
+        assert!(b.rover().g == sim.rover().g && b.rover().g == g(sim.history.last().unwrap()) as f64 && sim.rover().g != MARS_G, "{} {}", b.rover().g, sim.rover().g);
+        let bytes = encode(&sim.state());
+        let samples = sim.history.len() + sim.orbiters.iter().map(|o| o.history.len()).sum::<usize>();
+        let mut fewer = sim.state();
+        for s in fewer.history.iter_mut() {
+            s.v[ch::GRAVITY] = 1.0;
+        }
+        assert_eq!(encode(&fewer), bytes, "the gravity of a sample is not written ({} samples)", samples);
         // both continue identically (flat ground, level 0)
         for _ in 0..(2 * 1700) {
             sim.update(0.5);

@@ -34,6 +34,7 @@ const ITEMS: &[Item] = &[
     Item { what: "Triton", files: &["spice/nep097.bsp"], gb: 0.105, without: Some("Triton is not in the sky") },
     Item { what: "largest asteroids", files: &["spice/codes_300ast_20100725.bsp"], gb: 0.062, without: Some("Ceres, Vesta, Pallas, Juno and Hygiea are not in the sky") },
     Item { what: "galaxies and nebulae", files: &[crate::stars::NGC_CSV], gb: 0.004, without: Some("no galaxies, nebulae or clusters to find with K") },
+    Item { what: "gravity field", files: &[crate::gravity::FILE], gb: 0.001, without: Some("the gravimeters read a smooth planet (the flattening only: no Tharsis, no mascons) and the drive works with it") },
     Item { what: "faces of the bodies", files: &["bodies/maps/bodies.json"], gb: 3.8, without: Some("the Sun, the planets and the moons are plain discs at the highest zoom (`make data` fetches the pictures, `make bodies` makes the maps)") },
 ];
 
@@ -172,7 +173,7 @@ mod tests {
         // everything, and then a tool that is not there
         for f in [MDIM_FILE, THEMIS_DAY_FILE, THEMIS_NIGHT_FILE, MILKYWAY_FILE, "objects/mars-sites.json", "spice/jup365.bsp", "spice/sat441.bsp", "bodies/maps/bodies.json"]
             .into_iter()
-            .chain(["spice/plu060.bsp", "spice/ura184_part-3.bsp", "spice/nep097.bsp", "spice/codes_300ast_20100725.bsp", crate::stars::NGC_CSV])
+            .chain(["spice/plu060.bsp", "spice/ura184_part-3.bsp", "spice/nep097.bsp", "spice/codes_300ast_20100725.bsp", crate::stars::NGC_CSV, crate::gravity::FILE])
         {
             put(&dir, f);
         }

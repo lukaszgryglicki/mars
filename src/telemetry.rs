@@ -95,9 +95,14 @@ pub mod ch {
     pub const LINK_Q: usize = 32;
     pub const SUN_ELEV: usize = 33;
     pub const HEALTH: usize = 34;
+    /// Worked out from the position of the sample (`gravity::Field::reading`), so a save does not hold it (`SAVED`).
+    pub const GRAVITY: usize = 35;
 }
 
-pub const NCH: usize = 35;
+pub const NCH: usize = 36;
+/// The channels a save holds of each sample: all but the last, the gravity, which is worked out again from the position
+/// when the save is loaded (the saves of every version hold these 35).
+pub const SAVED: usize = 35;
 
 pub struct ChannelDef {
     pub name: &'static str,
@@ -147,6 +152,7 @@ pub static CHANNELS: [ChannelDef; NCH] = [
     d("Link quality", "%", None, 0),
     d("Sun elevation", "°", None, 1),
     d("Rover health", "%", None, 0),
+    d("Gravity", "m/s²", Some(Quantity::Gravity), 6),
 ];
 
 impl ChannelDef {
@@ -177,6 +183,19 @@ pub struct Reading {
     pub health: f32,
     /// Metres driven since the start, as of the moment of the reading.
     pub odometer: f64,
+    /// What the gravimeter reads, m/s^2 (`gravity_of` the sample's position).
+    pub gravity: f32,
+}
+
+/// What the gravimeter of a sample reads, from its longitude, latitude and height: the rover's is on the ground, an
+/// orbiter's in orbit. The same values as the sample holds, so that a loaded save gets back exactly what was measured.
+pub fn gravity_of(field: &crate::gravity::Field, gauge: crate::gravity::Gauge, v: &[f32; NCH]) -> f32 {
+    field.reading(gauge, v[ch::LON], v[ch::LAT], v[ch::ALTITUDE])
+}
+
+/// What the gravimeter reads at a pose (as `gravity_of` its sample).
+pub fn gravity_at(field: &crate::gravity::Field, gauge: crate::gravity::Gauge, pose: &Pose) -> f32 {
+    field.reading(gauge, pose.lon as f32, pose.lat as f32, pose.alt)
 }
 
 impl Reading {
@@ -219,16 +238,17 @@ impl Reading {
         v[ch::LINK_Q] = self.link.quality * 100.0;
         v[ch::SUN_ELEV] = self.sky.sun_el.to_degrees() as f32;
         v[ch::HEALTH] = self.health;
+        v[ch::GRAVITY] = self.gravity;
         v
     }
 }
 
-/// Power drawn by driving (watts) at a speed on a slope for a surface class; `eta` is the drivetrain efficiency.
-pub fn drive_power_w(mass_kg: f64, speed: f64, slope_deg: f64, rolling_res: f64) -> f64 {
+/// Power drawn by driving (watts) at a speed on a slope for a surface class, where gravity pulls with `g` (m/s^2).
+pub fn drive_power_w(mass_kg: f64, g: f64, speed: f64, slope_deg: f64, rolling_res: f64) -> f64 {
     let th = slope_deg.to_radians();
-    let force = mass_kg * crate::util::MARS_G * (rolling_res * th.cos() + th.sin());
+    let force = mass_kg * g * (rolling_res * th.cos() + th.sin());
     // going downhill recovers little: the wheels still draw a small holding power
-    (force.max(0.12 * mass_kg * crate::util::MARS_G * rolling_res) * speed.abs() / 0.55).max(0.0)
+    (force.max(0.12 * mass_kg * g * rolling_res) * speed.abs() / 0.55).max(0.0)
 }
 
 #[cfg(test)]
@@ -261,16 +281,20 @@ mod tests {
     }
 
     #[test]
-    fn driving_power_scales_with_speed_slope_and_surface() {
-        let flat = drive_power_w(2400.0, 6.94, 0.0, 0.12);
+    fn driving_power_scales_with_speed_slope_surface_and_gravity() {
+        let g = crate::util::MARS_G;
+        let flat = drive_power_w(2400.0, g, 6.94, 0.0, 0.12);
         assert!(flat > 10_000.0 && flat < 20_000.0, "{}", flat);
-        let hill = drive_power_w(2400.0, 6.94, 20.0, 0.12);
+        let hill = drive_power_w(2400.0, g, 6.94, 20.0, 0.12);
         assert!(hill > 3.0 * flat, "{} vs {}", hill, flat);
-        let sand = drive_power_w(2400.0, 6.94, 0.0, 0.3);
+        let sand = drive_power_w(2400.0, g, 6.94, 0.0, 0.3);
         assert!(sand > 2.0 * flat);
-        assert!(drive_power_w(2400.0, 0.0, 10.0, 0.12) == 0.0);
+        assert!(drive_power_w(2400.0, g, 0.0, 10.0, 0.12) == 0.0);
         // downhill needs far less than uphill
-        assert!(drive_power_w(2400.0, 5.0, -15.0, 0.12) < drive_power_w(2400.0, 5.0, 15.0, 0.12) / 3.0);
+        assert!(drive_power_w(2400.0, g, 5.0, -15.0, 0.12) < drive_power_w(2400.0, g, 5.0, 15.0, 0.12) / 3.0);
+        // the same climb takes more where gravity pulls harder (the poles against the top of Olympus Mons)
+        let (pole, summit) = (drive_power_w(2400.0, 3.758, 5.0, 12.0, 0.12), drive_power_w(2400.0, 3.661, 5.0, 12.0, 0.12));
+        assert!((pole / summit - 3.758 / 3.661).abs() < 1e-12, "{} {}", pole, summit);
     }
 
     #[test]
@@ -279,7 +303,7 @@ mod tests {
         use crate::terrain::{MAT_REGOLITH, MAT_ROCK, MAT_SAND};
         // the electronics (3.6 kW) and the drive take what the RTG gives; on firm ground at 25 km/h that is about 22 kW, so the
         // base load is not to be "corrected" to a fixed 20 kW (that would leave too little for the drive)
-        let total = |mat| BASE_LOAD_W + drive_power_w(MASS_KG, MAX_SPEED_MS, 0.0, rolling_resistance(mat));
+        let total = |mat| BASE_LOAD_W + drive_power_w(MASS_KG, crate::util::MARS_G, MAX_SPEED_MS, 0.0, rolling_resistance(mat));
         let (regolith, rock, sand) = (total(MAT_REGOLITH), total(MAT_ROCK), total(MAT_SAND));
         assert!((19_000.0..24_000.0).contains(&regolith), "{}", regolith);
         assert!(rock > BASE_LOAD_W && rock < regolith, "{} {}", rock, regolith);

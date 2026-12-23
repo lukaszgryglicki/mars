@@ -693,6 +693,7 @@ impl Sim {
             rtg_frac,
             health: rp.health,
             odometer: self.odometer_at(t),
+            gravity: gravity_at(&self.astro.gravity, crate::gravity::Gauge::Ground, &rp.pose),
         })
     }
 
@@ -712,11 +713,12 @@ impl Sim {
     }
 
     /// The sensors at rover time `t`. What they say about the ground (a slab of dry ice, how fast it thaws) is also what
-    /// the wheels feel, so the rover is told as well.
+    /// the wheels feel, so the rover is told as well; so is the pull of gravity there, which the drive works with.
     fn sample_reading(&mut self, t: f64, rp: &RingPt) -> Option<Reading> {
         let r = self.reading_for(t, rp, self.link)?;
         self.tau = r.env.tau;
         self.hold_ice(&r.env);
+        self.rover.hold_gravity(r.gravity);
         Some(r)
     }
 

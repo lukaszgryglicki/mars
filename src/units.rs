@@ -5,6 +5,9 @@
 
 use crate::util::*;
 
+/// How many quantities there are.
+pub const NQ: usize = 15;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Quantity {
     Temperature,
@@ -21,10 +24,11 @@ pub enum Quantity {
     Power,
     Slope,
     Fraction,
+    Gravity,
 }
 
 impl Quantity {
-    pub const ALL: [Quantity; 14] = [
+    pub const ALL: [Quantity; NQ] = [
         Quantity::Temperature,
         Quantity::Pressure,
         Quantity::WindSpeed,
@@ -39,6 +43,7 @@ impl Quantity {
         Quantity::Power,
         Quantity::Slope,
         Quantity::Fraction,
+        Quantity::Gravity,
     ];
 
     pub fn name(self) -> &'static str {
@@ -57,6 +62,7 @@ impl Quantity {
             Quantity::Power => "Power",
             Quantity::Slope => "Slope",
             Quantity::Fraction => "Gas fractions",
+            Quantity::Gravity => "Gravity",
         }
     }
 }
@@ -281,6 +287,13 @@ const FRACTION: &[UnitDef] = &[
     u("ppm", "ppm", Conv::Lin(1e6, 0.0), Fit::Fixed, 3),
     u("fraction", "", Conv::Lin(1.0, 0.0), Fit::Fixed, 4),
 ];
+/// Seven significant digits: what changes as the rover drives (a few parts in a million for a metre of height).
+const GRAVITY: &[UnitDef] = &[
+    u("m/s²", "m/s²", Conv::Lin(1.0, 0.0), Fit::Fixed, 7),
+    u("mGal", "mGal", Conv::Lin(1e5, 0.0), Fit::Fixed, 7),
+    u("g (Earth)", "g", Conv::Lin(1.0 / 9.806_65, 0.0), Fit::Fixed, 7),
+    u("ft/s²", "ft/s²", Conv::Lin(3.280_839_895, 0.0), Fit::Fixed, 7),
+];
 
 fn options(q: Quantity) -> &'static [UnitDef] {
     match q {
@@ -298,6 +311,7 @@ fn options(q: Quantity) -> &'static [UnitDef] {
         Quantity::Power => POWER,
         Quantity::Slope => SLOPE,
         Quantity::Fraction => FRACTION,
+        Quantity::Gravity => GRAVITY,
     }
 }
 
@@ -318,6 +332,7 @@ fn defaults(q: Quantity) -> [usize; 3] {
         Quantity::Power => [0, 1, 2],
         Quantity::Slope => [0, 1, 0],
         Quantity::Fraction => [0, 0, 2],
+        Quantity::Gravity => [0, 3, 0],
     }
 }
 
@@ -368,13 +383,13 @@ pub fn sig_text(x: f64, sig: usize) -> String {
 #[derive(Clone, Debug)]
 pub struct Units {
     system: System,
-    over: [Option<u8>; 14],
+    over: [Option<u8>; NQ],
     coord: CoordStyle,
 }
 
 impl Default for Units {
     fn default() -> Self {
-        Units { system: System::Metric, over: [None; 14], coord: CoordStyle::Dms }
+        Units { system: System::Metric, over: [None; NQ], coord: CoordStyle::Dms }
     }
 }
 
@@ -390,7 +405,7 @@ impl Units {
     /// Switching the system drops the per-quantity overrides.
     pub fn set_system(&mut self, s: System) {
         self.system = s;
-        self.over = [None; 14];
+        self.over = [None; NQ];
     }
 
     pub fn cycle_system(&mut self) {

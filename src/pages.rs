@@ -407,13 +407,19 @@ fn camera_overlay(d: &mut Draw, g: &mut Game, reading: &Option<Reading>, pic: Re
         c.text_shadow(pic.x + 22, pic.y + 50, &text, if q < 0.2 { pal::RED } else { pal::AMBER }, &SMALL);
     }
     let mut line = pic.y + 63;
-    if g.auto.on && !g.on_orbiter() {
-        c.text_shadow(pic.x + 22, line, &format!("AUTO CAMERA: {}", g.auto.status()), pal::CYAN, &SMALL);
+    if g.auto.on {
+        let status = if g.following().is_some() { "WAITS WHILE THE CAMERA FOLLOWS ITS TARGET".to_string() } else { g.auto.status() };
+        c.text_shadow(pic.x + 22, line, &format!("AUTO CAMERA: {}", status), pal::CYAN, &SMALL);
         line += 13;
     }
-    if let Some(name) = g.tracking() {
-        c.text_shadow(pic.x + 22, line, &format!("TRACKING {}", name.to_uppercase()), pal::CYAN, &SMALL);
+    if let Some(t) = g.target() {
+        let (text, col) = match g.following() {
+            Some(_) => (format!("FOLLOWING {}  (F STOPS)", t.label()), pal::CYAN),
+            None => (format!("TARGET {}  (F FOLLOWS IT)", t.label()), pal::TEXT),
+        };
+        c.text_shadow(pic.x + 22, line, &text, col, &SMALL);
     }
+    target_mark(c, g, pic);
     if g.on_orbiter() {
         orbit_overlay(c, g, reading, pic, &d.prefs.units);
         picture_key(c, g, pic);
@@ -450,6 +456,22 @@ fn camera_overlay(d: &mut Draw, g: &mut Game, reading: &Option<Reading>, pic: Re
     }
     if g.cam.labels && g.cam.mode.is_light() {
         sky_labels(c, g, pic);
+    }
+}
+
+/// The target (C, K) where it is in the picture: the corners of a square round it.
+fn target_mark(c: &mut Canvas, g: &Game, pic: Rect) {
+    let (Some(t), Some(shot)) = (g.target(), g.sky_shot.as_ref()) else { return };
+    let Ok((dir, _)) = g.target_dir(t) else { return };
+    let proj = Projector::new(shot.az * DEG, shot.el * DEG, shot.fov * DEG, pic.w as usize, pic.h as usize).rolled(shot.roll * DEG);
+    let Some((x, y)) = proj.project(dir) else { return };
+    if x < 0.0 || y < 40.0 || x >= pic.w as f64 || y >= pic.h as f64 {
+        return;
+    }
+    let (x, y) = (pic.x + x as i32, pic.y + y as i32);
+    for (sx, sy) in [(-1, -1), (1, -1), (1, 1), (-1, 1)] {
+        c.hline(if sx < 0 { x - 12 } else { x + 8 }, y + 12 * sy, 5, pal::MAGENTA);
+        c.vline(x + 12 * sx, if sy < 0 { y - 12 } else { y + 8 }, 5, pal::MAGENTA);
     }
 }
 
@@ -573,7 +595,7 @@ fn free_row(placed: &[Rect], x: i32, y: i32, w: i32, top: i32, bottom: i32) -> i
 /// relay orbiter. Anything behind a hill is left out. The sky is that of the picture, not of the camera controls.
 fn sky_labels(c: &mut Canvas, g: &Game, pic: Rect) {
     let (Some(img), Some(shot)) = (g.picture.as_ref(), g.sky_shot.as_ref()) else { return };
-    let proj = Projector::new(shot.az * DEG, shot.el * DEG, shot.fov * DEG, pic.w as usize, pic.h as usize);
+    let proj = Projector::new(shot.az * DEG, shot.el * DEG, shot.fov * DEG, pic.w as usize, pic.h as usize).rolled(shot.roll * DEG);
     let mut placed: Vec<Rect> = Vec::new();
     for b in &shot.bodies {
         let Some((px, py)) = proj.project(b.dir) else { continue };
@@ -635,7 +657,7 @@ fn mark_at(cam: &CameraView, rel: V3, pic: Rect) -> Option<(i32, i32, f64)> {
     }
     // the picture is drawn on a round planet: far ground, and a mark on it, sinks below the straight line
     let seen = V3::new(rel.x, rel.y, rel.z - sag(rel.x.hypot(rel.y)));
-    let proj = Projector::new(cam.az * DEG, cam.el * DEG, cam.fov * DEG, pic.w as usize, pic.h as usize);
+    let proj = Projector::new(cam.az * DEG, cam.el * DEG, cam.fov * DEG, pic.w as usize, pic.h as usize).rolled(cam.roll * DEG);
     let (x, y) = proj.project(seen.unit())?;
     let (sx, sy) = (pic.x as f64 + x, pic.y as f64 + y);
     if sx < pic.x as f64 || sx >= pic.right() as f64 || sy < (pic.y + 40) as f64 || sy >= pic.bottom() as f64 {
@@ -668,10 +690,11 @@ fn pose_line(cam: &CameraView, p: &Pose, u: &Units) -> String {
 fn orbit_line(cam: &CameraView, name: &str, f: &crate::orbiter::Fix, u: &Units) -> String {
     let dec = cam.aim_decimals();
     format!(
-        "AZ {:0w$.d$}\u{b0} {}  EL {:+.d$}\u{b0}  FOV {}   {} OVER {} {}  ALT {}  SPEED {:.3} KM/S  GROUND TRACK {:03.0}\u{b0}",
+        "AZ {:0w$.d$}\u{b0} {}  EL {:+.d$}\u{b0}  ROLL {:+.0}\u{b0}  FOV {}   {} OVER {} {}  ALT {}  SPEED {:.3} KM/S  GROUND TRACK {:03.0}\u{b0}",
         cam.az,
         compass_point(cam.az),
         cam.el,
+        cam.roll,
         cam.fov_text(),
         name,
         u.coord(f.lat, true),
@@ -718,7 +741,14 @@ fn camera_controls(d: &mut Draw, g: &mut Game, reading: &Option<Reading>) {
     d.ui.button(c, Rect::new(x, y0 + 19, 64, 16), "O NEXT VEH", Act::Key(Key::Char('o'), Mods::NONE), false);
     d.ui.button(c, Rect::new(x + 66, y0 + 19, 54, 16), "PREV VEH", Act::Key(Key::Char('o'), Mods::SHIFT), false);
     x += 122;
-    txt(c, x + 6, y0 + 22, "arrows turn  Shift big  Ctrl tiny  click AZ/EL/FOV: type", pal::DIM);
+    // the target: what is under the cross, and whether the camera follows it
+    d.ui.button(c, Rect::new(x, y0 + 19, 64, 16), "C TARGET", Act::Key(Key::Char('c'), Mods::NONE), false);
+    d.ui.button(c, Rect::new(x + 66, y0 + 19, 64, 16), "F FOLLOW", Act::Key(Key::Char('f'), Mods::NONE), g.following().is_some());
+    x += 132;
+    // whether the rover and the orbiters share their target, following, map, charts and units
+    d.ui.button(c, Rect::new(x, y0 + 19, 64, 16), "^O SHARE", Act::Key(Key::Char('o'), Mods::CTRL), g.shared_views);
+    x += 66;
+    txt(c, x + 6, y0 + 22, "Shift big  Ctrl tiny", pal::DIM);
     let p = g.sim.view_pose();
     d.ui.add(Rect::new(0, y0 + 38, W as i32, 14), Act::Key(Key::Char('e'), Mods::NONE));
     let line = match g.orbiter_fix() {
@@ -742,21 +772,22 @@ fn camera_controls(d: &mut Draw, g: &mut Game, reading: &Option<Reading>) {
         d.ui.button(c, Rect::new(2 + w + wd + 98, by, 62, 16), "STOP  (S)", Act::Key(Key::Char('s'), Mods::NONE), false);
         txt(c, 2 + w + wd + 166, by + 3, &format!("plan {} / {}", g.plan.len(), crate::sim::MAX_WAYPOINTS), pal::DIM);
     }
-    // the sky: the previous and the next body, names on the picture, straight up
-    d.ui.button(c, Rect::new(548, by, 34, 16), "PREV", Act::Key(Key::Char('k'), Mods::SHIFT), false);
-    d.ui.button(c, Rect::new(586, by, 74, 16), "K NEXT BODY", Act::Key(Key::Char('k'), Mods::NONE), false);
-    d.ui.button(c, Rect::new(664, by, 56, 16), "L LABELS", Act::Key(Key::Char('l'), Mods::NONE), g.cam.labels);
-    d.ui.button(c, Rect::new(724, by, 62, 16), "U ZENITH", Act::Key(Key::Char('u'), Mods::NONE), g.cam.el >= CameraView::EL_MAX);
+    // the sky: the previous and the next body, names on the picture, straight up and straight down (Shift+U)
+    d.ui.button(c, Rect::new(536, by, 30, 16), "PREV", Act::Key(Key::Char('k'), Mods::SHIFT), false);
+    d.ui.button(c, Rect::new(568, by, 72, 16), "K NEXT BODY", Act::Key(Key::Char('k'), Mods::NONE), false);
+    d.ui.button(c, Rect::new(644, by, 54, 16), "L LABELS", Act::Key(Key::Char('l'), Mods::NONE), g.cam.labels);
+    d.ui.button(c, Rect::new(702, by, 54, 16), "U ZENITH", Act::Key(Key::Char('u'), Mods::NONE), g.cam.el >= CameraView::EL_MAX);
+    d.ui.button(c, Rect::new(760, by, 38, 16), "NADIR", Act::Key(Key::Char('u'), Mods::SHIFT), g.cam.el <= g.cam.el_min);
 }
 
 pub fn camera_key(g: &mut Game, k: Key, m: Mods) -> bool {
     let pace = m.pace();
     let step = g.cam.turn_step(pace);
     match k {
-        Key::Left => g.cam.turn(-step, 0.0),
-        Key::Right => g.cam.turn(step, 0.0),
-        Key::Up => g.cam.turn(0.0, step),
-        Key::Down => g.cam.turn(0.0, -step),
+        Key::Left => g.cam.steer(-step, 0.0),
+        Key::Right => g.cam.steer(step, 0.0),
+        Key::Up => g.cam.steer(0.0, step),
+        Key::Down => g.cam.steer(0.0, -step),
         Key::PageUp | Key::Char('+') | Key::Char('=') => g.cam.zoom(CameraView::zoom_factor(pace, false)),
         Key::PageDown | Key::Char('-') | Key::Char('_') => g.cam.zoom(1.0 / CameraView::zoom_factor(pace, false)),
         Key::Tab => g.cam.mode = if m.shift { g.cam.mode.prev() } else { g.cam.mode.next() },
@@ -772,6 +803,7 @@ pub fn camera_key(g: &mut Game, k: Key, m: Mods) -> bool {
             // an orbiter looks straight down, north at the top
             g.cam.az = 0.0;
             g.cam.el = -90.0;
+            g.cam.roll = 0.0;
             g.cam.fov = CameraView::ORBIT_FOV;
         }
         Key::Char('h') | Key::Home => {
@@ -779,14 +811,21 @@ pub fn camera_key(g: &mut Game, k: Key, m: Mods) -> bool {
             g.cam.el = 0.0;
             g.cam.fov = 70.0;
         }
-        Key::Char('n') => g.cam.az = 0.0,
-        Key::Char('u') => g.cam.el = CameraView::EL_MAX,
+        Key::Char('n') => (g.cam.az, g.cam.roll) = (0.0, 0.0),
+        // Shift+U is the other way: straight down (an orbiter's nadir), or as far down as the rover's mast turns
+        Key::Char('u') if m.shift => (g.cam.el, g.cam.roll) = (g.cam.el_min, 0.0),
+        Key::Char('u') => (g.cam.el, g.cam.roll) = (CameraView::EL_MAX, 0.0),
+        Key::Char('c') => match g.lock_target() {
+            Ok(t) => g.say(&format!("target {}: the camera follows it (F stops and starts it; + and - zoom as usual)", t.label())),
+            Err(e) => g.say(&e),
+        },
+        Key::Char('f') => g.toggle_follow(),
         Key::Char('l') => {
             g.cam.labels = !g.cam.labels;
             g.say(if g.cam.labels { "sky labels on: names of the Sun, moons, planets and the relay orbiter" } else { "sky labels off" });
         }
         Key::Char('k') => match g.point_at_body(if m.shift { -1 } else { 1 }) {
-            Some((name, el, mag)) => g.say(&format!("{}: elevation {:+.0}\u{b0}, magnitude {:+.1} (K next, Shift+K previous; the camera follows it until you turn it)", name, el, mag)),
+            Some((name, el, mag)) => g.say(&format!("{}: elevation {:+.0}\u{b0}, magnitude {:+.1} (K next, Shift+K previous; the camera follows it until you turn it or press F)", name, el, mag)),
             None => g.say("no sky yet"),
         },
         Key::Char('b') => {
@@ -794,7 +833,6 @@ pub fn camera_key(g: &mut Game, k: Key, m: Mods) -> bool {
             let heading = g.orbiter_fix().filter(|_| g.on_orbiter()).map_or(g.sim.view_pose().heading as f64, |f| f.heading_deg);
             g.cam.az = wrap360(heading + 180.0);
         }
-        Key::Char('a') if g.on_orbiter() => g.say(&format!("the auto camera is the rover's: {} is a viewer only (O turns to the next vehicle)", g.vehicle.short())),
         Key::Char('w') | Key::Char('d') if g.on_orbiter() => g.say(&g.viewer_only_text()),
         Key::Char('a') => {
             let on = !g.auto.on;
@@ -825,7 +863,7 @@ pub fn camera_key(g: &mut Game, k: Key, m: Mods) -> bool {
 /// Dragging on the picture turns the camera; the wheel zooms.
 pub fn camera_drag(g: &mut Game, dx: i32, dy: i32) {
     let per_px = g.cam.fov / W as f64;
-    g.cam.turn(-dx as f64 * per_px, dy as f64 * per_px);
+    g.cam.steer(-dx as f64 * per_px, dy as f64 * per_px);
     g.dirty = true;
 }
 

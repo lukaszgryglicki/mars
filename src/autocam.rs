@@ -2,10 +2,11 @@
 //! skyline of the terrain; now and then it looks up at the sky or down at the ground, sweeps the whole circle through a
 //! fish-eye lens 180 degrees wide, or stops to look at something worth a look (a body in the sky, a lander or a rover
 //! nearby, the highest ridge, the way the rover is going). It zooms in and out, mostly in the usual range, and it changes
-//! the kind of picture now and then, slowly and at random.
+//! the kind of picture now and then, slowly and at random. On a relay orbiter it does the same along the limb of Mars, looks
+//! straight down at the ground below, and at the rover and the landers on the side of Mars that it sees.
 //!
 //! This is a state machine that knows nothing of the game: `AutoCam::tick` moves a `CameraView`, and `Surroundings` says
-//! what there is around the rover. Speeds are chosen on the screen (pixels a second), so that a view of 180 degrees and a
+//! what there is around the vehicle. Speeds are chosen on the screen (pixels a second), so that a view of 180 degrees and a
 //! view of a few degrees both feel slow. Every movement is smooth: the azimuth, the elevation and the logarithm of the
 //! field of view follow their goals at a limited speed and a limited acceleration.
 //!
@@ -64,19 +65,30 @@ pub struct Interest {
     pub sky: bool,
 }
 
-/// What the auto camera needs to know about the rover's surroundings.
+/// What the auto camera needs to know about the surroundings of the vehicle: the rover's, or an orbiter's.
 #[derive(Clone, Debug)]
 pub struct Surroundings {
-    /// The elevation of the terrain's skyline in every direction.
+    /// The elevation of the terrain's skyline in every direction (an orbiter's: the limb of Mars).
     pub horizon: HorizonMask,
     pub sun_up: bool,
     pub interests: Vec<Interest>,
+    /// The lowest elevation (degrees) that the camera turns to by itself: the rover's a little down, an orbiter's straight
+    /// down.
+    pub floor: f64,
+    /// The elevations (degrees, lowest first) of a look at the ground, and its fields of view (degrees, narrowest first).
+    pub ground: (f64, f64),
+    pub ground_fov: (f64, f64),
 }
 
 impl Surroundings {
+    /// The rover's surroundings: its skyline, the Sun, and what there is to look at.
+    pub fn rover(horizon: HorizonMask, sun_up: bool, interests: Vec<Interest>) -> Surroundings {
+        Surroundings { horizon, sun_up, interests, floor: -30.0, ground: (-30.0, -12.0), ground_fov: (45.0, 85.0) }
+    }
+
     /// A flat plain by day with nothing to see.
     pub fn flat() -> Surroundings {
-        Surroundings { horizon: HorizonMask::flat(0.0, 0.0), sun_up: true, interests: Vec::new() }
+        Surroundings::rover(HorizonMask::flat(0.0, 0.0), true, Vec::new())
     }
 }
 
@@ -288,7 +300,7 @@ impl AutoCam {
                 self.new_leg();
             }
             if self.fov_left <= 0.0 {
-                self.new_fov_goal();
+                self.new_fov_goal(sur);
             }
         }
         let fov = cam.fov.clamp(CameraView::FOV_MIN, CameraView::FOV_MAX);
@@ -323,7 +335,7 @@ impl AutoCam {
                 };
                 let goal_az = az + wrap180(l.az + sway_az - az);
                 az = self.az.follow(az, goal_az, turn_cap, turn_acc, dt);
-                el = self.el.follow(el, (l.el + sway_el).clamp(-30.0, 88.0), tilt_cap, tilt_acc, dt);
+                el = self.el.follow(el, (l.el + sway_el).clamp(sur.floor, 88.0), tilt_cap, tilt_acc, dt);
                 if self.framing && !self.arrived && off < 0.1 * fov && (fov / frame).ln().abs() < 0.12 {
                     self.arrived = true;
                     self.scene_left = self.rng.range(10.0, 22.0) + RELEASE_S;
@@ -340,7 +352,7 @@ impl AutoCam {
                     Scene::Ground => (self.tilt + sway_el, 60.0),
                     _ => (sky_mean(&sur.horizon, az, fov) + self.off * 2.0 * half_v, 60.0),
                 };
-                el = self.el.follow(el, goal_el.clamp(-30.0, top), tilt_cap, tilt_acc, dt);
+                el = self.el.follow(el, goal_el.clamp(sur.floor, top), tilt_cap, tilt_acc, dt);
             }
         }
         // the further a view is from the usual, the faster it comes back
@@ -353,7 +365,7 @@ impl AutoCam {
             return;
         }
         cam.az = wrap360(az);
-        cam.el = el.clamp(-45.0, CameraView::EL_MAX);
+        cam.el = el.clamp(cam.el_min, CameraView::EL_MAX);
         cam.fov = ln_fov.exp().clamp(CameraView::FOV_MIN, CameraView::FOV_MAX);
     }
 
@@ -426,7 +438,7 @@ impl AutoCam {
             }
             Scene::Ground => {
                 self.scene_left = self.rng.range(6.0, 14.0);
-                self.tilt = -self.rng.range(12.0, 30.0);
+                self.tilt = -self.rng.range(-sur.ground.1, -sur.ground.0);
             }
             Scene::Look => {
                 let mut w: Vec<f64> = usable.iter().map(|i| if self.looked.contains(&i.name) { i.weight * 0.1 } else { i.weight }).collect();
@@ -473,7 +485,7 @@ impl AutoCam {
     }
 
     /// A new field of view for a while: mostly the usual, now and then a wide one (up to the fish-eye) or a close one.
-    fn new_fov_goal(&mut self) {
+    fn new_fov_goal(&mut self, sur: &Surroundings) {
         let r = self.rng.f64();
         self.fov_goal = match self.scene {
             Scene::Sweep => {
@@ -484,7 +496,7 @@ impl AutoCam {
                 }
             }
             Scene::Sky => self.log_range(60.0, 120.0),
-            Scene::Ground => self.log_range(45.0, 85.0),
+            Scene::Ground => self.log_range(sur.ground_fov.0, sur.ground_fov.1),
             _ => {
                 if r < 0.84 {
                     self.log_range(55.0, 90.0)
@@ -550,16 +562,16 @@ mod tests {
             *e = (1.0 + 2.5 * (1.0 + ((az - 90.0) * DEG).sin()) + 7.0 * (-((az - 130.0) / 25.0).powi(2)).exp()) as f32;
         }
         let item = |name: &str, az: f64, el: f64, fov: f64, weight: f64, sky: bool| Interest { name: name.to_string(), az, el, fov, weight, sky };
-        Surroundings {
-            horizon: HorizonMask { x: 0.0, y: 0.0, el_deg },
-            sun_up: true,
-            interests: vec![
+        Surroundings::rover(
+            HorizonMask { x: 0.0, y: 0.0, el_deg },
+            true,
+            vec![
                 item("Phobos", 250.0, 35.0, 8.0, 1.6, true),
                 item("Earth", 80.0, 22.0, 8.0, 2.5, true),
                 item("Lander", 300.0, 0.5, 20.0, 3.0, false),
                 item("THE RIDGE", 130.0, 10.0, 30.0, 1.2, false),
             ],
-        }
+        )
     }
 
     struct Sample {

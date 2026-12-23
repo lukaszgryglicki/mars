@@ -6,7 +6,7 @@ use crate::bodies::{Band, Body, Library, Map};
 use crate::sky::{Projector, Rgb};
 use crate::util::*;
 use rayon::prelude::*;
-use std::f64::consts::PI;
+use std::f64::consts::{FRAC_PI_2, PI};
 
 /// A body of less than this radius in pixels stays the point of light of the sky model.
 pub const MIN_PX: f64 = 0.9;
@@ -22,6 +22,16 @@ const RING_OUTER: f64 = 136_775.0;
 const SUN_PICTURE_REACH: f64 = 1.03;
 /// The limb darkening of the Sun in the visible light and the near infrared (the picture of the ultraviolet has it already).
 const SUN_LIMB: f64 = 0.6;
+/// The limb darkening of the Sun in the thermal infrared (8 to 14 micrometres), far weaker than in the visible light.
+const SUN_LIMB_IR: f64 = 0.12;
+/// The granules of the photosphere: cells of rising gas about 1300 km across (in solar radii), bright in the middle and
+/// parted by dark lanes. The pictures of the Sun (350 km a pixel) do not resolve them; a camera that does sees them painted.
+const GRANULE_R: f64 = 1300.0 / 695_700.0;
+/// The contrast of the granulation in the visible light where it is resolved (about 0.13 rms at the disc centre).
+const GRANULE_CONTRAST: f64 = 0.5;
+/// How much warmer than the mean a giant planet is in the thermal infrared per unit of its visible map darker than the mean
+/// (the belts some 5 K warmer than the zones of Jupiter at 10 micrometres).
+const BELT_WARMTH: f32 = 0.15;
 const RING_TINT: Rgb = [1.0, 0.91, 0.76];
 
 /// A body as seen from the rover: where it is, how it is turned and how it is lit.
@@ -267,6 +277,8 @@ pub fn paint_sun(g: &Globe, buf: &mut [Rgb], proj: &Projector, look: &Look, l0: 
     let right = g.dir.cross(up);
     let map = look.lib.map(Body::Sun, look.band);
     let u = if look.band == Band::Uv { 0.0 } else { SUN_LIMB };
+    // the ultraviolet picture (1700 A) is of a higher layer, where the granulation is fainter
+    let grain = if look.band == Band::Uv { 0.5 } else { 1.0 };
     let lod = map.as_ref().map_or(0.0, |m| Map::lod_for(m.size().0 as f64 / (2.0 * SUN_PICTURE_REACH * r_px).max(1.0)));
     let l0 = l0 / (1.0 - u / 3.0);
     buf.par_chunks_mut(proj.w).enumerate().skip(y0).take(y1 - y0).for_each(|(j, row)| {
@@ -281,7 +293,8 @@ pub fn paint_sun(g: &Globe, buf: &mut [Rgb], proj: &Projector, look: &Look, l0: 
             }
             let mu = (1.0 - rho.min(1.0).powi(2)).sqrt();
             let pattern = map.as_ref().map_or(1.0, |m| m.lookup_uv(0.5 + x / (2.0 * SUN_PICTURE_REACH), 0.5 - y / (2.0 * SUN_PICTURE_REACH), lod, false)[0]);
-            let l = (l0 * (1.0 - u * (1.0 - mu)) * pattern as f64 * cov) as f32;
+            let pattern = pattern as f64 * granulation(x, y, mu, r_px, grain);
+            let l = (l0 * (1.0 - u * (1.0 - mu)) * pattern * cov) as f32;
             px[0] += l * colour[0];
             px[1] += l * colour[1];
             px[2] += l * colour[2];
@@ -327,6 +340,9 @@ pub fn thermal_range(g: &Globe) -> (f32, f32) {
     match g.body {
         Body::Earth => (190.0, 320.0),
         Body::Sun => (5000.0, 6100.0),
+        // the cloud tops of Venus (225 to 250 K, the limb colder) and the bands of the giants
+        Body::Venus => (205.0, 252.0),
+        Body::Jupiter | Body::Saturn | Body::Uranus | Body::Neptune => (warm * 0.88, warm * 1.08),
         _ if warm - cold > 20.0 => (cold * 0.85, warm * 1.05),
         _ => (warm * 0.85, warm * 1.15),
     }
@@ -347,8 +363,18 @@ pub fn paint_thermal(g: &Globe, buf: &mut [[f32; 3]], proj: &Projector, lib: &Li
     let vs = scaled(vb);
     let aa = vs.dot(vs);
     let (warm, cold) = estimate(g.body, g.sun_au());
-    let (day_map, night_map) = if g.body == Body::Earth { (lib.map(g.body, Band::TDay), lib.map(g.body, Band::TNight)) } else { (None, None) };
+    if g.body == Body::Sun {
+        return paint_sun_thermal(g, buf, proj, lib, warm);
+    }
+    let (day_map, night_map) = (lib.map(g.body, Band::TDay), lib.map(g.body, Band::TNight));
     let lod = day_map.as_ref().map_or(0.0, |m| Map::lod_for(m.size().0 as f64 / (TAU * r_px)));
+    let giant = matches!(g.body, Body::Jupiter | Body::Saturn | Body::Uranus | Body::Neptune);
+    let vis = if giant { lib.map(g.body, Band::Vis) } else { None };
+    let vis_lod = vis.as_ref().map_or(0.0, |m| Map::lod_for(m.size().0 as f64 / (TAU * r_px)));
+    let vis_mean = {
+        let m = lib.mean(g.body, Band::Vis);
+        (0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2]).max(1e-3)
+    };
     buf.par_chunks_mut(proj.w).enumerate().skip(y0).take(y1 - y0).for_each(|(j, row)| {
         for (i, px) in row.iter_mut().enumerate().take(x1).skip(x0) {
             let p = proj.dir(i as f64 + 0.5, j as f64 + 0.5);
@@ -365,22 +391,319 @@ pub fn paint_thermal(g: &Globe, buf: &mut [[f32; 3]], proj: &Projector, lib: &Li
             // the sunlit side is the warm one, the night side the cold one; they blend across the terminator
             let lit = smoothstep(-0.08, 0.08, mu0 as f32);
             let (mut day, mut night) = (cold + (warm - cold) * (mu0.max(0.0) as f32).powf(0.25), cold);
-            if g.body == Body::Earth {
-                let (lon, lat) = (n_body.y.atan2(n_body.x), n_body.z.atan2(n_body.x.hypot(n_body.y)));
+            let thick = matches!(g.body, Body::Venus | Body::Jupiter | Body::Saturn | Body::Uranus | Body::Neptune | Body::Titan);
+            if thick {
+                day = warm;
+                night = warm;
+            }
+            let (lon, lat) = (n_body.y.atan2(n_body.x), n_body.z.atan2(n_body.x.hypot(n_body.y)));
+            if day_map.is_some() || night_map.is_some() {
                 if let Some(t) = &day_map {
                     day = t.lookup(lon, lat, lod)[0];
                 }
                 if let Some(t) = &night_map {
                     night = t.lookup(lon, lat, lod)[0];
                 }
-            } else if matches!(g.body, Body::Sun | Body::Venus | Body::Jupiter | Body::Saturn | Body::Uranus | Body::Neptune | Body::Titan) {
-                day = warm;
-                night = warm;
+            } else if let (Some(v), true) = (&vis, giant) {
+                // a giant planet in the thermal infrared: its dark belts are holes in the high clouds, warmer than the zones
+                let c = v.lookup(lon, lat, vis_lod);
+                let l = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+                day = warm * (1.0 + BELT_WARMTH * (vis_mean - l) / vis_mean).clamp(0.93, 1.07);
+                night = day;
+            }
+            if thick {
+                // the limb of a thick atmosphere is colder: the camera sees higher up there, at a slant
+                let mu = n_body.dot(vb.unit()).max(0.0) as f32;
+                let cool = if g.body == Body::Venus { 20.0 } else { 0.08 * warm };
+                day -= cool * (1.0 - mu);
+                night -= cool * (1.0 - mu);
             }
             let t = lerp(night, day, lit);
             *px = [t, day, night];
         }
     });
+}
+
+/// Where a direction of the picture falls on the disc of the Sun: (x, y) in solar radii, the solar north up and the west to
+/// the right as in its pictures, for `sun_frame`.
+fn sun_frame(g: &Globe) -> (V3, V3, f64) {
+    let up = (g.pole - g.dir * g.pole.dot(g.dir)).unit();
+    (g.dir.cross(up), up, g.angular_radius())
+}
+
+/// The granulation of the photosphere at (x, y) on the disc (solar radii, `mu` the cosine from the line of sight) as a factor
+/// of the brightness of the picture, about 1 on average: cellular noise on the sphere (the distance to the nearest centre of
+/// a cell and to the next one: bright cells, dark lanes where two meet, each cell a little brighter or darker than the next).
+/// It is painted only where the camera resolves it (a granule of 1.5 pixels and more, `r_px` the radius of the disc), at
+/// `weight` of its contrast in the visible light, fainter towards the limb.
+pub fn granulation(x: f64, y: f64, mu: f64, r_px: f64, weight: f64) -> f64 {
+    let a = weight * GRANULE_CONTRAST * smoothstep(1.5, 4.0, (GRANULE_R * r_px) as f32) as f64 * mu.max(0.0).sqrt();
+    if a <= 0.0 {
+        return 1.0;
+    }
+    // the cells lie on the sphere: a place on the visible half by its longitude from the middle of the disc and its latitude,
+    // the longitude shortened as the circles of latitude are, so that a cell keeps its size and is foreshortened at the limb
+    let lat = y.clamp(-1.0, 1.0).asin();
+    let lon = x.atan2(mu.max(1e-9));
+    let (mut px, mut py) = (lon * lat.cos() / GRANULE_R, lat / GRANULE_R);
+    // the lanes are not straight: the cells are warped a little by a smooth noise
+    let (wx, wy) = (vnoise(px * 1.3, py * 1.3, 0x57) as f64 - 0.5, vnoise(px * 1.3 + 17.0, py * 1.3, 0x58) as f64 - 0.5);
+    px += WARP * wx;
+    py += WARP * wy;
+    let (cx, cy) = (px.floor() as i64, py.floor() as i64);
+    let (mut f1, mut f2, mut cell) = (f64::MAX, f64::MAX, 0u32);
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let (ix, iy) = (cx + dx, cy + dy);
+            let h = hash2(ix, iy, 0x50_4C);
+            let (jx, jy) = ((h & 2047) as f64 / 2048.0, ((h >> 11) & 2047) as f64 / 2048.0);
+            let d = (ix as f64 + jx - px).hypot(iy as f64 + jy - py);
+            if d < f1 {
+                (f2, f1, cell) = (f1, d, h);
+            } else if d < f2 {
+                f2 = d;
+            }
+        }
+    }
+    let lane = LANE_DARK + (1.0 - LANE_DARK) * smoothstep(0.0, LANE_W, (f2 - f1) as f32) as f64;
+    let own = 0.85 + 0.3 * (cell >> 22) as f64 / 1024.0;
+    // a granule is brightest in its middle, where the hot gas rises
+    let v = lane * own * (1.0 - PILLOW * f1 * f1).max(0.0);
+    1.0 + a * (v - GRANULE_MEAN)
+}
+
+/// The mean of the pattern of `granulation` before its contrast (a test measures it).
+const GRANULE_MEAN: f64 = 0.64;
+const WARP: f64 = 0.6;
+const LANE_DARK: f64 = 0.35;
+const LANE_W: f32 = 0.45;
+const PILLOW: f64 = 0.45;
+
+/// The Sun to a thermal camera: the brightness temperature of its photosphere, from the brightness of its picture (the
+/// spots are a thousand and more kelvin cooler, the limb a little darker), T = T_eff (I / I_mean)^(1/4).
+fn paint_sun_thermal(g: &Globe, buf: &mut [[f32; 3]], proj: &Projector, lib: &Library, t_eff: f32) {
+    let Some((cx, cy)) = proj.project(g.dir) else { return };
+    let r_px = g.px_radius(proj);
+    let Some((x0, x1, y0, y1)) = clip(proj, cx, cy, r_px + 2.0) else { return };
+    let (right, up, ang) = sun_frame(g);
+    let map = lib.map(Body::Sun, Band::Vis);
+    let lod = map.as_ref().map_or(0.0, |m| Map::lod_for(m.size().0 as f64 / (2.0 * SUN_PICTURE_REACH * r_px).max(1.0)));
+    buf.par_chunks_mut(proj.w).enumerate().skip(y0).take(y1 - y0).for_each(|(j, row)| {
+        for (i, px) in row.iter_mut().enumerate().take(x1).skip(x0) {
+            let p = proj.dir(i as f64 + 0.5, j as f64 + 0.5);
+            let off = p - g.dir * p.dot(g.dir);
+            let (x, y) = (off.dot(right) / ang, off.dot(up) / ang);
+            let rho = x.hypot(y);
+            if rho >= 1.0 {
+                continue;
+            }
+            let mu = (1.0 - rho * rho).sqrt();
+            let pattern = map.as_ref().map_or(1.0, |m| m.lookup_uv(0.5 + x / (2.0 * SUN_PICTURE_REACH), 0.5 - y / (2.0 * SUN_PICTURE_REACH), lod, false)[0] as f64);
+            // the granules differ by a few per cent of their temperature at most: a third of their contrast in the visible light
+            let pattern = pattern * granulation(x, y, mu, r_px, 0.35);
+            let i_rel = (1.0 - SUN_LIMB_IR * (1.0 - mu)) / (1.0 - SUN_LIMB_IR / 3.0) * pattern;
+            let t = t_eff * i_rel.max(0.01).powf(0.25) as f32;
+            *px = [t, t, t];
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// the radar, the lidar and the 3D views
+
+/// What a camera that does not take the light of the Sun makes of a body (`paint_active`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Active {
+    /// The radar: the backscatter of the surface (a radar mosaic where there is one, else the radar albedo of the body and
+    /// the slopes of its relief), weaker as the surface turns away from the camera; the Sun's own radio glow.
+    Radar,
+    /// The lidar: how far each point of the surface lies behind the nearest one (in radii of the body), and how squarely it
+    /// is seen, its relief included.
+    Lidar,
+    /// The 3D views of the map layers: the relief of the body in the colours of the elevation map, or its slopes in those of
+    /// the slope map, shaded.
+    Elevation,
+    Slope,
+}
+
+/// The third value of a lidar pixel that is a body (one of the ground has 0, one without an echo -1).
+pub const LIDAR_BODY: f32 = 2.0;
+/// How much the relief of a body is raised to shade it: the mountains of a planet are a thousandth of its radius, and a
+/// disc of a few thousand pixels would not show them at their true height (the slope colours keep the true slopes).
+const RELIEF_EXAGGERATION: f64 = 10.0;
+
+/// The radar albedo of a body (both senses of the echo): rock a few hundredths to a tenth, the icy moons of Jupiter and
+/// Saturn above 1 (Ostro et al. 1992, the Cassini RADAR); the giant planets give no echo, they have no surface.
+pub fn radar_albedo(body: Body) -> f32 {
+    match body {
+        Body::Mercury => 0.06,
+        Body::Venus => 0.12,
+        Body::Earth => 0.10,
+        Body::Moon => 0.07,
+        Body::Phobos | Body::Deimos | Body::Phoebe => 0.08,
+        Body::Io => 0.3,
+        Body::Europa => 2.6,
+        Body::Ganymede => 1.5,
+        Body::Callisto => 0.7,
+        Body::Titan => 0.4,
+        Body::Ceres | Body::Vesta => 0.15,
+        Body::Enceladus => 3.0,
+        Body::Mimas | Body::Tethys | Body::Dione | Body::Rhea => 1.8,
+        Body::Iapetus => 0.9,
+        Body::Sun | Body::Jupiter | Body::Saturn | Body::Uranus | Body::Neptune => 0.0,
+        Body::Pluto | Body::Charon | Body::Ariel | Body::Umbriel | Body::Titania | Body::Oberon | Body::Miranda | Body::Triton => 1.0,
+    }
+}
+
+/// How the radar echo of a surface falls off as it turns away from the radar (`c` the cosine of the angle of incidence).
+fn radar_law(c: f64) -> f32 {
+    (0.1 + 0.9 * c.clamp(0.0, 1.0).powf(1.5)) as f32
+}
+
+/// How the 3D views and the lidar light a body: from the upper left of the picture, 1.2 where the surface faces the camera
+/// squarely (as `render::hillshade` shades flat ground).
+fn body_shade(n: V3, light: V3, facing: V3) -> f32 {
+    let flat = facing.dot(light).max(1e-3);
+    (0.45 + 0.75 * (n.dot(light) / flat).clamp(0.0, 1.6)) as f32
+}
+
+/// Paints what `kind` makes of a body into a buffer whose pixels that are no body hold NaN: the radar's backscatter `[sigma,
+/// 0, 0]`, the lidar's `[depth in radii, shading, LIDAR_BODY]`, or the colour of a 3D view.
+pub fn paint_active(g: &Globe, buf: &mut [[f32; 3]], proj: &Projector, lib: &Library, kind: Active) {
+    let Some((cx, cy)) = proj.project(g.dir) else { return };
+    let Some((x0, x1, y0, y1)) = clip(proj, cx, cy, g.reach(proj)) else { return };
+    let r_px = g.px_radius(proj);
+    if g.body == Body::Sun {
+        // the Sun has no surface: the radar hears its radio glow, brighter over the active regions (the ultraviolet picture
+        // shows them) and towards the limb; the lidar gets no echo from it, and the 3D views show a plain disc
+        if kind == Active::Lidar {
+            return;
+        }
+        let (right, up, ang) = sun_frame(g);
+        let map = lib.map(Body::Sun, Band::Uv);
+        let lod = map.as_ref().map_or(0.0, |m| Map::lod_for(m.size().0 as f64 / (2.0 * SUN_PICTURE_REACH * r_px).max(1.0)));
+        buf.par_chunks_mut(proj.w).enumerate().skip(y0).take(y1 - y0).for_each(|(j, row)| {
+            for (i, px) in row.iter_mut().enumerate().take(x1).skip(x0) {
+                let p = proj.dir(i as f64 + 0.5, j as f64 + 0.5);
+                let off = p - g.dir * p.dot(g.dir);
+                let (x, y) = (off.dot(right) / ang, off.dot(up) / ang);
+                let rho = x.hypot(y);
+                if rho >= 1.0 {
+                    continue;
+                }
+                *px = match kind {
+                    Active::Radar => {
+                        let pattern = map.as_ref().map_or(1.0, |m| m.lookup_uv(0.5 + x / (2.0 * SUN_PICTURE_REACH), 0.5 - y / (2.0 * SUN_PICTURE_REACH), lod, false)[0]);
+                        let mu = (1.0 - rho * rho).sqrt() as f32;
+                        [0.08 * pattern.max(0.0).powi(3) * (1.0 + 0.3 * (1.0 - mu)), 0.0, 0.0]
+                    }
+                    Active::Elevation => relief_colour(Active::Elevation, 0.5, 0.0, 1.0),
+                    _ => relief_colour(Active::Slope, 0.5, 0.0, 1.0),
+                };
+            }
+        });
+        return;
+    }
+    let axes = g.body.axes_km();
+    let rings = g.body == Body::Saturn && kind == Active::Radar;
+    let m = g.to_body;
+    let mt = m.transpose();
+    let vb = m.mulv(-g.dir);
+    let scaled = |v: V3| V3::new(v.x / axes[0], v.y / axes[1], v.z / axes[2]);
+    let vs = scaled(vb);
+    let aa = vs.dot(vs);
+    let elev = lib.map(g.body, Band::Elev);
+    let (kmin, kmax) = lib.meta(g.body, Band::Elev).map_or((0.0, 1.0), |m| (m.kmin, m.kmax));
+    let radar = if kind == Active::Radar { lib.map(g.body, Band::Radar) } else { None };
+    let radar_mean = lib.meta(g.body, Band::Radar).map_or(1.0, |m| { let v = m.mean; (0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2]).max(1e-4) });
+    let albedo = radar_albedo(g.body);
+    let r_mean_m = (axes[0] + axes[1] + axes[2]) / 3.0 * 1000.0;
+    let lod_of = |m: &Map| Map::lod_for(m.size().0 as f64 / (TAU * r_px));
+    let (lod_e, lod_r) = (elev.as_ref().map_or(0.0, |m| lod_of(m)), radar.as_ref().map_or(0.0, |m| lod_of(m)));
+    // one texel of the relief map at the level that is drawn, and never less than a pixel
+    let step = elev.as_ref().map_or(0.0, |m| TAU / m.size().0 as f64 * 2f64.powf(lod_e as f64)).max(1.0 / r_px.max(1.0));
+    let light = (-g.dir + (proj.up - proj.right) * 0.9).unit();
+    buf.par_chunks_mut(proj.w).enumerate().skip(y0).take(y1 - y0).for_each(|(j, row)| {
+        for (i, px) in row.iter_mut().enumerate().take(x1).skip(x0) {
+            let p = proj.dir(i as f64 + 0.5, j as f64 + 0.5);
+            let qb = m.mulv((p - g.dir * p.dot(g.dir)) * g.dist_km);
+            let qs = scaled(qb);
+            let (bb, cc) = (qs.dot(vs), qs.dot(qs) - 1.0);
+            let disc = bb * bb - aa * cc;
+            let ring = if rings { ring_hit(qb, vb) } else { None };
+            let mut planet: Option<(f64, [f32; 3])> = None;
+            if disc > 0.0 {
+                let s = (-bb + disc.sqrt()) / aa;
+                let x = qb + vb * s;
+                let n_body = V3::new(x.x / (axes[0] * axes[0]), x.y / (axes[1] * axes[1]), x.z / (axes[2] * axes[2])).unit();
+                let (lon, lat) = (n_body.y.atan2(n_body.x), n_body.z.atan2(n_body.x.hypot(n_body.y)));
+                // the relief: the height, and the slope east and north from the neighbouring texels
+                let (h, ge, gn) = match &elev {
+                    Some(e) => {
+                        let at = |lo: f64, la: f64| e.lookup(lo, la.clamp(-FRAC_PI_2, FRAC_PI_2), lod_e)[0] as f64;
+                        let cl = lat.cos().max(0.05);
+                        let ge = (at(lon + step / cl, lat) - at(lon - step / cl, lat)) / (2.0 * step * r_mean_m);
+                        let gn = (at(lon, lat + step) - at(lon, lat - step)) / (2.0 * step * r_mean_m);
+                        (at(lon, lat), ge, gn)
+                    }
+                    None => (0.5 * (kmin + kmax) as f64, 0.0, 0.0),
+                };
+                let east = V3::new(-lon.sin(), lon.cos(), 0.0);
+                let north = V3::new(-lat.sin() * lon.cos(), -lat.sin() * lon.sin(), lat.cos());
+                let bumped = |k: f64| mt.mulv((n_body - east * (ge * k) - north * (gn * k)).unit());
+                let v = match kind {
+                    Active::Radar => {
+                        let c = bumped(1.0).dot(-g.dir);
+                        let r = match &radar {
+                            Some(map) => lum(map.lookup(lon, lat, lod_r)) / radar_mean,
+                            None => 1.0,
+                        };
+                        if albedo <= 0.0 {
+                            [1e-5, 0.0, 0.0]
+                        } else {
+                            [albedo * r * radar_law(c), 0.0, 0.0]
+                        }
+                    }
+                    Active::Lidar => {
+                        let depth = (axes[0] - s) / axes[0] - RELIEF_EXAGGERATION * h / r_mean_m;
+                        let c = bumped(RELIEF_EXAGGERATION).dot(-g.dir).max(0.0);
+                        [depth.clamp(0.0, 1.0) as f32, c as f32, LIDAR_BODY]
+                    }
+                    Active::Elevation | Active::Slope => {
+                        let t = ((h as f32 - kmin) / (kmax - kmin).max(1e-3)).clamp(0.0, 1.0);
+                        let slope = ge.hypot(gn).atan().to_degrees() as f32;
+                        let shade = body_shade(bumped(RELIEF_EXAGGERATION), light, -g.dir);
+                        relief_colour(kind, t, slope, shade)
+                    }
+                };
+                planet = Some((s, v));
+            }
+            let sigma_ring = |r: &RingHit| 1.2 * r.bright * (1.0 - (-r.tau / vb.z.abs().max(0.02) as f32).exp());
+            match (&ring, planet) {
+                (Some(r), Some((s, v))) if r.s > s => {
+                    let through = (-2.0 * r.tau / vb.z.abs().max(0.02) as f32).exp();
+                    *px = [sigma_ring(r) + v[0] * through, 0.0, 0.0];
+                }
+                (_, Some((_, v))) => *px = v,
+                (Some(r), None) => *px = [sigma_ring(r), 0.0, 0.0],
+                (None, None) => {}
+            }
+        }
+    });
+}
+
+/// The colour of a point of a body in a 3D view: `t` its height between the ends of the map's range (0..1), `slope` in degrees.
+fn relief_colour(kind: Active, t: f32, slope: f32, shade: f32) -> [f32; 3] {
+    let (base, k) = if kind == Active::Elevation {
+        (crate::mapview::local_elevation_colour(t), shade)
+    } else {
+        (crate::mapview::slope_colour(slope), 1.0 + 0.5 * (shade - 1.0))
+    };
+    [0, 1, 2].map(|c| (base[c] as f32 / 255.0 * k).clamp(0.0, 1.0))
+}
+
+fn lum(c: [f32; 3]) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -657,6 +980,49 @@ mod tests {
     }
 
     #[test]
+    fn the_granulation_of_the_sun_shows_only_where_the_camera_resolves_it_and_keeps_the_light() {
+        let sample = |r_px: f64, mu: f64| {
+            let (mut sum, mut sum2, n) = (0.0, 0.0, 200usize);
+            for a in 0..n {
+                for b in 0..n {
+                    let (x, y) = (0.2 + a as f64 * 0.37 * GRANULE_R, -0.1 + b as f64 * 0.37 * GRANULE_R);
+                    let v = granulation(x, y, mu, r_px, 1.0);
+                    sum += v;
+                    sum2 += v * v;
+                }
+            }
+            let k = (n * n) as f64;
+            (sum / k, (sum2 / k - (sum / k).powi(2)).sqrt())
+        };
+        // a disc of 10 000 pixels (0.01 degrees from Mars): granules of 19 pixels, the light of the picture kept on average
+        let (mean, rms) = sample(10_000.0, 1.0);
+        assert!((mean - 1.0).abs() < 0.01, "the mean is {}", mean);
+        assert!((0.08..0.18).contains(&rms), "a contrast of {:.3} rms", rms);
+        // fainter at a slant, none where a granule is smaller than a pixel
+        assert!(sample(10_000.0, 0.2).1 < 0.6 * rms);
+        assert_eq!(sample(500.0, 1.0), (1.0, 0.0));
+        // a neighbourhood of cells: bright middles, dark lanes
+        let line: Vec<f64> = (0..400).map(|k| granulation(0.3 + k as f64 * 0.02 * GRANULE_R, 0.1, 0.9, 10_000.0, 1.0)).collect();
+        let (lo, hi) = line.iter().fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
+        assert!(hi - lo > 0.25, "{} .. {}", lo, hi);
+    }
+
+    #[test]
+    fn a_giant_planet_shows_its_belts_warmer_than_its_zones_and_a_colder_limb_to_the_thermal_camera() {
+        let proj = view(1.0);
+        let g = globe(Body::Jupiter, &proj, 45.0, -proj.fwd);
+        let lib = Library::from_maps(vec![(Body::Jupiter, Band::Vis, meta(1.0, 0.5), halves(true))]);
+        let mut buf = vec![[0.0f32; 3]; proj.w * proj.h];
+        paint_thermal(&g, &mut buf, &proj, &lib);
+        let at = |dx: f64, dy: f64| buf[((proj.cy + dy) as usize) * proj.w + (proj.cx + dx) as usize][0];
+        let (north, south) = (at(0.0, -20.0), at(0.0, 20.0));
+        assert!(south > north + 15.0, "the dark half is warmer: {} against {}", south, north);
+        assert!(at(43.0, 20.0) < south - 5.0, "the limb is colder: {} against {}", at(43.0, 20.0), south);
+        let (lo, hi) = thermal_range(&g);
+        assert!(lo < north.min(south) && hi > north.max(south) && hi - lo < 40.0, "the display spans the planet: {} .. {}", lo, hi);
+    }
+
+    #[test]
     fn the_thermal_camera_sees_the_measured_earth_and_the_estimated_rest() {
         let proj = view(0.02);
         let mut g = globe(Body::Earth, &proj, 30.0, -proj.fwd);
@@ -750,5 +1116,84 @@ mod tests {
         let phobos = globe(Body::Phobos, &proj, 400.0, -proj.fwd);
         let (g, w) = subject(&[&moon, &phobos], &proj, &lib, &all).expect("a subject");
         assert!(g.body == Body::Phobos && w > 0.999, "{:?} {}", g.body, w);
+    }
+
+    /// A map of 64 x 64 heights: `lo` m on the west half of the body, `hi` m on the east half.
+    fn step_relief(lo: f32, hi: f32) -> (Meta, Map) {
+        let data = (0..64 * 64).map(|i| if i % 64 >= 32 { 65535 } else { 0 }).collect();
+        (Meta { kmin: lo, kmax: hi, ..meta(1.0, 0.5) }, Map::new_wide(64, 64, data, hi - lo, lo))
+    }
+
+    /// The radar, the lidar and the 3D views see a body too (`paint_active`): its radar mosaic (the east to the right, as the
+    /// maps of light), the colours and the slopes of its relief, the depth of its sphere; a body without a radar map echoes by
+    /// its radar albedo, brightest where it faces the radar, a giant planet does not echo; nothing is painted off the disc.
+    #[test]
+    fn the_radar_the_lidar_and_the_3d_views_see_the_maps_and_the_relief_of_a_body() {
+        let proj = view(0.02);
+        let fresh = || vec![[f32::NAN; 3]; 200 * 100];
+        let at = |buf: &[[f32; 3]], dx: f64| buf[50 * 200 + (100.0 + dx) as usize];
+        let g = globe(Body::Venus, &proj, 30.0, -proj.fwd);
+        let r = g.px_radius(&proj);
+        let (rm, relief) = step_relief(0.0, 2.0e6);
+        let lib = Library::from_maps(vec![(Body::Venus, Band::Radar, meta(1.0, 0.5), halves(false)), (Body::Venus, Band::Elev, rm, relief)]);
+        let mut buf = fresh();
+        paint_active(&g, &mut buf, &proj, &lib, Active::Radar);
+        let (west, east) = (at(&buf, -0.4 * r)[0], at(&buf, 0.4 * r)[0]);
+        assert!(east > 0.01 && east > 20.0 * west, "the bright east of the radar mosaic: west {} east {}", west, east);
+        assert!(buf[0][0].is_nan() && buf[99 * 200 + 199][0].is_nan(), "nothing off the disc");
+        // the 3D elevation view: the low west and the high east in the two ends of the colours; the slope view: the step
+        // between them is steep, the rest flat
+        let mut buf = fresh();
+        paint_active(&g, &mut buf, &proj, &lib, Active::Elevation);
+        let (lo, hi) = (at(&buf, -0.4 * r), at(&buf, 0.4 * r));
+        let base = |t: f32| crate::mapview::local_elevation_colour(t).map(|c| c as f32 / 255.0);
+        let hue = |c: [f32; 3]| { let s = c[0] + c[1] + c[2]; [c[0] / s, c[1] / s, c[2] / s] };
+        let near = |a: [f32; 3], b: [f32; 3]| (0..3).all(|k| (a[k] - b[k]).abs() < 0.03);
+        assert!(near(hue(lo), hue(base(0.0))) && near(hue(hi), hue(base(1.0))), "west {:?} east {:?}", lo, hi);
+        let mut buf = fresh();
+        paint_active(&g, &mut buf, &proj, &lib, Active::Slope);
+        let flat = crate::mapview::slope_colour(0.0).map(|c| c as f32 / 255.0);
+        assert!(near(hue(at(&buf, -0.4 * r)), hue(flat)) && !near(hue(at(&buf, 0.0)), hue(flat)), "flat {:?} step {:?}", at(&buf, -0.4 * r), at(&buf, 0.0));
+        // the lidar: the nearest point in the middle, deeper towards the limb
+        let mut buf = fresh();
+        paint_active(&g, &mut buf, &proj, &Library::from_maps(vec![]), Active::Lidar);
+        let (mid, edge) = (at(&buf, 0.0), at(&buf, 0.9 * r));
+        assert!(mid[2] == LIDAR_BODY && mid[0] < 0.01 && (edge[0] - (1.0 - (1.0f32 - 0.81).sqrt())).abs() < 0.05, "{:?} {:?}", mid, edge);
+        // no radar map: the albedo of Mercury and its fall to the limb; Jupiter gives no echo
+        let mut buf = fresh();
+        paint_active(&globe(Body::Mercury, &proj, 30.0, -proj.fwd), &mut buf, &proj, &Library::from_maps(vec![]), Active::Radar);
+        let (c, l) = (at(&buf, 0.0)[0], at(&buf, 0.9 * r)[0]);
+        assert!((c - radar_albedo(Body::Mercury)).abs() < 0.005 && l < 0.5 * c, "{} {}", c, l);
+        let mut buf = fresh();
+        paint_active(&globe(Body::Jupiter, &proj, 30.0, -proj.fwd), &mut buf, &proj, &Library::from_maps(vec![]), Active::Radar);
+        assert!(at(&buf, 0.0)[0] < 1e-4, "{:?}", at(&buf, 0.0));
+    }
+
+    /// The Sun to the thermal camera is its picture as a temperature (a dark half is far colder), to the radar the glow of
+    /// its ultraviolet picture; the lidar gets nothing back from it. Venus' cloud tops come from its temperature maps.
+    #[test]
+    fn the_sun_and_venus_show_their_maps_to_the_thermal_camera_and_the_sun_to_the_radar() {
+        let proj = view(0.02);
+        let sun = globe(Body::Sun, &proj, 30.0, -proj.fwd);
+        let r = sun.px_radius(&proj);
+        let lib = Library::from_maps(vec![(Body::Sun, Band::Vis, meta(1.0, 1.0), halves(false)), (Body::Sun, Band::Uv, meta(1.0, 1.0), halves(false))]);
+        let mut t = vec![[0.0f32; 3]; 200 * 100];
+        paint_thermal(&sun, &mut t, &proj, &lib);
+        let (west, east) = (t[50 * 200 + 100 - (0.4 * r) as usize][0], t[50 * 200 + 100 + (0.4 * r) as usize][0]);
+        assert!(east > 5000.0 && west < 0.5 * east, "the dark west of the picture is colder: {} {}", west, east);
+        let mut a = vec![[f32::NAN; 3]; 200 * 100];
+        paint_active(&sun, &mut a, &proj, &lib, Active::Radar);
+        let (west, east) = (a[50 * 200 + 100 - (0.4 * r) as usize][0], a[50 * 200 + 100 + (0.4 * r) as usize][0]);
+        assert!(east > 0.05 && east > 20.0 * west, "{} {}", west, east);
+        let mut a = vec![[f32::NAN; 3]; 200 * 100];
+        paint_active(&sun, &mut a, &proj, &lib, Active::Lidar);
+        assert!(a.iter().all(|p| p[0].is_nan()));
+        let venus = globe(Body::Venus, &proj, 30.0, -proj.fwd);
+        let kelvin = || Map::new(64, 64, 1, (0..64 * 64).map(|i| if i % 64 >= 32 { 255 } else { 0 }).collect(), false, 100.0, 200.0);
+        let lib = Library::from_maps(vec![(Body::Venus, Band::TDay, meta(1.0, 250.0), kelvin()), (Body::Venus, Band::TNight, meta(1.0, 250.0), kelvin())]);
+        let mut t = vec![[0.0f32; 3]; 200 * 100];
+        paint_thermal(&venus, &mut t, &proj, &lib);
+        let (west, east) = (t[50 * 200 + 100 - (0.4 * r) as usize][0], t[50 * 200 + 100 + (0.4 * r) as usize][0]);
+        assert!((west - 200.0).abs() < 2.0 && (east - 300.0).abs() < 2.0, "{} {}", west, east);
     }
 }

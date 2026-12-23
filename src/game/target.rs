@@ -1,0 +1,298 @@
+//! The target of the cameras. C locks what lies under the cross in the middle of the picture: a place on Mars (where the
+//! line of sight meets the ground of the picture), a body of the sky (the Sun, a moon, a planet, the other orbiter, a named
+//! star or galaxy) or a point among the stars. The camera then follows it while the vehicle moves and the sky turns, F
+//! stops the following and starts it again, and K locks the next body of the sky. Only the aim follows: the field of view
+//! (+ and -) and the kind of picture stay in the operator's hand, and a hand that turns the camera ends the following. The
+//! target is one for every vehicle: looked at through another one (O), its camera follows the target too.
+
+use super::*;
+use crate::astro::{enu, surface_radius, Enu};
+use crate::orbview::hidden_from;
+use crate::sky::{Projector, SkyModel};
+
+/// Pixels of the screen round the cross within which C takes a body of the sky that shows as a point.
+pub const PICK_PX: f64 = 12.0;
+
+/// What the cameras follow.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Target {
+    /// A body of the sky, by its name.
+    Body(&'static str),
+    /// A point among the stars: a direction in the inertial frame (ICRF, a unit vector).
+    Stars(V3),
+    /// A place on Mars: longitude and latitude (degrees) and the height of the ground there (m).
+    Ground { lon: f64, lat: f64, h_m: f64 },
+}
+
+impl Target {
+    /// The target in a few words, for the picture and the messages.
+    pub fn label(&self) -> String {
+        match *self {
+            Target::Body(name) => name.to_uppercase(),
+            Target::Stars(d) => {
+                let minutes = (wrap360(d.y.atan2(d.x) / DEG) * 4.0 * 10.0).round() / 10.0;
+                let (h, m) = ((minutes / 60.0).floor(), minutes - 60.0 * (minutes / 60.0).floor());
+                format!("THE STARS AT RA {:02.0}H {:04.1}M DEC {:+.2}\u{b0}", h % 24.0, m, d.z.clamp(-1.0, 1.0).asin() / DEG)
+            }
+            Target::Ground { lon, lat, .. } => {
+                format!("THE GROUND AT {:.4}\u{b0}{} {:.4}\u{b0}{}", lat.abs(), if lat < 0.0 { 'S' } else { 'N' }, wrap180(lon).abs(), if wrap180(lon) < 0.0 { 'W' } else { 'E' })
+            }
+        }
+    }
+}
+
+/// Where a picture was taken from, to find what lies under its cross.
+#[derive(Clone, Copy, Debug)]
+pub enum Eye {
+    /// The rover's camera: its place and the height of the eye (m, as the terrain's).
+    Rover { lon: f64, lat: f64, z: f64 },
+    /// An orbiter: where it is (body-fixed, km) and the frame of the place under it.
+    Orbit { pos: V3, enu: Enu },
+}
+
+/// The line of sight through the very middle of a picture (the cross) and how far it meets the ground (infinite: it does
+/// not). The middle lies between pixels: the depth there is that of the pixels round it, weighed by how near their middles
+/// are; where some of them see the sky (the cross on a skyline or the limb), the nearest ground of them is taken, along
+/// its own line of sight.
+fn centre_ray(proj: &Projector, depth: &[f32], w: usize, h: usize) -> (V3, f64) {
+    let (u, v) = (proj.cx - 0.5, proj.cy - 0.5);
+    let (i0, j0) = (u.floor().clamp(0.0, (w - 1) as f64) as usize, v.floor().clamp(0.0, (h - 1) as f64) as usize);
+    let (fx, fy) = ((u - i0 as f64).clamp(0.0, 1.0), (v - j0 as f64).clamp(0.0, 1.0));
+    let (i1, j1) = ((i0 + 1).min(w - 1), (j0 + 1).min(h - 1));
+    let px = [(i0, j0, (1.0 - fx) * (1.0 - fy)), (i1, j0, fx * (1.0 - fy)), (i0, j1, (1.0 - fx) * fy), (i1, j1, fx * fy)];
+    let d = |i: usize, j: usize| depth[j * w + i] as f64;
+    if px.iter().all(|&(i, j, _)| d(i, j).is_finite()) {
+        return (proj.dir(proj.cx, proj.cy), px.iter().map(|&(i, j, k)| d(i, j) * k).sum());
+    }
+    match px.iter().filter(|&&(i, j, _)| d(i, j).is_finite()).min_by(|a, b| d(a.0, a.1).total_cmp(&d(b.0, b.1))) {
+        Some(&(i, j, _)) => (proj.dir(i as f64 + 0.5, j as f64 + 0.5), d(i, j)),
+        None => (proj.dir(proj.cx, proj.cy), f64::INFINITY),
+    }
+}
+
+/// The angle between two unit vectors (radians), precise for tiny angles too.
+fn angle(a: V3, b: V3) -> f64 {
+    a.cross(b).norm().atan2(a.dot(b))
+}
+
+impl Game {
+    /// The target that C, K or F set last (it stays when the following ends).
+    pub fn target(&self) -> Option<Target> {
+        self.target
+    }
+
+    /// The target the camera follows now: none when the following is off, or a hand has turned the camera since the
+    /// following put it where it was.
+    pub fn following(&self) -> Option<Target> {
+        self.target.filter(|_| self.follow && self.aimed.is_none_or(|a| a == (self.cam.az, self.cam.el, self.cam.roll)))
+    }
+
+    /// The body of the sky that the camera follows (after K, or C on a body).
+    pub fn tracking(&self) -> Option<&'static str> {
+        match self.following() {
+            Some(Target::Body(name)) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// The camera stays where it is; the target is kept for F.
+    pub fn stop_tracking(&mut self) {
+        self.follow = false;
+        self.aimed = None;
+    }
+
+    /// Takes `t` as the target and follows it from now on.
+    pub(super) fn take_target(&mut self, t: Target) {
+        self.target = Some(t);
+        self.follow = true;
+        self.aimed = None;
+        self.dark = false;
+        if let Target::Body(name) = t {
+            self.cam.body = name;
+        }
+    }
+
+    /// C: locks what lies under the cross in the middle of the picture as the target, and turns the camera to follow it.
+    pub fn lock_target(&mut self) -> Result<Target, String> {
+        let t = self.under_cross()?;
+        self.take_target(t);
+        self.follow_target();
+        Ok(t)
+    }
+
+    /// F: stops the following, or turns the camera to the target and follows it again. Says what it did.
+    pub fn toggle_follow(&mut self) {
+        let Some(t) = self.target else {
+            self.say("no target yet: C locks what is under the cross in the middle of the picture, K the next body of the sky");
+            return;
+        };
+        if self.following().is_some() {
+            self.stop_tracking();
+            self.say(&format!("the camera stays where it is (F follows {} again)", t.label()));
+            return;
+        }
+        self.take_target(t);
+        self.follow_target();
+        if self.follow {
+            self.say(&format!("the camera follows {} (F stops it; + and - zoom as usual)", t.label()));
+        }
+    }
+
+    /// The sky of the vehicle on show, as last placed.
+    fn sky_model(&self) -> Option<&SkyModel> {
+        if self.on_orbiter() {
+            return self.orbit.sky.as_ref().filter(|s| s.node == self.vehicle).map(|s| &s.model);
+        }
+        self.cond.as_ref().map(|c| &c.cond.model)
+    }
+
+    /// What lies under the cross in the middle of the picture on show: a body of the sky (on its disc, or a few pixels from
+    /// a point), else the ground that the picture shows there, else the point of the sky.
+    pub fn under_cross(&self) -> Result<Target, String> {
+        let (Some(img), Some(shot)) = (self.picture.as_ref(), self.sky_shot.as_ref()) else {
+            return Err("no picture yet: C locks what is under the cross in the middle of the picture".to_string());
+        };
+        let (w, h) = (img.w, img.h);
+        let proj = Projector::new(shot.az * DEG, shot.el * DEG, shot.fov * DEG, w, h).rolled(shot.roll * DEG);
+        let (dir, depth) = centre_ray(&proj, &img.depth, w, h);
+        let ground = depth.is_finite();
+        let model = self.sky_model();
+        let globe = |name: &str| model.and_then(|m| m.globes.iter().find(|g| g.name == name));
+        let pick = PICK_PX * shot.fov / crate::gfx::W as f64 * DEG;
+        let orbit = matches!(shot.eye, Eye::Orbit { .. });
+        let body = self
+            .sky_bodies()
+            .into_iter()
+            .filter_map(|b| {
+                let off = angle(dir, b.dir.unit());
+                let r = globe(b.name).map_or(0.0, |g| g.angular_radius());
+                // with ground under the cross, only a body in front of it on whose disc the cross is: a moon of Mars seen from
+                // orbit (from the rover the ground hides whatever is behind it)
+                let seen = if ground { orbit && off <= r && globe(b.name).is_some_and(|g| g.dist_km * 1000.0 < depth) } else { off <= r + pick };
+                seen.then_some((off - r, b.name))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((_, name)) = body {
+            return Ok(Target::Body(name));
+        }
+        if !ground {
+            let m = model.ok_or("no sky yet")?;
+            return Ok(Target::Stars(m.to_icrf.mulv(dir).unit()));
+        }
+        Ok(match shot.eye {
+            Eye::Rover { lon, lat, z } => {
+                // the picture is drawn on a round planet: the ground it shows sinks below the straight line of sight
+                let world = self.terrain.gen.world;
+                let (ex, ey) = world.to_xy(lon, lat);
+                let (dx, dy) = (dir.x * depth, dir.y * depth);
+                let (lon, lat) = world.to_lonlat(ex + dx, ey + dy);
+                Target::Ground { lon, lat, h_m: z + dir.z * depth + sag(dx.hypot(dy)) }
+            }
+            Eye::Orbit { pos, enu: e } => {
+                let q = pos + (e.e * dir.x + e.n * dir.y + e.u * dir.z).unit() * (depth / 1000.0);
+                let r = q.norm();
+                let lat = (q.z / r).clamp(-1.0, 1.0).asin() / DEG;
+                Target::Ground { lon: q.y.atan2(q.x) / DEG, lat, h_m: r * 1000.0 - surface_radius(lat) }
+            }
+        })
+    }
+
+    /// Where the target is from the vehicle on show at its moment: the direction (east, north, up) and whether it is a moon
+    /// of Mars dark in the shadow of Mars; or why the camera cannot follow it (it has set, it is behind Mars).
+    pub fn target_dir(&self, t: Target) -> Result<(V3, bool), String> {
+        let behind = if self.on_orbiter() { "is behind Mars" } else { "has set" };
+        match t {
+            Target::Body(name) => {
+                let lit = self.sky_bodies().into_iter().find(|b| b.name == name).map(|b| b.dir);
+                let dark = lit.is_none();
+                lit.or_else(|| self.dark_moon(name)).map(|d| (d, dark)).ok_or_else(|| format!("{} {}: the camera stays where it is", name, behind))
+            }
+            Target::Stars(icrf) => {
+                let d = self.sky_model().ok_or("no sky yet")?.to_local.mulv(icrf);
+                let hidden = match self.orbiter_fix().filter(|_| self.on_orbiter()) {
+                    Some(f) => {
+                        let e = enu(f.lon, f.lat);
+                        hidden_from(f.pos, (e.e * d.x + e.n * d.y + e.u * d.z).unit(), f64::INFINITY)
+                    }
+                    None => d.z <= 0.0,
+                };
+                if hidden {
+                    return Err(format!("{} {}: the camera stays where it is", t.label(), behind));
+                }
+                Ok((d, false))
+            }
+            // The place is its longitude and latitude: that is where the imagery shows what the cross was on. Its height is
+            // that of the finest ground the vehicle on show draws there now (finer data may have come since it was locked, or
+            // it was locked from another vehicle), so that the camera looks at the ground the picture shows.
+            Target::Ground { lon, lat, h_m } => {
+                if self.on_orbiter() {
+                    let f = crate::orbiter::fix(&self.assets.astro, self.view_time(), self.vehicle).ok_or("no orbit yet")?;
+                    let at = |h: f64| enu(lon, lat).u * ((surface_radius(lat) + h) / 1000.0);
+                    let h = self.orbit_ground_height(lon, lat, (at(h_m) - f.pos).norm() * 1000.0);
+                    return Ok((enu(f.lon, f.lat).local((at(h) - f.pos).unit()), false));
+                }
+                let p = self.sim.view_pose();
+                let world = self.terrain.gen.world;
+                let (cx, cy) = world.to_xy(p.lon, p.lat);
+                let (px, py) = world.to_xy(lon, lat);
+                let h = if self.terrain.levels.iter().any(|l| l.covers(px, py)) { self.terrain.height(px, py) as f64 } else { h_m };
+                let rel = V3::new(px - cx, py - cy, h - (self.terrain.height(cx, cy) as f64 + EYE_M));
+                // the camera stands on the target: it keeps looking where it looks
+                if rel.norm() < 0.5 {
+                    return Ok((self.cam.frame().0, false));
+                }
+                Ok((V3::new(rel.x, rel.y, rel.z - sag(rel.x.hypot(rel.y))).unit(), false))
+            }
+        }
+    }
+
+    /// Turns the camera to the direction `d` (east, north, up). The rover's camera turns and tilts; an orbiter's turns the
+    /// shortest way, so that the top of its picture stays as near where it was as it can (no spin round the nadir).
+    pub(super) fn aim_at(&mut self, d: V3) {
+        let d = d.unit();
+        let (f0, r0, u0) = self.cam.frame();
+        if self.cam.free() {
+            let up = u0 - d * u0.dot(d);
+            let up = if up.norm() > 1e-9 { up } else { r0.cross(d) };
+            self.cam.set_frame(d, up.unit());
+        } else {
+            let (az, el) = az_el(d);
+            self.cam.az = wrap360(az / DEG);
+            self.cam.el = (el / DEG).clamp(self.cam.el_min, CameraView::EL_MAX);
+        }
+        // the picture is drawn again when the aim has moved by a pixel or two of it (640 of them make the field of view)
+        let (f1, _, u1) = self.cam.frame();
+        if angle(f0, f1) / DEG > self.cam.fov / 320.0 || angle(u0, u1) / DEG > 0.2 {
+            self.dirty = true;
+        }
+        self.aimed = Some((self.cam.az, self.cam.el, self.cam.roll));
+    }
+
+    /// Keeps the camera on the target as the vehicle moves and the sky turns, until a hand turns the camera, F stops it, or
+    /// the target sets.
+    pub(super) fn follow_target(&mut self) {
+        let Some(t) = self.target.filter(|_| self.follow) else { return };
+        if self.following().is_none() {
+            self.stop_tracking();
+            self.say(&format!("the camera is in your hand now (F follows {} again)", t.label()));
+            return;
+        }
+        // the sky of this very moment, not of the one made a few seconds ago
+        if !matches!(t, Target::Ground { .. }) {
+            self.retime_view(0.0);
+        }
+        match self.target_dir(t) {
+            Ok((d, dark)) => {
+                if dark && !self.dark {
+                    self.say(&format!("{} is in the shadow of Mars: the camera follows it through", t.label()));
+                }
+                self.dark = dark;
+                self.aim_at(d);
+            }
+            Err(why) => {
+                self.stop_tracking();
+                self.say(&why);
+            }
+        }
+    }
+}

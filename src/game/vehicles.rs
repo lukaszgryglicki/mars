@@ -27,6 +27,9 @@ const THERMAL_TAU: f32 = 0.05;
 const PATCH_FP_M: f64 = 2500.0;
 /// A window that could not be read is asked for again after this long (real seconds).
 const PATCH_RETRY_S: f64 = 30.0;
+/// The auto camera of an orbiter looks at the ground with pixels no finer than this (m): about what the global maps give
+/// (`orbview::GEN_FP_M`), so that its own looks do not download the 5 m imagery of every place they pass.
+const AUTO_ORBIT_FP_M: f64 = 1.3 * orbview::GEN_FP_M;
 /// The data of an orbiter come in live while the newest sample on Earth is at most this much older than its moment (s).
 pub const LIVE_GAP_S: f64 = 2.0 * SAMPLE_PERIOD + 1.0;
 
@@ -69,6 +72,31 @@ fn index(n: Node) -> usize {
     Node::ALL.iter().position(|x| *x == n).unwrap_or(0)
 }
 
+/// What the operator set up on one vehicle and finds again on the way back to it: its camera (where it looks, its picture and
+/// field of view) and auto camera always; the target, the following, the body of K, the rows of the sensors and the objects,
+/// the map, the charts and the units too, unless the views are shared (`Game::shared_views`), when those go along from
+/// vehicle to vehicle.
+#[derive(Clone)]
+pub(super) struct Parked {
+    cam: CameraView,
+    auto: bool,
+    target: Option<Target>,
+    follow: bool,
+    obj_sel: usize,
+    sens_sel: usize,
+    chart: ChartState,
+    map: (crate::mapview::Layer, f64, Option<(f64, f64)>, Option<f64>),
+    /// The units and the logarithmic charts of the preferences (`Game::carry_prefs`); `None` until the vehicle is left once.
+    units: Option<(crate::units::Units, u64)>,
+}
+
+impl Parked {
+    pub(super) fn new(cam: CameraView) -> Parked {
+        let m = crate::mapview::MapState::default();
+        Parked { cam, auto: false, target: None, follow: false, obj_sel: 0, sens_sel: 0, chart: ChartState::default(), map: (m.layer, m.extent_km, m.centre, m.polar_up), units: None }
+    }
+}
+
 impl Game {
     /// Whether the operator looks through a relay orbiter.
     pub fn on_orbiter(&self) -> bool {
@@ -87,23 +115,105 @@ impl Game {
         self.vehicle
     }
 
-    /// Looks through a vehicle: each keeps its camera as it was left. An orbiter has no gap of the rover's to black out: a
+    /// Looks through a vehicle: each keeps its camera and its auto camera as they were left, and its own target, following,
+    /// body of K, rows, map and charts unless the views are shared (`shared_views`), when those stay as they are (and the
+    /// vehicle left keeps its own for when they are apart again). An orbiter has no gap of the rover's to black out: a
     /// blackout of the rover ends while the operator watches an orbiter, and one begins again on the way back if the rover's
     /// data are still missing then.
     pub fn look_through(&mut self, node: Node) {
         if node == self.vehicle || (node != Node::Rover && self.sim.orbiter(node).is_none()) {
             return;
         }
-        self.parked[index(self.vehicle)] = self.cam;
-        self.cam = self.parked[index(node)];
+        let from = index(self.vehicle);
+        let left = if self.shared_views {
+            let own = &self.parked[from];
+            Parked { cam: CameraView { body: own.cam.body, ..self.cam }, auto: self.auto.on, ..own.clone() }
+        } else {
+            Parked { units: self.parked[from].units.clone(), ..self.settings() }
+        };
+        self.parked[from] = left;
+        let p = self.parked[index(node)].clone();
+        if self.shared_views {
+            self.cam = CameraView { body: self.cam.body, ..p.cam };
+        } else {
+            self.cam = p.cam;
+            self.put_settings(&p);
+        }
         self.vehicle = node;
-        self.track = None;
+        // the camera of this vehicle follows its target; its auto camera starts again from this camera
+        self.aimed = None;
+        self.dark = false;
+        self.auto_sur = None;
+        if p.auto || self.auto.on {
+            self.auto.set_on(p.auto);
+        }
+        (self.map.cursor, self.map.drag_from, self.map.drag_moved) = (None, None, false);
         self.picture = None;
         self.sky_shot = None;
         self.orbit.aim = None;
         self.chart.last_seen = 0.0;
         self.dirty = true;
         self.sim.set_watch_rover(node == Node::Rover);
+    }
+
+    /// The settings on show, as a vehicle parks them (without the units: `carry_prefs`).
+    fn settings(&self) -> Parked {
+        let m = &self.map;
+        Parked {
+            cam: self.cam,
+            auto: self.auto.on,
+            target: self.target,
+            follow: self.follow,
+            obj_sel: self.obj_sel,
+            sens_sel: self.sens_sel,
+            chart: self.chart,
+            map: (m.layer, m.extent_km, m.centre, m.polar_up),
+            units: None,
+        }
+    }
+
+    /// Puts the settings of a vehicle that are its own only while the views are apart on show (the K body among them).
+    fn put_settings(&mut self, p: &Parked) {
+        (self.target, self.follow, self.obj_sel, self.sens_sel, self.chart, self.cam.body) = (p.target, p.follow, p.obj_sel, p.sens_sel, p.chart, p.cam.body);
+        (self.map.layer, self.map.extent_km, self.map.centre, self.map.polar_up) = p.map;
+        self.aimed = None;
+        self.chart.last_seen = 0.0;
+    }
+
+    /// Hands the units and the logarithmic charts of the preferences over from the vehicle `from` to the one looked through
+    /// now (after `look_through`): the vehicle left keeps its own, and the one on show brings back its own (it starts with
+    /// those of the vehicle left). While the views are shared the preferences stay as they are.
+    pub fn carry_prefs(&mut self, from: Node, prefs: &mut Prefs) {
+        if self.shared_views || from == self.vehicle {
+            return;
+        }
+        self.parked[index(from)].units = Some((prefs.units.clone(), prefs.chart_log));
+        let own = &mut self.parked[index(self.vehicle)].units;
+        match own {
+            Some((u, log)) => (prefs.units, prefs.chart_log) = (u.clone(), *log),
+            None => *own = Some((prefs.units.clone(), prefs.chart_log)),
+        }
+    }
+
+    /// Shares the views of the vehicles (on: the settings on show go along to every vehicle, see `look_through`) or gives
+    /// each its own again (off: the vehicle on show gets back at once what it had when the sharing began, and so does each
+    /// of the others when it is looked through). The camera of each vehicle is always its own.
+    pub fn share_views(&mut self, on: bool, prefs: &mut Prefs) {
+        if on == self.shared_views {
+            return;
+        }
+        let i = index(self.vehicle);
+        if on {
+            self.parked[i] = Parked { units: Some((prefs.units.clone(), prefs.chart_log)), ..self.settings() };
+        } else {
+            let p = self.parked[i].clone();
+            self.put_settings(&p);
+            if let Some((u, log)) = p.units {
+                (prefs.units, prefs.chart_log) = (u, log);
+            }
+        }
+        self.shared_views = on;
+        self.dirty = true;
     }
 
     /// The moment of the vehicle that the operator sees now, and whether its data come in live. An orbiter's moment is one
@@ -251,17 +361,18 @@ impl Game {
             thermal: &thermal,
             seed: self.orbit_seed(),
         };
-        let cam = OrbitCam { yaw: self.cam.az * DEG, pitch: self.cam.el * DEG, fov: self.cam.fov * DEG };
+        let cam = OrbitCam { yaw: self.cam.az * DEG, pitch: self.cam.el * DEG, fov: self.cam.fov * DEG, roll: self.cam.roll * DEG };
         let set = Settings { w, h, mode: self.cam.mode, gain: 1.0, frame: self.frame.wrapping_add(1), max_range: 0.0 };
         let t0 = std::time::Instant::now();
         let img = orbview::render(&scene, &cam, &set);
         let ms = t0.elapsed().as_secs_f32() * 1000.0;
         let aim = orbview::aim(&os.fix, &os.enu, &cam, w, overview.as_deref());
         let bodies = os.bodies.clone();
+        let eye = Eye::Orbit { pos: os.fix.pos, enu: os.enu };
         self.frame = set.frame;
         self.render_ms = if self.picture.is_some() { 0.8 * self.render_ms + 0.2 * ms } else { ms };
         self.picture = Some(img);
-        self.sky_shot = Some(SkyShot { az: self.cam.az, el: self.cam.el, fov: self.cam.fov, bodies });
+        self.sky_shot = Some(SkyShot { az: self.cam.az, el: self.cam.el, fov: self.cam.fov, roll: self.cam.roll, bodies, eye });
         self.picture_at = self.real_t;
         self.dirty = false;
         self.orbit.aim = aim;
@@ -338,8 +449,72 @@ impl Game {
     /// Where a place on the ground is in the orbiter's picture (on a screen rectangle of `w` x `h`) and how far it is (km).
     pub fn orbit_project(&self, lon: f64, lat: f64, h_m: f64, w: usize, h: usize) -> Option<(f64, f64, f64)> {
         let s = self.orbit.sky.as_ref().filter(|s| s.node == self.vehicle)?;
-        let cam = OrbitCam { yaw: self.cam.az * DEG, pitch: self.cam.el * DEG, fov: self.cam.fov * DEG };
+        let cam = OrbitCam { yaw: self.cam.az * DEG, pitch: self.cam.el * DEG, fov: self.cam.fov * DEG, roll: self.cam.roll * DEG };
         orbview::project_ground(&s.fix, &s.enu, &cam, w, h, lon, lat, h_m)
+    }
+
+    /// What there is around the orbiter on show for the auto camera to look at: the limb of Mars all round as its skyline, the
+    /// bodies of the sky that Mars does not hide, the ground straight below, the limb ahead on its ground track, and the rover
+    /// and the landers of the catalogue on the side of Mars that it sees. Its own looks at the ground keep a pixel no finer
+    /// than the global maps give (`AUTO_ORBIT_FP_M`): the 5 m imagery of a place is downloaded when the operator zooms in
+    /// on it, not at every look of the auto camera. `None` until the orbiter has drawn its first picture.
+    pub(super) fn orbit_surroundings(&self) -> Option<Surroundings> {
+        let os = self.orbit.sky.as_ref().filter(|s| s.node == self.vehicle)?;
+        let fix = &os.fix;
+        let r_km = crate::astro::MARS_A / 1000.0;
+        let dip = (r_km / fix.pos.norm()).clamp(-1.0, 1.0).acos() / DEG;
+        let limb = -dip;
+        let floor_fov = (2.0 * (AUTO_ORBIT_FP_M * crate::gfx::W as f64 / 2.0 / fix.alt_m.max(1.0)).atan() / DEG).max(1.0);
+        let disc_fov = (2.4 * (90.0 - dip)).clamp(2.0 * floor_fov, 70.0);
+        let mut interests = self.sky_interests();
+        let toward = |lon: f64, lat: f64, h_m: f64| {
+            let q = enu(lon, lat).u * ((crate::astro::surface_radius(lat) + h_m) / 1000.0);
+            // the place sees the orbiter above its horizon
+            ((fix.pos - q).dot(q.unit()) > 0.0).then(|| {
+                let (az, el) = crate::astro::az_el(os.enu.local((q - fix.pos).unit()));
+                (wrap360(az / DEG), el / DEG)
+            })
+        };
+        let tv = self.view_time();
+        if self.sim.game_over().is_none() {
+            let p = self.sim.pose_at(tv);
+            if let Some((az, el)) = toward(p.lon, p.lat, p.alt as f64) {
+                interests.push(Interest { name: "the rover".to_string(), az, el, fov: (1.5 * floor_fov).max(5.0), weight: 3.5, sky: false });
+            }
+        }
+        // the landers within the arc of Mars that it sees, the nearest first
+        let reach = r_km * 1000.0 * dip * DEG;
+        let mut near: Vec<(f64, Interest)> = Vec::new();
+        for p in self.sim.catalog.near(tv, fix.lon, fix.lat, reach) {
+            let name = self.sim.catalog.items[p.idx].name.clone();
+            if near.iter().any(|(_, i)| i.name == name) {
+                continue;
+            }
+            let h = self.assets.overview().map_or(0.0, |o| o.elevation(p.lon, p.lat) as f64);
+            if let Some((az, el)) = toward(p.lon, p.lat, h) {
+                near.push((dist_bearing(fix.lon, fix.lat, p.lon, p.lat).0, Interest { name, az, el, fov: (1.5 * floor_fov).max(8.0), weight: 2.0, sky: false }));
+            }
+        }
+        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        interests.extend(near.into_iter().take(6).map(|(_, i)| i));
+        interests.push(Interest { name: "the ground below".to_string(), az: wrap360(fix.heading_deg), el: -90.0, fov: disc_fov, weight: 2.5, sky: false });
+        interests.push(Interest { name: "the limb ahead".to_string(), az: wrap360(fix.heading_deg), el: limb + 4.0, fov: 50.0, weight: 2.0, sky: false });
+        let horizon = crate::ground::HorizonMask { x: 0.0, y: 0.0, el_deg: [limb as f32; 36] };
+        Some(Surroundings { horizon, sun_up: fix.sunlit, interests, floor: -90.0, ground: (-90.0, (limb - 2.0).max(-89.0)), ground_fov: (floor_fov, disc_fov) })
+    }
+
+    /// The height of the ground (m) at a place as the orbiter on show draws it from `dist_m` away: from the finest data that
+    /// its picture has for pixels of that size there (`orbview::ground_height`).
+    pub(super) fn orbit_ground_height(&self, lon: f64, lat: f64, dist_m: f64) -> f64 {
+        let overview = self.assets.overview();
+        let patch = self.orbit.patch.clone();
+        let mut regions: Vec<&Region> = patch.as_deref().map(|g| &g.region).into_iter().collect();
+        regions.push(&self.terrain.gen.region);
+        let mut gens: Vec<&Generator> = patch.as_deref().into_iter().collect();
+        gens.push(&self.terrain.gen);
+        let ground = orbview::Ground { overview: overview.as_deref(), regions, terrain: Some(&self.terrain), gens };
+        let w = self.picture.as_ref().map_or(640, |p| p.w).max(1);
+        orbview::ground_height(&ground, lon, lat, dist_m * self.cam.fov * DEG / w as f64)
     }
 
     /// The global map, for the overlays of an orbiter's picture.
@@ -367,7 +542,7 @@ impl Game {
         }
         let (astro, tv, n) = (&self.assets.astro, self.view_time(), self.vehicle);
         let fix = orbiter::fix(astro, tv, n)?;
-        let cam = OrbitCam { yaw: self.cam.az * DEG, pitch: self.cam.el * DEG, fov: self.cam.fov * DEG };
+        let cam = OrbitCam { yaw: self.cam.az * DEG, pitch: self.cam.el * DEG, fov: self.cam.fov * DEG, roll: self.cam.roll * DEG };
         let overview = self.assets.overview();
         let outline = orbview::footprint(&fix, &enu(fix.lon, fix.lat), &cam, w, h, orbview::FOOTPRINT_PER_SIDE, overview.as_deref());
         let steps = (track_s / step_s.max(1.0)).ceil() as i64;

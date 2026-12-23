@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests of the FITS reader of tools/make_bodies.py.
+"""Tests of the FITS reader and the Mini-RF reader of tools/make_bodies.py.
 
     python3 -m unittest discover -s tools -p 'test_*.py' -v
 
@@ -140,6 +140,33 @@ class ReadFits(unittest.TestCase):
         a, hdr = make_bodies.read_fits(REAL)
         self.assertEqual((a.shape, str(a.dtype), hdr["FILTER"]), ((1800, 3600), "float32", "F275W"))
         self.assertTrue(np.isfinite(a).any())
+
+
+@unittest.skipIf(make_bodies is None, "prerequisite missing: %s" % MISSING)
+class MiniRf(unittest.TestCase):
+    def test_the_strips_give_their_mean_power_and_the_gaps_and_the_missing_constant_take_the_nearest_strips(self):
+        rows, cols = 64, 128
+        # the missing constant of the label (-1.7976931E+308) is stored as the lowest 32 bit float, a finite number
+        a = np.full((rows, cols), -3.4028227e38, "<f4")
+        # two strips of known echo, a gap of 8 columns between them, one sample a little below zero (noise)
+        a[:, 40:56] = 0.1
+        a[:, 64:80] = 0.3
+        a[10, 45] = -0.02
+        # the dark edges of the first strip (the beam falls off there) are left out
+        a[:, 40:42] = a[:, 54:56] = 0.01
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "s1.img")
+            a.tofile(path)
+            m = make_bodies.minirf_radar(path, 32, 16)
+        self.assertEqual(m.shape, (16, 32))
+        self.assertTrue(np.isfinite(m).all() and (m >= 0).all() and m.max() < 1.0, "no missing constant leaks into a pixel")
+        self.assertAlmostEqual(float(np.median(m[:, 11:13])), 0.1, places=3)
+        self.assertTrue((m[:, 10] > 0.08).all(), "the pixel at the dark edge is not darkened by it: %s" % m[0, 10])
+        self.assertAlmostEqual(float(np.median(m[:, 17:19])), 0.3, places=3)
+        gap = m[:, 14:16]
+        self.assertTrue(((gap > 0.08) & (gap < 0.32)).all(), "the gap between the strips takes their echo: %s" % gap[0])
+        far = m[:, :8]
+        self.assertTrue(((far > 0.08) & (far < 0.32)).all(), "the unseen ground far from the strips is filled too: %s" % far[0])
 
 
 if __name__ == "__main__":

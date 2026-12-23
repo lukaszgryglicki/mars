@@ -157,6 +157,41 @@ SMALL += [
     ("https://raw.githubusercontent.com/mattiaverga/OpenNGC/d839b002484f4de9b3c3ead060df2bf12bc1e072/database_files/NGC.csv", "sky/openngc_NGC.csv"),
 ]
 
+# What the other cameras see of the bodies: the radar (Magellan's mosaic of Venus, Cassini's SAR of Titan), the relief that
+# the 3D cameras, the lidar and the radar show (the global elevation models: names that begin with dem_ are stored lossless),
+# and the cloud tops of Venus in the thermal infrared (Akatsuki LIR, four days months apart: together they see most of it).
+AKATSUKI_LIR = "https://data.darts.isas.jaxa.jp/pub/pds3/extras/vco_lir_l3_v1.1/vcolir_7008/data/l3d/netcdf"
+FILES += [
+    (USGS + "/Venus_Magellan_C3-MDIR_Global_Mosaic_2025m.tif", "bodies/venus/magellan_c3mdir_radar_2025m.tif"),
+    (USGS + "/Venus_Magellan_Topography_Global_4641m_v02.tif", "bodies/venus/dem_magellan_gtdr_4641m.tif"),
+    (USGS + "/Titan_SAR_HiSAR_MosaicThru_T104_Jan2015_clon180_128ppd.tif", "bodies/titan/cassini_sar_hisar_128ppd.tif"),
+    (USGS + "/Mercury_Messenger_USGS_DEM_Global_665m_v2.tif", "bodies/mercury/dem_messenger_665m.tif"),
+    (USGS + "/Ceres_Dawn_FC_HAMO_DTM_DLR_Global_60ppd_Oct2016.tif", "bodies/ceres/dem_dawn_hamo_60ppd.tif"),
+    (USGS + "/Vesta_Dawn_HAMO_DTM_DLR_Global_48ppd.tif", "bodies/vesta/dem_dawn_hamo_48ppd.tif"),
+    (USGS + "/Pluto_NewHorizons_Global_DEM_300m_Jul2017_16bit.tif", "bodies/pluto/dem_new_horizons_300m.tif"),
+    (USGS + "/Charon_NewHorizons_Global_DEM_300m_Jul2017_16bit.tif", "bodies/charon/dem_new_horizons_300m.tif"),
+    ("https://www.ngdc.noaa.gov/mgg/global/relief/ETOPO2022/data/60s/60s_surface_elev_gtif/ETOPO_2022_v1_60s_N90W180_surface.tif",
+     "bodies/earth/dem_etopo_2022_60s.tif"),
+    ("https://imbrium.mit.edu/DATA/LOLA_GDR/CYLINDRICAL/IMG/LDEM_16.IMG", "bodies/moon/dem_lola_ldem_16.img"),
+]
+# The radar map of the Moon (LRO Mini-RF, S band, the first Stokes parameter, 32 pixels a degree; PDS Geosciences Node, 265 MB):
+# the only global radar map of a body besides Venus and Titan; no radar has mapped Jupiter, Saturn, Uranus or Neptune.
+MINIRF = "https://pds-geosciences.wustl.edu/lro/lro-l-mrflro-5-global-mosaic-v1/lromrf_1001/data/32ppd"
+SMALL += [(MINIRF + "/global_s1_32ppd_simp_0c.img", "bodies/moon/minirf_s1_32ppd.img"),
+          (MINIRF + "/global_s1_32ppd_simp_0c.lbl", "bodies/moon/minirf_s1_32ppd.lbl")]
+SMALL += [
+    (USGS + "/Phobos_ME_HRSC_DEM_Global_2ppd.tif", "bodies/phobos/dem_me_hrsc_2ppd.tif"),
+    (USGS + "/Enceladus/enceladus_cassini_iss_shapemodel_bland_2019/enceladus_2019pm_topography.tif", "bodies/enceladus/dem_cassini_bland_2019.tif"),
+]
+SMALL += [(AKATSUKI_LIR + "/%s/lir_%s_pic_l3d_v10.nc" % (rev, when), "bodies/venus/akatsuki_lir_%s.nc" % when)
+          for rev, when in (("r0004", "20160115_104625"), ("r0010", "20160315_083114"), ("r0016", "20160518_092056"), ("r0022", "20160723_073016"))]
+# and in the ultraviolet (Akatsuki UVI at 365 nm, the dark absorber of the cloud tops): seven lit halves of 2016 and 2017 whose
+# middles are 40 to 60 degrees of longitude apart, so that together they go round the planet.
+AKATSUKI_UVI = "https://data.darts.isas.jaxa.jp/pub/pds3/extras/vco_uvi_l3_v1.1/vcouvi_7008/data/l3b/netcdf"
+SMALL += [(AKATSUKI_UVI + "/%s/uvi_%s_365_l3b_v21.nc" % (rev, when), "bodies/venus/akatsuki_uvi_%s.nc" % when)
+          for rev, when in (("r0014", "20160505_151714"), ("r0018", "20160616_091729"), ("r0022", "20160723_065128"), ("r0024", "20160814_001721"),
+                            ("r0034", "20161206_171214"), ("r0038", "20170118_235444"), ("r0042", "20170302_184946"))]
+
 # The gravity field of Mars for the gravity sensor (JPL MRO120G, Konopliv et al., PDS Geosciences Node; public domain): the
 # spherical harmonic coefficients to degree and order 120, a table kept as it is.
 PDS_GRAVITY = "https://pds-geosciences.wustl.edu/mro/mro-m-rss-5-sdp-v1/mrors_1xxx/data/shadr"

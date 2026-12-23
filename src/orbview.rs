@@ -21,7 +21,7 @@ use crate::mapview::{local_elevation_colour, slope_colour};
 use crate::orbiter::Fix;
 use crate::overview::Overview;
 use crate::region::Region;
-use crate::render::{analysis_sky, band_of, hillshade, ironbow, lum, rainbow, tone, CamMode, Image, Settings, NIGHT_SKY_RADIANCE};
+use crate::render::{active_of, analysis_sky, band_of, hillshade, ironbow, lidar_body, lum, rainbow, tone, CamMode, Image, Settings, NIGHT_SKY_RADIANCE};
 use crate::sky::{mix3, tint, Point, Projector, Rgb, SkyBody, SkyModel};
 use crate::stars::{MilkyWay, StarCatalog};
 use crate::ctx::Sampler;
@@ -333,6 +333,12 @@ impl<'a> Ground<'a> {
     }
 }
 
+/// The height of the ground (m) at a place, as a picture whose pixels are `fp_m` wide there draws it: from the finest source
+/// that has data for pixels of that size (`Ground::pick`), as a ray of the picture meets it.
+pub fn ground_height(ground: &Ground, lon: f64, lat: f64, fp_m: f64) -> f64 {
+    Ground::height(ground.pick(lon, lat, fp_m), lon, lat)
+}
+
 /// Whether a place is within the 200 m part of a ground model's window, before its far part fades in (`Generator::cell`).
 pub fn within_near(g: &Generator, lon: f64, lat: f64) -> bool {
     let r = &g.region;
@@ -540,6 +546,8 @@ pub struct OrbitCam {
     pub yaw: f64,
     pub pitch: f64,
     pub fov: f64,
+    /// The turn of the picture about the line of sight (radians, `Projector::rolled`).
+    pub roll: f64,
 }
 
 /// The value of a pixel: the ground's (`ground`), or the glow of the air in front of the sky and how much of the sky it
@@ -816,7 +824,7 @@ pub fn project_ground(fix: &Fix, e: &Enu, cam: &OrbitCam, w: usize, h: usize, lo
     if (fix.pos - q).dot(q.unit()) <= 0.0 {
         return None;
     }
-    let proj = Projector::new(cam.yaw, cam.pitch, cam.fov, w, h);
+    let proj = Projector::new(cam.yaw, cam.pitch, cam.fov, w, h).rolled(cam.roll);
     let (x, y) = proj.project(e.local(rel.unit()))?;
     (x >= 0.0 && y >= 0.0 && x < w as f64 && y < h as f64).then_some((x, y, rel.norm()))
 }
@@ -824,7 +832,7 @@ pub fn project_ground(fix: &Fix, e: &Enu, cam: &OrbitCam, w: usize, h: usize, lo
 /// Where the middle of the picture of `cam` (`w` pixels wide) meets the ground of the global map, and the size of a pixel
 /// there (m): None when it looks past Mars.
 pub fn aim(fix: &Fix, e: &Enu, cam: &OrbitCam, w: usize, overview: Option<&Overview>) -> Option<(f64, f64, f64)> {
-    let proj = Projector::new(cam.yaw, cam.pitch, cam.fov, w.max(1), 1);
+    let proj = Projector::new(cam.yaw, cam.pitch, cam.fov, w.max(1), 1).rolled(cam.roll);
     let dl = proj.dir(w.max(1) as f64 / 2.0, 0.5);
     let d = (e.e * dl.x + e.n * dl.y + e.u * dl.z).unit();
     let ground = Ground { overview, regions: Vec::new(), terrain: None, gens: Vec::new() };
@@ -840,7 +848,7 @@ pub const FOOTPRINT_PER_SIDE: usize = 8;
 /// a ray that points away from Mars gives nothing.
 pub fn footprint(fix: &Fix, e: &Enu, cam: &OrbitCam, w: usize, h: usize, per_side: usize, overview: Option<&Overview>) -> Vec<(f64, f64, bool)> {
     let (w, h, n) = (w.max(1), h.max(1), per_side.max(1));
-    let proj = Projector::new(cam.yaw, cam.pitch, cam.fov, w, h);
+    let proj = Projector::new(cam.yaw, cam.pitch, cam.fov, w, h).rolled(cam.roll);
     let ground = Ground { overview, regions: Vec::new(), terrain: None, gens: Vec::new() };
     let px_ang = (cam.fov / w as f64).max(1e-9);
     let (wf, hf) = (w as f64, h as f64);
@@ -878,7 +886,7 @@ fn quantile(v: &mut [f32], q: f64) -> f32 {
 /// Renders the picture of an orbiter's camera.
 pub fn render(scene: &OrbitScene, cam: &OrbitCam, set: &Settings) -> Image {
     let (w, h) = (set.w, set.h);
-    let proj = Projector::new(cam.yaw, cam.pitch, cam.fov, w, h);
+    let proj = Projector::new(cam.yaw, cam.pitch, cam.fov, w, h).rolled(cam.roll);
     let px_ang = (cam.fov / w as f64).max(1e-9);
     let sky = scene.sky;
     let modes: Vec<CamMode> = if set.mode == CamMode::Multispectrum { vec![CamMode::Nir, CamMode::Visible, CamMode::Uv] } else { vec![set.mode] };
@@ -915,7 +923,7 @@ pub fn render(scene: &OrbitScene, cam: &OrbitCam, set: &Settings) -> Image {
     };
 
     // the bodies that the camera magnifies into discs with a face, and the one it is pointed at (spot metering)
-    let lib = scene.bodies.filter(|_| light || matches!(set.mode, CamMode::Thermal | CamMode::ThermalTriple));
+    let lib = scene.bodies;
     let resolved = lib.map(|l| sky.resolved(&proj, l)).unwrap_or_default();
     let sees = |dir: V3, x: f64, y: f64| {
         let (i, j) = (x.floor() as i64, y.floor() as i64);
@@ -930,7 +938,8 @@ pub fn render(scene: &OrbitScene, cam: &OrbitCam, set: &Settings) -> Image {
             gain = (gain.max(1e-30).ln() * (1.0 - weight) + spot.ln() * weight).exp();
         }
     }
-    let gain = gain.clamp(1e-7, 6e5);
+    // low enough for the Sun, which spot metering brings to mid-grey at about 1e-10
+    let gain = gain.clamp(1e-12, 6e5);
 
     // stars, planets, moons and the Sun, and the discs in the maps of each band
     let mut bodies = vec![[0.0f32; 3]; w * h];
@@ -954,6 +963,15 @@ pub fn render(scene: &OrbitScene, cam: &OrbitCam, set: &Settings) -> Image {
         tbodies = vec![[0.0f32; 3]; w * h];
         sky.paint_thermal_globes(&mut tbodies, &proj, &resolved, l);
     }
+    // the radar, the lidar and the 3D views of the bodies (NaN where there is none)
+    let mut abodies: Vec<[f32; 3]> = Vec::new();
+    if let (Some(l), Some(kind), false) = (lib, active_of(set.mode), resolved.is_empty()) {
+        abodies = vec![[f32::NAN; 3]; w * h];
+        for g in &resolved {
+            globe::paint_active(g, &mut abodies, &proj, l, kind);
+        }
+    }
+    let active_body = |k: usize| abodies.get(k).copied().filter(|b| b[0].is_finite());
 
     // the ranges that the false-colour displays are spread over: those of the ground in the picture
     let ground_vals = |f: &dyn Fn(&Px) -> f32| -> Vec<f32> { main.iter().filter(|p| p.ground).map(f).collect() };
@@ -995,7 +1013,7 @@ pub fn render(scene: &OrbitScene, cam: &OrbitCam, set: &Settings) -> Image {
             }
             CamMode::Elevation3d | CamMode::Slope3d => {
                 if !p.ground {
-                    return p.v;
+                    return active_body(k).unwrap_or(p.v);
                 }
                 let shade = hillshade(p.n);
                 let (base, k) = if m == CamMode::Elevation3d {
@@ -1005,7 +1023,13 @@ pub fn render(scene: &OrbitScene, cam: &OrbitCam, set: &Settings) -> Image {
                 };
                 [0, 1, 2].map(|c| (base[c] as f32 / 255.0 * k).clamp(0.0, 1.0))
             }
-            CamMode::Radar | CamMode::Lidar => p.v,
+            CamMode::Radar | CamMode::Lidar => {
+                if p.ground {
+                    p.v
+                } else {
+                    active_body(k).unwrap_or(p.v)
+                }
+            }
             _ => {
                 if p.ground {
                     p.v
@@ -1073,6 +1097,9 @@ fn finish(mode: CamMode, v: [f32; 3], g: f32, t_range: (f32, f32), r_range: (f32
             [y, y * 0.78, y * 0.18]
         }
         CamMode::Lidar => {
+            if v[2] > 1.5 {
+                return lidar_body(v);
+            }
             if v[2] < 0.0 {
                 return [0.0, 0.0, 0.03];
             }
@@ -1186,7 +1213,7 @@ mod tests {
     fn a_camera_looking_straight_down_has_the_place_below_in_the_middle_north_up_and_east_right() {
         let f = fix_at(30.0, 10.0, 400.0);
         let e = enu(f.lon, f.lat);
-        let cam = OrbitCam { yaw: 0.0, pitch: -90.0 * DEG, fov: 40.0 * DEG };
+        let cam = OrbitCam { yaw: 0.0, pitch: -90.0 * DEG, fov: 40.0 * DEG, roll: 0.0 };
         let (x, y, d) = project_ground(&f, &e, &cam, 640, 336, 30.0, 10.0, 0.0).expect("below");
         assert!((x - 320.0).abs() < 1.0 && (y - 168.0).abs() < 1.0 && (d - 400.0).abs() < 0.01, "{} {} {}", x, y, d);
         let (xe, ye, _) = project_ground(&f, &e, &cam, 640, 336, 31.0, 10.0, 0.0).expect("east");
@@ -1195,7 +1222,7 @@ mod tests {
         assert!(yn < 158.0 && (xn - 320.0).abs() < 2.0, "north at {} {}", xn, yn);
         assert!(project_ground(&f, &e, &cam, 640, 336, -150.0, -10.0, 0.0).is_none(), "the far side");
         // the picture agrees: the middle pixel looks at the place below
-        let proj = Projector::new(cam.yaw, cam.pitch, cam.fov, 640, 336);
+        let proj = Projector::new(cam.yaw, cam.pitch, cam.fov, 640, 336).rolled(cam.roll);
         let d = (e.e * proj.dir(320.0, 168.0).x + e.n * proj.dir(320.0, 168.0).y + e.u * proj.dir(320.0, 168.0).z).unit();
         let hit = cast(&FLAT, f.pos, d, 1e-3).hit.expect("ground");
         assert!((hit.lon - 30.0).abs() < 0.01 && (hit.lat - 10.0).abs() < 0.01);
@@ -1344,7 +1371,7 @@ mod tests {
             t += 60.0;
             assert!(t < start + 86_400.0);
         }
-        let (img, _) = shoot(&r, Node::Lmo, t, OrbitCam { yaw: 0.0, pitch: -90.0 * DEG, fov: 40.0 * DEG }, CamMode::Visible, "lmo_twilight_nadir");
+        let (img, _) = shoot(&r, Node::Lmo, t, OrbitCam { yaw: 0.0, pitch: -90.0 * DEG, fov: 40.0 * DEG, roll: 0.0 }, CamMode::Visible, "lmo_twilight_nadir");
         let m = mean(&img, 0..img.h);
         let white = img.rgb.chunks(3).filter(|p| p.iter().all(|&v| v > 235)).count();
         assert!(m < 160.0 && white * 20 < img.w * img.h, "the twilight is not blown out: mean {:.0}, {} white pixels", m, white);
@@ -1356,14 +1383,14 @@ mod tests {
         let Some(r) = real() else { return };
         let start = crate::clock::unix_from_ymdhms(2026, 12, 23, 0, 0, 0.0);
         let day = over(&r.assets, Node::Lmo, start, true);
-        let (img, _) = shoot(&r, Node::Lmo, day, OrbitCam { yaw: 0.0, pitch: -90.0 * DEG, fov: 40.0 * DEG }, CamMode::Visible, "lmo_day_nadir");
+        let (img, _) = shoot(&r, Node::Lmo, day, OrbitCam { yaw: 0.0, pitch: -90.0 * DEG, fov: 40.0 * DEG, roll: 0.0 }, CamMode::Visible, "lmo_day_nadir");
         let m = mean(&img, 0..img.h);
         assert!(m > 40.0 && m < 200.0, "the lit ground below is exposed for: mean {}", m);
         assert!(img.depth.iter().all(|d| d.is_finite()), "the whole view straight down is ground");
 
         // over the night side the camera looks up over the limb: the ground is dark and the stars are out
         let night = over(&r.assets, Node::Lmo, start, false);
-        let (img, f) = shoot(&r, Node::Lmo, night, OrbitCam { yaw: 90.0 * DEG, pitch: -18.0 * DEG, fov: 60.0 * DEG }, CamMode::Visible, "lmo_night_limb");
+        let (img, f) = shoot(&r, Node::Lmo, night, OrbitCam { yaw: 90.0 * DEG, pitch: -18.0 * DEG, fov: 60.0 * DEG, roll: 0.0 }, CamMode::Visible, "lmo_night_limb");
         assert!(!f.sunlit || f.pos.unit().dot(f.sun) < -0.4);
         let space = img.depth.iter().filter(|d| d.is_infinite()).count();
         assert!(space > img.w * img.h / 4, "most of the upper picture is space: {}", space);
@@ -1379,11 +1406,11 @@ mod tests {
         // the horizon from 4600 km is some 40 degrees below the horizontal
         let f = crate::orbiter::fix(&r.assets.astro, day, Node::Mpo).unwrap();
         let dip = (MARS_A / 1000.0 / f.pos.norm()).acos() / DEG;
-        let cam = OrbitCam { yaw: 0.0, pitch: -dip * DEG, fov: 30.0 * DEG };
+        let cam = OrbitCam { yaw: 0.0, pitch: -dip * DEG, fov: 30.0 * DEG, roll: 0.0 };
         let (img, _) = shoot(&r, Node::Mpo, day, cam, CamMode::Visible, "mpo_day_limb");
         assert!(img.depth[(img.h - 4) * img.w + img.w / 2].is_finite() && img.depth[4 * img.w + img.w / 2].is_infinite(), "ground below, space above");
         for (mode, name) in [(CamMode::Thermal, "mpo_thermal"), (CamMode::Nir, "mpo_nir"), (CamMode::Uv, "mpo_uv"), (CamMode::Multispectrum, "mpo_multi"), (CamMode::Elevation3d, "mpo_elev"), (CamMode::Slope3d, "mpo_slope"), (CamMode::Radar, "mpo_radar"), (CamMode::Lidar, "mpo_lidar"), (CamMode::ThermalTriple, "mpo_ttriple"), (CamMode::LowLight, "mpo_night")] {
-            let (img, _) = shoot(&r, Node::Mpo, day, OrbitCam { yaw: 0.0, pitch: -(dip + 8.0) * DEG, fov: 40.0 * DEG }, mode, name);
+            let (img, _) = shoot(&r, Node::Mpo, day, OrbitCam { yaw: 0.0, pitch: -(dip + 8.0) * DEG, fov: 40.0 * DEG, roll: 0.0 }, mode, name);
             let m = mean(&img, img.h / 2..img.h);
             assert!(m > 8.0 && m < 245.0, "{:?}: mean {}", mode, m);
         }

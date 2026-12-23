@@ -23,6 +23,39 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const AUTOSAVE_S: f64 = 300.0;
+/// The tiles of the 5 m imagery whose making was stopped at the last quit (one name a line, in the saves folder): the next
+/// start finishes them before a game begins (`App::resume`).
+pub const INTERRUPTED_FILE: &str = "interrupted.txt";
+
+/// The program was asked to close while a tile of the 5 m imagery was being made (`App::request_quit`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Quitting {
+    /// The dialog asks: finish the tile that has its turn (those that wait for theirs are dropped), stop now, or stay.
+    Ask,
+    /// The tile that had its turn is being finished; the program closes once it is made (or has failed).
+    Finishing(crate::ctx::TileId),
+}
+
+/// The tiles noted in `INTERRUPTED_FILE` of the saves folder `root`.
+pub fn interrupted_tiles(root: &Path) -> Vec<crate::ctx::TileId> {
+    let text = std::fs::read_to_string(root.join(INTERRUPTED_FILE)).unwrap_or_default();
+    let mut v: Vec<crate::ctx::TileId> = text.lines().filter_map(|l| crate::ctx::TileId::parse(l.trim())).collect();
+    v.dedup();
+    v
+}
+
+/// Writes the tiles to finish at the next start (none: the file goes).
+fn write_interrupted(root: &Path, tiles: &[crate::ctx::TileId]) -> std::io::Result<()> {
+    let path = root.join(INTERRUPTED_FILE);
+    if tiles.is_empty() {
+        return match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    std::fs::create_dir_all(root)?;
+    std::fs::write(path, tiles.iter().map(|t| t.name() + "\n").collect::<String>())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
@@ -87,6 +120,9 @@ pub struct App {
     pub shots_dir: PathBuf,
     notice: Option<(String, f64)>,
     drag: Drag,
+    /// The character of the key that has just opened the new-game form: the text that the key types comes as the next event,
+    /// and it is no part of what the form is given.
+    eat_text: Option<char>,
     /// The modifier keys held down at the last click or wheel turn.
     held: Mods,
     user_pause: bool,
@@ -101,6 +137,10 @@ pub struct App {
     autosave_at: f64,
     t: f64,
     frame: u32,
+    /// Set while the program asks or waits before it closes (a tile of the 5 m imagery was being made).
+    quitting: Option<Quitting>,
+    /// The tiles whose making was stopped at the last quit, finished in the background now: no game begins until they are.
+    resume: Vec<(crate::ctx::TileId, Arc<crate::ctx::Progress>)>,
 }
 
 impl App {
@@ -115,6 +155,7 @@ impl App {
         let setup = Setup::with_params(prefs.level, prefs.radio, prefs.slope, now, Some(&*assets.astro));
         assets.start_overview();
         let slots = save::list_slots(&root);
+        let resume = interrupted_tiles(&root).into_iter().map(|t| (t, assets.geo.ctx.ensure(t))).collect();
         App {
             assets,
             prefs,
@@ -148,6 +189,7 @@ impl App {
             shots_dir: PathBuf::from(std::env::var("MARS_SHOTS").unwrap_or_else(|_| "shots".to_string())),
             notice: None,
             drag: Drag::None,
+            eat_text: None,
             held: Mods::NONE,
             user_pause: false,
             lost_seen: false,
@@ -158,7 +200,116 @@ impl App {
             autosave_at: 0.0,
             t: 0.0,
             frame: 0,
+            quitting: None,
+            resume,
         }
+    }
+
+    /// The quit dialog on show, if any (`request_quit`).
+    pub fn quitting(&self) -> Option<Quitting> {
+        self.quitting
+    }
+
+    /// The tiles stopped at the last quit that are still to be made before a game begins, and whether each has failed.
+    pub fn resuming(&self) -> Vec<(crate::ctx::TileId, bool)> {
+        self.resume.iter().map(|(t, p)| (*t, p.stage() == crate::ctx::Stage::Failed)).collect()
+    }
+
+    /// Closes the program, or asks first while a tile of the 5 m imagery is being made (downloaded, unpacked or converted):
+    /// finish it (the default; the tiles waiting for their turn are dropped without starting), stop it now (the next start
+    /// finishes it before a game begins) or stay. Asked again while it asks or finishes (the window closed again), it stops.
+    pub fn request_quit(&mut self) {
+        match self.quitting {
+            None if self.assets.geo.ctx.current().is_some() => {
+                self.quitting = Some(Quitting::Ask);
+                self.drag = Drag::None;
+            }
+            None => self.quit = true,
+            Some(_) => self.stop_downloads_and_quit(),
+        }
+    }
+
+    /// ENTER in the quit dialog: the tile that has its turn is finished, the others are dropped, then the program closes.
+    fn finish_download_and_quit(&mut self) {
+        match self.assets.geo.ctx.finish_current() {
+            Some(t) => self.quitting = Some(Quitting::Finishing(t)),
+            None => {
+                self.quitting = None;
+                self.quit = true;
+            }
+        }
+    }
+
+    /// S in the quit dialog: the program closes now (`shutdown` stops the jobs); the tile that was being made is noted for
+    /// the next start, which finishes it before a game begins (its download is kept and resumed).
+    fn stop_downloads_and_quit(&mut self) {
+        let current = match self.quitting {
+            Some(Quitting::Finishing(t)) => Some(t),
+            _ => self.assets.geo.ctx.current().map(|c| c.0),
+        };
+        if let Some(t) = current {
+            let mut tiles = interrupted_tiles(&self.root);
+            if !tiles.contains(&t) {
+                tiles.push(t);
+            }
+            if let Err(e) = write_interrupted(&self.root, &tiles) {
+                eprintln!("cannot note the tile {} to finish at the next start: {}", t.name(), e);
+            }
+        }
+        self.quitting = None;
+        self.quit = true;
+    }
+
+    fn quit_key(&mut self, k: Key) {
+        match (self.quitting, k) {
+            (Some(Quitting::Ask), Key::Enter | Key::Char('f')) => self.finish_download_and_quit(),
+            (Some(_), Key::Char('s')) => self.stop_downloads_and_quit(),
+            (Some(Quitting::Ask), Key::Escape | Key::Char('b')) => self.quitting = None,
+            _ => {}
+        }
+    }
+
+    /// Follows the quit that waits for its tile, and the tiles stopped at the last quit.
+    fn poll_downloads(&mut self) {
+        if let Some(Quitting::Finishing(t)) = self.quitting {
+            if self.assets.geo.ctx.job(t).is_none_or(|p| p.is_finished()) {
+                self.quitting = None;
+                self.quit = true;
+            }
+        }
+        if self.resume.is_empty() {
+            return;
+        }
+        let before = self.resume.len();
+        self.resume.retain(|(_, p)| p.stage() != crate::ctx::Stage::Done);
+        if self.resume.len() != before {
+            let left: Vec<crate::ctx::TileId> = self.resume.iter().map(|r| r.0).collect();
+            let _ = write_interrupted(&self.root, &left);
+            if left.is_empty() {
+                self.say("the 5 m imagery stopped at the last quit is made: a game can begin");
+            }
+        }
+    }
+
+    /// T and D on the main menu, for a tile stopped at the last quit that has failed to be made: try again, or discard
+    /// what was made of it (the download included), so that a game can begin.
+    fn resume_key(&mut self, k: Key) -> bool {
+        let Some(i) = self.resume.iter().position(|(_, p)| p.stage() == crate::ctx::Stage::Failed) else { return false };
+        let t = self.resume[i].0;
+        match k {
+            Key::Char('t') => self.resume[i].1 = self.assets.geo.ctx.ensure(t),
+            Key::Char('d') => match self.assets.geo.ctx.discard(t) {
+                Ok(()) => {
+                    self.resume.remove(i);
+                    let left: Vec<crate::ctx::TileId> = self.resume.iter().map(|r| r.0).collect();
+                    let _ = write_interrupted(&self.root, &left);
+                    self.say(&format!("what was made of {} is discarded: it is fetched again when it is needed", t.name()));
+                }
+                Err(e) => self.say(&format!("{} cannot be discarded: {}", t.name(), e)),
+            },
+            _ => return false,
+        }
+        true
     }
 
     /// The new-game form (the command line pre-fills it).
@@ -206,6 +357,12 @@ impl App {
         self.job_error.as_deref()
     }
 
+    /// What a click on the last drawn screen can do (its buttons and rows).
+    #[cfg(test)]
+    pub(crate) fn clickable(&self) -> Vec<(Rect, Act)> {
+        self.ui.hits.iter().map(|h| (h.rect, h.act)).collect()
+    }
+
     pub fn game(&self) -> Option<&Game> {
         self.game.as_ref()
     }
@@ -230,6 +387,7 @@ impl App {
     pub fn install_game(&mut self, loaded: Loaded) {
         let mut g = Game::new(self.assets.clone(), loaded);
         g.page = Page::Camera;
+        g.share_views(self.prefs.share_vehicles, &mut self.prefs);
         self.game = Some(g);
         self.screen = Screen::Game;
         self.modal = Modal::None;
@@ -262,6 +420,7 @@ impl App {
         if self.screen == Screen::Loading {
             self.poll_job();
         }
+        self.poll_downloads();
         // a dialog that types a number gives way to the blackout screen and to the loss of the rover
         if self.modal == Modal::Entry && self.game.as_ref().is_none_or(|g| g.sim.blackout().is_some() || g.sim.game_over().is_some()) {
             self.close_entry();
@@ -316,6 +475,11 @@ impl App {
     }
 
     fn begin(&mut self, req: Request, title: String, back: Screen, slot: Option<u32>, radio: Option<f32>) {
+        if !self.resume.is_empty() {
+            self.screen = Screen::Menu;
+            self.say("a game begins once the 5 m imagery stopped at the last quit is made (see below)");
+            return;
+        }
         self.job = Some(session::start(self.assets.clone(), req));
         self.job_title = title;
         self.job_error = None;
@@ -357,12 +521,17 @@ impl App {
     // events
 
     pub fn handle(&mut self, ev: Ev) {
+        // the text of a key comes right after the key, so only the next event can be the text of the key that opened the form
+        let eat = self.eat_text.take();
         match ev {
-            Ev::Quit => self.quit = true,
+            Ev::Quit => self.request_quit(),
+            // the quit dialog takes the keys and the clicks (its buttons are keys); typed text goes nowhere
+            Ev::Text(_) if self.quitting.is_some() => {}
             Ev::Mods(m) => self.held = m,
             // full screen on every screen: the window loop follows `prefs.fullscreen`
             Ev::Key(Key::F(11), _) => self.prefs.fullscreen = !self.prefs.fullscreen,
             Ev::Key(k, m) => self.on_key(k, m),
+            Ev::Text(s) if eat.is_some_and(|c| s.to_lowercase() == c.to_lowercase().to_string()) => {}
             Ev::Text(s) => self.on_text(&s),
             Ev::Click { x, y, button } => self.on_click(x, y, button),
             Ev::Release { x, y, button } => self.on_release(x, y, button),
@@ -390,11 +559,18 @@ impl App {
     }
 
     fn on_key(&mut self, k: Key, m: Mods) {
+        if self.quitting.is_some() {
+            return self.quit_key(k);
+        }
+        if self.screen == Screen::Menu && self.resume_key(k) {
+            return;
+        }
         // the sound keys work on every screen but the new-game form and the dialog that types a number, where the same
         // characters (a point, a comma) are typed
         if self.screen != Screen::Setup && self.modal != Modal::Entry && self.sound_key(k, m) {
             return;
         }
+        let was = self.screen;
         match self.screen {
             Screen::Menu => self.menu_key(k),
             Screen::Setup => self.setup_key(k, m),
@@ -406,6 +582,9 @@ impl App {
                 }
             }
             Screen::Game => self.game_key(k, m),
+        }
+        if let (Key::Char(c), true) = (k, was != Screen::Setup && self.screen == Screen::Setup) {
+            self.eat_text = Some(c);
         }
     }
 
@@ -634,8 +813,10 @@ impl App {
             v.push(MenuItem { label: "R  RESUME THE GAME".into(), act: k('r'), enabled: true });
         }
         v.push(MenuItem { label: "N  NEW GAME".into(), act: k('n'), enabled: true });
-        v.push(MenuItem { label: "C  CONTINUE THE LAST SAVE".into(), act: k('c'), enabled: any });
-        v.push(MenuItem { label: "L  LOAD A SAVED GAME".into(), act: k('l'), enabled: any });
+        // no game begins while the 5 m imagery stopped at the last quit is still being made
+        let free = self.resume.is_empty();
+        v.push(MenuItem { label: "C  CONTINUE THE LAST SAVE".into(), act: k('c'), enabled: any && free });
+        v.push(MenuItem { label: "L  LOAD A SAVED GAME".into(), act: k('l'), enabled: any && free });
         v.push(MenuItem { label: "H  HELP".into(), act: k('h'), enabled: true });
         v.push(MenuItem { label: "Q  QUIT".into(), act: k('q'), enabled: true });
         v
@@ -679,7 +860,7 @@ impl App {
                 self.back = Screen::Menu;
                 self.screen = Screen::Help;
             }
-            Key::Char('q') => self.quit = true,
+            Key::Char('q') => self.request_quit(),
             _ => {}
         }
     }
@@ -985,7 +1166,7 @@ impl App {
                 return;
             }
         }
-        self.quit = true;
+        self.request_quit();
     }
 
     fn lost_key(&mut self, k: Key) {
@@ -1028,12 +1209,34 @@ impl App {
             }
             Key::F(12) => return self.take_screenshot(),
             // the vehicle the operator looks through: an orbiter has no blackout of the rover's, so it is turned to in one
+            // Ctrl+O: the vehicles share their views (target, following, map, charts, units) or each keeps its own
+            Key::Char('o') if m.ctrl => {
+                if let Some(g) = self.game.as_mut() {
+                    let on = !self.prefs.share_vehicles;
+                    self.prefs.share_vehicles = on;
+                    g.share_views(on, &mut self.prefs);
+                    g.say(if on {
+                        "views shared: the rover, LMO and MPO keep one target, following, map, charts and units; each camera stays its own (Ctrl+O: apart)"
+                    } else {
+                        "views apart: the rover, LMO and MPO each have their own target, following, map, charts and units again (Ctrl+O: share)"
+                    });
+                    let _ = self.prefs.save(&self.root);
+                }
+                return;
+            }
             Key::Char('o') => {
                 if let Some(g) = self.game.as_mut() {
+                    let from = g.vehicle;
                     let node = g.switch_vehicle(if m.shift { -1 } else { 1 });
+                    let before = self.prefs.to_text();
+                    g.carry_prefs(from, &mut self.prefs);
+                    if self.prefs.to_text() != before {
+                        let _ = self.prefs.save(&self.root);
+                    }
+                    let own = if g.shared_views { "views shared" } else { "its own target, map, charts and units" };
                     g.say(&match node {
-                        Node::Rover => "looking through the rover again (O: the next vehicle)".to_string(),
-                        n => format!("looking through {}: a viewer only, every camera and sensor of the rover in orbit (O: next, Shift+O: back)", n.long()),
+                        Node::Rover => format!("looking through the rover again, {} (O: the next vehicle, Ctrl+O: share views)", own),
+                        n => format!("looking through {}: a viewer only, every camera and sensor of the rover in orbit, {} (O: next, Shift+O: back)", n.long(), own),
                     });
                     self.drag = Drag::None;
                 }
@@ -1204,6 +1407,10 @@ impl App {
                 let notice = self.notice.as_ref().map(|(s, _)| s.clone());
                 let sel = self.menu_sel.min(items.len().saturating_sub(1));
                 screens::menu(&mut self.canvas, &mut self.ui, self.frame, self.t, sel, &items, &info, notice.as_deref());
+                if !self.resume.is_empty() {
+                    let rows: Vec<(String, String, f32, bool)> = self.resume.iter().map(|(t, p)| (t.name(), p.label(), p.fraction(), p.stage() == crate::ctx::Stage::Failed)).collect();
+                    screens::resume_panel(&mut self.canvas, &mut self.ui, &rows);
+                }
             }
             Screen::Setup => {
                 self.refresh_preview();
@@ -1221,6 +1428,18 @@ impl App {
             }
             Screen::Help => screens::help(&mut self.canvas, &mut self.ui),
             Screen::Game => self.draw_game(),
+        }
+        if let Some(q) = self.quitting {
+            // over every screen, and only its buttons can be clicked
+            self.ui.clear();
+            let ctx = &self.assets.geo.ctx;
+            let (tile, p) = match q {
+                Quitting::Finishing(t) => (Some(t), ctx.job(t)),
+                Quitting::Ask => ctx.current().map_or((None, None), |(t, p)| (Some(t), Some(p))),
+            };
+            let waiting = ctx.running().iter().filter(|(t, _)| Some(*t) != tile).count();
+            let (label, fraction) = p.map_or((String::new(), 0.0), |p| (p.label(), p.fraction()));
+            screens::quit_dialog(&mut self.canvas, &mut self.ui, q, &tile.map(|t| t.name()).unwrap_or_default(), &label, fraction, waiting);
         }
         &self.canvas
     }
@@ -1384,6 +1603,36 @@ mod tests {
         assert_eq!(a.screen, Screen::Menu);
         press(&mut a, Char('q'));
         assert!(a.quit);
+    }
+
+    /// SDL sends a key and then the text it types: the N that opens the new-game form from the menu must not type itself into
+    /// the first field of the form (which then failed its check when Enter started the game), with Shift neither; what is typed
+    /// after it is typed, and a click on New game swallows nothing.
+    #[test]
+    fn the_key_that_opens_the_new_game_form_does_not_type_itself_into_it() {
+        let Some((mut a, _dir)) = app() else { return };
+        let texts = |a: &App| (0..FIELDS).map(|i| a.setup.field_ref(i).text.clone()).collect::<Vec<_>>();
+        let before = texts(&a);
+        for (m, typed) in [(Mods::NONE, "n"), (Mods::SHIFT, "N")] {
+            a.handle(Ev::Key(Char('n'), m));
+            a.handle(Ev::Text(typed.into()));
+            assert_eq!(a.screen, Screen::Setup);
+            assert_eq!(texts(&a), before, "{} typed nothing into the form", typed);
+            assert!((0..FIELDS).all(|i| a.setup.valid(i)), "Enter can start the game");
+            press(&mut a, Escape);
+            assert_eq!(a.screen, Screen::Menu);
+        }
+        press(&mut a, Char('n'));
+        a.handle(Ev::Text("n".into()));
+        a.handle(Ev::Text("n".into()));
+        let f = a.setup.focus;
+        assert_eq!(a.setup.field_ref(f).text, format!("{}n", before[f]), "a second n is typed");
+        press(&mut a, Escape);
+        a.setup.field(f).set(&before[f]);
+        assert!(click_key(&mut a, Char('n')));
+        a.handle(Ev::Release { x: 0, y: 0, button: 1 });
+        a.handle(Ev::Text("n".into()));
+        assert_eq!(a.setup.field_ref(f).text, format!("{}n", before[f]), "after a click the n that is typed is typed");
     }
 
     #[test]
@@ -2005,6 +2254,51 @@ mod tests {
         assert_eq!((a.prefs.volume, a.prefs.muted), (0.719, false));
         assert!(a.notice.as_ref().is_some_and(|n| n.0.contains("--no-sound")), "{:?}", a.notice);
         assert!(!dir.path().join("prefs.txt").exists());
+    }
+
+    #[test]
+    fn each_vehicle_has_its_own_units_and_ctrl_o_or_its_button_shares_the_views_which_the_preferences_remember() {
+        let Some((mut a, dir)) = gale_app("0") else { return };
+        a.update(0.2);
+        // F2 on the rover: imperial units
+        press(&mut a, F(2));
+        press(&mut a, Char('s'));
+        let rover = a.prefs.units.to_text();
+        // LMO starts with them and gets its own
+        press(&mut a, Char('o'));
+        assert_eq!(a.game().unwrap().vehicle, Node::Lmo);
+        assert_eq!(a.prefs.units.to_text(), rover);
+        press(&mut a, Char('s'));
+        let lmo = a.prefs.units.to_text();
+        assert_ne!(lmo, rover);
+        press(&mut a, Char('o'));
+        press(&mut a, Char('o'));
+        assert_eq!(a.game().unwrap().vehicle, Node::Rover);
+        assert_eq!(a.prefs.units.to_text(), rover, "the rover's own units again");
+        assert_eq!(Prefs::load(dir.path()).units.to_text(), rover, "the preferences on disk hold those on show");
+        // the button of Ctrl+O on the camera page shares the views, and it is remembered
+        press(&mut a, F(1));
+        a.update(0.05);
+        a.draw();
+        let share = a.ui.hits.iter().find(|h| h.act == Act::Key(Char('o'), Mods::CTRL)).copied().expect("the camera page has a button for Ctrl+O");
+        a.handle(Ev::Click { x: share.rect.x + share.rect.w / 2, y: share.rect.y + share.rect.h / 2, button: 1 });
+        assert!(a.prefs.share_vehicles && a.game().unwrap().shared_views);
+        assert!(Prefs::load(dir.path()).share_vehicles);
+        assert!(a.game().unwrap().toast_text().is_some_and(|t| t.contains("views shared")));
+        press(&mut a, Char('o'));
+        assert_eq!((a.game().unwrap().vehicle, a.prefs.units.to_text()), (Node::Lmo, rover.clone()), "shared: the rover's units go along");
+        // Ctrl+O again: apart, LMO has its own back
+        a.handle(Ev::Key(Char('o'), Mods::CTRL));
+        assert!(!a.prefs.share_vehicles && !a.game().unwrap().shared_views);
+        assert_eq!(a.prefs.units.to_text(), lmo);
+        assert!(!Prefs::load(dir.path()).share_vehicles);
+        // a game put on the console takes the remembered setting
+        a.prefs.share_vehicles = true;
+        save::save_slot(&a.game().unwrap().sim, 1.0, dir.path(), 1, "shared").unwrap();
+        let st = save::load_slot(dir.path(), 1).unwrap();
+        let loaded = crate::session::load_blocking(a.assets.clone(), crate::session::Request::Resume(Box::new(st))).expect("the game loads");
+        a.install_game(loaded);
+        assert!(a.game().unwrap().shared_views);
     }
 
     #[test]

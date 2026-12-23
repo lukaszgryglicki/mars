@@ -1284,6 +1284,56 @@ impl CtxStore {
         v
     }
 
+    /// The job that has its turn now: it downloads, unpacks or converts its tile while the others wait for theirs.
+    pub fn current(&self) -> Option<(TileId, Arc<Progress>)> {
+        self.running().into_iter().find(|(_, p)| !p.queued.load(Ordering::Relaxed) && matches!(p.stage(), Stage::Download | Stage::Extract | Stage::Convert))
+    }
+
+    /// The program is to close once the tile that has its turn is made (`current`): the jobs that wait for their turn stop
+    /// before they start and no new job starts. Returns that tile, if a job has its turn.
+    pub fn finish_current(&self) -> Option<TileId> {
+        // a job that starts from now on is cancelled as it starts (`start_job`), one that started before is in the list
+        self.closing.store(true, Ordering::Relaxed);
+        let current = self.current().map(|c| c.0);
+        if let Ok(jobs) = self.jobs.lock() {
+            for (_, p) in jobs.iter().filter(|(t, _)| Some(**t) != current) {
+                p.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        current
+    }
+
+    /// Deletes what the jobs of a tile left half made, the download that would be resumed included (its zip, finished
+    /// or not, the mosaic taken out of it, the crops for the encoder, the half-made tile). Refused while a job of this
+    /// program or of another one works on the tile.
+    pub fn discard(&self, t: TileId) -> io::Result<()> {
+        if self.job(t).is_some_and(|p| !p.ended.load(Ordering::Relaxed)) {
+            return Err(io::Error::other("the tile is being prepared"));
+        }
+        let Some(_lock) = self.try_lock_tile(t)? else {
+            return Err(io::Error::other("another program is preparing the tile"));
+        };
+        let name = t.name();
+        let zip = self.work.join(format!("MurrayLab_GlobalCTXMosaic_V01_{}.zip", name));
+        for f in [zip.with_extension("zip.part"), zip, self.work.join(format!("{}.tif", name))] {
+            match fs::remove_file(&f) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        let prefix = format!("{}_", name);
+        for e in fs::read_dir(&self.work).into_iter().flatten().flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.starts_with(&prefix) && n.ends_with(".pgm") {
+                fs::remove_file(e.path())?;
+            }
+        }
+        match fs::remove_dir_all(self.root.join(format!("{}.partial", name))) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
     /// Starts (once) the background job that makes the tile available and returns its progress. The job runs to its end,
     /// whoever waits for it.
     pub fn ensure(self: &Arc<Self>, t: TileId) -> Arc<Progress> {

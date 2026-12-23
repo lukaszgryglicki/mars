@@ -1,0 +1,380 @@
+//! The target of the cameras in the running game (keys C, F and Shift+U, and the auto camera of an orbiter): what is under the
+//! cross is locked and followed while the rover drives, an orbiter flies and the sky turns, on every vehicle. The real data of
+//! Gale stands in for the planet; a test without the data prints `SKIP` and does not count.
+
+use super::tests::{gale_game, overview_ready};
+use super::*;
+use crate::pages::camera_key;
+use crate::ui::{Key, Mods};
+
+/// A morning at Gale: the Sun is up there and every way to Earth is open.
+fn morning() -> f64 {
+    crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0)
+}
+
+/// Jupiter and Saturn are 37 and 44 degrees up in the west on a night of 2020 and the Sun is 34 degrees below the horizon.
+fn night() -> f64 {
+    crate::clock::unix_from_ymdhms(2020, 10, 15, 13, 0, 0.0)
+}
+
+fn prefs() -> Prefs {
+    Prefs { quality: 2, ..Prefs::default() }
+}
+
+/// How far apart two places on the ground are (m, height included).
+fn apart(a: Target, b: Target) -> f64 {
+    match (a, b) {
+        (Target::Ground { lon, lat, h_m }, Target::Ground { lon: lon2, lat: lat2, h_m: h2 }) => dist_bearing(lon, lat, lon2, lat2).0.hypot(h_m - h2),
+        _ => panic!("{:?} and {:?} are not both on the ground", a, b),
+    }
+}
+
+/// The angle (degrees) between where the camera looks and where the target is.
+fn off_target(g: &Game, t: Target) -> f64 {
+    let (d, _) = g.target_dir(t).expect("the target can be followed");
+    let f = g.cam.frame().0;
+    f.cross(d).norm().atan2(f.dot(d)) / DEG
+}
+
+/// The angle (degrees) between two directions.
+fn turned(a: V3, b: V3) -> f64 {
+    a.cross(b).norm().atan2(a.dot(b)) / DEG
+}
+
+/// C, and how far (in pixels of a picture 800 wide) it moved the camera: what is locked is what was under the cross.
+fn lock(g: &mut Game) -> (Target, f64) {
+    let before = g.cam.frame().0;
+    let t = g.lock_target().expect("C locks what is under the cross");
+    (t, turned(before, g.cam.frame().0) / g.cam.fov * crate::gfx::W as f64)
+}
+
+fn press(g: &mut Game, c: char, m: Mods) {
+    assert!(camera_key(g, Key::Char(c), m), "{} is a key of the camera", c);
+}
+
+#[test]
+fn the_ground_under_the_cross_is_locked_and_followed_while_the_rover_drives_until_a_hand_or_f_ends_it() {
+    let Some(mut g) = gale_game(morning()) else { return };
+    let p0 = g.sim.view_pose();
+    (g.cam.az, g.cam.el, g.cam.fov) = (p0.heading as f64, -6.0, 8.0);
+    assert!(g.render_camera(&prefs()));
+    assert!(g.target().is_none());
+    press(&mut g, 'c', Mods::NONE);
+    let t = g.target().expect("C locks the ground under the cross");
+    let Target::Ground { lon, lat, .. } = t else { panic!("{:?} is not the ground", t) };
+    let d0 = dist_bearing(p0.lon, p0.lat, lon, lat).0;
+    assert!(d0 > 10.0 && d0 < 80.0, "the ground 6 degrees down is {:.1} m ahead", d0);
+    assert_eq!(g.following(), Some(t));
+    assert!(g.toast_text().is_some_and(|s| s.contains("follows")), "{:?}", g.toast_text());
+    // the same ground is under the cross of the next picture
+    assert!(g.render_camera(&prefs()));
+    let again = g.under_cross().unwrap();
+    assert!(apart(again, t) < 0.2, "{:.3} m from where it was", apart(again, t));
+
+    // the rover drives past the place on its right: the camera turns to keep it under its cross
+    let right = p0.heading as f64 + g.grid_deg(p0.lon, p0.lat) + 45.0;
+    let (wl, wt) = destination(p0.lon, p0.lat, right, 150.0);
+    g.add_waypoint(wl, wt).expect("a waypoint 150 m ahead on the right");
+    g.send_plan().expect("the plan is sent");
+    let az0 = g.cam.az;
+    let (mut last, mut worst, mut checks) = ((p0.lon, p0.lat), 0.0f64, 0);
+    for _ in 0..1000 {
+        // long steps while the command travels to the rover and its pictures back, short ones while it drives
+        g.update(if last == (p0.lon, p0.lat) { 10.0 } else { 2.0 });
+        let p = g.sim.view_pose();
+        if dist_bearing(last.0, last.1, p.lon, p.lat).0 < 6.0 {
+            continue;
+        }
+        last = (p.lon, p.lat);
+        assert_eq!(g.following(), Some(t), "the camera follows the place while the rover drives");
+        assert!(off_target(&g, t) < 1e-6, "the camera looks at the place: {} degrees off", off_target(&g, t));
+        assert!(g.render_camera(&prefs()));
+        let seen = g.under_cross().unwrap();
+        worst = worst.max(apart(seen, t));
+        checks += 1;
+        if checks == 4 {
+            break;
+        }
+    }
+    assert!(checks == 4, "the rover drove on in an hour ({} checks)", checks);
+    eprintln!("the rover drove past the place: the cross stayed within {:.3} m of it, the camera turned from {:.1} to {:.1} degrees", worst, az0, g.cam.az);
+    assert!(worst < 1.0, "the cross stayed within {:.2} m of the place", worst);
+    assert!(wrap180(g.cam.az - az0).abs() > 20.0, "the camera turned to keep it: from {:.1} to {:.1} degrees", az0, g.cam.az);
+
+    // a zoom does not end the following, F does; with the following off the camera stays as the rover drives
+    g.cam.zoom(0.5);
+    g.update(1.0);
+    assert_eq!(g.following(), Some(t));
+    press(&mut g, 'f', Mods::NONE);
+    assert_eq!((g.following(), g.target()), (None, Some(t)), "F stops the following and keeps the target");
+    let held = (g.cam.az, g.cam.el);
+    let p1 = g.sim.view_pose();
+    while dist_bearing(p1.lon, p1.lat, g.sim.view_pose().lon, g.sim.view_pose().lat).0 < 10.0 {
+        g.update(10.0);
+    }
+    assert_eq!((g.cam.az, g.cam.el), held, "nothing turns the camera");
+    assert!(off_target(&g, t) > 1.0, "and the place has left the middle of the picture");
+    press(&mut g, 'f', Mods::NONE);
+    assert_eq!(g.following(), Some(t), "F follows it again");
+    assert!(off_target(&g, t) < 1e-6, "and turns the camera back to it at once");
+
+    // a hand on the camera ends the following and says so; nothing takes the camera from the hand
+    g.cam.steer(0.5, 0.0);
+    assert_eq!(g.following(), None);
+    g.update(1.0);
+    assert!(g.toast_text().is_some_and(|s| s.contains("in your hand")), "{:?}", g.toast_text());
+    let kept = (g.cam.az, g.cam.el);
+    g.update(10.0);
+    assert_eq!((g.cam.az, g.cam.el), kept);
+    assert_eq!(g.target(), Some(t), "the target stays for F");
+}
+
+#[test]
+fn an_orbiter_follows_the_ground_it_locked_as_it_flies_and_its_picture_does_not_spin() {
+    let Some(mut g) = gale_game(morning()) else { return };
+    if !overview_ready(&g) {
+        return;
+    }
+    g.look_through(Node::Lmo);
+    (g.cam.az, g.cam.el, g.cam.fov) = (60.0, -62.0, 4.0);
+    assert!(g.render_camera(&prefs()));
+    let fix0 = *g.orbiter_fix().unwrap();
+    let (t, moved) = lock(&mut g);
+    assert!(matches!(t, Target::Ground { .. }), "{:?}", t);
+    assert!(moved < 0.5, "the place locked is the one under the cross: the camera moved {:.2} pixels", moved);
+    let (_, _, up0) = g.cam.frame();
+    let fwd0 = g.cam.frame().0;
+    for k in 0..40 {
+        g.update(0.5);
+        assert!(off_target(&g, t) < 1e-6, "the camera stays on the place");
+        let (f, _, u) = g.cam.frame();
+        // the top of the picture turns no more than the line of sight does: the picture does not spin round the place
+        let turn = |a: V3, b: V3| a.cross(b).norm().atan2(a.dot(b)) / DEG;
+        assert!(turn(u, up0) <= 1.5 * turn(f, fwd0) + 1e-6, "step {}: the top turned {:.3} degrees as the aim turned {:.3}", k, turn(u, up0), turn(f, fwd0));
+    }
+    // the 200 m windows of the place come in the background: its height is theirs from then on, and the camera looks at that
+    let t0 = std::time::Instant::now();
+    while g.reading_patch() && t0.elapsed().as_secs() < 120 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        g.update(0.0);
+    }
+    g.update(0.5);
+    assert!(g.render_camera(&prefs()));
+    let fix = *g.orbiter_fix().unwrap();
+    let flown = (fix.pos - fix0.pos).norm();
+    assert!(flown > 50.0, "LMO flew {:.0} km in 20 s", flown);
+    let fp = g.orbit_aim().expect("the middle of the picture is on the ground").2;
+    // the place is where it was on the map; its height may be that of finer data that came since (`target_dir`)
+    let (Target::Ground { lon, lat, .. }, Target::Ground { lon: lon2, lat: lat2, .. }) = (g.under_cross().unwrap(), t) else { panic!("not the ground") };
+    let off = dist_bearing(lon, lat, lon2, lat2).0;
+    eprintln!("LMO flew {:.0} km: the cross is {:.2} m from the place (a pixel {:.1} m)", flown, off, fp);
+    assert!(off < 0.05 * fp, "{:.1} m from the place, a pixel is {:.0} m", off, fp);
+    let turned = {
+        let f = g.cam.frame().0;
+        f.cross(fwd0).norm().atan2(f.dot(fwd0)) / DEG
+    };
+    assert!(turned > 3.0, "the camera turned {:.1} degrees to stay on the place", turned);
+}
+
+#[test]
+fn a_point_among_the_stars_turns_with_the_sky_and_a_body_near_the_cross_is_taken_by_its_name() {
+    let Some(mut g) = gale_game(night()) else { return };
+    (g.cam.az, g.cam.el, g.cam.fov) = (100.0, 40.0, 2.0);
+    assert!(g.render_camera(&prefs()));
+    let (t, moved) = lock(&mut g);
+    let Target::Stars(icrf) = t else { panic!("{:?} is not a point among the stars", t) };
+    assert!(moved < 0.5, "the point locked is the one under the cross: the camera moved {:.2} pixels", moved);
+    assert!((icrf.norm() - 1.0).abs() < 1e-12);
+    // the named star nearest the cross, and how far it is from the middle of the picture
+    let near = |g: &Game| {
+        let f = g.cam.frame().0;
+        g.sky_bodies().into_iter().map(|b| (f.cross(b.dir).norm().atan2(f.dot(b.dir)), b.name)).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap()
+    };
+    let (a0, star) = near(&g);
+    let start = (g.cam.az, g.cam.el);
+    for _ in 0..60 {
+        g.update(10.0);
+    }
+    assert_eq!(g.following(), Some(t));
+    let (a1, star1) = near(&g);
+    assert_eq!(star1, star);
+    assert!((a1 - a0).abs() < 1e-6, "the stars stay where they were in the picture: {} then {} radians from {}", a0, a1, star);
+    let turned = crate::autocam::angle_between(start.0, start.1, g.cam.az, g.cam.el);
+    assert!(turned > 1.0, "the sky turned the camera by {:.2} degrees in ten minutes", turned);
+
+    // a body a few pixels from the cross is taken by its name; far from it, the stars are
+    assert!(g.point_at_body(1).is_some());
+    let name = g.tracking().unwrap();
+    g.stop_tracking();
+    g.cam.fov = 1.0;
+    g.cam.steer(0.5 * PICK_PX * g.cam.fov / crate::gfx::W as f64, 0.0);
+    assert!(g.render_camera(&prefs()));
+    assert_eq!(g.lock_target(), Ok(Target::Body(name)), "{} is a few pixels from the cross", name);
+    assert_eq!(g.tracking(), Some(name));
+    g.stop_tracking();
+    g.cam.steer(6.0 * PICK_PX * g.cam.fov / crate::gfx::W as f64, 0.0);
+    assert!(g.render_camera(&prefs()));
+    assert!(matches!(g.lock_target(), Ok(Target::Stars(_))), "{} is far from the cross", name);
+}
+
+#[test]
+fn each_vehicle_has_its_own_target_unless_the_views_are_shared_and_shift_u_looks_straight_down() {
+    let Some(mut g) = gale_game(morning()) else { return };
+    // Shift+U: as far down as the rover's mast turns, an orbiter's nadir; U straight up
+    press(&mut g, 'u', Mods::SHIFT);
+    assert_eq!(g.cam.el, CameraView::EL_MIN);
+    press(&mut g, 'u', Mods::NONE);
+    assert_eq!(g.cam.el, CameraView::EL_MAX);
+    (g.cam.az, g.cam.el, g.cam.fov) = (g.sim.view_pose().heading as f64, -8.0, 10.0);
+    assert!(g.render_camera(&prefs()));
+    let t = g.lock_target().unwrap();
+    // apart (the default): an orbiter has no target of the rover's, and F says how to get one
+    assert!(!g.shared_views);
+    for n in crate::orbiter::ORBITERS {
+        g.look_through(n);
+        assert_eq!((g.target(), g.following()), (None, None), "{:?} has its own target, none yet", n);
+        press(&mut g, 'f', Mods::NONE);
+        assert!(g.toast_text().is_some_and(|s| s.contains("no target")), "{:?}", g.toast_text());
+    }
+    g.look_through(Node::Rover);
+    g.update(0.5);
+    assert_eq!(g.following(), Some(t), "the rover still follows its own");
+    assert!(off_target(&g, t) < 1e-6);
+    // shared: the orbiters follow the place the rover locked, each with its own camera
+    let mut p = prefs();
+    g.share_views(true, &mut p);
+    for n in crate::orbiter::ORBITERS {
+        g.look_through(n);
+        g.cam.steer(30.0, 20.0);
+        press(&mut g, 'u', Mods::SHIFT);
+        assert_eq!((g.cam.el, g.cam.roll), (-90.0, 0.0), "{:?} looks straight down", n);
+        g.update(0.5);
+        assert_eq!(g.following(), Some(t), "{:?} follows the place the rover locked", n);
+        assert!(off_target(&g, t) < 1e-6, "{:?} looks at it", n);
+    }
+    g.look_through(Node::Rover);
+    g.update(0.5);
+    assert!(off_target(&g, t) < 1e-6, "and so does the rover again");
+}
+
+#[test]
+fn every_vehicle_keeps_its_own_body_map_rows_charts_units_and_auto_camera_and_the_shared_views_carry_all_but_the_camera() {
+    use crate::mapview::{Layer, DEFAULT_EXTENT_KM};
+    use crate::units::Quantity;
+    let Some(mut g) = gale_game(night()) else { return };
+    let mut p = prefs();
+    // the rover: K follows a body; the map is zoomed on a place in another layer; rows, a chart, its scale and a unit
+    assert!(g.render_camera(&p));
+    press(&mut g, 'k', Mods::NONE);
+    let rover_body = g.tracking().expect("K follows a body");
+    (g.map.layer, g.map.extent_km, g.map.centre) = (Layer::Elevation, 3.0, Some((137.3, -4.7)));
+    (g.chart.sel, g.chart.window, g.sens_sel, g.obj_sel, g.cam.fov) = (4, 2, 3, 1, 33.0);
+    p.units.cycle(Quantity::Pressure);
+    p.chart_log = 1 << 4;
+    let rover_units = p.units.label(Quantity::Pressure);
+    let to = |g: &mut Game, p: &mut Prefs, n: Node| {
+        let from = g.vehicle;
+        g.look_through(n);
+        g.carry_prefs(from, p);
+        assert_eq!(g.vehicle, n);
+    };
+    // LMO starts with nothing of it but the units, which are the operator's until changed here
+    to(&mut g, &mut p, Node::Lmo);
+    assert_eq!((g.target(), g.following(), g.cam.body), (None, None, ""));
+    assert_eq!((g.map.layer, g.map.extent_km, g.map.centre), (Layer::Colour, DEFAULT_EXTENT_KM, None));
+    assert_eq!((g.chart.sel, g.chart.window, g.sens_sel, g.obj_sel, g.cam.fov), (0, 0, 0, 0, CameraView::ORBIT_FOV));
+    assert_eq!((p.units.label(Quantity::Pressure), p.chart_log), (rover_units, 1 << 4));
+    assert!(g.render_camera(&p));
+    for _ in 0..12 {
+        press(&mut g, 'k', Mods::NONE);
+        if g.tracking().is_some_and(|b| b != rover_body) {
+            break;
+        }
+    }
+    let lmo_body = g.tracking().expect("K follows a body");
+    assert_ne!(lmo_body, rover_body);
+    (g.map.extent_km, g.chart.sel, g.cam.fov) = (0.0, 2, 0.5);
+    p.units.cycle(Quantity::Pressure);
+    p.chart_log = 0;
+    let lmo_units = p.units.label(Quantity::Pressure);
+    assert_ne!(lmo_units, rover_units);
+    // MPO: its auto camera
+    to(&mut g, &mut p, Node::Mpo);
+    assert_eq!(g.target(), None);
+    assert!(!g.auto.on);
+    press(&mut g, 'a', Mods::NONE);
+    assert!(g.auto.on);
+    // each one back: its own again
+    to(&mut g, &mut p, Node::Rover);
+    assert!(!g.auto.on, "the auto camera is MPO's");
+    assert_eq!((g.tracking(), g.cam.body), (Some(rover_body), rover_body));
+    assert_eq!((g.map.layer, g.map.extent_km, g.map.centre), (Layer::Elevation, 3.0, Some((137.3, -4.7))));
+    assert_eq!((g.chart.sel, g.chart.window, g.sens_sel, g.obj_sel, g.cam.fov), (4, 2, 3, 1, 33.0));
+    assert_eq!((p.units.label(Quantity::Pressure), p.chart_log), (rover_units, 1 << 4));
+    to(&mut g, &mut p, Node::Lmo);
+    assert_eq!(g.tracking(), Some(lmo_body));
+    assert_eq!((g.map.layer, g.map.extent_km, g.chart.sel, g.cam.fov), (Layer::Colour, 0.0, 2, 0.5));
+    assert_eq!((p.units.label(Quantity::Pressure), p.chart_log), (lmo_units, 0));
+    to(&mut g, &mut p, Node::Mpo);
+    assert!(g.auto.on, "MPO's auto camera runs again");
+    assert_eq!((g.target(), g.map.extent_km), (None, DEFAULT_EXTENT_KM));
+    press(&mut g, 'a', Mods::NONE);
+    // shared from LMO: its body, map, charts and units go along, every camera stays its own
+    to(&mut g, &mut p, Node::Lmo);
+    g.share_views(true, &mut p);
+    for n in [Node::Rover, Node::Mpo, Node::Lmo, Node::Rover] {
+        to(&mut g, &mut p, n);
+        assert_eq!((g.tracking(), g.cam.body), (Some(lmo_body), lmo_body), "{:?}", n);
+        assert_eq!((g.map.layer, g.map.extent_km, g.chart.sel), (Layer::Colour, 0.0, 2), "{:?}", n);
+        assert_eq!((p.units.label(Quantity::Pressure), p.chart_log), (lmo_units, 0), "{:?}", n);
+    }
+    assert_eq!(g.cam.fov, 33.0, "the rover's own camera");
+    // a change while shared goes along too
+    (g.map.layer, g.chart.sel) = (Layer::Slope, 6);
+    to(&mut g, &mut p, Node::Mpo);
+    assert_eq!((g.map.layer, g.chart.sel, g.cam.fov), (Layer::Slope, 6, CameraView::ORBIT_FOV));
+    // apart again: each gets back its own, the one on show at once
+    g.share_views(false, &mut p);
+    assert_eq!((g.target(), g.map.layer, g.map.extent_km, g.chart.sel), (None, Layer::Colour, DEFAULT_EXTENT_KM, 0));
+    to(&mut g, &mut p, Node::Rover);
+    assert_eq!((g.tracking(), g.cam.body, g.map.layer, g.map.extent_km, g.chart.sel), (Some(rover_body), rover_body, Layer::Elevation, 3.0, 4));
+    assert_eq!((p.units.label(Quantity::Pressure), p.chart_log), (rover_units, 1 << 4));
+    to(&mut g, &mut p, Node::Lmo);
+    assert_eq!((g.tracking(), g.map.extent_km, g.chart.sel, g.cam.fov), (Some(lmo_body), 0.0, 2, 0.5));
+}
+
+#[test]
+fn an_orbiters_auto_camera_looks_round_the_limb_down_at_the_ground_and_up_at_the_sky_without_fetching_close_imagery() {
+    let Some(mut g) = gale_game(morning()) else { return };
+    if !overview_ready(&g) {
+        return;
+    }
+    let prefs = Prefs { quality: 1, ..Prefs::default() };
+    g.look_through(Node::Lmo);
+    // it starts looking at the horizon of the orbiter, its picture turned by a hand
+    (g.cam.el, g.cam.roll) = (0.0, 30.0);
+    assert!(g.render_camera(&prefs));
+    press(&mut g, 'a', Mods::NONE);
+    assert!(g.auto.on, "A switches the auto camera on, on an orbiter too");
+    let limb = -(crate::astro::MARS_A / 1000.0 / g.orbiter_fix().unwrap().pos.norm()).acos() / DEG;
+    let (mut lo, mut hi, mut finest) = (90.0f64, -90.0f64, f64::INFINITY);
+    let mut scenes = std::collections::BTreeSet::new();
+    for k in 0..1200 {
+        g.update(0.5);
+        assert!(g.cam.el >= -90.0 && g.cam.el <= 90.0 && g.cam.az.is_finite() && g.cam.fov >= CameraView::FOV_MIN);
+        (lo, hi) = (lo.min(g.cam.el), hi.max(g.cam.el));
+        scenes.insert(g.auto.status().split_whitespace().next().unwrap_or("").to_string());
+        if k % 6 == 0 {
+            assert!(g.render_camera(&prefs));
+            if let Some((_, _, fp)) = g.orbit_aim() {
+                finest = finest.min(fp);
+            }
+        }
+    }
+    eprintln!("LMO auto camera, 600 s: elevation {:.1} to {:.1} (limb {:.1}), finest ground pixel {:.0} m, scenes {:?}", lo, hi, limb, finest, scenes);
+    assert!(lo < limb - 20.0, "it looked down at the ground below the limb: lowest {:.1}", lo);
+    assert!(hi > limb + 10.0, "and up past the limb: highest {:.1}", hi);
+    assert!(scenes.len() >= 3, "{:?}", scenes);
+    assert_eq!(g.cam.roll, 0.0, "the picture came upright");
+    assert!(finest >= crate::orbview::GEN_FP_M, "its own looks never asked for the 5 m imagery: a pixel of {:.0} m", finest);
+}

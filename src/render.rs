@@ -598,6 +598,9 @@ struct Frame<'a> {
     /// The thermal camera's picture of the discs of the bodies: temperature, and what the day and the night side show, in K;
     /// empty when there is none (a pixel with 0 K is no body).
     tbodies: &'a [[f32; 3]],
+    /// What the radar, the lidar and the 3D views make of the discs of the bodies (`globe::paint_active`); NaN where there is
+    /// no body, empty when there is none.
+    abodies: &'a [[f32; 3]],
     /// The temperatures (K) that the thermal camera's display runs from and to: the range of the ground of Mars, or that of the
     /// body that it is pointed at.
     t_range: (f32, f32),
@@ -660,6 +663,25 @@ pub(crate) fn hillshade(n: [f32; 3]) -> f32 {
     let l = ANALYSIS_LIGHT;
     let dot = n[0] * l[0] + n[1] * l[1] + n[2] * l[2];
     (0.45 + 0.75 * (dot / l[2]).clamp(0.0, 1.6)).clamp(0.25, 1.4)
+}
+
+/// The lidar's colour of a body (`globe::paint_active`): its depth behind its nearest point in the colours of range, shaded
+/// by how squarely each point is seen.
+pub(crate) fn lidar_body(v: [f32; 3]) -> Rgb {
+    let c = rainbow(0.78 * v[0].clamp(0.0, 1.0));
+    let s = 0.25 + 0.75 * v[1].clamp(0.0, 1.0);
+    [c[0] * s, c[1] * s, c[2] * s]
+}
+
+/// The kind of picture `globe::paint_active` makes of the bodies for a mode that does not take the light of the Sun.
+pub(crate) fn active_of(mode: CamMode) -> Option<globe::Active> {
+    match mode {
+        CamMode::Radar => Some(globe::Active::Radar),
+        CamMode::Lidar => Some(globe::Active::Lidar),
+        CamMode::Elevation3d => Some(globe::Active::Elevation),
+        CamMode::Slope3d => Some(globe::Active::Slope),
+        _ => None,
+    }
 }
 
 /// The sky behind a 3D view of a map layer: a plain dark one, a little lighter at the horizon.
@@ -916,6 +938,11 @@ impl Frame<'_> {
         self.tbodies.get(idx).copied().filter(|b| b[0] > 0.0)
     }
 
+    /// What the radar, the lidar or a 3D view sees of a body at a pixel (see `abodies`), if there is one.
+    fn active_body(&self, idx: usize) -> Option<[f32; 3]> {
+        self.abodies.get(idx).copied().filter(|b| b[0].is_finite())
+    }
+
     /// The daytime and the night-time infrared brightness (0 to 1, as the map layers show it) that the orbiter THEMIS
     /// measured at the place of a hit; 0 where its mosaics have no data.
     fn themis(&self, h: &Hit, dir: V3) -> [f32; 2] {
@@ -980,8 +1007,8 @@ impl Frame<'_> {
                 Some(b) => [self.thermal_level(b[0]), self.thermal_level(b[1]), self.thermal_level(b[2])],
                 None => [self.thermal_level(self.thermal_sky(dir)), 0.0, 0.0],
             },
-            CamMode::Elevation3d | CamMode::Slope3d => analysis_sky(dir),
-            CamMode::Radar | CamMode::Lidar => [0.0, 0.0, -1.0],
+            CamMode::Elevation3d | CamMode::Slope3d => self.active_body(idx).unwrap_or_else(|| analysis_sky(dir)),
+            CamMode::Radar | CamMode::Lidar => self.active_body(idx).unwrap_or([0.0, 0.0, -1.0]),
             _ => self.sky_pixel(dir, idx),
         }
     }
@@ -1021,6 +1048,9 @@ impl Frame<'_> {
                 }
             }
             CamMode::Lidar => {
+                if v[2] > 1.5 {
+                    return lidar_body(v);
+                }
                 if v[2] < 0.0 || v[0] > 400.0 {
                     return [0.0, 0.0, 0.03];
                 }
@@ -1120,7 +1150,12 @@ impl Frame<'_> {
                     gv
                 } else {
                     let sv = self.sky_value(dir, idx);
-                    [gv[0] * cover + sv[0] * (1.0 - cover), gv[1] * cover + sv[1] * (1.0 - cover), if self.set.mode == CamMode::Radar || self.set.mode == CamMode::Lidar { gv[2].max(sv[2]) } else { gv[2] * cover + sv[2] * (1.0 - cover) }]
+                    if sv[2] > 1.5 && self.set.mode == CamMode::Lidar {
+                        // a body behind the edge of the ground: the one that covers more of the pixel
+                        if cover >= 0.5 { gv } else { sv }
+                    } else {
+                        [gv[0] * cover + sv[0] * (1.0 - cover), gv[1] * cover + sv[1] * (1.0 - cover), if self.set.mode == CamMode::Radar || self.set.mode == CamMode::Lidar { gv[2].max(sv[2]) } else { gv[2] * cover + sv[2] * (1.0 - cover) }]
+                    }
                 }
             }
             None => self.sky_value(dir, idx),
@@ -1191,7 +1226,7 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
     let elev = if set.mode == CamMode::Elevation3d { elevation_range(&g) } else { (0.0, 1.0) };
 
     // the bodies that the camera magnifies into discs with a face (see `globe.rs`); the others stay points of light
-    let lib = scene.bodies.filter(|_| set.mode.is_light() || matches!(set.mode, CamMode::Thermal | CamMode::ThermalTriple));
+    let lib = scene.bodies;
     let resolved = lib.map(|l| sky.resolved(&proj, l)).unwrap_or_default();
 
     // objects in view
@@ -1263,6 +1298,14 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
             t_range = (lerp(t_range.0, lo, weight), lerp(t_range.1, hi, weight));
         }
     }
+    // and for the radar, the lidar and the 3D views: what they make of the discs
+    let mut abodies: Vec<[f32; 3]> = Vec::new();
+    if let (Some(l), Some(kind), false) = (lib, active_of(set.mode), resolved.is_empty()) {
+        abodies = vec![[f32::NAN; 3]; w * h];
+        for g in &resolved {
+            globe::paint_active(g, &mut abodies, &proj, l, kind);
+        }
+    }
 
     // the multispectrum picture is three pictures of one scene in one: the near infrared is its red, the visible light its
     // green and the ultraviolet its blue
@@ -1278,6 +1321,7 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
             g: &g,
             bodies: by_band.iter().find(|(b, _)| *b == band_of(s.mode)).map_or(&bodies[..], |(_, v)| &v[..]),
             tbodies: &tbodies,
+            abodies: &abodies,
             t_range,
             vis: &vis,
             beta: haze_beta(scene.env, s.mode),
@@ -1562,7 +1606,7 @@ pub(crate) mod tests {
         let hidden = Lookout::new(|x, _| if x > 100.0 { 80.0 } else { 0.0 });
         let open = Lookout::new(|_, _| 0.0);
         let meta = Meta { file: String::new(), rmax: 2.0, kmin: 0.0, kmax: 1.0, mean: [1.0; 3], k: None, real: true };
-        let sun = Library::from_maps(vec![(Body::Sun, Band::Vis, meta, Map::new(2, 1, 1, vec![128, 128], true, 2.0, 0.0))]);
+        let sun = Library::from_maps(vec![(Body::Sun, Band::Vis, meta, Map::new(2, 1, 1, vec![188, 188], true, 2.0, 0.0))]);
         // two degrees wide, the Sun is a disc of 50 pixels in the middle of the picture
         let aim = (90.0, 30.0, 2.0);
         for mode in [CamMode::Visible, CamMode::Thermal] {
@@ -1577,11 +1621,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// The Sun of the fixture as a uniform disc (its picture is two grey texels).
+    /// The Sun of the fixture as a uniform disc (its picture is two texels of 1.0, the mean of a picture of the Sun).
     fn uniform_sun() -> Library {
         use crate::bodies::{Body, Map, Meta};
         let meta = Meta { file: String::new(), rmax: 2.0, kmin: 0.0, kmax: 1.0, mean: [1.0; 3], k: None, real: true };
-        Library::from_maps(vec![(Body::Sun, Band::Vis, meta, Map::new(2, 1, 1, vec![128, 128], true, 2.0, 0.0))])
+        Library::from_maps(vec![(Body::Sun, Band::Vis, meta, Map::new(2, 1, 1, vec![188, 188], true, 2.0, 0.0))])
     }
 
     fn mean_level(img: &Image) -> f64 {

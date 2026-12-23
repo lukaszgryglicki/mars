@@ -1103,4 +1103,87 @@ mod tests {
         let (base, spread) = cone_to_rect((1_000_100.0, 40.0), r);
         assert!((base - std::f64::consts::PI).abs() < 1e-3 && spread > 0.0 && spread < 1e-3, "{} {}", base, spread);
     }
+
+    /// The angle at the corner `p` of a triangle with the other corners `a` and `b` (degrees).
+    fn corner(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+        let (u, v) = ((a.0 - p.0, a.1 - p.1), (b.0 - p.0, b.1 - p.1));
+        ((u.0 * v.0 + u.1 * v.1) / (u.0.hypot(u.1) * v.0.hypot(v.1))).clamp(-1.0, 1.0).acos() / DEG
+    }
+
+    /// The true bearing of a direction on a north-up screen (right, down), degrees.
+    fn screen_bearing(d: (f64, f64)) -> f64 {
+        wrap360(d.0.atan2(-d.1) / DEG)
+    }
+
+    #[test]
+    fn the_marker_of_a_vehicle_has_one_sharp_corner_and_it_points_where_the_vehicle_heads() {
+        let at = (MAP.x as f64 + 280.0, MAP.y as f64 + 220.0);
+        for heading in [0.0, 21.0, 90.0, 137.0, 180.0, 245.0, 300.0] {
+            let fwd = ((heading * DEG).sin(), -(heading * DEG).cos());
+            let p = dart(at, fwd);
+            let angles = [corner(p[0], p[1], p[2]), corner(p[1], p[2], p[0]), corner(p[2], p[0], p[1])];
+            let sharp = (0..3).min_by(|a, b| angles[*a].total_cmp(&angles[*b])).unwrap();
+            assert!(angles[sharp] < 35.0 && (0..3).filter(|k| *k != sharp).all(|k| angles[k] > 70.0), "{}: {:?}", heading, angles);
+            let ahead = (p[sharp].0 - at.0, p[sharp].1 - at.1);
+            assert!(wrap180(screen_bearing(ahead) - heading).abs() < 1e-6, "{}: the sharp corner is at {}", heading, screen_bearing(ahead));
+            // drawn: the marker is ahead of the place (filled red, with a white rim) and not behind it, and the place is black
+            let mut c = Canvas::new(W, H);
+            draw_dart(&mut c, at, fwd, pal::RED);
+            let px = |k: f64| c.get((at.0 + k * fwd.0).round() as i32, (at.1 + k * fwd.1).round() as i32);
+            assert_eq!(px(5.0), pal::RED, "{}", heading);
+            assert!([pal::RED, pal::WHITE].contains(&px(9.0)), "{}: the marker reaches far ahead", heading);
+            let rim = (-16..=16).flat_map(|dx| (-16..=16).map(move |dy| (dx, dy))).filter(|(dx, dy)| c.get(at.0 as i32 + dx, at.1 as i32 + dy) == pal::WHITE).count();
+            assert!(rim > 30, "{}: a white rim of {} pixels", heading, rim);
+            assert_eq!(px(-10.0), Canvas::new(W, H).get(0, 0), "{}: nothing behind the base", heading);
+            assert_eq!(c.get(at.0 as i32, at.1 as i32), pal::BLACK);
+        }
+    }
+
+    #[test]
+    fn the_cone_of_the_camera_spans_its_field_of_view_round_its_bearing_on_every_kind_of_map() {
+        let mut polar = MapState::default();
+        polar.extent_km = 12.0;
+        let maps = [(Geom::local(137.44, -4.59, 12.0, MAP.w, MAP.h), 137.44, -4.59), (Geom::local(-20.0, 60.0, 200.0, MAP.w, MAP.h), -20.0, 60.0), (polar.geom(30.0, 86.0, MAP.w, MAP.h), 30.0, 86.0)];
+        for (view, lon, lat) in maps {
+            let reach = cone_reach(&view);
+            for (bearing, fov) in [(60.0, 40.0), (350.0, 90.0), (180.0, 0.01), (0.0, 180.0), (270.0, 120.0)] {
+                let pts = cone(&view, lon, lat, bearing, fov, reach);
+                assert_eq!(pts[0], view.to_px(lon, lat), "the cone starts at the camera");
+                assert!(pts.len() >= 3 && pts.len() <= (fov / 3.0).ceil() as usize + 3, "{} points for {} degrees", pts.len(), fov);
+                for (edge, want) in [(pts[1], bearing - fov / 2.0), (pts[pts.len() - 1], bearing + fov / 2.0)] {
+                    let got = { let d = (edge.0 - pts[0].0, edge.1 - pts[0].1); let n = d.0.hypot(d.1); (d.0 / n, d.1 / n) };
+                    let expect = view.bearing_dir(lon, lat, want);
+                    let off = (got.0 * expect.0 + got.1 * expect.1).clamp(-1.0, 1.0).acos() / DEG;
+                    // the edge is a great circle: far from the equator it bends a little on a map of longitudes and latitudes
+                    assert!(off < 2.0, "{:?} bearing {} fov {}: an edge is {} degrees off", view.pole, bearing, fov, off);
+                    let px = (edge.0 - pts[0].0).hypot(edge.1 - pts[0].1);
+                    assert!((px * view.m_per_px() / reach - 1.0).abs() < 0.03, "the edge is {} px long for {} m", px, reach);
+                }
+            }
+        }
+        // as far as the camera draws the ground, or across the whole map when that is nearer; never shorter than 40 pixels
+        let near = Geom::local(0.0, 0.0, 12.0, MAP.w, MAP.h);
+        assert!((cone_reach(&near) - (MAP.w as f64).hypot(MAP.h as f64) * near.m_per_px()).abs() < 1.0);
+        assert_eq!(cone_reach(&Geom::local(0.0, 0.0, 500.0, MAP.w, MAP.h)), CAMERA_RANGE_M);
+        let planet = Geom::global(MAP.w, MAP.h);
+        assert!((cone_reach(&planet) / planet.m_per_px() - CONE_MIN_PX).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_polygon_is_filled_inside_its_edges_only_and_within_the_clip() {
+        let mut c = Canvas::new(W, H);
+        let clip = Rect::new(10, 10, 100, 100);
+        fill_poly(&mut c, &[(0.0, 0.0), (60.0, 0.0), (60.0, 60.0), (0.0, 60.0)], pal::RED, 1.0, clip);
+        assert_eq!(count(&c, pal::RED, 0..W as i32, 0..H as i32), 50 * 50, "only the part inside the clip");
+        let mut c = Canvas::new(W, H);
+        // a triangle: half of its square
+        fill_poly(&mut c, &[(20.0, 20.0), (80.0, 20.0), (20.0, 80.0)], pal::RED, 1.0, clip);
+        let n = count(&c, pal::RED, 0..W as i32, 0..H as i32) as f64;
+        assert!((n / 1800.0 - 1.0).abs() < 0.05, "{}", n);
+        // nothing for a degenerate or broken polygon
+        let mut c = Canvas::new(W, H);
+        fill_poly(&mut c, &[(20.0, 20.0), (80.0, 20.0)], pal::RED, 1.0, clip);
+        fill_poly(&mut c, &[(20.0, 20.0), (f64::NAN, 20.0), (20.0, 80.0)], pal::RED, 1.0, clip);
+        assert_eq!(count(&c, pal::RED, 0..W as i32, 0..H as i32), 0);
+    }
 }

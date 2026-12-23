@@ -407,8 +407,8 @@ pub fn saves(c: &mut Canvas, ui: &mut Ui, mode: SaveMode, slots: &[SlotInfo], se
 
 const HELP: [(&str, &str); 10] = [
     ("PAGES", "F1 camera, F2 sensors, F3 map, F4 charts, F5 commands, F6 system, F7 objects, F8 settings (units, levels, save and load, window, sound). Esc opens the pause menu, P pauses, F9 quick save, F10 this help, F11 full screen, F12 screenshot. , and . change the volume, / mutes. Every key or click that changes a number takes a big step with Shift and a tiny one with Ctrl; E (or the TYPE button) types the number itself. The buttons do it all with the mouse."),
-    ("CAMERA F1", "Arrows or a drag turn the 360\u{b0} camera, + and - or the wheel zoom from 0.01\u{b0} to 180\u{b0}. Tab or 1-9 and 0 pick one of 11 pictures: visible, night, near infrared, thermal, ultraviolet, radar, lidar, multispectrum (R infrared, G visible, B ultraviolet), thermal triple (R thermal, G IR day, B IR night), 3D elevation and 3D slope (0 toggles). H home, N north, B back, W waypoint ahead, D how far ahead. U looks up, K turns to the next body of the sky, bright star or galaxy (Shift+K back) and follows it until you turn the camera, L names them. A is the auto camera: it looks round by itself; a key, a drag or the wheel holds it for 20 s."),
-    ("ORBITERS O", "O looks through the next vehicle: the rover, then LMO (a low relay orbiter) and MPO (a high polar one); Shift+O goes back, or click the clock above. An orbiter is a viewer only on its fixed orbit: every camera, picture, sensor and chart of the rover, but no commands. It sees Mars in 3D (relief, limb, air, clouds, frost, the night side), the rover, its own sky and the K list. Its data reach Earth straight, or via the other orbiter or the rover: 3 vehicles at most, each hop with its light time and losses; with no way they wait on board."),
+    ("CAMERA F1", "Arrows or a drag turn the 360\u{b0} camera, + and - or the wheel zoom from 0.01\u{b0} to 180\u{b0}. Tab, 1-9 and 0 pick one of 11 pictures: visible, night, near IR, thermal, UV, radar, lidar, multispectrum (R IR, G visible, B UV), thermal triple (R thermal, G IR day, B IR night), 3D elevation and 3D slope (0 toggles). H home, N north, B back, W waypoint ahead, D how far. U looks up, Shift+U down. K next body, star or galaxy (Shift+K back), L names them. C locks what is under the cross (ground, a body, the stars): the camera follows it as the vehicle moves and the sky turns, on every vehicle; F stops and starts it; a hand ends it, a zoom does not. A: the auto camera (rover and orbiters) looks round by itself; a key, a drag or the wheel holds it 20 s."),
+    ("ORBITERS O", "O looks through the next vehicle: the rover, LMO (a low relay orbiter), MPO (a high polar one); Shift+O back, or click the clock. An orbiter is a viewer only on its fixed orbit: the rover's cameras, sensors and charts, no commands. Each vehicle keeps its own camera, target, map, charts and units; Ctrl+O shares them. It sees Mars in 3D (relief, limb, air, clouds, frost, night side), the rover and its own sky. Its data reach Earth straight or via the other orbiter or the rover (3 vehicles at most, each hop with its light time and losses), else they wait on board."),
     ("MAP F3", "Click the map to add a waypoint (up to 10 per command), drag or arrow keys pan (W: a waypoint at the cross in the middle), wheel or + and - zoom from the whole planet down to 30 m, right click removes one. 1-5 or L change the layer (colour, IR day, IR night, elevation, slope). G global view, C back to the rover, Backspace undoes, Delete clears the plan."),
     ("COMMANDS F5", "Enter sends the plan. Commands travel at light speed, wait for a link and run in order; AT ROVER and BACK TO OP count down to the rover and back to you. V sets the speed limit ([ and ] change it), S stops the rover and clears its queue, X cancels the selected one. T switches the reductor on or off: 10 degrees more climb, 5 km/h at most, one waypoint up to 1 km. R is the panic key, also a red button after a stop on a slope: it drops all commands and drives one way out, 1 km at most."),
     ("SENSORS F2, CHARTS F4", "Up and Down pick a reading, U changes its unit. Sensors: S metric / imperial / SI, C coordinate style. Charts: 1-7 choose the window, + and - stretch it, Left and Right scroll back (Home: the start, End: live), L a log scale for readings that are never negative (the light level, say). The first two hours were recorded before you started."),
@@ -480,6 +480,58 @@ pub fn pause_menu(c: &mut Canvas, ui: &mut Ui, sel: usize, msg: &str) {
         c.fill_rect(120, p.y + p.h + 6, 560, 8 + 14 * lines.len().min(4) as i32, pal::PANEL);
         for (i, l) in lines.iter().take(4).enumerate() {
             c.text_aligned(400, p.y + p.h + 10 + i as i32 * 14, l, pal::RED, &SMALL, 1, Align::Center);
+        }
+    }
+}
+
+/// The dialog of a quit while a tile of the 5 m imagery is being made (`App::request_quit`): the tile, how far it is, how
+/// many wait for their turn, and the choices (ENTER finish it, S stop now, ESC stay); while it is finished, only S.
+pub fn quit_dialog(c: &mut Canvas, ui: &mut Ui, q: crate::app::Quitting, tile: &str, label: &str, fraction: f32, waiting: usize) {
+    let finishing = matches!(q, crate::app::Quitting::Finishing(_));
+    c.fill_rect_alpha(0, 0, W as i32, H as i32, pal::BLACK, 0.6);
+    let p = Rect::new(110, 150, 580, 290);
+    c.fill_rect(p.x, p.y, p.w, p.h, pal::PANEL);
+    c.frame(p.x, p.y, p.w, p.h, pal::AMBER);
+    big(c, 400, p.y + 14, if finishing { "FINISHING, THEN QUITTING" } else { "QUIT NOW?" }, pal::AMBER, 2, Align::Center);
+    let head = format!("THE 5 M IMAGERY {} IS BEING MADE: {}", tile, label);
+    c.text_aligned(400, p.y + 52, &ellipsize(&head, 94), pal::TEXT, &SMALL, 1, Align::Center);
+    bar(c, Rect::new(p.x + 20, p.y + 70, p.w - 40, 14), fraction, pal::AMBER);
+    let rest = match (finishing, waiting) {
+        (true, _) => "the tiles that waited for their turn were dropped: they are fetched again when they are needed".to_string(),
+        (false, 0) => "no other tile waits for its turn".to_string(),
+        (false, n) => format!("{} more {} for {} turn: dropped without starting, fetched again when needed", n, if n == 1 { "tile waits" } else { "tiles wait" }, if n == 1 { "its" } else { "their" }),
+    };
+    c.text_aligned(400, p.y + 92, &rest, pal::DIM, &SMALL, 1, Align::Center);
+    let (bx, bw) = (p.x + 40, p.w - 80);
+    if !finishing {
+        ui.button(c, Rect::new(bx, p.y + 116, bw, 30), "ENTER  FINISH THIS TILE, THEN QUIT", Act::Key(Key::Enter, Mods::NONE), true);
+    }
+    ui.button(c, Rect::new(bx, p.y + 156, bw, 30), "S  STOP NOW: FINISH IT AT THE NEXT START", key('s'), false);
+    if !finishing {
+        ui.button(c, Rect::new(bx, p.y + 196, bw, 30), "ESC  BACK, DO NOT QUIT", Act::Key(Key::Escape, Mods::NONE), false);
+    }
+    c.text_aligned(400, p.y + 240, "A stopped tile keeps its download; the next start completes it before a game can begin.", pal::DIM, &SMALL, 1, Align::Center);
+    c.text_aligned(400, p.y + 256, "Nothing half made is ever used: a tile is put in place only when it is whole.", pal::DIM, &SMALL, 1, Align::Center);
+}
+
+/// The tiles of the 5 m imagery stopped at the last quit, being finished before a game can begin (on the main menu): each
+/// with how far it is; one that has failed offers T (try again) and D (discard what was made of it).
+pub fn resume_panel(c: &mut Canvas, ui: &mut Ui, rows: &[(String, String, f32, bool)]) {
+    let h = 30 + 18 * rows.len().min(3) as i32;
+    let p = Rect::new(100, 448, 600, h);
+    c.fill_rect(p.x, p.y, p.w, p.h, pal::PANEL2);
+    c.frame(p.x, p.y, p.w, p.h, pal::CYAN);
+    c.text_aligned(400, p.y + 6, "FINISHING THE 5 M IMAGERY STOPPED AT THE LAST QUIT: A GAME BEGINS ONCE IT IS MADE", pal::CYAN, &SMALL, 1, Align::Center);
+    for (i, (tile, label, fraction, failed)) in rows.iter().take(3).enumerate() {
+        let y = p.y + 24 + 18 * i as i32;
+        txt(c, p.x + 10, y + 2, tile, pal::TEXT);
+        if *failed {
+            txt(c, p.x + 90, y + 2, &ellipsize(label, 58), pal::RED);
+            ui.button(c, Rect::new(p.x + 450, y, 70, 16), "T TRY AGAIN", key('t'), false);
+            ui.button(c, Rect::new(p.x + 524, y, 70, 16), "D DISCARD", key('d'), false);
+        } else {
+            bar(c, Rect::new(p.x + 90, y + 2, 200, 10), *fraction, pal::CYAN);
+            txt(c, p.x + 300, y + 2, &ellipsize(label, 48), pal::DIM);
         }
     }
 }
@@ -613,7 +665,7 @@ mod tests {
         }
         assert_eq!(lines.iter().filter(|l| !l.1.is_empty()).count(), HELP.len(), "every heading starts a line");
         let all = HELP.iter().map(|(h, b)| format!("{} {}", h, b)).collect::<Vec<_>>().join("\n");
-        for word in ["reductor", "panic", "red button", "log scale", "Max slope", "--allow-params-edit", "Radio level", "multispectrum", "thermal triple", "3D slope", "BACK TO OP", "Ctrl", "0.01", "auto camera", "Shift+O", "viewer only", "3 vehicles at most", "galaxy"] {
+        for word in ["reductor", "panic", "red button", "log scale", "Max slope", "--allow-params-edit", "Radio level", "multispectrum", "thermal triple", "3D slope", "BACK TO OP", "Ctrl", "0.01", "auto camera", "Shift+O", "viewer only", "3 vehicles at most", "galaxy", "Ctrl+O"] {
             assert!(all.contains(word), "the help does not mention {:?}", word);
         }
     }

@@ -56,6 +56,10 @@ const GUARD_WAIT_MAX_S: f64 = 20.0;
 /// rover this often (real seconds).
 const AUTO_LOOK_RANGE_M: f64 = 5_000.0;
 const AUTO_SURROUNDINGS_S: f64 = 1.5;
+/// The same for an orbiter, which flies some 3 km a second.
+const ORBIT_SURROUNDINGS_S: f64 = 0.5;
+/// Seconds in which the auto camera brings a picture that a hand turned about its line of sight upright again.
+const AUTO_ROLL_S: f64 = 3.0;
 /// How far the rover's camera draws the ground (m); the map draws the cone of its view this far, or to the edge of the map.
 pub const CAMERA_RANGE_M: f64 = 80_000.0;
 
@@ -112,6 +116,10 @@ pub struct CameraView {
     pub body: &'static str,
     /// How far down the camera turns, degrees: the rover's mast camera 45 below the horizon, an orbiter's straight down.
     pub el_min: f64,
+    /// How far the picture is turned about the line of sight, degrees (`Projector::rolled`): always 0 on the rover, whose
+    /// camera turns about the vertical and tilts; an orbiter's camera turns freely (`look`), and what it does to the
+    /// picture is kept here.
+    pub roll: f64,
 }
 
 impl CameraView {
@@ -125,7 +133,7 @@ impl CameraView {
     pub const ORBIT_FOV: f64 = 40.0;
 
     pub fn new(heading: f64) -> CameraView {
-        CameraView { az: heading, el: 0.0, fov: 70.0, mode: CamMode::Visible, ahead: 1, labels: false, body: "", el_min: Self::EL_MIN }
+        CameraView { az: heading, el: 0.0, fov: 70.0, mode: CamMode::Visible, ahead: 1, labels: false, body: "", el_min: Self::EL_MIN, roll: 0.0 }
     }
 
     /// The camera of a relay orbiter: it looks straight down at first, north at the top of the picture, and turns all the way
@@ -176,6 +184,59 @@ impl CameraView {
         self.el = (self.el + d_el).clamp(self.el_min, Self::EL_MAX);
     }
 
+    /// Whether the camera turns freely, all the way round in every direction (an orbiter's), or about the vertical and up
+    /// and down to its limits like the camera of a first-person game (the rover's).
+    pub fn free(&self) -> bool {
+        self.el_min <= -90.0
+    }
+
+    /// Turns the camera by what the mouse or an arrow key asks: `right` degrees to the right and `up` degrees up of the
+    /// picture as it is. The rover's camera turns about the vertical and tilts (`turn`); a free one turns about the axes of
+    /// its own picture (`look`), so that a drag moves the picture the same way wherever the camera points, the nadir too.
+    pub fn steer(&mut self, right: f64, up: f64) {
+        if self.free() {
+            self.look(right, up);
+        } else {
+            self.turn(right, up);
+        }
+    }
+
+    /// The directions of the camera (east, north, up): where it looks, the right and the top of its picture.
+    pub fn frame(&self) -> (V3, V3, V3) {
+        let p = crate::sky::Projector::new(self.az * DEG, self.el * DEG, 1.0, 2, 2).rolled(self.roll * DEG);
+        (p.fwd, p.right, p.up)
+    }
+
+    /// Turns the camera about the top of its picture by `right` degrees and then about its right by `up` degrees, and keeps
+    /// the result as an azimuth, an elevation and the roll of the picture. Straight down or up, where the azimuth means
+    /// nothing, the picture keeps its top where it was.
+    pub fn look(&mut self, right: f64, up: f64) {
+        let (f, r, u) = self.frame();
+        let (sa, ca) = (right * DEG).sin_cos();
+        let (f, r) = (f * ca + r * sa, r * ca - f * sa);
+        let (sb, cb) = (up * DEG).sin_cos();
+        let (f, u) = (f * cb + u * sb, u * cb - f * sb);
+        let _ = r;
+        self.set_frame(f.unit(), u.unit());
+    }
+
+    /// Takes the direction `f` the camera looks in and the top `u` of its picture as an azimuth, an elevation and a roll.
+    fn set_frame(&mut self, f: V3, u: V3) {
+        let el = f.z.clamp(-1.0, 1.0).asin() / DEG;
+        let az = if f.x.hypot(f.y) > 1e-6 {
+            f.x.atan2(f.y) / DEG
+        } else {
+            // straight down the top of the picture is the azimuth of the camera, straight up its bottom
+            let a = u.x.atan2(u.y) / DEG;
+            if f.z < 0.0 { a } else { a + 180.0 }
+        };
+        let base = crate::sky::Projector::new(az * DEG, el * DEG, 1.0, 2, 2);
+        let roll = (-u.dot(base.right)).atan2(u.dot(base.up)) / DEG;
+        self.az = wrap360(az);
+        self.el = el;
+        self.roll = if roll.abs() < 1e-9 { 0.0 } else { roll };
+    }
+
     pub fn zoom(&mut self, factor: f64) {
         self.fov = (self.fov * factor).clamp(Self::FOV_MIN, Self::FOV_MAX);
     }
@@ -188,7 +249,10 @@ pub struct SkyShot {
     pub az: f64,
     pub el: f64,
     pub fov: f64,
+    pub roll: f64,
     pub bodies: Vec<SkyBody>,
+    /// Where the picture was taken from (for what lies under its cross: `Game::under_cross`).
+    pub eye: Eye,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -264,17 +328,6 @@ struct CondCache {
     sky_t: f64,
 }
 
-/// The body that the camera follows after K, and where it has put the camera last: a camera that is somewhere else has been
-/// moved by a hand, and the following ends.
-#[derive(Clone, Copy, Debug)]
-struct Tracking {
-    name: &'static str,
-    az: f64,
-    el: f64,
-    /// The body is in the shadow of Mars (a moon of Mars is dark there): the camera follows it through it, and that is said once.
-    dark: bool,
-}
-
 struct RebaseJob {
     result: Mutex<Option<Result<(Arc<dyn Ground>, Terrain), String>>>,
     done: AtomicBool,
@@ -296,7 +349,14 @@ pub struct Game {
     /// The camera that looks around by itself (key A).
     pub auto: AutoCam,
     auto_sur: Option<(f64, Surroundings)>,
-    track: Option<Tracking>,
+    /// What the cameras follow (keys C, F and K: see `target`) and whether they follow it now.
+    target: Option<Target>,
+    follow: bool,
+    /// Where the following put the camera last (azimuth, elevation, roll): a camera that is elsewhere has been turned by a
+    /// hand, and the following ends.
+    aimed: Option<(f64, f64, f64)>,
+    /// The body followed is a moon of Mars dark in the shadow of Mars (it is said once).
+    dark: bool,
     pub plan: Vec<(f64, f64)>,
     pub speed_kmh: f64,
     pub cmd_sel: usize,
@@ -346,7 +406,10 @@ pub struct Game {
     /// The vehicle the operator looks through: the rover, or one of the relay orbiters (key O).
     pub vehicle: Node,
     /// The cameras of the vehicles, as they were left when the operator turned to another (in the order of `Node::ALL`).
-    parked: [CameraView; 3],
+    parked: [vehicles::Parked; 3],
+    /// The vehicles share their target, following, body of K, sensor row, map, charts and units (`look_through`); the
+    /// preference `sharevehicles`, off by default.
+    pub shared_views: bool,
     orbit: vehicles::OrbitCache,
 }
 
@@ -363,7 +426,10 @@ impl Game {
             cam: CameraView::new(heading),
             auto: AutoCam::new(seed),
             auto_sur: None,
-            track: None,
+            target: None,
+            follow: false,
+            aimed: None,
+            dark: false,
             plan: Vec::new(),
             speed_kmh: 12.0,
             cmd_sel: 0,
@@ -399,7 +465,8 @@ impl Game {
             slow_frames: 0,
             fast_frames: 0,
             vehicle: Node::Rover,
-            parked: [CameraView::new(heading), CameraView::orbiter(), CameraView::orbiter()],
+            parked: [vehicles::Parked::new(CameraView::new(heading)), vehicles::Parked::new(CameraView::orbiter()), vehicles::Parked::new(CameraView::orbiter())],
+            shared_views: false,
             orbit: vehicles::OrbitCache::default(),
         }
     }
@@ -441,23 +508,50 @@ impl Game {
             self.prefetch_at = self.real_t;
             self.prefetch_neighbours();
         }
-        self.follow_body();
+        self.follow_target();
         self.drive_auto_camera(dt);
     }
 
-    /// Lets the auto camera move the camera, when it is on and there is something to see (not in a blackout, not after the
-    /// loss of the rover, and only the rover's camera).
+    /// Lets the auto camera move the camera of the vehicle on show, when it is on and there is something to see (not in a
+    /// blackout, not after the loss of the rover, not while the camera follows a target).
     fn drive_auto_camera(&mut self, dt: f64) {
-        if !self.auto.on || self.on_orbiter() || self.sim.blackout().is_some() || self.sim.game_over().is_some() {
+        if !self.auto.on || self.following().is_some() || self.sim.blackout().is_some() || self.sim.game_over().is_some() {
             return;
         }
-        if self.auto_sur.as_ref().is_none_or(|(at, _)| self.real_t - at >= AUTO_SURROUNDINGS_S) {
-            self.auto_sur = self.surroundings().map(|s| (self.real_t, s));
+        // an orbiter flies some 3 km a second: what it sees is worked out more often
+        let every = if self.on_orbiter() { ORBIT_SURROUNDINGS_S } else { AUTO_SURROUNDINGS_S };
+        if self.auto_sur.as_ref().is_none_or(|(at, _)| self.real_t - at >= every) {
+            let sur = if self.on_orbiter() { self.orbit_surroundings() } else { self.surroundings() };
+            self.auto_sur = sur.map(|s| (self.real_t, s));
         }
         let Some((_, sur)) = self.auto_sur.as_ref() else { return };
         if self.auto.tick(dt, &mut self.cam, sur) {
+            // a picture that a hand turned about its line of sight (an orbiter's) comes upright again as the camera moves
+            if self.cam.roll != 0.0 {
+                self.cam.roll *= (1.0 - dt / AUTO_ROLL_S).max(0.0);
+                if self.cam.roll.abs() < 0.05 {
+                    self.cam.roll = 0.0;
+                }
+            }
             self.dirty = true;
         }
+    }
+
+    /// The bodies of the sky that the auto camera looks at now and then: the Sun now and then, the moons of Mars often, the
+    /// bright planets, the Earth and the stars as much as their light says.
+    fn sky_interests(&self) -> Vec<Interest> {
+        self.sky_bodies()
+            .iter()
+            .map(|b| {
+                let (az, el) = az_el(b.dir);
+                let weight = match b.name {
+                    "Sun" => 1.2,
+                    "Phobos" | "Deimos" => 2.5,
+                    _ => (1.8 - 0.35 * b.mag as f64).clamp(0.4, 2.2),
+                };
+                Interest { name: b.name.to_string(), az: az / DEG, el: el / DEG, fov: 8.0, weight, sky: true }
+            })
+            .collect()
     }
 
     /// What there is around the rover for the auto camera to look at: the bodies in the sky, the landers and rovers
@@ -470,20 +564,7 @@ impl Game {
         let (cx, cy) = world.to_xy(pose.lon, pose.lat);
         let eye = self.terrain.height(cx, cy) as f64 + EYE_M;
         let horizon = self.sim.mask.clone();
-        let mut interests: Vec<Interest> = self
-            .sky_bodies()
-            .iter()
-            .map(|b| {
-                let (az, el) = az_el(b.dir);
-                // the Sun is looked at now and then, the moons often, the bright planets and Earth as much as their light says
-                let weight = match b.name {
-                    "Sun" => 1.2,
-                    "Phobos" | "Deimos" => 2.5,
-                    _ => (1.8 - 0.35 * b.mag as f64).clamp(0.4, 2.2),
-                };
-                Interest { name: b.name.to_string(), az: az / DEG, el: el / DEG, fov: 8.0, weight, sky: true }
-            })
-            .collect();
+        let mut interests = self.sky_interests();
         let mut machines: Vec<(f64, Interest)> = self
             .sim
             .catalog
@@ -520,7 +601,7 @@ impl Game {
         }
         let heading = pose.heading as f64;
         interests.push(Interest { name: "the way ahead".to_string(), az: wrap360(heading), el: horizon.at(heading), fov: 70.0, weight: if pose.speed > 0.1 { 2.5 } else { 0.8 }, sky: false });
-        Some(Surroundings { horizon, sun_up: cc.cond.model.sun_el > 0.0, interests })
+        Some(Surroundings::rover(horizon, cc.cond.model.sun_el > 0.0, interests))
     }
 
     fn manage_rebase(&mut self) {
@@ -925,7 +1006,7 @@ impl Game {
         let ms = t0.elapsed().as_secs_f32() * 1000.0;
         self.render_ms = if self.picture.is_some() { 0.8 * self.render_ms + 0.2 * ms } else { ms };
         self.picture = Some(img);
-        self.sky_shot = Some(SkyShot { az: self.cam.az, el: self.cam.el, fov: self.cam.fov, bodies });
+        self.sky_shot = Some(SkyShot { az: self.cam.az, el: self.cam.el, fov: self.cam.fov, roll: self.cam.roll, bodies, eye: Eye::Rover { lon: pose.lon, lat: pose.lat, z: cam.z } });
         self.picture_at = self.real_t;
         self.dirty = false;
         self.adapt_resolution(prefs);
@@ -1007,54 +1088,11 @@ impl Game {
         let n = bodies.len() as i32;
         let at = bodies.iter().position(|b| b.name == self.cam.body).map_or(if step > 0 { -1 } else { 0 }, |i| i as i32);
         let b = &bodies[(at + step).rem_euclid(n) as usize];
-        let (az, el) = az_el(b.dir);
-        self.cam.az = wrap360(az / DEG);
-        self.cam.el = (el / DEG).clamp(self.cam.el_min, CameraView::EL_MAX);
-        self.cam.body = b.name;
-        self.track = Some(Tracking { name: b.name, az: self.cam.az, el: self.cam.el, dark: false });
+        let (name, dir, mag) = (b.name, b.dir, b.mag);
+        self.take_target(Target::Body(name));
+        self.aim_at(dir);
         self.dirty = true;
-        Some((b.name, el / DEG, b.mag))
-    }
-
-    /// The body that the camera follows after K, as long as the camera is still where the following put it.
-    pub fn tracking(&self) -> Option<&'static str> {
-        self.track.filter(|t| (self.cam.az, self.cam.el, self.cam.body) == (t.az, t.el, t.name)).map(|t| t.name)
-    }
-
-    /// The camera stays where it is.
-    pub fn stop_tracking(&mut self) {
-        self.track = None;
-    }
-
-    /// Keeps the camera on the body that K turned it to as the sky turns, until a hand moves the camera or the body sets.
-    fn follow_body(&mut self) {
-        let Some(t) = self.track else { return };
-        if self.tracking().is_none() {
-            self.track = None;
-            return;
-        }
-        // the sky of this very moment, not of the one made a few seconds ago
-        self.retime_view(0.0);
-        let lit = self.sky_bodies().into_iter().find(|b| b.name == t.name).map(|b| b.dir);
-        // a moon of Mars goes dark in the shadow of Mars and comes out of it: it has not set, and the camera goes on with it
-        let dark = lit.is_none();
-        let Some(dir) = lit.or_else(|| self.dark_moon(t.name)) else {
-            self.track = None;
-            self.say(&format!("{} {}: the camera stays where it is", t.name, if self.on_orbiter() { "is behind Mars" } else { "has set" }));
-            return;
-        };
-        if dark && !t.dark {
-            self.say(&format!("{} is in the shadow of Mars: the camera follows it through", t.name));
-        }
-        let (az, el) = az_el(dir);
-        let (az, el) = (wrap360(az / DEG), (el / DEG).clamp(self.cam.el_min, CameraView::EL_MAX));
-        // the picture is drawn again when the aim has moved by a pixel or two of it (640 of them make the field of view)
-        if wrap180(az - self.cam.az).abs() * (el * DEG).cos() + (el - self.cam.el).abs() > self.cam.fov / 320.0 {
-            self.dirty = true;
-        }
-        self.cam.az = az;
-        self.cam.el = el;
-        self.track = Some(Tracking { az, el, dark, ..t });
+        Some((name, az_el(dir).1 / DEG, mag))
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -1198,14 +1236,22 @@ pub fn build_world(assets: &Assets, tiles: Arc<TileSet>, chaos: Chaos, anchor: (
 
 #[cfg(test)]
 mod ctx_flow;
+mod target;
 mod vehicles;
+pub use target::{Eye, Target, PICK_PX};
 pub use vehicles::{OrbiterOnMap, LIVE_GAP_S};
 
 #[cfg(test)]
 mod orbit_flow;
 
 #[cfg(test)]
+mod map_flow;
+
+#[cfg(test)]
 mod sky_flow;
+
+#[cfg(test)]
+mod target_flow;
 
 #[cfg(test)]
 mod tests {
@@ -1219,6 +1265,41 @@ mod tests {
         }
         assert_eq!(Page::from_f(0), None);
         assert_eq!(Page::from_f(9), None);
+    }
+
+    /// A drag moves what an orbiter's picture shows by as many pixels as the mouse moved, the same way wherever the camera
+    /// points: straight down, a hair from the nadir (where turning about the vertical only spun the picture round its middle),
+    /// across the nadir, at the horizon, straight up, and with the picture already turned.
+    #[test]
+    fn an_orbiters_camera_turns_about_its_own_picture_so_a_drag_moves_the_picture_alike_wherever_it_looks() {
+        use crate::sky::Projector;
+        let (w, h) = (800usize, 440usize);
+        let proj = |c: &CameraView| Projector::new(c.az * DEG, c.el * DEG, c.fov * DEG, w, h).rolled(c.roll * DEG);
+        for (az, el, roll) in [(0.0, -90.0, 0.0), (30.0, -89.5, 0.0), (0.0, -85.0, 0.0), (200.0, -60.0, 0.0), (10.0, 0.0, 0.0), (45.0, -89.9, 37.0), (0.0, 90.0, 0.0)] {
+            for (dx, dy) in [(40.0, 0.0), (-60.0, 0.0), (0.0, 40.0), (0.0, -200.0), (-25.0, 30.0)] {
+                let mut c = CameraView { az, el, roll, fov: 40.0, ..CameraView::orbiter() };
+                let per_px = c.fov / w as f64;
+                let (x0, y0) = (300.5, 150.5);
+                let d = proj(&c).dir(x0, y0);
+                c.steer(-dx * per_px, dy * per_px);
+                let (x, y) = proj(&c).project(d).expect("the point is still in front of the camera");
+                let tol = 0.1 * f64::hypot(dx, dy) + 1.0;
+                assert!((x - (x0 + dx)).abs() < tol && (y - (y0 + dy)).abs() < tol, "from az {} el {} roll {}, a drag of ({}, {}) moved the point to ({:.1}, {:.1})", az, el, roll, dx, dy, x - x0, y - y0);
+                assert!((-90.0..=90.0).contains(&c.el) && (0.0..360.0).contains(&c.az), "{:?}", c);
+            }
+        }
+        // there and back again: the camera looks straight down, north at the top of the picture, as before
+        let mut c = CameraView::orbiter();
+        c.look(10.0, 0.0);
+        assert!((c.el + 80.0).abs() < 1e-9 && (c.az - 90.0).abs() < 1e-9, "the right of a picture of the nadir with the north up is the east: {:?}", c);
+        c.look(-10.0, 0.0);
+        assert!((c.el + 90.0).abs() < 1e-4 && c.az.min(360.0 - c.az) < 1e-4 && c.roll.abs() < 1e-4, "{:?}", c);
+        // the rover's camera stays a first-person camera: it turns about the vertical, its picture is never turned, and it
+        // does not look further down than its mast lets it
+        let mut r = CameraView::new(10.0);
+        assert!(!r.free() && CameraView::orbiter().free());
+        r.steer(5.0, -200.0);
+        assert_eq!((r.az, r.el, r.roll), (15.0, CameraView::EL_MIN, 0.0));
     }
 
     #[test]
@@ -1256,6 +1337,23 @@ mod tests {
     }
 
     /// A game at Gale on the real data at a moment, or `None` when the data or Gale's CTX tile is not on this computer.
+    /// Waits (a few minutes at most) for the global map, which is loaded in the background; false when it cannot be had.
+    pub(super) fn overview_ready(g: &Game) -> bool {
+        g.assets.start_overview();
+        let t0 = std::time::Instant::now();
+        while g.assets.overview().is_none() && t0.elapsed().as_secs() < 300 {
+            if g.assets.overview_status().is_some_and(|s| s.contains("unavailable")) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if g.assets.overview().is_none() {
+            eprintln!("SKIP: the global map is not on this computer ({:?})", g.assets.overview_status());
+            return false;
+        }
+        true
+    }
+
     pub(super) fn gale_game(unix: f64) -> Option<Game> {
         let data = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data");
         let assets = Arc::new(Assets::open(&data).ok()?);
@@ -1591,32 +1689,5 @@ mod tests {
         let off = g.cam;
         steps(&mut g, 200);
         assert_eq!((g.cam.az, g.cam.el, g.cam.fov, g.cam.mode), (off.az, off.el, off.fov, off.mode));
-    }
-
-    #[test]
-    fn scratch_map_raster_cost() { // SCRATCH
-        let Some(mut g) = gale_game(crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0)) else { return };
-        let p = g.sim.view_pose();
-        let ov = loop {
-            if let Some(o) = g.assets.overview() { break o; }
-            g.assets.start_overview();
-            std::thread::sleep(std::time::Duration::from_millis(200));
-        };
-        for layer in crate::mapview::Layer::ALL {
-            g.map.layer = layer;
-            for km in crate::mapview::EXTENTS_KM {
-                g.map.extent_km = km;
-                let mut ms = Vec::new();
-                for k in 0..3 {
-                    let view = g.map.geom(p.lon + 0.01 * k as f64, p.lat, 560, 440);
-                    g.map.forget();
-                    let src = crate::mapview::Sources { terrain: &g.terrain, overview: Some(&ov) };
-                    let t0 = std::time::Instant::now();
-                    let _ = g.map.raster(view, &src);
-                    ms.push(t0.elapsed().as_secs_f64() * 1000.0);
-                }
-                eprintln!("SCRATCH {:?} {} km: {:?} ms", layer, km, ms.iter().map(|m| *m as i64).collect::<Vec<_>>());
-            }
-        }
     }
 }

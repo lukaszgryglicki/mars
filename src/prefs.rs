@@ -43,6 +43,9 @@ pub struct Prefs {
     /// The game was started with `--allow-params-edit`: the settings can change the random level of the game, the radio
     /// level and the max slope of the rover. For this run only, never saved, and nothing in the game turns it on or off.
     pub params_edit: bool,
+    /// The rover and the orbiters share their target, following, body of K, sensor row, map, charts and units (Ctrl+O); off,
+    /// each vehicle keeps its own (`Game::look_through`).
+    pub share_vehicles: bool,
 }
 
 /// A randomness level as text: three decimals, more only when they are needed to keep the value (0.0004, 0.7555).
@@ -77,6 +80,7 @@ impl Default for Prefs {
             chart_log: 0,
             radio: crate::radio::DEFAULT_LEVEL,
             params_edit: false,
+            share_vehicles: false,
         }
     }
 }
@@ -84,7 +88,7 @@ impl Default for Prefs {
 impl Prefs {
     pub fn to_text(&self) -> String {
         format!(
-            "{}tv={}\nscanlines={}\nquality={}\nvolume={:.3}\nmuted={}\nsize={}\nlevel={}\nslope={}\nradio={}\nchartlog={:x}\n",
+            "{}tv={}\nscanlines={}\nquality={}\nvolume={:.3}\nmuted={}\nsize={}\nlevel={}\nslope={}\nradio={}\nchartlog={:x}\nsharevehicles={}\n",
             self.units.to_text(),
             self.tv,
             self.scanlines,
@@ -95,7 +99,8 @@ impl Prefs {
             level_text(self.level),
             crate::setup::slope_text(self.slope),
             level_text(self.radio),
-            self.chart_log
+            self.chart_log,
+            self.share_vehicles
         )
     }
 
@@ -116,6 +121,7 @@ impl Prefs {
                 "slope" => p.slope = v.parse::<f64>().map_or(p.slope, |n| if n.is_finite() { n.clamp(crate::rover::SLOPE_MIN_DEG, crate::rover::SLOPE_MAX_DEG) } else { p.slope }),
                 "radio" => p.radio = v.parse::<f32>().map_or(p.radio, |n| if n.is_finite() { crate::radio::clamp_level(n) } else { p.radio }),
                 "chartlog" => p.chart_log = u64::from_str_radix(v, 16).map_or(0, |n| n & ((1u64 << crate::telemetry::NCH) - 1)),
+                "sharevehicles" => p.share_vehicles = v.parse().unwrap_or(p.share_vehicles),
                 _ => {}
             }
         }
@@ -187,13 +193,15 @@ mod tests {
 
     #[test]
     fn preferences_round_trip_and_survive_garbage() {
-        let mut p = Prefs { tv: 3, scanlines: false, quality: 2, volume: 0.25, muted: true, size: 1, fullscreen: true, no_sound: true, level: 0.755, radio: 0.4, params_edit: true, slope: 33.5, ..Prefs::default() };
+        let mut p = Prefs { tv: 3, scanlines: false, quality: 2, volume: 0.25, muted: true, size: 1, fullscreen: true, no_sound: true, level: 0.755, radio: 0.4, params_edit: true, slope: 33.5, share_vehicles: true, ..Prefs::default() };
         p.units.cycle(Quantity::Pressure);
         p.units.cycle_coord_style();
         let q = Prefs::from_text(&p.to_text());
         assert_eq!((q.tv, q.scanlines, q.quality, q.muted, q.size), (3, false, 2, true, 1));
         assert!((q.volume - 0.25).abs() < 1e-6 && (q.level - 0.755).abs() < 1e-6);
         assert_eq!(q.slope, 33.5, "the climb ability of the last game is the one of the next");
+        assert!(q.share_vehicles && !Prefs::default().share_vehicles, "the shared views are remembered; each vehicle has its own by default");
+        assert!(!Prefs::from_text("sharevehicles=maybe\n").share_vehicles);
         assert_eq!(q.units.label(Quantity::Pressure), p.units.label(Quantity::Pressure));
         assert_eq!(q.units.coord_style(), p.units.coord_style());
         assert!(!q.fullscreen && !q.no_sound && !q.params_edit, "full screen, --no-sound and --allow-params-edit are for one run only: they are never saved");

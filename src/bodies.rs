@@ -180,8 +180,9 @@ impl Body {
     }
 }
 
-/// The kinds of map a body can have: its reflectance in the bands of the cameras, and for the Earth its brightness
-/// temperature by day and by night.
+/// The kinds of map a body can have: its reflectance in the bands of the cameras, its brightness temperature by day and by
+/// night, how bright it is to a radar (the backscatter of a radar mosaic, a reflectance map too) and its relief (the height
+/// above or below its reference ellipsoid, metres: the 3D cameras and the lidar show it, the radar sees its slopes).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Band {
     Vis,
@@ -189,9 +190,13 @@ pub enum Band {
     Uv,
     TDay,
     TNight,
+    Radar,
+    Elev,
 }
 
 impl Band {
+    pub const ALL: [Band; 7] = [Band::Vis, Band::Nir, Band::Uv, Band::TDay, Band::TNight, Band::Radar, Band::Elev];
+
     pub fn key(self) -> &'static str {
         match self {
             Band::Vis => "vis",
@@ -199,7 +204,14 @@ impl Band {
             Band::Uv => "uv",
             Band::TDay => "tday",
             Band::TNight => "tnight",
+            Band::Radar => "radar",
+            Band::Elev => "elev",
         }
+    }
+
+    /// A map whose samples are linear between `kmin` and `kmax` (a temperature, a height); the others are reflectances.
+    pub fn linear(self) -> bool {
+        matches!(self, Band::TDay | Band::TNight | Band::Elev)
     }
 }
 
@@ -241,6 +253,8 @@ struct Level {
     w: usize,
     h: usize,
     data: Vec<u8>,
+    /// The samples of a map of 16 bits (a relief map, one channel); `data` is empty then.
+    wide: Vec<u16>,
 }
 
 /// A map of the surface of a body, longitude from -180 to 180 degrees east to the right and the north up (a picture of
@@ -258,7 +272,7 @@ impl Map {
     /// is `rmax` and `offset` 0; a temperature map has them linear: `offset` is `kmin` and `scale` the span of the map.
     pub fn new(w: usize, h: usize, ch: usize, data: Vec<u8>, gamma: bool, scale: f32, offset: f32) -> Map {
         assert!(w > 0 && h > 0 && (ch == 1 || ch == 3) && data.len() == w * h * ch);
-        let mut levels = vec![Level { w, h, data }];
+        let mut levels = vec![Level { w, h, data, wide: Vec::new() }];
         while levels.last().is_some_and(|l| l.w >= 128 && l.h >= 64) {
             let l = levels.last().expect("there is a level");
             let (nw, nh) = (l.w / 2, l.h / 2);
@@ -276,9 +290,28 @@ impl Map {
                     }
                 }
             }
-            levels.push(Level { w: nw, h: nh, data });
+            levels.push(Level { w: nw, h: nh, data, wide: Vec::new() });
         }
         Map { levels, ch, gamma, scale, offset }
+    }
+
+    /// A map of one channel of 16 bit samples, linear: a sample `v` is `offset + scale * v / 65535` (a relief map, in metres).
+    pub fn new_wide(w: usize, h: usize, data: Vec<u16>, scale: f32, offset: f32) -> Map {
+        assert!(w > 0 && h > 0 && data.len() == w * h);
+        let mut levels = vec![Level { w, h, data: Vec::new(), wide: data }];
+        while levels.last().is_some_and(|l| l.w >= 128 && l.h >= 64) {
+            let l = levels.last().expect("there is a level");
+            let (nw, nh) = (l.w / 2, l.h / 2);
+            let mut half = vec![0u16; nw * nh];
+            for y in 0..nh {
+                for x in 0..nw {
+                    let at = |dx: usize, dy: usize| l.wide[(2 * y + dy) * l.w + 2 * x + dx] as u32;
+                    half[y * nw + x] = ((at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1) + 2) / 4) as u16;
+                }
+            }
+            levels.push(Level { w: nw, h: nh, data: Vec::new(), wide: half });
+        }
+        Map { levels, ch: 1, gamma: false, scale, offset }
     }
 
     pub fn size(&self) -> (usize, usize) {
@@ -292,6 +325,10 @@ impl Map {
     fn texel(&self, l: &Level, x: i64, y: i64, wrap: bool) -> [f32; 3] {
         let x = if wrap { x.rem_euclid(l.w as i64) } else { x.clamp(0, l.w as i64 - 1) } as usize;
         let y = y.clamp(0, l.h as i64 - 1) as usize;
+        if !l.wide.is_empty() {
+            let v = self.offset + self.scale * l.wide[y * l.w + x] as f32 / 65535.0;
+            return [v, v, v];
+        }
         let at = (y * l.w + x) * self.ch;
         let dec = |v: u8| if self.gamma { gamma_lut()[v as usize] * self.scale } else { self.offset + self.scale * v as f32 / 255.0 };
         if self.ch == 1 {
@@ -365,7 +402,7 @@ impl Library {
         let listed = std::fs::read(dir.join("bodies.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
         if let Some(bodies) = listed.as_ref().and_then(|v| v.get("bodies")).and_then(|b| b.as_object()) {
             for body in Body::ALL {
-                for band in [Band::Vis, Band::Nir, Band::Uv, Band::TDay, Band::TNight] {
+                for band in Band::ALL {
                     let Some(e) = bodies.get(&body.key()).and_then(|b| b.get(band.key())) else { continue };
                     let Some(file) = e.get("file").and_then(|f| f.as_str()) else { continue };
                     let mean = match e.get("mean") {
@@ -459,6 +496,10 @@ impl Library {
 
 fn load(dir: &Path, meta: &Meta, band: Band) -> io::Result<Map> {
     let original = dir.join(&meta.file);
+    if band == Band::Elev {
+        let (w, h, data) = read_wide(&original)?;
+        return Ok(Map::new_wide(w, h, data, meta.kmax - meta.kmin, meta.kmin));
+    }
     let (w, h, ch, data) = match mosaic::whole_set(&original) {
         Some((set, _)) => {
             let m = mosaic::Mosaic::open(&set)?;
@@ -470,7 +511,7 @@ fn load(dir: &Path, meta: &Meta, band: Band) -> io::Result<Map> {
         }
         None => read_png(&original)?,
     };
-    let thermal = matches!(band, Band::TDay | Band::TNight);
+    let thermal = band.linear();
     let (data, ch) = match ch {
         1 | 3 => (data, ch),
         2 => (data.chunks_exact(2).map(|p| p[0]).collect(), 1),
@@ -478,6 +519,28 @@ fn load(dir: &Path, meta: &Meta, band: Band) -> io::Result<Map> {
         _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "the map has a strange number of channels")),
     };
     Ok(if thermal { Map::new(w, h, ch, data, false, meta.kmax - meta.kmin, meta.kmin) } else { Map::new(w, h, ch, data, true, meta.rmax, 0.0) })
+}
+
+/// A map of 16 bit samples of one channel (a relief map): from its JPEG XL set or from the PNG file it was made as.
+fn read_wide(path: &Path) -> io::Result<(usize, usize, Vec<u16>)> {
+    let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m.to_string());
+    if let Some((set, _)) = mosaic::whole_set(path) {
+        let m = mosaic::Mosaic::open(&set)?;
+        let l = m.layout().clone();
+        if l.bits != 16 || l.channels != 1 {
+            return Err(bad("a relief map has one channel of 16 bit samples"));
+        }
+        let data = m.read_all()?.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        return Ok((l.width, l.height, data));
+    }
+    let mut reader = png::Decoder::new(io::BufReader::new(std::fs::File::open(path)?)).read_info().map_err(|e| bad(&e.to_string()))?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).map_err(|e| bad(&e.to_string()))?;
+    if info.bit_depth != png::BitDepth::Sixteen || info.color_type != png::ColorType::Grayscale {
+        return Err(bad("a relief map has one channel of 16 bit samples"));
+    }
+    buf.truncate(info.buffer_size());
+    Ok((info.width as usize, info.height as usize, buf.chunks_exact(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect()))
 }
 
 /// A map that is still a PNG file (the libjxl tools were not there to store it as JPEG XL).

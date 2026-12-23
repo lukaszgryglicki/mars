@@ -37,11 +37,29 @@ OpenGL 1.x/2.1 compatibility; a plain software window is the fallback).
   seconds, the night camera more often after dark). Every movement is smooth: the speed and the acceleration are limited on the screen, so a
   close view moves as slowly as a wide one. A key, a drag, the wheel or a typed aim holds the auto camera for 20 seconds and it goes
   on from where you left the camera; A switches it off. It moves the camera only: the clocks, the commands and the delays do not
-  know about it, it stands still in a pause and in a blackout, and it is not saved with the game.
+  know about it, it stands still in a pause and in a blackout, and it is not saved with the game. **It works on the relay orbiters
+  too** (O): there the limb of Mars is its skyline, its looks at the ground go straight down to the nadir, and it turns to the
+  ground below, the limb ahead on the ground track, the rover and the landers on the side of Mars it sees, and the bodies of the sky
+  that Mars does not hide. Its own looks at the ground keep pixels of at least 130 m (what the global maps give): the 5 m imagery of
+  a place is downloaded when you zoom in on it yourself, not at every look of the auto camera. While the camera follows a target
+  (C or K, below) the auto camera waits.
+* **A target that the cameras follow (C and F).** C (or the C TARGET button) locks whatever is under the cross in the middle of the
+  picture: a place on Mars (where the line of sight meets the ground that the picture shows, worked out from the picture itself, to a
+  few centimetres from the rover and to a fraction of a pixel from orbit), a body of the sky (on its disc, or within 12 screen pixels
+  of a point: the Sun, a moon, a planet, the other orbiter, a named star or galaxy) or a point among the stars (an inertial direction:
+  a star with no name, a patch of the Milky Way). The camera then **follows it**: as the rover drives (the camera turns about the
+  place it passes), as an orbiter flies over it (the picture turns the shortest way and does not spin round the nadir) and as the sky
+  turns (a star stays where it is in the picture). Only the aim follows: + and - zoom as usual, and every camera (all 11 pictures)
+  looks at it. Each vehicle has its own target (see "Look through the relay orbiters"): LMO can follow Earth while MPO follows a
+  crater and the rover a rock; with the views shared (Ctrl+O) one target goes along to all three. A place
+  keeps its longitude and latitude, and its height is that of the finest ground the vehicle on show draws there (finer data that
+  arrives later is used at once). F (or F FOLLOW) stops the following and starts it again (the camera turns back to the target);
+  a turn by hand (a key, a drag, a typed aim) ends it and says so, and a target that sets or goes behind Mars is let go with a word.
+  The overlay says `FOLLOWING ...` or `TARGET ...`, and four magenta corners mark the target where it is in the picture.
 * **A real sky.** Butterscotch daylight, the blue sunset aureole, twilight, dust storms that dim and tint the view,
   clouds (aphelion belt cirrus, volcano clouds, polar hood, fog, noctilucent clouds), Phobos, Deimos, the planets, Earth and its
   Moon, our two relay orbiters and, at night, the stars and the Milky Way (329 570 stars of the AT-HYG catalogue). The cameras
-  are 360 degree and look up to the zenith (U): by day there are no stars, at dusk the first ones and the planets come out,
+  are 360 degree and look up to the zenith (U) and down (Shift+U: an orbiter's nadir, the rover's lowest): by day there are no stars, at dusk the first ones and the planets come out,
   a sunrise or sunset is a matter of waiting for it. K points the camera at the next body (the Sun, Phobos, Deimos, Earth, Jupiter ...
   whatever is above the horizon, Shift+K the previous one; after the bodies of the solar system come the 145 named stars down to magnitude 3
   and the galaxies, nebulae and clusters of the Messier and OpenNGC catalogues, so the sky around them can be looked at and zoomed into: a star stays a
@@ -61,11 +79,17 @@ OpenGL 1.x/2.1 compatibility; a plain software window is the fallback).
   map of its own: the visible and the low-light camera the colour map, the near-infrared camera a near-infrared one (the oceans of Earth are black in it), the
   ultraviolet camera an ultraviolet one (Earth is a violet haze with bright clouds, Venus has its cloud pattern), the multispectrum picture all
   three, and **the thermal camera shows temperatures**: Earth's from the infrared brightness temperature that the satellite Suomi NPP measured by day and by night
-  (cold cloud tops, warm oceans and deserts), the other bodies' from the balance of sunlight and their own heat (an estimate). The radar, lidar and 3D pictures show no bodies. The
+  (cold cloud tops, warm oceans and deserts), Venus's cloud tops from the Akatsuki LIR maps (225 to 250 K), the Sun's from its own picture
+  (its effective temperature, darker in the spots and at the limb), the other bodies' from the balance of sunlight and their own heat (an estimate).
+  **The radar, the lidar and the 3D views show the bodies too**: the radar camera the radar maps (Venus under its clouds from Magellan, Titan from
+  Cassini, the Moon from LRO Mini-RF, the Earth from its relief and seas, the others from their relief and their known radar brightness; the giant planets give no echo, the
+  rings of Saturn are bright, the Sun shows its ultraviolet pattern), the lidar and the 3D elevation and slope views the relief of the elevation
+  models (Venus GTDR, ETOPO 2022 for the Earth, LOLA for the Moon, MESSENGER, Dawn, New Horizons, Cassini and HRSC for Mercury, Ceres, Vesta, Pluto,
+  Charon, Enceladus and Phobos; ten times exaggerated in the shading and the lidar depth, true in the slope colours). The
   exposure follows the body that fills the picture, as the automatic exposure of a real camera does, so Jupiter is a grey disc with its belts and not
   a white blot (the Sun is photographed through the equivalent of a solar filter: a grey disc, a black sky). **K points the camera at a body and follows it**: the sky turns
   about 0.004 degree a second, which carries a body out of a view of 0.01 degree in a couple of seconds, so the camera is aimed again at the body at each step (the
-  overlay says `TRACKING EARTH`) until you move the camera with a key, a drag or the wheel's aim (zooming does not end it), switch the auto camera on, or the body sets.
+  overlay says `FOLLOWING EARTH`) until you move the camera with a key, a drag or a typed aim (zooming does not end it), press F, switch the auto camera on, or the body sets.
   Phobos and Deimos are followed through the shadow of Mars as well (they go dark there, and a message says so; they have not set).
   The places of the bodies and the turn of the sky are those of the very moment of the picture, not of the last few seconds. Where the
   maps (or the moons' kernels) are not on the computer the bodies are what they were: points of light and plain discs (`marsrover check-data` says so).
@@ -172,6 +196,12 @@ OpenGL 1.x/2.1 compatibility; a plain software window is the fallback).
   blackout is still a blackout.
 * **Look through the relay orbiters (O).** LMO (the equatorial orbiter) and MPO (the polar one) carry the rover's cameras and sensors:
   O (or a click on the clock of the vehicle in the top bar) turns the console to the next of the rover, LMO and MPO, Shift+O to the previous one.
+  **Each vehicle keeps its own setup**: its camera (where it looks, the picture, the field of view, the auto camera) always, and by default
+  also its target and following (C, F), the body of K, the rows picked on the sensors and objects pages, the units (F2), the map (layer,
+  zoom, the place or the following of the vehicle) and the charts (the reading, the window and the log scale); going back to a vehicle
+  brings back all of it. Ctrl+O (or the ^O SHARE button on the camera page) shares all but the cameras between the rover, LMO and MPO:
+  they go along from vehicle to vehicle, a change made on one is there on the others, and Ctrl+O again gives each vehicle back what it had
+  before the sharing. The choice is remembered (`sharevehicles` in the preferences).
   An orbiter is a rover in orbit that only looks: every camera mode of the rover (visible, low light, near infrared, ultraviolet, thermal, radar,
   lidar, the composites and the elevation and slope views), the turn and the zoom down to 0.01 degree, K and L, the SENSORS page (its place, height and speed, the thin exosphere, the
   unfiltered sunlight, ultraviolet and cosmic rays, the radiometer reading the ground below), the CHARTS of its own history and the SYSTEM page
@@ -187,7 +217,9 @@ OpenGL 1.x/2.1 compatibility; a plain software window is the fallback).
   that veils slanting views, dust storms and ice clouds (the aphelion belt, the polar hoods, the clouds of the volcanoes) from the same weather as the rover's,
   frost of CO2 where the ground is at the frost point, a soft terminator and the night side (dark in the visible, warm or cold in the thermal camera), and the stars, the planets and the Sun beyond the
   limb, with K turning only to the bodies that Mars does not hide. The global maps give the whole planet at once; where a pixel of the picture
-  is smaller than 2.5 km, the 200 m elevation and the 232 m colour of that part are read in the background and replace it (the 5 m imagery is the rover's: it is not used from orbit).
+  is smaller than 2.5 km, the 200 m elevation and the 232 m colour of that part are read in the background and replace it, and where it is
+  finer than 100 m the ground model of the place takes over, with its 5 m imagery (CTX): a tile that is not here yet is downloaded and made in the
+  background when you zoom in on it (the cyan box above the log says so), the coarser data magnified meanwhile.
   The overlay says what the middle of the picture looks at (`AIM`), the place below (`BELOW`), the height (`ALT`), and marks the rover, the landers
   and the waypoints on the ground. Each orbiter has a clock of its own: what you see is what its own way to Earth (up to three vehicles long) has brought,
   one light time of that way ago. When it has no way, the last picture is held and its samples wait on board; if nothing of it has ever arrived,
@@ -627,7 +659,7 @@ computer the game downloads it in the background while you play (when it is onli
 ### The sky bodies through the telescope
 
 At the highest zoom (the wheel or `-` down to 0.01 degree, or E and a typed field of view) the bodies of the sky are lit globes with a face. K
-points the camera at the next body above the horizon and follows it (the overlay says `TRACKING ...`), the keys 3, 4 and 5 show it in the near
+points the camera at the next body above the horizon and follows it (the overlay says `FOLLOWING ...`), the keys 3, 4 and 5 show it in the near
 infrared, the thermal camera (temperatures; the Earth's are measured) and the ultraviolet. The elevations below were read from the game.
 
 ```bash
@@ -796,7 +828,7 @@ once for a game; with `--allow-params-edit` the SETTINGS page (F8) can change th
 | Where | Keys |
 |---|---|
 | everywhere | F1 camera, F2 sensors, F3 map, F4 charts, F5 commands, F6 system, F7 objects, F8 settings; Esc menu; P pause; **R recover (the panic key; in the pause menu R resumes)**; F9 quick save; F10 help; F11 full screen; F12 screenshot (`shots/`); `,` quieter, `.` louder, `/` mute; **Shift makes the step of any number a big one, Ctrl a tiny one; E types the number of the page** (camera aim, map scale, chart window, speed limit). The top bar has buttons for MENU, PAUSE, the volume and SHOT; a red R RECOVER button shows above the message line when a slope has stopped the rover |
-| camera | arrows turn, + / - or wheel zoom (0.01 to 180 degrees: 3 % a press, Shift 15 %, Ctrl 0.6 %), drag with the mouse, Tab or 1..9 and 0 pick the picture (11 of them: visible, night, near infrared, thermal, ultraviolet, radar, lidar, multispectrum, thermal triple, 3D elevation, 3D slope; 0 goes from one 3D view to the other), E types the azimuth, elevation and field of view, H home, N north, B back, U look at the zenith, K / Shift+K point at the next / previous sky body (Sun, moons, planets, Earth, relay orbiters) and follow it as the sky turns until a key, a drag or an aim moves the camera (zooming does not), L name the sky bodies, A auto camera on / off (it looks around by itself; a key, a drag or the wheel holds it for 20 s), W add a waypoint ahead, D distance ahead, Enter send, S stop, T reductor on / off |
+| camera | arrows turn, + / - or wheel zoom (0.01 to 180 degrees: 3 % a press, Shift 15 %, Ctrl 0.6 %), drag with the mouse, Tab or 1..9 and 0 pick the picture (11 of them: visible, night, near infrared, thermal, ultraviolet, radar, lidar, multispectrum, thermal triple, 3D elevation, 3D slope; 0 goes from one 3D view to the other), E types the azimuth, elevation and field of view, H home, N north, B back, U look at the zenith, Shift+U look down (an orbiter's nadir), K / Shift+K point at the next / previous sky body (Sun, moons, planets, Earth, relay orbiters) and follow it as the sky turns until a key, a drag or an aim moves the camera (zooming does not), C lock what is under the cross (a place, a body, the stars) as the target and follow it, F stop / start following the target, L name the sky bodies, A auto camera on / off on the rover and the orbiters (it looks around by itself; a key, a drag or the wheel holds it for 20 s), W add a waypoint ahead, D distance ahead, Enter send, S stop, T reductor on / off |
 | map | click adds a waypoint, drag or arrows pan (a cross marks the middle of a moved map: W adds a waypoint there), wheel or + / - zoom (from the whole planet to 30 m across), E types the scale, right click removes, 1..5 layers, G global, C follow the rover, Backspace undo, Delete clear |
 | commands | Enter send the plan, V send a speed limit, [ and ] change it (E types it), S stop, X cancel the selected command, T reductor on / off (with one waypoint planned it sends the drive too), R recover |
 | sensors | Up/Down pick a reading, U change its unit, S metric/imperial/SI, C coordinate style |
@@ -904,9 +936,9 @@ measured band with an assumed factor (a body that has no picture in a band of th
 |---|---|---|---|---|
 | Sun | SDO/HMI continuum (the limb darkening is put back by the game) | the same, derived | SDO/AIA 1700 A | 5772 K, limb darkening |
 | Mercury | MESSENGER MDIS colour mosaic, desaturated | MDIS 996 nm | derived from the 433 nm band | estimate |
-| Venus | derived: the cream of the cloud tops with the ultraviolet pattern, faint | derived, fainter | Pioneer Venus Orbiter ultraviolet picture, one face | estimate |
+| Venus | derived: the cream of the cloud tops with the ultraviolet pattern, faint | derived, fainter | Akatsuki UVI 365 nm, seven views of 2016 and 2017 joined round the planet (Pioneer Venus Orbiter without them) | **measured**: Akatsuki LIR cloud-top temperatures |
 | Earth | Suomi NPP VIIRS true colour, 21 June 2021 (NASA GIBS), the Blue Marble where it is dark | VIIRS 0.865 um (oceans black) | derived: clouds and ice bright, the ground not seen | **measured**: VIIRS band I5 (11.45 um) brightness temperature, by day and by night |
-| Moon | LRO WAC colour map | LROC 643 nm times the LOLA 1064 nm albedo | derived from the blue | estimate |
+| Moon | LRO WAC colour map | LROC 643 nm times the LOLA 1064 nm albedo | derived from the blue | estimate (radar: LRO Mini-RF S band, measured) |
 | Phobos, Deimos | Viking mosaics (USGS/DLR, NASA 3D Resources), a reddish tint added | derived | derived | estimate |
 | Jupiter, Saturn, Uranus, Neptune | Hubble WFC3/UVIS OPAL global maps in three filters, calibrated to I/F | the red and the methane filters | the 343 nm filter (Jupiter, Saturn), derived from the blue filter (Uranus, Neptune) | estimate (cloud tops) |
 | Io, Europa, Ganymede, Callisto | Voyager and Galileo mosaics (USGS) | derived | derived | estimate |
@@ -989,8 +1021,14 @@ Crossing a border again and again asks for the tile once (one job serves every c
 minutes later (the page says when); several tiles can be queued, the one under the rover jumps the queue, and the others
 are fetched one at a time in no fixed order. A game that is paused takes nothing in, and the clocks stand still. Leaving a game, saving or
 loading it does not touch a download (the job belongs to the store, not to the game: loading a game that starts on a tile that
-is being fetched waits for the same job); closing the game stops a download or conversion that is running (the partial download is kept and
-resumed later, a half-made tile is removed) and the next start removes the scratch files a killed program left. With `MARS_OFFLINE=1` (or when
+is being fetched waits for the same job). **Quitting while a tile is being made** (Q, the window's close button, or Save and quit) asks
+first: ENTER (the default) finishes the tile that is being downloaded, unpacked or converted, drops the tiles that wait for their turn
+without starting them (they are fetched again when needed) and quits once the tile is made (a progress bar shows it; S still stops it); S stops
+now and notes the tile in `saves/interrupted.txt`; ESC stays. Closing the window again while it asks or finishes is S. The next start
+finishes a noted tile first (its partial download is resumed, not begun again; a cyan panel on the main menu shows it), and no game
+begins until it is made: CONTINUE and LOAD are greyed out and a new game is refused with a word. A noted tile that cannot be made
+(offline, refused by the server) offers T (try again) and D (discard what was made of it, the partial download included). A tile is put
+in place only when it is whole, so nothing half made is ever used; a program that is killed leaves only scratch files, which the next start removes. With `MARS_OFFLINE=1` (or when
 the download is impossible) nothing is asked for: the game says once that the tile is not here, plays on with the 232 m colour map, and still finds a tile that
 another program puts into `data/ctx/`. The real tiles of the Murray Lab were registered one by one, so the images do not line up
 perfectly across a tile border (a few pixels, measured on six borders of this computer's data): that is the data, not the game.
@@ -1138,6 +1176,7 @@ you redistribute anything.
 | NAIF SPICE kernels `jup365.bsp` and `sat441.bsp` (the moons of Jupiter and of Saturn) | the same NAIF rules as the other kernels | NASA/JPL NAIF |
 | Pictures of the Sun, Earth, Moon, Venus and Deimos: NASA SDO (HMI and AIA), Suomi NPP VIIRS by NASA GIBS, Blue Marble Next Generation, LRO WAC colour map (NASA SVS), Pioneer Venus Orbiter, NASA 3D Resources | NASA content is generally not subject to copyright in the United States; educational and informational use, computer simulations included, is allowed, NASA is to be acknowledged and no endorsement implied ([NASA media usage guidelines](https://www.nasa.gov/nasa-brand-center/images-and-media/)) | NASA/SDO and the AIA, EVE and HMI science teams; "We acknowledge the use of imagery provided by services from NASA's Global Imagery Browse Services (GIBS), part of NASA's Earth Science Data and Information System (ESDIS)"; NASA Earth Observatory (Blue Marble); NASA/GSFC/Arizona State University (LRO); NASA/Ames (Pioneer Venus) |
 | Maps of Mercury, the Moon (LOLA albedo), Phobos, Io, Europa, Ganymede, Callisto and Titan (USGS Astropedia): MESSENGER MDIS colour mosaic, Viking mosaic with the DLR control, Voyager and Galileo mosaics, Cassini ISS mosaic | public domain (USGS-authored data; [USGS copyrights and credits](https://www.usgs.gov/information-policies-and-instructions/copyrights-and-credits)); USGS asks for credit | USGS Astrogeology Science Center; NASA/JPL-Caltech; MESSENGER: NASA/Johns Hopkins University Applied Physics Laboratory/Carnegie Institution of Washington; Cassini ISS: NASA/JPL/Space Science Institute; Phobos: DLR |
+| LRO Mini-RF global S-band mosaic of the Moon, S1, 32 pixels a degree (PDS Geosciences Node) | NASA PDS data, public domain (NASA content is generally not subject to copyright) | NASA/GSFC/Johns Hopkins University Applied Physics Laboratory, LRO Mini-RF team; PDS Geosciences Node, Washington University in St. Louis |
 | Hubble OPAL global maps of Jupiter, Saturn, Uranus and Neptune (STScI/MAST) | public archive data; the programme asks for an acknowledgement | "This work used data acquired from the NASA/ESA HST Space Telescope, associated with OPAL program (PI: Simon, GO13937), and archived by the Space Telescope Science Institute, which is operated by the Association of Universities for Research in Astronomy, Inc., under NASA contract NAS 5-26555. All maps are available at http://dx.doi.org/10.17909/T9G593."; Simon et al. (2015), *ApJ* 812, 55; Wong et al. (2020), *ApJS* 247, 58 |
 | Fonts (the only data inside the source) | public domain ("Public domain font. Share and enjoy.") | X11 misc-fixed 6x13 and 10x20 bitmap fonts, compiled into `src/font_data.rs` by `tools/gen_font.py` |
 

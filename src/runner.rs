@@ -225,6 +225,9 @@ fn run(sdl: &sdl2::Sdl, video: &sdl2::VideoSubsystem, app: &mut App, opts: &Opti
     let mut pump = sdl.event_pump()?;
     let keyboard = sdl.keyboard();
     let text_input = video.text_input();
+    // SDL starts with text input on: off it goes until a screen asks for text, or the key that opens the new-game form would
+    // also type itself into its first field
+    text_input.stop();
     let mut text_on = false;
     if opts.new_game {
         app.open_new_game_screen();

@@ -1308,3 +1308,148 @@ fn real_tiles_a_rover_drives_across_the_border_onto_the_tile_that_comes_into_the
     assert!(!matches!(g.sim.cmds.iter().find(|c| c.id == id).map(|c| c.truth_state().clone()), Some(crate::sim::CmdState::Aborted(_))), "the drive was not stopped");
     assert!(g.downloads().is_empty() && ctx.job(east).is_none() && fx.server.hits().is_empty(), "nothing was downloaded");
 }
+
+/// A tile at a gate half way through its download, its job started and seen downloading.
+fn half_sent(fx: &Fx, t: TileId) -> Arc<crate::ctx::Progress> {
+    let n = fx.serve(t, &checker(70, 190, 3));
+    fx.server.set(t, Mode::Gate { after: n / 2 });
+    let p = fx.ctx().ensure(t);
+    wait_for("the download is on its way", 60, &|| p.done.load(Ordering::Relaxed) > 0 || p.is_finished());
+    assert!(p.done.load(Ordering::Relaxed) > 0, "{}", p.label());
+    p
+}
+
+#[test]
+fn a_quit_while_a_tile_is_on_its_way_asks_and_by_default_finishes_that_tile_drops_those_that_wait_and_then_quits() {
+    use crate::app::{interrupted_tiles, App, Quitting};
+    use crate::ui::{Act, Ev, Key, Mods};
+    let Some(fx) = Fx::new("flow_quit_finish") else { return };
+    let saves = fx.dir.join("saves");
+    let mut app = App::with_assets(fx.assets.clone(), saves.clone());
+    let a = half_sent(&fx, A);
+    fx.serve(B, &checker(190, 70, 3));
+    let b = fx.ctx().ensure(B);
+    wait_for("the second tile waits for its turn", 30, &|| b.message().contains("waiting for another download"));
+    // Q on the main menu asks first, with a button for each choice; Esc stays
+    app.handle(Ev::Key(Key::Char('q'), Mods::NONE));
+    assert_eq!((app.quitting(), app.quit), (Some(Quitting::Ask), false));
+    app.draw();
+    let acts: Vec<Act> = app.clickable().into_iter().map(|h| h.1).collect();
+    for k in [Key::Enter, Key::Char('s'), Key::Escape] {
+        assert!(acts.contains(&Act::Key(k, Mods::NONE)), "the dialog has a button for {:?}: {:?}", k, acts);
+    }
+    assert_eq!(acts.len(), 3, "only the dialog can be clicked");
+    app.handle(Ev::Key(Key::Char('n'), Mods::NONE));
+    assert!(app.quitting().is_some(), "the dialog takes the keys");
+    app.handle(Ev::Key(Key::Escape, Mods::NONE));
+    assert_eq!((app.quitting(), app.quit), (None, false));
+    assert!(!a.is_finished() && !b.is_finished(), "staying stops nothing");
+    // the window closed: asked again; ENTER (the default) finishes the tile on its way and drops the one that waits
+    app.handle(Ev::Quit);
+    assert_eq!(app.quitting(), Some(Quitting::Ask));
+    app.handle(Ev::Key(Key::Enter, Mods::NONE));
+    assert_eq!((app.quitting(), app.quit), (Some(Quitting::Finishing(A)), false));
+    wait_for("the waiting tile is dropped", 30, &|| b.is_finished());
+    assert!(b.label().contains("cancelled"), "{}", b.label());
+    assert_eq!(fx.server.gets(B), 0, "the waiting tile never started");
+    let c = fx.ctx().ensure(C);
+    wait_for("a new tile is stopped as it starts", 30, &|| c.is_finished());
+    assert!(c.label().contains("cancelled") && fx.server.hits().iter().all(|h| h.tile != C.name()), "and no new tile starts now: {}", c.label());
+    app.update(0.1);
+    app.draw();
+    assert_eq!(app.clickable().into_iter().map(|h| h.1).collect::<Vec<_>>(), vec![Act::Key(Key::Char('s'), Mods::NONE)], "while it finishes, only S (stop now)");
+    assert!(!app.quit, "the program waits for its tile");
+    fx.server.open(A);
+    let t0 = Instant::now();
+    while !app.quit && t0.elapsed() < Duration::from_secs(120) {
+        app.update(0.1);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(app.quit && fx.ctx().is_ready(A), "the tile was made, then the program quit: {}", a.label());
+    assert!(!fx.ctx().is_ready(B) && interrupted_tiles(&saves).is_empty(), "nothing is left for the next start");
+}
+
+#[test]
+fn a_tile_stopped_at_the_quit_is_finished_at_the_next_start_before_a_game_can_begin_or_discarded_if_it_cannot_be() {
+    use crate::app::{interrupted_tiles, App, Quitting, Screen, INTERRUPTED_FILE};
+    use crate::ui::{Act, Ev, Key, Mods};
+    let Some(fx) = Fx::new("flow_quit_stop") else { return };
+    let saves = fx.dir.join("saves");
+    // a saved game that could be continued
+    let (lon, lat) = destination(LON, -4.0, 180.0, 100.0);
+    fx.ctx().set_offline(true);
+    crate::save::save_slot(&fx.game(lon, lat, 0.0).sim, 1.0, &saves, 1, "a save").unwrap();
+    fx.ctx().set_offline(false);
+    let mut app = App::with_assets(fx.assets.clone(), saves.clone());
+    let a = half_sent(&fx, A);
+    app.handle(Ev::Key(Key::Char('q'), Mods::NONE));
+    assert_eq!(app.quitting(), Some(Quitting::Ask));
+    app.handle(Ev::Key(Key::Char('s'), Mods::NONE));
+    assert!(app.quit && app.quitting().is_none());
+    assert_eq!(interrupted_tiles(&saves), vec![A], "the tile is noted for the next start");
+    app.shutdown();
+    assert!(a.is_finished() && !fx.ctx().is_ready(A), "it stopped: {}", a.label());
+    let zip = fx.dir.join("_work").join(format!("MurrayLab_GlobalCTXMosaic_V01_{}.zip.part", A.name()));
+    assert!(zip.is_file(), "its download is kept to be resumed");
+    fx.server.open(A);
+    // the next start (a program of its own on the same folders) finishes it first
+    let next_program = || {
+        let assets = Arc::new(Assets::open(&fx.dir).expect("the world opens"));
+        assets.geo.ctx.set_offline(false);
+        assets.geo.ctx.set_base_url(&fx.server.base);
+        assets
+    };
+    let assets = next_program();
+    let _stop = crate::ctx::ShutdownOnDrop(assets.geo.ctx.clone());
+    let mut next = App::with_assets(assets.clone(), saves.clone());
+    assert_eq!(next.resuming(), vec![(A, false)]);
+    next.draw();
+    let acts: Vec<Act> = next.clickable().into_iter().map(|h| h.1).collect();
+    assert!(!acts.contains(&Act::Key(Key::Char('c'), Mods::NONE)) && !acts.contains(&Act::Key(Key::Char('l'), Mods::NONE)), "no saved game can be continued or loaded yet");
+    let spec = StartSpec { lon, lat, unix: fx.start, heading_deg: 0.0, max_slope_deg: 45.0 };
+    next.begin_loading(Request::New { spec, chaos: Chaos::deterministic() }, Screen::Menu);
+    assert!(next.loading_job().is_none() && next.screen == Screen::Menu, "no new game begins either");
+    let t0 = Instant::now();
+    while !next.resuming().is_empty() && t0.elapsed() < Duration::from_secs(120) {
+        next.update(0.1);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(next.resuming().is_empty() && assets.geo.ctx.is_ready(A), "the tile was made");
+    assert!(fx.server.hits().iter().any(|h| !h.head && h.tile == A.name() && h.from > 0), "its download was resumed, not begun again");
+    assert!(!saves.join(INTERRUPTED_FILE).exists(), "and the note is gone");
+    next.draw();
+    let acts: Vec<Act> = next.clickable().into_iter().map(|h| h.1).collect();
+    assert!(acts.contains(&Act::Key(Key::Char('c'), Mods::NONE)) && acts.contains(&Act::Key(Key::Char('l'), Mods::NONE)), "the saved game can be continued now");
+    next.begin_loading(Request::New { spec, chaos: Chaos::deterministic() }, Screen::Menu);
+    assert!(next.loading_job().is_some(), "now a game begins");
+    // a tile that cannot be made at the next start (the server refuses it): T tries again, D discards what was made of it
+    fx.serve(C, &checker(70, 190, 3));
+    fx.server.set(C, Mode::Status(404));
+    std::fs::write(saves.join(INTERRUPTED_FILE), format!("{}\n", C.name())).unwrap();
+    let part = fx.dir.join("_work").join(format!("MurrayLab_GlobalCTXMosaic_V01_{}.zip.part", C.name()));
+    std::fs::write(&part, b"half a download").unwrap();
+    let assets = next_program();
+    let _stop2 = crate::ctx::ShutdownOnDrop(assets.geo.ctx.clone());
+    let mut third = App::with_assets(assets.clone(), saves.clone());
+    let t0 = Instant::now();
+    while third.resuming() != vec![(C, true)] && t0.elapsed() < Duration::from_secs(60) {
+        third.update(0.1);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(third.resuming(), vec![(C, true)], "it failed");
+    third.draw();
+    let acts: Vec<Act> = third.clickable().into_iter().map(|h| h.1).collect();
+    assert!(acts.contains(&Act::Key(Key::Char('t'), Mods::NONE)) && acts.contains(&Act::Key(Key::Char('d'), Mods::NONE)), "{:?}", acts);
+    let gets = fx.server.gets(C);
+    third.handle(Ev::Key(Key::Char('t'), Mods::NONE));
+    wait_for("it is tried again", 30, &|| fx.server.hits().iter().filter(|h| h.tile == C.name()).count() > gets || third.resuming() == vec![(C, true)]);
+    let t0 = Instant::now();
+    while third.resuming() != vec![(C, true)] && t0.elapsed() < Duration::from_secs(60) {
+        third.update(0.1);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    third.handle(Ev::Key(Key::Char('d'), Mods::NONE));
+    assert!(third.resuming().is_empty() && !part.exists() && !saves.join(INTERRUPTED_FILE).exists(), "discarded: {:?}", third.resuming());
+    third.begin_loading(Request::New { spec, chaos: Chaos::deterministic() }, Screen::Menu);
+    assert!(third.loading_job().is_some(), "and a game begins");
+}

@@ -1,0 +1,171 @@
+//! The map page in the running game: it follows the vehicle on show (the rover as it drives, the place under an orbiter as it
+//! flies), marks the rover with a dart that points where it heads, and shows where the camera on show looks: the cone of the
+//! rover's view, the ground in an orbiter's picture. The real data of Gale stands in for the planet; a test without the data
+//! prints `SKIP` and does not count.
+
+use super::tests::gale_game;
+use super::*;
+use crate::gfx::{Canvas, H, W};
+use crate::mappage::{map, MAP};
+use crate::pages::Draw;
+use crate::ui::Ui;
+
+/// A morning at Gale: the Sun is up there and every way to Earth is open.
+fn morning() -> f64 {
+    crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0)
+}
+
+/// The map page as it is drawn now.
+fn draw_map(g: &mut Game) -> Canvas {
+    let prefs = Prefs::default();
+    let mut c = Canvas::new(W, H);
+    let mut ui = Ui::default();
+    let mut d = Draw { c: &mut c, ui: &mut ui, prefs: &prefs, frame: 0, t: 0.0 };
+    map(&mut d, g);
+    c
+}
+
+/// The middle of the map on the screen, where the vehicle that the map follows is.
+fn middle() -> (i32, i32) {
+    (MAP.x + MAP.w / 2, MAP.y + MAP.h / 2)
+}
+
+fn luminance(c: &Canvas, x: i32, y: i32) -> f64 {
+    let [r, g, b] = crate::gfx::unpack(c.get(x, y));
+    (r as f64 + g as f64 + b as f64) / 3.0
+}
+
+/// The great-circle distance between two places (m) and the true bearing from the first to the second (degrees).
+fn apart(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    dist_bearing(a.0, a.1, b.0, b.1)
+}
+
+#[test]
+fn the_map_follows_the_rover_as_it_drives_and_its_dart_points_the_way_it_goes() {
+    let Some(mut g) = gale_game(morning()) else { return };
+    g.map.extent_km = 0.5;
+    let p0 = g.sim.view_pose();
+    let ahead = p0.heading as f64 + g.grid_deg(p0.lon, p0.lat);
+    let (lon, lat) = destination(p0.lon, p0.lat, ahead, 150.0);
+    g.add_waypoint(lon, lat).expect("a waypoint 150 m ahead");
+    g.send_plan().expect("the plan is sent");
+    let (mut last, mut moved, mut checked) = ((p0.lon, p0.lat), 0.0, 0);
+    for _ in 0..360 {
+        g.update(10.0);
+        let p = g.sim.view_pose();
+        let c = draw_map(&mut g);
+        let view = g.map.last.expect("the map was drawn");
+        assert!((view.lon_c - p.lon).abs() < 1e-9 && (view.lat_c - p.lat).abs() < 1e-9, "the map follows the rover as last reported");
+        assert_eq!(c.get(middle().0, middle().1), crate::gfx::pal::BLACK, "the place of the rover is in the middle of the map");
+        let (step, bearing) = apart(last, (p.lon, p.lat));
+        if step > 3.0 {
+            // where it drives is where its dart points
+            let heading = p.heading as f64 + g.grid_deg(p.lon, p.lat);
+            assert!(wrap180(bearing - heading).abs() < 20.0, "it drove to {:.0} degrees with its dart at {:.0}", bearing, heading);
+            let fwd = view.bearing_dir(p.lon, p.lat, heading);
+            let at = |k: f64| c.get((middle().0 as f64 + k * fwd.0).round() as i32, (middle().1 as f64 + k * fwd.1).round() as i32);
+            assert_eq!(at(6.0), crate::gfx::pal::RED, "the dart is ahead of the rover");
+            assert!([crate::gfx::pal::RED, crate::gfx::pal::WHITE].contains(&at(9.0)), "its point reaches far ahead");
+            assert!(![crate::gfx::pal::RED, crate::gfx::pal::WHITE].contains(&at(-10.0)), "and nothing of it is behind the rover");
+            moved += step;
+            last = (p.lon, p.lat);
+            checked += 1;
+        }
+        if moved > 60.0 && checked >= 3 {
+            return;
+        }
+    }
+    panic!("the rover drove {:.0} m in an hour ({} checks)", moved, checked);
+}
+
+#[test]
+fn the_cone_of_the_rover_camera_lies_where_the_camera_looks_and_is_as_wide_as_its_view() {
+    let Some(mut g) = gale_game(morning()) else { return };
+    g.map.extent_km = 2.5;
+    let p = g.sim.view_pose();
+    let grid = g.grid_deg(p.lon, p.lat);
+    // a place 100 pixels east of the rover, and one 100 pixels east-north-east (30 degrees north of east)
+    let (east, ene) = ((middle().0 + 100, middle().1), (middle().0 + 87, middle().1 - 50));
+    let mut seen = |az_true: f64, fov: f64| {
+        (g.cam.az, g.cam.fov) = (wrap360(az_true - grid), fov);
+        let c = draw_map(&mut g);
+        (luminance(&c, east.0, east.1), luminance(&c, ene.0, ene.1))
+    };
+    let (east_lit, ene_wide) = seen(90.0, 70.0);
+    let (east_dark, _) = seen(270.0, 70.0);
+    let (_, ene_narrow) = seen(90.0, 40.0);
+    assert!(east_lit > east_dark + 4.0, "the cone brightens the ground the camera looks at: {} vs {}", east_lit, east_dark);
+    assert!(ene_wide > ene_narrow + 4.0, "30 degrees off the middle is in a view 70 degrees wide, not in one 40 wide: {} vs {}", ene_wide, ene_narrow);
+}
+
+#[test]
+fn the_map_follows_an_orbiter_and_shows_the_ground_in_its_picture_or_the_way_it_looks_into_the_sky() {
+    let Some(mut g) = gale_game(morning()) else { return };
+    g.map.extent_km = 500.0;
+    g.look_through(Node::Lmo);
+    (g.cam.az, g.cam.el, g.cam.fov) = (0.0, -90.0, 40.0);
+    let c = draw_map(&mut g);
+    let fix = crate::orbiter::fix(&g.assets.astro, g.view_time(), Node::Lmo).expect("LMO is somewhere");
+    let view = g.map.last.unwrap();
+    assert!((view.lon_c - fix.lon).abs() < 1e-6 && (view.lat_c - fix.lat).abs() < 1e-6, "the map follows the place under LMO");
+    let green = (-15..=15).flat_map(|dx| (-15..=15).map(move |dy| (dx, dy))).filter(|(dx, dy)| c.get(middle().0 + dx, middle().1 + dy) == crate::gfx::pal::GREEN).count();
+    assert!(green > 20, "LMO's green dart is in the middle: {} pixels", green);
+
+    // straight down, 40 degrees wide: the ground in its picture is round the place under it, some 2 h tan(20) across
+    let (w, h) = g.resolution(&Prefs::default());
+    let o = g.orbiter_on_map(w, h, 600.0, 20.0).unwrap();
+    let n = crate::orbview::FOOTPRINT_PER_SIDE;
+    assert_eq!(o.outline.len(), 4 * n);
+    assert!(o.outline.iter().all(|p| p.2), "all of the picture is ground");
+    let (left, right) = (o.outline[3 * n + n / 2], o.outline[n + n / 2]);
+    let across = apart((left.0, left.1), (right.0, right.1)).0;
+    let flat = 2.0 * fix.alt_m * (20.0 * DEG).tan();
+    assert!(across > flat && across < 1.15 * flat, "{:.0} km across, {:.0} km on flat ground", across / 1000.0, flat / 1000.0);
+    let side = |a: (f64, f64, bool), b: (f64, f64, bool)| (b.0 - a.0) * (fix.lat - a.1) - (b.1 - a.1) * (fix.lon - a.0);
+    let signs: Vec<f64> = (0..4).map(|k| side(o.outline[k * n], o.outline[((k + 1) % 4) * n])).collect();
+    assert!(signs.iter().all(|s| *s > 0.0) || signs.iter().all(|s| *s < 0.0), "the place under LMO is inside the outline: {:?}", signs);
+    // its ground track runs through it, the way it goes
+    assert_eq!(o.track.len(), 61);
+    let (_, way) = apart(o.track[29], o.track[31]);
+    assert!(wrap180(way - fix.heading_deg).abs() < 5.0, "the track goes to {} and LMO heads to {}", way, fix.heading_deg);
+    // a hundredth of a degree: the picture is some 70 m of ground
+    g.cam.fov = 0.01;
+    let o = g.orbiter_on_map(w, h, 0.0, 20.0).unwrap();
+    let across = apart((o.outline[3 * n + n / 2].0, o.outline[3 * n + n / 2].1), (o.outline[n + n / 2].0, o.outline[n + n / 2].1)).0;
+    assert!(across > 50.0 && across < 100.0, "{} m across", across);
+
+    // a camera turned to the sky shows no ground: the map shows which way it looks, from the place under it
+    (g.cam.el, g.cam.fov) = (30.0, 60.0);
+    let o = g.orbiter_on_map(w, h, 0.0, 20.0).unwrap();
+    assert!(o.outline.iter().all(|p| !p.2), "the sky has no ground");
+
+    // five seconds on, the map has followed LMO some 3 km a second along its track; a pan stops it, FOLLOW (c) starts it again
+    play_seconds(&mut g, 5.0);
+    draw_map(&mut g);
+    let moved = apart((fix.lon, fix.lat), (g.map.last.unwrap().lon_c, g.map.last.unwrap().lat_c)).0;
+    assert!(moved > 12_000.0 && moved < 20_000.0, "the map moved {} m in 5 s", moved);
+    assert!(crate::mappage::map_key(&mut g, crate::ui::Key::Left, crate::ui::Mods::NONE));
+    let held = g.map.centre.expect("a pan holds the map");
+    play_seconds(&mut g, 2.0);
+    draw_map(&mut g);
+    assert_eq!((g.map.last.unwrap().lon_c, g.map.last.unwrap().lat_c), held, "a map moved by a hand stays where it is put");
+    assert!(crate::mappage::map_key(&mut g, crate::ui::Key::Char('c'), crate::ui::Mods::NONE));
+    draw_map(&mut g);
+    let centre = |g: &Game| (g.map.last.unwrap().lon_c, g.map.last.unwrap().lat_c);
+    assert!(apart(centre(&g), g.vehicle_place()).0 < 0.01, "FOLLOW: back on LMO");
+    // and on the rover again the map follows the rover
+    g.look_through(Node::Rover);
+    draw_map(&mut g);
+    let p = g.sim.view_pose();
+    assert!(apart(centre(&g), (p.lon, p.lat)).0 < 0.01, "the map follows the rover again");
+}
+
+/// Plays `seconds` of the game in steps of half a second, as the frames of the console do.
+fn play_seconds(g: &mut Game, seconds: f64) {
+    let mut left = seconds;
+    while left > 1e-9 {
+        let d = left.min(0.5);
+        g.update(d);
+        left -= d;
+    }
+}

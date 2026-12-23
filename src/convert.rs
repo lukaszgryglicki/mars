@@ -64,9 +64,9 @@ pub fn policy(rel: &str) -> Policy {
     if matches!(extension(Path::new(&name)).as_str(), "jpg" | "jpeg" | "fits" | "fit" | "fts") {
         // a JPEG file is not decoded and a FITS image is numbers: both are stored without any change
         DATA
-    } else if name.contains("lola_albedo") || name.starts_with("gibs_viirs_bt_") || name.ends_with("_tday.png") || name.ends_with("_tnight.png") {
+    } else if name.contains("lola_albedo") || name.starts_with("gibs_viirs_bt_") || name.ends_with("_tday.png") || name.ends_with("_tnight.png") || name.starts_with("dem_") || name.ends_with("_elev.png") {
         // measurements wherever they lie: the albedo of the Moon, the brightness temperatures of Earth, the maps of
-        // the temperatures of the bodies
+        // the temperatures of the bodies, the elevation models of the bodies and the maps of their relief
         DATA
     } else if rel.starts_with("dem/") {
         DATA_RUNTIME
@@ -1306,10 +1306,10 @@ mod tests {
 
     #[test]
     fn what_the_pixels_mean_decides_between_lossy_and_lossless() {
-        for rel in [DEM_FILE, THEMIS_DAY_FILE, THEMIS_NIGHT_FILE, "bodies/moon/lola_albedo_1064nm_10ppd.tif", "bodies/maps/moon_tday.png", "bodies/maps/earth_tnight.png", "bodies/maps/gibs_viirs_bt_i5_day_20210621.png", "elsewhere/unknown.tif", "bodies/earth/truecolor.jpg", "bodies/jupiter/opal_2017a_f467m.fits"] {
+        for rel in [DEM_FILE, THEMIS_DAY_FILE, THEMIS_NIGHT_FILE, "bodies/moon/lola_albedo_1064nm_10ppd.tif", "bodies/maps/moon_tday.png", "bodies/maps/earth_tnight.png", "bodies/maps/gibs_viirs_bt_i5_day_20210621.png", "bodies/venus/dem_magellan_gtdr_4641m.tif", "bodies/maps/venus_elev.png", "elsewhere/unknown.tif", "bodies/earth/truecolor.jpg", "bodies/jupiter/opal_2017a_f467m.fits"] {
             assert_eq!(policy(rel).kind, Kind::Lossless, "{}", rel);
         }
-        for rel in [MDIM_FILE, "bodies/mercury/mercury_color.tif", "bodies/maps/mars_nir.png", "sky/milkyway_4k.png", "sky/milkyway_2020_16k.exr"] {
+        for rel in [MDIM_FILE, "bodies/mercury/mercury_color.tif", "bodies/maps/mars_nir.png", "sky/milkyway_4k.png", "sky/milkyway_2020_16k.exr", "bodies/venus/magellan_c3mdir_radar_2025m.tif", "bodies/maps/venus_radar.png"] {
             assert_eq!(policy(rel).kind, Kind::Lossy, "{}", rel);
         }
         // what the game samples while it runs is cut small for fast reading, the pictures of the bodies are not

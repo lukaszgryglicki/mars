@@ -3,7 +3,7 @@
 //! their faces in the light of each camera. The real data of Gale stands in for the planet; a test without the data (the
 //! tile of Gale, the ephemeris, the maps of the bodies) prints `SKIP` and does not count.
 
-use super::tests::gale_game;
+use super::tests::{gale_game, overview_ready};
 use super::*;
 use crate::autocam::angle_between;
 use crate::bodies::{Band, Body};
@@ -380,34 +380,114 @@ fn a_moon_that_goes_dark_in_the_shadow_of_mars_is_followed_through_it_and_is_los
     assert!(truth(&g, "Phobos").is_none() && g.toast_text().is_some_and(|t| t.contains("has set")), "it ended when Phobos set: {:?}", g.toast_text());
 }
 
-#[test]
-fn scratch_sun_and_venus_close() { // SCRATCH
-    let out = std::path::PathBuf::from(std::env::var("TMPDIR").unwrap_or("/tmp".into()));
-    let Some(mut g) = gale_game(crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0)) else { return };
-    let p = Prefs { quality: 3, ..Prefs::default() };
-    for body in ["Sun", "Venus"] {
-        g.cam.fov = 1.0;
-        assert!(g.render_camera(&p));
-        if !point_at(&mut g, body) {
-            eprintln!("SCRATCH {} not up", body);
-            continue;
-        }
-        for mode in [CamMode::Visible, CamMode::Uv, CamMode::Nir, CamMode::Thermal, CamMode::Radar, CamMode::Multispectrum] {
-            for fov in [1.0, 0.35, 0.1, 0.03, 0.01] {
-                g.cam.fov = fov;
-                g.cam.mode = mode;
-                g.follow_body();
-                assert!(g.render_camera(&p));
-                let img = g.picture.as_ref().unwrap();
-                let lum: Vec<f64> = img.rgb.chunks(3).map(|c| (c[0] as f64 + c[1] as f64 + c[2] as f64) / 3.0).collect();
-                let n = lum.len() as f64;
-                let mean = lum.iter().sum::<f64>() / n;
-                let sd = (lum.iter().map(|l| (l - mean).powi(2)).sum::<f64>() / n).sqrt();
-                let sat = lum.iter().filter(|l| **l >= 250.0).count() as f64 / n;
-                let name = format!("{}_{:?}_{}.png", body, mode, fov);
-                crate::util::write_png(&out.join(&name), img.w, img.h, 3, &img.rgb).unwrap();
-                eprintln!("SCRATCH {} {:?} fov {}: mean {:.1} sd {:.1} saturated {:.3}", body, mode, fov, mean, sd, sat);
+/// What a picture at the highest magnification shows of the body in its middle (a disc of `radius` pixels): the share of the
+/// disc (as far as the picture holds it) that shows something, and the mean and the spread of its brightness there.
+#[derive(Debug)]
+struct Face {
+    radius: f64,
+    shown: f64,
+    spread: f64,
+    mean: f64,
+}
+
+fn face(img: &Image, radius: f64) -> Face {
+    let (cx, cy) = (img.w as f64 / 2.0, img.h as f64 / 2.0);
+    let (mut n, mut lit, mut sum, mut sum2) = (0usize, 0usize, 0.0, 0.0);
+    for (k, p) in img.rgb.chunks_exact(3).enumerate() {
+        let (x, y) = ((k % img.w) as f64 + 0.5, (k / img.w) as f64 + 0.5);
+        if (x - cx).hypot(y - cy) < 0.9 * radius {
+            n += 1;
+            let l = 0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64;
+            if l > 12.0 {
+                lit += 1;
+                sum += l;
+                sum2 += l * l;
             }
         }
+    }
+    let k = lit.max(1) as f64;
+    Face { radius, shown: lit as f64 / n.max(1) as f64, spread: (sum2 / k - (sum / k).powi(2)).max(0.0).sqrt(), mean: sum / k }
+}
+
+/// The radius (pixels) of the disc of `name` in the picture of the camera as it is now, from the sky of the vehicle.
+fn disc_radius(g: &Game, name: &str, w: usize) -> Option<f64> {
+    let globes = if g.on_orbiter() { &g.orbit.sky.as_ref()?.model.globes } else { &g.cond.as_ref()?.cond.model.globes };
+    let globe = globes.iter().find(|x| x.name == name)?;
+    Some(globe.angular_radius() * (w as f64 / 2.0) / (g.cam.fov * DEG / 2.0).tan())
+}
+
+/// Every body that K turns to, from the rover and from both orbiters, by day, before dawn and at night, at the highest
+/// magnification, in every camera: a lit disc is never blown out (the Sun included: the exposure takes it as it is, and by
+/// day the sky that the air lays in front of a planet too), the Sun shows its granulation, a disc of a planet or a moon
+/// shows a face to the thermal camera (the belts of the giants, the cloud tops of Venus), and the radar and the 3D views
+/// see every disc that has a surface.
+#[test]
+fn every_body_at_the_highest_magnification_shows_a_face_in_every_camera_from_the_rover_and_both_orbiters() {
+    let mut rows: Vec<(&str, Node, &str, CamMode, Face)> = Vec::new();
+    for (when, t) in [("day", crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0)), ("before dawn", earth_before_dawn()), ("night", giants_at_night())] {
+        let Some(mut g) = gale_game(t) else { return };
+        if !overview_ready(&g) {
+            return;
+        }
+        for v in [Node::Rover, Node::Lmo, Node::Mpo] {
+            g.look_through(v);
+            g.cam.mode = CamMode::Visible;
+            g.cam.fov = CameraView::FOV_MIN;
+            assert!(g.render_camera(&prefs()));
+            let mut seen = Vec::new();
+            for _ in 0..60 {
+                let Some((name, _, _)) = g.point_at_body(1) else { break };
+                if seen.contains(&name) {
+                    break;
+                }
+                seen.push(name);
+                let Some(body) = Body::ALL.into_iter().find(|b| b.name() == name) else { continue };
+                let bands: Vec<Band> = Band::ALL.into_iter().filter(|b| g.assets.bodies.meta(body, *b).is_some()).collect();
+                if !maps_of(&g, body, &bands) {
+                    return;
+                }
+                for mode in CamMode::ALL {
+                    g.cam.mode = mode;
+                    g.follow_target();
+                    assert!(g.render_camera(&prefs()));
+                    let img = g.picture.as_ref().unwrap();
+                    let Some(r) = disc_radius(&g, name, img.w) else { continue };
+                    if r >= 8.0 {
+                        rows.push((when, v, name, mode, face(img, r)));
+                    }
+                }
+                g.cam.mode = CamMode::Visible;
+            }
+        }
+    }
+    let mut bad = Vec::new();
+    for (when, v, name, mode, f) in &rows {
+        let what = format!("{} {:?} {} {}: {:?}", when, v, name, mode.label(), f);
+        let giant = ["Jupiter", "Saturn", "Uranus", "Neptune"].contains(name);
+        let light = [CamMode::Visible, CamMode::LowLight, CamMode::Nir, CamMode::Uv, CamMode::Multispectrum].contains(mode);
+        if light && f.shown > 0.5 && f.mean > 235.0 {
+            bad.push(format!("blown out: {}", what));
+        }
+        if light && *name == "Sun" && f.spread < 2.0 {
+            bad.push(format!("the Sun without its granulation: {}", what));
+        }
+        // a disc of 20 pixels and more that the picture holds much of (not a few kilometres of a moon of Mars, as even in
+        // temperature as its ground is)
+        if matches!(mode, CamMode::Thermal | CamMode::ThermalTriple) && f.shown > 0.5 && f.radius >= 20.0 && (f.radius < 600.0 || *name == "Sun") && f.spread < 4.0 {
+            bad.push(format!("a plain disc to the thermal camera: {}", what));
+        }
+        if matches!(mode, CamMode::Radar | CamMode::Elevation3d | CamMode::Slope3d) && !giant && *name != "Sun" && f.shown < 0.9 {
+            bad.push(format!("a surface that is not seen: {}", what));
+        }
+    }
+    for b in &bad {
+        eprintln!("{}", b);
+    }
+    assert!(bad.is_empty(), "{} of {} pictures", bad.len(), rows.len());
+    for name in ["Sun", "Mercury", "Venus", "Earth", "Moon", "Phobos", "Deimos", "Jupiter", "Saturn", "Uranus", "Neptune", "Ganymede", "Callisto"] {
+        assert!(rows.iter().any(|r| r.2 == name), "{} was seen as a disc", name);
+    }
+    for v in [Node::Rover, Node::Lmo, Node::Mpo] {
+        assert!(rows.iter().any(|r| r.1 == v && r.2 == "Sun"), "{:?} saw the Sun", v);
     }
 }

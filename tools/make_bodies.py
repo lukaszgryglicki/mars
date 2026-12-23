@@ -12,13 +12,20 @@ DIR/bodies/maps/bodies.json, which src/bodies.rs reads. Every map is 8 bit, the 
 brightness temperature by day and by night (tday, tnight). A reflectance map holds `rmax * (v / 255) ** 2.2` where v is the pixel
 (gamma 2.2 keeps the dark part fine); the Sun's maps are a pattern with a mean of 1.
 
+Besides, where the data are downloaded: the radar band (radar: Magellan's mosaic of Venus, Cassini's SAR of Titan, LRO Mini-RF's
+mosaic of the Moon, and for the Earth one derived from its relief; no radar has mapped the giant planets, which give no echo), the relief (elev: a 16 bit map of heights in metres between kmin and kmax, stored lossless;
+Venus Magellan GTDR, Earth ETOPO 2022, Moon LOLA, Mercury MESSENGER, Phobos HRSC, Ceres and Vesta Dawn, Pluto and Charon New
+Horizons, Enceladus Cassini) and the temperature of Venus' cloud tops (tday, tnight: Akatsuki LIR).
+
 What is measured and what is derived (the README says it too):
   Sun      vis SDO/HMI continuum, uv SDO/AIA 1700 A                                  nir from the HMI continuum
   Mercury  vis / nir / uv from the bands (433, 749, 996 nm) of the MESSENGER MDIS colour mosaic (desaturated: the mosaic is enhanced)
-  Venus    uv Pioneer Venus Orbiter (one face, mirrored about the limb; the zonal mean where it is seen too obliquely); vis, nir: the same pattern, faint
+  Venus    uv Akatsuki UVI 365 nm (several views of 2016, the light of each taken off and joined); without them Pioneer Venus Orbiter
+           (one face, mirrored about the limb; the zonal mean where it is seen too obliquely); vis, nir: the same pattern, faint
   Earth    vis Suomi NPP VIIRS true colour of 2021-06-21 (NASA GIBS) and the Blue Marble where it is dark; nir VIIRS 0.865 um;
            uv derived (clouds and ice are bright, the rest is dark air); thermal VIIRS band I5 (11.45 um) by day and by night
   Moon     vis LROC WAC colour; nir the 643 nm band of it times the smooth LOLA 1064 nm albedo (sparse: ground tracks only); uv derived from the blue
+           radar LRO Mini-RF S-band S1 (the strips cover two thirds; the narrow gaps between them take the nearest strips)
   Phobos, Deimos  vis the Viking mosaic (Phobos) and the Viking based map of NASA 3D resources (Deimos); nir, uv derived
   Jupiter, Saturn, Uranus, Neptune  HST WFC3/UVIS (OPAL, Simon et al.) in I/F: vis from three filters, nir from the red and the
            methane filters, uv from the 343 nm filter (Uranus and Neptune: derived from the blue filter)
@@ -249,6 +256,19 @@ class Writer:
         self.meta.setdefault(body, {})[band] = {"file": name, "rmax": rmax, "mean": 1.0, "real": real, "note": note}
         print("  %-8s %-3s %5dx%-5d rmax %-6.3g (pattern, mean 1) %s" % (body, band, pat.shape[1], pat.shape[0], rmax, "real" if real else "derived"))
 
+    def relief(self, body, h, note, real=True):
+        """Stores a relief map (heights in m, float) as a 16 bit grey PNG that spans its lowest to its highest point: kmin + (kmax
+        - kmin) * v / 65535 is the height of a pixel v (stored lossless)."""
+        h = np.asarray(h, np.float64)
+        kmin, kmax = float(np.floor(h.min())), float(np.ceil(h.max()))
+        kmax = max(kmax, kmin + 1.0)
+        v = np.round((h - kmin) / (kmax - kmin) * 65535.0).astype(np.uint16)
+        name = "%s_elev.png" % body
+        if not cv2.imwrite(os.path.join(self.out, name), v):
+            raise IOError("cannot write %s" % name)
+        self.meta.setdefault(body, {})["elev"] = {"file": name, "kmin": kmin, "kmax": kmax, "mean": float(h.mean()), "real": real, "note": note}
+        print("  %-8s %-5s %5dx%-5d %.0f..%.0f m %s" % (body, "elev", h.shape[1], h.shape[0], kmin, kmax, "real" if real else "derived"))
+
     def save_meta(self):
         path = os.path.join(self.out, "bodies.json")
         old = {}
@@ -279,6 +299,38 @@ def derived(vis_rgb, ratio, contrast=1.0, from_blue=False):
 
 # ---------------------------------------------------------------------------------------------
 # the bodies
+
+
+def have(path):
+    """Whether a source was downloaded: the file, or the JPEG XL set it was stored as."""
+    return os.path.isfile(path) or os.path.isdir(os.path.splitext(path)[0] + ".jxlset")
+
+
+def skipped(body, what, path):
+    print("  %-8s %-5s skipped: %s is not downloaded (tools/fetch_data.py bodies)" % (body, what, os.path.relpath(path, DATA)))
+
+
+def dem(path, size, scale=1.0, offset=0.0, lon0=False, zonal=False):
+    """An elevation model as heights (m) at `size`, area averaged, what has no data filled from the nearest data. `lon0`: the
+    model is 0..360 east; `zonal`: it holds radii (or heights over a sphere) of a flattened body, whose mean of each latitude is
+    taken off, so that what is left is the relief over the ellipsoid the game draws."""
+    a, ok = gdal_small(path, size[0], size[1])
+    a = a[0].astype(np.float64)
+    ok = ok & np.isfinite(a) & (np.abs(a) < 1e20)
+    a = np.where(ok, a * scale + offset, 0.0)
+    if lon0:
+        a, ok = roll_to_signed(a), roll_to_signed(ok)
+    a = fill_nearest(a, ok, blur=2.0)
+    if zonal:
+        a = a - a.mean(axis=1, keepdims=True)
+    return a
+
+
+def make_relief(D, w, body, rel, size, note, **kw):
+    path = os.path.join(D, rel)
+    if not have(path):
+        return skipped(body, "elev", path)
+    w.relief(body, dem(path, size, **kw), note)
 
 
 def make_sun(D, w):
@@ -326,9 +378,73 @@ def make_mercury(D, w):
     w.reflectance("mercury", "nir", nir, "MESSENGER MDIS 996 nm", True)
     uv = (b433 / max(float(b433.mean()), 1e-9)) ** 1.2
     w.reflectance("mercury", "uv", uv * (0.13 * 0.55 / max(float(uv.mean()), 1e-9)), "derived from the 433 nm band", False)
+    make_relief(D, w, "mercury", "bodies/mercury/dem_messenger_665m.tif", (4096, 2048), "MESSENGER USGS global DEM, 665 m", scale=0.5)
 
 
 def make_venus(D, w):
+    uvi = sorted(f for f in os.listdir(os.path.join(D, "bodies/venus")) if f.startswith("akatsuki_uvi_") and f.endswith(".nc"))
+    if uvi:
+        pat = venus_uv_pattern([os.path.join(D, "bodies/venus", f) for f in uvi])
+        note = "Akatsuki UVI 365 nm, %d views of 2016 (the light of each view taken off, each place from the views that saw it best)" % len(uvi)
+    else:
+        pat = venus_uv_pioneer(D)
+        note = "Pioneer Venus Orbiter UV picture (one face, repeated)"
+    uv = 0.46 * (1.0 + 1.1 * (pat - 1.0))
+    w.reflectance("venus", "uv", uv, note, True)
+    tint = np.array([1.0, 0.91, 0.72], np.float32)
+    vis = 0.78 * tint[None, None, :] * (1.0 + 0.10 * (pat - 1.0))[..., None]
+    w.reflectance("venus", "vis", vis, "cream cloud tops, the UV pattern at a tenth of its contrast", False)
+    w.reflectance("venus", "nir", 0.85 * (1.0 + 0.04 * (pat - 1.0)), "the UV pattern at a twentieth of its contrast", False)
+    venus_active(D, w)
+
+
+def venus_uv_pattern(paths):
+    """The ultraviolet pattern of the cloud tops of Venus (relative to its mean, -180..180 east) from Akatsuki UVI maps at
+    365 nm (0.125 degree, 0..360 east, each the lit half at its own hour). The light of each view is taken off with Minnaert's
+    law I = A mu0^k mu^(k-1), fitted to that view; the views are joined as the LIR views are (`venus_cloud_tops`): the mean of
+    each latitude, and on it what each view shows besides that mean, weighted by how squarely it saw and was lit at each place;
+    what no view saw has the mean of its latitude."""
+    views = []
+    for p in paths:
+        rad = netcdf_var(p, "radiance").astype(np.float64)
+        inc = netcdf_var(p, "inangle").astype(np.float64)
+        em = netcdf_var(p, "emangle").astype(np.float64)
+        ok = np.isfinite(rad) & (rad > 0.0) & np.isfinite(inc) & (inc < 78.0) & np.isfinite(em) & (em < 70.0)
+        mu0, mu = np.cos(np.radians(np.where(ok, inc, 0.0))), np.cos(np.radians(np.where(ok, em, 0.0)))
+        x, y = np.log(mu0[ok] * mu[ok]), np.log(rad[ok] * mu[ok])
+        k = float(((x - x.mean()) * (y - y.mean())).sum() / max(((x - x.mean()) ** 2).sum(), 1e-9))
+        a = float(y.mean() - k * x.mean())
+        flat = np.zeros_like(rad)
+        flat[ok] = rad[ok] / (np.exp(a) * mu0[ok] ** k * mu[ok] ** (k - 1.0))
+        flat = np.where(ok, flat / np.median(flat[ok]), 0.0)
+        count = ok.sum(axis=1)
+        zon = np.where(count > 40, flat.sum(axis=1) / np.maximum(count, 1), np.nan)
+        # the weight fades to nothing at the edge of what a view saw, so that the views join without seams
+        edge = ndimage.gaussian_filter(ok.astype(np.float64), 30.0, mode=("nearest", "wrap"))
+        wgt = np.where(ok, (mu0 * mu) ** 2 * np.clip(2.0 * edge - 1.0, 0.0, 1.0) ** 2, 0.0)
+        print("  venus    %s: Minnaert k %.2f, %.1f %% of the map" % (os.path.basename(p), k, 100.0 * ok.mean()))
+        views.append((flat, ok & np.isfinite(zon)[:, None], zon, wgt))
+    stack = np.array([v[2] for v in views])
+    seen_rows = np.isfinite(stack).sum(axis=0)
+    zon = np.where(seen_rows > 0, np.nansum(stack, axis=0) / np.maximum(seen_rows, 1), np.nan)
+    have_row = np.isfinite(zon)
+    zon = np.interp(np.arange(len(zon)), np.nonzero(have_row)[0], zon[have_row])
+    zon = ndimage.gaussian_filter1d(zon, 16.0, mode="nearest")
+    num = np.zeros_like(views[0][0])
+    wsum = np.zeros_like(num)
+    for flat, ok, vz, wgt in views:
+        wgt = np.where(ok, wgt, 0.0)
+        num += np.where(ok, flat - np.nan_to_num(vz)[:, None], 0.0) * wgt
+        wsum += wgt
+    anomaly = num / np.maximum(wsum, 1e-9)
+    seen = ndimage.gaussian_filter(np.clip(wsum / 0.02, 0.0, 1.0), 12.0, mode=("nearest", "wrap"))
+    print("  venus    the UVI views see %.1f %% of the cloud tops" % (100.0 * (wsum > 0).mean()))
+    pat = zon[:, None] + np.clip(anomaly, -0.5, 0.5) * seen
+    pat = pat / float(pat.mean())
+    return roll_to_signed(pat.astype(np.float32))
+
+
+def venus_uv_pioneer(D):
     im = load_picture(os.path.join(D, "bodies/venus/pioneer_venus_orbiter_uv.jpg")).mean(axis=2) / 255.0
     lab, n = ndimage.label(im > 0.16)
     sizes = ndimage.sum(np.ones_like(im), lab, range(1, n + 1))
@@ -368,13 +484,92 @@ def make_venus(D, w):
     t = t * t * (3 - 2 * t)
     pat = zonal * (1 - t) + samp * t
     pat = ndimage.gaussian_filter(pat, 0.8, mode="wrap")
-    pat = pat / float(pat.mean())
-    uv = 0.46 * (1.0 + 1.1 * (pat - 1.0))
-    w.reflectance("venus", "uv", uv, "Pioneer Venus Orbiter UV picture (one face, repeated)", True)
-    tint = np.array([1.0, 0.91, 0.72], np.float32)
-    vis = 0.78 * tint[None, None, :] * (1.0 + 0.10 * (pat - 1.0))[..., None]
-    w.reflectance("venus", "vis", vis, "cream cloud tops, the UV pattern at a tenth of its contrast", False)
-    w.reflectance("venus", "nir", 0.85 * (1.0 + 0.04 * (pat - 1.0)), "the UV pattern at a twentieth of its contrast", False)
+    return pat / float(pat.mean())
+
+
+def venus_active(D, w):
+    radar = os.path.join(D, "bodies/venus/magellan_c3mdir_radar_2025m.tif")
+    if have(radar):
+        # the mosaic at its full size (2025 m a pixel): its numbers are the backscatter in steps of 0.2 dB, made even over the
+        # angles of incidence. The gaps between the orbits (0, with a rim of half-filled pixels: below 50, which real ground
+        # hardly ever is) take the nearest ground, the polar caps that were never seen the mean of the nearest latitudes
+        dn, ok = gdal_small(radar, 18775, 9388)
+        dn = dn[0]
+        ok = erode_wrap(ok & (dn >= 50.0), 2)
+        polar = ok.mean(axis=1) < 0.5
+        near = fill_nearest(np.where(ok, dn, 0.0), ok, blur=2.0)
+        cap = fill_poles(np.where(ok, dn, np.nan))
+        dn = np.where(polar[:, None], cap, near)
+        w.reflectance("venus", "radar", 10.0 ** (0.02 * dn), "Magellan SAR C3-MDIR global mosaic, 2025 m (USGS)", True)
+    else:
+        skipped("venus", "radar", radar)
+    make_relief(D, w, "venus", "bodies/venus/dem_magellan_gtdr_4641m.tif", (8192, 4096), "Magellan altimetry GTDR, 4641 m (USGS)")
+    lir = sorted(f for f in os.listdir(os.path.join(D, "bodies/venus")) if f.startswith("akatsuki_lir_") and f.endswith(".nc"))
+    if lir:
+        k = venus_cloud_tops([os.path.join(D, "bodies/venus", f) for f in lir])
+        kmin, kmax = float(np.floor(k.min() - 1.0)), float(np.ceil(k.max() + 1.0))
+        note = "Akatsuki LIR 10 um brightness temperature of the cloud tops, %d views of 2016 (each place from the view that saw it most squarely)" % len(lir)
+        for band in ("tday", "tnight"):
+            w.kelvin("venus", band, k, kmin, kmax, note)
+    else:
+        skipped("venus", "tday", os.path.join(D, "bodies/venus/akatsuki_lir_*.nc"))
+
+
+def netcdf_var(path, var):
+    """A variable of a NetCDF file (one band) as floats with its scale and offset applied, through GDAL."""
+    tmp = tempfile.NamedTemporaryFile(suffix=".tif", delete=False)
+    tmp.close()
+    try:
+        subprocess.run(["gdal_translate", "-q", "-unscale", "-ot", "Float32", 'NETCDF:"%s":%s' % (path, var), tmp.name], check=True)
+        a = np.asarray(Image.open(tmp.name), np.float32)
+    finally:
+        os.unlink(tmp.name)
+    return a
+
+
+def venus_cloud_tops(paths):
+    """The cloud tops of Venus in the thermal infrared (K, -180..180 east) from the Akatsuki LIR maps (0.25 degree, 0..360 east,
+    each a hemisphere at its own hour). A view is colder towards its limb (it sees higher, colder cloud there): each view's
+    limb darkening T = Z(latitude) + b (1 - cos e) is fitted and taken off, so that every place is as if seen straight on.
+    The cloud tops are banded (the cold collar near 65 degrees, the warm poles): the measured mean of each latitude, and on it
+    what each view shows besides that mean, weighted by how squarely it saw each place, so that the views join without seams;
+    what no view saw has the mean of its latitude."""
+    views = []
+    for p in paths:
+        t = netcdf_var(p, "btemp").astype(np.float64)
+        e = netcdf_var(p, "emangle").astype(np.float64)
+        if e.max() > 1000.0:
+            e = e / 100.0
+        ok = np.isfinite(t) & (t > 150.0) & (t < 320.0) & np.isfinite(e) & (e >= 0.0) & (e < 75.0)
+        x = np.where(ok, 1.0 - np.cos(np.radians(e)), 0.0)
+        b = 0.0
+        for _ in range(4):
+            r = np.where(ok, t - b * x, 0.0)
+            count = ok.sum(axis=1)
+            zon = np.where(count > 20, r.sum(axis=1) / np.maximum(count, 1), np.nan)
+            sel = ok & np.isfinite(zon)[:, None]
+            d = (t - b * x - np.nan_to_num(zon)[:, None])[sel]
+            xs = x[sel]
+            b = float(((xs - xs.mean()) * (d - d.mean())).sum() / max(((xs - xs.mean()) ** 2).sum(), 1e-9)) + b
+        flat = t - b * x
+        print("  venus    %s: limb darkening %.1f K at 60 degrees" % (os.path.basename(p), b * 0.5))
+        views.append((flat, ok & np.isfinite(zon)[:, None], zon, np.where(ok, np.cos(np.radians(e)) ** 2, 0.0)))
+    stack = np.array([v[2] for v in views])
+    seen_rows = np.isfinite(stack).sum(axis=0)
+    zon = np.where(seen_rows > 0, np.nansum(stack, axis=0) / np.maximum(seen_rows, 1), np.nan)
+    have_row = np.isfinite(zon)
+    zon = np.interp(np.arange(len(zon)), np.nonzero(have_row)[0], zon[have_row])
+    zon = ndimage.gaussian_filter1d(zon, 1.5, mode="nearest")
+    num = np.zeros_like(views[0][0])
+    wsum = np.zeros_like(num)
+    for flat, ok, vz, w in views:
+        w = np.where(ok, w, 0.0)
+        num += np.where(ok, flat - np.nan_to_num(vz)[:, None], 0.0) * w
+        wsum += w
+    anomaly = ndimage.gaussian_filter(num / np.maximum(wsum, 1e-9), 1.0, mode=("nearest", "wrap"))
+    seen = ndimage.gaussian_filter(np.clip(wsum / 0.25, 0.0, 1.0), 3.0, mode=("nearest", "wrap"))
+    print("  venus    the LIR views see %.1f %% of the cloud tops" % (100.0 * (wsum > 0).mean()))
+    return roll_to_signed(zon[:, None] + anomaly * seen)
 
 
 def read_rgba(path):
@@ -433,6 +628,19 @@ def make_earth(D, w):
         ok = np.isfinite(k)
         k = fill_nearest(np.nan_to_num(k, nan=250.0), ok, blur=10.0)
         w.kelvin("earth", name, k, 180.0, 330.0, "Suomi NPP VIIRS band I5 11.45 um brightness temperature, 2021-06-21 (NASA GIBS)")
+    etopo = os.path.join(src, "dem_etopo_2022_60s.tif")
+    if have(etopo):
+        h = dem(etopo, (16384, 8192))
+        w.relief("earth", h, "ETOPO 2022 60 arc-second surface elevation (NOAA NCEI), the sea floor below the sea level")
+        # a radar sees the sea dark (it reflects the beam away) and the land the brighter the rougher it is
+        small = resize(h, 4096, 2048).astype(np.float64)
+        modes = ("nearest", "wrap")
+        rough = np.sqrt(np.maximum(ndimage.uniform_filter(small * small, 3, mode=modes) - ndimage.uniform_filter(small, 3, mode=modes) ** 2, 0.0))
+        land = small > 0.0
+        radar = np.where(land, 1.0 + np.clip(rough / 300.0, 0.0, 3.0), 0.3)
+        w.reflectance("earth", "radar", ndimage.gaussian_filter(radar, 0.7, mode="wrap"), "derived from ETOPO 2022: the sea dark, the land by its roughness", False)
+    else:
+        skipped("earth", "elev", etopo)
 
 
 def make_moon(D, w):
@@ -458,6 +666,38 @@ def make_moon(D, w):
     nir = vis[..., 0] * ratio
     w.reflectance("moon", "nir", nir * (0.12 * 1.5 / float(nir.mean())), "LROC 643 nm detail with the LOLA 1064 nm albedo as its large scale colour", True)
     w.reflectance("moon", "uv", derived(vis, 0.5, contrast=1.3, from_blue=True), "derived from the blue of the colour map", False)
+    minirf = os.path.join(src, "minirf_s1_32ppd.img")
+    if have(minirf):
+        w.reflectance("moon", "radar", minirf_radar(minirf, 2048, 1024), "LRO Mini-RF S-band global mosaic, S1 (PDS Geosciences); the gaps between its strips from the nearest", True)
+    else:
+        skipped("moon", "radar", minirf)
+    ldem = os.path.join(src, "dem_lola_ldem_16.img")
+    if os.path.isfile(ldem):
+        # LOLA LDEM_16: 16 pixels a degree, 0..360 east from the left, 90 N at the top, little-endian 16 bit, half metres over 1737.4 km
+        h = np.fromfile(ldem, "<i2").reshape(2880, 5760).astype(np.float64) * 0.5
+        w.relief("moon", roll_to_signed(h), "LRO LOLA LDEM_16 (PDS Geosciences Node)")
+    else:
+        skipped("moon", "elev", ldem)
+
+
+# The samples left out at each edge of a Mini-RF strip (32 a degree: about 280 m).
+MINIRF_EDGE_PX = 3
+
+
+def minirf_radar(path, w, h):
+    """The LRO Mini-RF global mosaic of the Moon's S band (12.6 cm) echo, its first Stokes parameter (the total power), as a w x h
+    map: little-endian 32 bit floats, a map twice as wide as high, -180..180 east from the left and 90 N at the top, the
+    missing constant where no strip passed (the label's -1.8e308 is the lowest 32 bit float, -3.4e38, in the file). The edges
+    of a strip are dark (the antenna's beam falls off there) and are left out, `MINIRF_EDGE_PX` samples of each. Each pixel is the
+    mean power of the ground the strips saw in it (a pixel they barely touched counts as unseen); the narrow gaps between the
+    strips, about two fifths of the Moon then, take the nearest strips, smoothed."""
+    a = np.fromfile(path, "<f4")
+    rows = int(round((a.size / 2) ** 0.5))
+    a = a.reshape(rows, 2 * rows)
+    ok = ndimage.binary_erosion(np.isfinite(a) & (a > -1e30), iterations=MINIRF_EDGE_PX, border_value=1)
+    seen = resize(ok.astype(np.float32), w, h)
+    power = resize(np.where(ok, np.maximum(a, 0.0), 0.0), w, h) / np.maximum(seen, 1e-6)
+    return fill_nearest(power, seen > 0.3, blur=4.0)
 
 
 def make_viking_moon(D, w, body, path, size, mean, tint, nir_ratio, uv_ratio, is_gray_rgb=False, flatten=0.0):
@@ -482,7 +722,9 @@ def make_viking_moon(D, w, body, path, size, mean, tint, nir_ratio, uv_ratio, is
 
 
 def make_phobos(D, w):
-    make_viking_moon(D, w, "phobos", os.path.join(D, "bodies/phobos/viking_mosaic_40ppd.tif"), (4096, 2048), 0.071, (1.0, 0.86, 0.72), 1.33, 0.55)
+    # the whole mosaic (40 pixels a degree, about 5 m a pixel): at the narrowest view Phobos is far larger than any smaller map
+    make_viking_moon(D, w, "phobos", os.path.join(D, "bodies/phobos/viking_mosaic_40ppd.tif"), (14400, 7200), 0.071, (1.0, 0.86, 0.72), 1.33, 0.55)
+    make_relief(D, w, "phobos", "bodies/phobos/dem_me_hrsc_2ppd.tif", (699, 349), "Mars Express HRSC global DEM of Phobos, 100 m (USGS)")
 
 
 def make_deimos(D, w):
@@ -642,6 +884,14 @@ def make_titan(D, w):
     vis = haze[None, None, :] * (1.0 + 0.04 * (base - 1.0))[..., None]
     w.reflectance("titan", "vis", vis, "the orange haze, the surface hardly shows", False)
     w.reflectance("titan", "uv", 0.03 * (1.0 + 0.02 * (base - 1.0)), "the haze absorbs the ultraviolet", False)
+    sar = os.path.join(D, "bodies/titan/cassini_sar_hisar_128ppd.tif")
+    if have(sar):
+        # the Cassini RADAR swaths (SAR and HiSAR to T104, about half of Titan); what they did not see takes the mean
+        a, ok = gdal_small(sar, 2048, 1024)
+        a, ok = roll_to_signed(a[0]), roll_to_signed(ok & (a[0] > 0))
+        w.reflectance("titan", "radar", fill_unseen(lin(a), ok, reach=6.0), "Cassini RADAR SAR / HiSAR mosaic to T104 (USGS); unseen ground at the mean", True)
+    else:
+        skipped("titan", "radar", sar)
 
 
 def fill_unseen(a, ok, reach=12.0):
@@ -717,11 +967,25 @@ SMALL = {
 }
 
 
+# the relief of the small bodies (their discs are a few pixels to a hundred across at the narrowest view: 2048 pixels round
+# them is more than they need): the file, the note, and how its numbers become heights
+RELIEF = {
+    "ceres": ("dem_dawn_hamo_60ppd.tif", "Dawn FC HAMO DTM (DLR, USGS), the ellipsoid taken off", dict(offset=470000.0, zonal=True)),
+    "vesta": ("dem_dawn_hamo_48ppd.tif", "Dawn HAMO DTM (DLR, USGS), the ellipsoid taken off", dict(zonal=True)),
+    "pluto": ("dem_new_horizons_300m.tif", "New Horizons global DEM, 300 m (USGS)", {}),
+    "charon": ("dem_new_horizons_300m.tif", "New Horizons global DEM, 300 m (USGS)", {}),
+    "enceladus": ("dem_cassini_bland_2019.tif", "Cassini ISS shape model topography (Bland et al. 2019, USGS)", dict()),
+}
+
+
 def make_small(name):
     def make(D, w):
         f, size, mean, tint, nir, uv, note, signed = SMALL[name]
         # the map of Mimas has no frame of black: only its darkest shadows are that dark
         small_body(D, w, name, usgs(D, name, f), size, mean, tint, nir, uv, note, signed=signed, black=3.0 if name == "mimas" else 40.0)
+        if name in RELIEF:
+            rf, rnote, kw = RELIEF[name]
+            make_relief(D, w, name, os.path.join("bodies", name, rf), (2048, 1024) if name != "enceladus" else (720, 360), rnote, **kw)
     return make
 
 

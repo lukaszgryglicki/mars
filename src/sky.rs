@@ -73,6 +73,17 @@ impl Projector {
         Projector { fwd, right, up, f, s, cx: w as f64 * 0.5, cy: h as f64 * 0.5, w, h }
     }
 
+    /// The same camera turned about its line of sight by `roll` (radians): the picture turns clockwise by as much.
+    pub fn rolled(mut self, roll: f64) -> Projector {
+        if roll != 0.0 {
+            let (s, c) = roll.sin_cos();
+            let (r, u) = (self.right, self.up);
+            self.right = r * c + u * s;
+            self.up = u * c - r * s;
+        }
+        self
+    }
+
     /// Unit direction through the pixel position (px, py), pixel centres at +0.5.
     pub fn dir(&self, px: f64, py: f64) -> V3 {
         let (x, y) = (px - self.cx, py - self.cy);
@@ -600,11 +611,13 @@ impl SkyModel {
     }
 
     /// The exposure for the body that the camera is pointed at (`globe::subject`: the body and how much it counts): the gain
-    /// that shows its disc at mid-grey, and that weight.
+    /// that shows its disc, with the sky that the air lays in front of it by day, at mid-grey, and that weight.
     pub fn spot(&self, (g, w): (&Globe, f32), lib: &Library, band: Band) -> Option<(f32, f32)> {
         let look = Look { lib, band, extinction: self.extinction(g.dir.z) };
         let l = globe::mean_radiance(g, &look, self.e_dir_n as f64 / (PI * (self.sun_radius as f64).powi(2)));
-        (l > 0.0).then(|| (0.25 / l, w))
+        let air = self.radiance(g.dir);
+        let air = 0.2126 * air[0] + 0.7152 * air[1] + 0.0722 * air[2];
+        (l > 0.0).then(|| (0.25 / (l + air.max(0.0)), w))
     }
 
     /// The places of the bodies and the turn of the sky at another moment (`snap` and `enu` made for it, for the site the

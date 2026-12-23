@@ -3,7 +3,7 @@
 //! its own way to Earth has brought. The real data of Gale stands in for the planet; a test without the data (the tile of
 //! Gale, the ephemeris, the global maps) prints `SKIP` and does not count.
 
-use super::tests::gale_game;
+use super::tests::{gale_game, overview_ready};
 use super::*;
 use crate::comms::{LinkKind, LinkState};
 use crate::orbview::hidden_from;
@@ -80,7 +80,7 @@ fn an_orbiter_takes_no_commands_and_the_plan_is_sent_from_the_rover() {
         assert!(command_key(&mut g, k, Mods::NONE), "{:?} is answered", k);
         assert!(g.toast_text().is_some_and(|t| t.contains("viewer only")), "{:?}: {:?}", k, g.toast_text());
     }
-    for k in ['w', 'd', 'a'] {
+    for k in ['w', 'd'] {
         g.toast = None;
         camera_key(&mut g, Key::Char(k), Mods::NONE);
         assert!(g.toast_text().is_some_and(|t| t.contains("viewer only")), "{}: {:?}", k, g.toast_text());
@@ -89,7 +89,6 @@ fn an_orbiter_takes_no_commands_and_the_plan_is_sent_from_the_rover() {
     g.toast = None;
     g.press_recover();
     assert!(g.toast_text().is_some_and(|t| t.contains("viewer only")), "R: {:?}", g.toast_text());
-    assert!(!g.auto.on, "the auto camera is the rover's");
     assert_eq!((g.sim.commands_len(), g.plan.len()), (sent, 1), "nothing was sent and the plan waits");
     play(&mut g, 2.0);
     assert_eq!(g.sim.commands_len(), sent);
@@ -167,8 +166,7 @@ fn the_system_page_of_an_orbiter_shows_that_orbiter_and_its_imagery_panel_stays_
 #[test]
 fn an_orbiter_draws_mars_below_it_and_k_turns_only_to_what_mars_does_not_hide() {
     let Some(mut g) = gale_game(morning()) else { return };
-    if g.assets.overview().is_none() {
-        eprintln!("SKIP: the global map is not on this computer");
+    if !overview_ready(&g) {
         return;
     }
     let prefs = prefs();

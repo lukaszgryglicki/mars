@@ -259,11 +259,7 @@ pub fn setup(c: &mut Canvas, ui: &mut Ui, s: &Setup, preview: Option<&Preview>, 
             txt(c, pv.x + 10, y, &format!("Mars date {}   season Ls {:.0}\u{b0}   Sun-Earth-Mars angle {:.1}\u{b0}", p.mars_date.clone().unwrap_or_default(), p.ls_deg, p.link.sep_deg), pal::TEXT);
             y += 15;
             let (text, col) = if p.link.up() {
-                let path = match p.link.kind {
-                    crate::comms::LinkKind::Direct => "direct link to Earth",
-                    crate::comms::LinkKind::Relay => "link via the equatorial orbiter",
-                    _ => "link via the polar orbiter",
-                };
+                let path = if p.link.kind == crate::comms::LinkKind::Direct { "direct link to Earth".to_string() } else { format!("link {}", p.link.route.text()) };
                 (format!("Radio: {} at {:.0} %, one-way light time {} ({:.0} million km)", path, p.link.quality * 100.0, fmt_duration(p.link.owlt_s), p.link.distance_km / 1e6), pal::GREEN)
             } else {
                 (format!("Radio: NO LINK at this moment ({}): the game starts with a BLACKOUT", if p.link.reason.is_empty() { "no signal" } else { p.link.reason }), pal::AMBER)
@@ -409,9 +405,10 @@ pub fn saves(c: &mut Canvas, ui: &mut Ui, mode: SaveMode, slots: &[SlotInfo], se
 // ---------------------------------------------------------------------------------------------
 // help
 
-const HELP: [(&str, &str); 9] = [
+const HELP: [(&str, &str); 10] = [
     ("PAGES", "F1 camera, F2 sensors, F3 map, F4 charts, F5 commands, F6 system, F7 objects, F8 settings (units, levels, save and load, window, sound). Esc opens the pause menu, P pauses, F9 quick save, F10 this help, F11 full screen, F12 screenshot. , and . change the volume, / mutes. Every key or click that changes a number takes a big step with Shift and a tiny one with Ctrl; E (or the TYPE button) types the number itself. The buttons do it all with the mouse."),
-    ("CAMERA F1", "Arrows or a drag turn the 360\u{b0} camera, + and - or the wheel zoom from 0.01\u{b0} to 180\u{b0}. Tab or 1-9 and 0 pick one of 11 pictures: visible, night, near infrared, thermal, ultraviolet, radar, lidar, multispectrum (R infrared, G visible, B ultraviolet), thermal triple (R thermal, G IR day, B IR night), 3D elevation and 3D slope (0 toggles). H home, N north, B back, W waypoint ahead, D how far ahead. U looks up, K turns to the next body of the sky (Shift+K back) and follows it until you turn the camera, L names them. A is the auto camera: it looks round by itself; a key, a drag or the wheel holds it for 20 s."),
+    ("CAMERA F1", "Arrows or a drag turn the 360\u{b0} camera, + and - or the wheel zoom from 0.01\u{b0} to 180\u{b0}. Tab or 1-9 and 0 pick one of 11 pictures: visible, night, near infrared, thermal, ultraviolet, radar, lidar, multispectrum (R infrared, G visible, B ultraviolet), thermal triple (R thermal, G IR day, B IR night), 3D elevation and 3D slope (0 toggles). H home, N north, B back, W waypoint ahead, D how far ahead. U looks up, K turns to the next body of the sky, bright star or galaxy (Shift+K back) and follows it until you turn the camera, L names them. A is the auto camera: it looks round by itself; a key, a drag or the wheel holds it for 20 s."),
+    ("ORBITERS O", "O looks through the next vehicle: the rover, then LMO (a low relay orbiter) and MPO (a high polar one); Shift+O goes back, or click the clock above. An orbiter is a viewer only on its fixed orbit: every camera, picture, sensor and chart of the rover, but no commands. It sees Mars in 3D (relief, limb, air, clouds, frost, the night side), the rover, its own sky and the K list. Its data reach Earth straight, or via the other orbiter or the rover: 3 vehicles at most, each hop with its light time and losses; with no way they wait on board."),
     ("MAP F3", "Click the map to add a waypoint (up to 10 per command), drag or arrow keys pan (W: a waypoint at the cross in the middle), wheel or + and - zoom from the whole planet down to 30 m, right click removes one. 1-5 or L change the layer (colour, IR day, IR night, elevation, slope). G global view, C back to the rover, Backspace undoes, Delete clears the plan."),
     ("COMMANDS F5", "Enter sends the plan. Commands travel at light speed, wait for a link and run in order; AT ROVER and BACK TO OP count down to the rover and back to you. V sets the speed limit ([ and ] change it), S stops the rover and clears its queue, X cancels the selected one. T switches the reductor on or off: 10 degrees more climb, 5 km/h at most, one waypoint up to 1 km. R is the panic key, also a red button after a stop on a slope: it drops all commands and drives one way out, 1 km at most."),
     ("SENSORS F2, CHARTS F4", "Up and Down pick a reading, U changes its unit. Sensors: S metric / imperial / SI, C coordinate style. Charts: 1-7 choose the window, + and - stretch it, Left and Right scroll back (Home: the start, End: live), L a log scale for readings that are never negative (the light level, say). The first two hours were recorded before you started."),
@@ -421,22 +418,32 @@ const HELP: [(&str, &str); 9] = [
     ("RANDOM LEVEL, RADIO LEVEL, MAX SLOPE", "Random level 0 is the same game every time, 1 the default, 2 the most random. Radio level 0 is an ideal link with no loss of quality, 1 the default, 2 a rescue mode. Max slope, 4 to 60 degrees (14 by default), is the steepest climb on loose sand. The new game form sets all three, a saved game keeps them, F8 changes them in the game only with --allow-params-edit."),
 ];
 
-/// Pixels under a heading of the help and between its paragraphs.
-const HELP_HEAD_H: i32 = 13;
+/// Columns of the help text: each heading starts the first line of its paragraph.
+const HELP_COLS: usize = 128;
 const HELP_GAP: i32 = 3;
+
+/// The lines of the help: (y, the heading at the start of the line or "", the column the text starts at, the text).
+fn help_lines() -> Vec<(i32, &'static str, usize, String)> {
+    let mut out = Vec::new();
+    let mut y = 44;
+    for (head, body) in HELP.iter() {
+        // a word as long as the heading and a space keeps its place on the first line
+        let place = head.chars().count() + 1;
+        for (i, line) in wrap(&format!("{} {}", "#".repeat(place), body), HELP_COLS).into_iter().enumerate() {
+            out.push(if i == 0 { (y, *head, place, line.chars().skip(place).collect()) } else { (y, "", 0, line) });
+            y += 13;
+        }
+        y += HELP_GAP;
+    }
+    out
+}
 
 pub fn help(c: &mut Canvas, ui: &mut Ui) {
     c.clear(pal::BG);
     big(c, 12, 10, "HELP", pal::AMBER, 2, Align::Left);
-    let mut y = 44;
-    for (head, body) in HELP.iter() {
+    for (y, head, col, text) in help_lines() {
         txt(c, 12, y, head, pal::CYAN);
-        y += HELP_HEAD_H;
-        for l in wrap(body, 126) {
-            txt(c, 24, y, &l, pal::TEXT);
-            y += 13;
-        }
-        y += HELP_GAP;
+        txt(c, 12 + (col * SMALL.w) as i32, y, &text, pal::TEXT);
     }
     ui.button(c, Rect::new(340, 566, 120, 24), "ESC  BACK", Act::Key(Key::Escape, Mods::NONE), true);
 }
@@ -596,13 +603,17 @@ mod tests {
 
     #[test]
     fn the_help_ends_above_its_button() {
-        let mut y = 44;
-        for (_, body) in HELP.iter() {
-            y += HELP_HEAD_H + 13 * wrap(body, 126).len() as i32 + HELP_GAP;
-        }
+        let lines = help_lines();
+        let y = lines.last().map_or(0, |l| l.0 + 13);
         assert!(y <= 566, "the help text ends at {} and the button starts at 566", y);
+        for (_, head, col, text) in &lines {
+            let end = 12 + ((col + text.chars().count()) * SMALL.w) as i32;
+            assert!(end <= W as i32 - 4, "{:?} ends at {}", text, end);
+            assert!(head.is_empty() || (*col == head.chars().count() + 1 && text.starts_with(' ')), "the heading {:?} keeps its place", head);
+        }
+        assert_eq!(lines.iter().filter(|l| !l.1.is_empty()).count(), HELP.len(), "every heading starts a line");
         let all = HELP.iter().map(|(h, b)| format!("{} {}", h, b)).collect::<Vec<_>>().join("\n");
-        for word in ["reductor", "panic", "red button", "log scale", "Max slope", "--allow-params-edit", "Radio level", "multispectrum", "thermal triple", "3D slope", "BACK TO OP", "Ctrl", "0.01", "auto camera"] {
+        for word in ["reductor", "panic", "red button", "log scale", "Max slope", "--allow-params-edit", "Radio level", "multispectrum", "thermal triple", "3D slope", "BACK TO OP", "Ctrl", "0.01", "auto camera", "Shift+O", "viewer only", "3 vehicles at most", "galaxy"] {
             assert!(all.contains(word), "the help does not mention {:?}", word);
         }
     }

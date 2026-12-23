@@ -7,7 +7,7 @@ use crate::bodies::{Band, Body, Library};
 use crate::comms::RelaySight;
 use crate::env::{CloudKind, Clouds, Env, Site, SkyState, SOLAR_CONST};
 use crate::globe::{self, Globe, Look};
-use crate::stars::{MilkyWay, StarCatalog};
+use crate::stars::{MilkyWay, Named, StarCatalog};
 use crate::util::*;
 use std::f64::consts::{FRAC_PI_2, PI};
 
@@ -244,7 +244,10 @@ fn geometry(site: &Site, snap: &Snapshot, enu: &Enu, sun_up: bool) -> Geometry {
             crate::astro::BODY_IO => tint(1.0, 0.90, 0.62),
             crate::astro::BODY_TITAN => tint(1.0, 0.80, 0.55),
             crate::astro::BODY_EUROPA | crate::astro::BODY_GANYMEDE | crate::astro::BODY_CALLISTO => tint(1.0, 0.97, 0.92),
-            _ => tint(1.0, 0.90, 0.70),
+            id => match crate::astro::SMALL_BODIES.iter().find(|s| s.0 == id) {
+                Some(s) => tint(s.4[0], s.4[1], s.4[2]),
+                None => tint(1.0, 0.90, 0.70),
+            },
         };
         points.push(Point { name: b.name, dir, mag: b.mag, rgb });
     }
@@ -352,6 +355,44 @@ impl SkyModel {
         }
     }
 
+    /// The sky of open space at `site`, a place high above the air (`site.alt_m` its height, as an orbiter's): black, without
+    /// dust or clouds, the Sun at its full strength unless the place is in the shadow of Mars (`sunlit`), and the bodies where
+    /// they are seen from there.
+    pub fn space(site: &Site, snap: &Snapshot, enu: &Enu, sunlit: bool, seed: u32) -> SkyModel {
+        let s_au = snap.sun.norm() / AU_KM;
+        let e_top = SOLAR_CONST / (s_au * s_au) * LM_PER_W;
+        let e_dir_n = if sunlit { e_top } else { 0.0 };
+        let Geometry { sun, sun_radius, discs, points, globes, to_local: m } = geometry(site, snap, enu, sunlit);
+        let el = sun.z.clamp(-1.0, 1.0).asin() as f32;
+        let white = tint(1.0, 0.97, 0.93);
+        SkyModel {
+            sun,
+            sun_el: el,
+            sun_radius,
+            tau: 0.0,
+            lux_total: e_dir_n as f32,
+            e_dir_h: (e_dir_n * sun.z.max(0.0)) as f32,
+            e_dir_n: e_dir_n as f32,
+            e_dif: 0.0,
+            e_top: e_top as f32,
+            dir_col: white,
+            dif_col: [0.0; 3],
+            aur_col: [0.0; 3],
+            discs,
+            points,
+            globes,
+            to_icrf: m.transpose(),
+            to_local: m,
+            clouds: Clouds::default(),
+            cloud_seed: seed,
+            g: 0.8,
+            shape_norm: 1.0,
+            aur_amp: 0.0,
+            ambient_lux: 0.0,
+            cloud_sun_el: el,
+        }
+    }
+
     /// Mean level of a surface-referred scene: what an auto-exposure meter would see (cd/m^2).
     pub fn meter(&self) -> f32 {
         (self.lux_total.max(1e-5) * 0.22 / std::f32::consts::PI).max(2e-6)
@@ -447,6 +488,11 @@ impl SkyModel {
                 }
             }
         }
+        if let Some(cat) = cat {
+            for n in cat.named.iter().filter(|n| n.deep.is_some()) {
+                self.draw_deep(buf, proj, n, lim);
+            }
+        }
         for p in self.points.iter().chain(extra) {
             if (p.mag > lim + 1.0 && p.mag > 2.0) || resolved.iter().any(|g| g.name == p.name) {
                 continue;
@@ -461,6 +507,63 @@ impl SkyModel {
         if !resolved.iter().any(|g| g.body == Body::Sun) {
             self.draw_sun(buf, proj);
         }
+    }
+
+    /// A galaxy, nebula or cluster: its light spread over an elliptical Gaussian of its size on the sky (the catalogue's axes
+    /// are some three of its standard deviations), turned to its position angle; a point when it is smaller than a pixel or
+    /// two. Too faint for the exposure (the limit of the stars, with room for its light being spread), it is left out.
+    fn draw_deep(&self, buf: &mut [Rgb], proj: &Projector, n: &Named, lim: f32) {
+        if n.mag > lim + 3.0 {
+            return;
+        }
+        let d = self.to_local.mulv(V3::new(n.dir[0], n.dir[1], n.dir[2]));
+        let Some((x, y)) = proj.project(d) else { return };
+        let y_lum = 0.2126 * n.rgb[0] + 0.7152 * n.rgb[1] + 0.0722 * n.rgb[2];
+        let rgb = [n.rgb[0] / y_lum, n.rgb[1] / y_lum, n.rgb[2] / y_lum];
+        let lux = LUX_MAG0 * 10f64.powf(-0.4 * n.mag as f64) * self.extinction(d.z);
+        let (sa, sb) = ((n.major_deg as f64) * DEG * proj.f / 3.0, (n.minor_deg as f64) * DEG * proj.f / 3.0);
+        if sa < 0.7 {
+            splat(buf, proj, x, y, lux, rgb);
+            return;
+        }
+        let sb = sb.max(0.5);
+        // the long axis in the picture: north through east by the position angle, from the object
+        let pole = self.to_local.mulv(V3::new(0.0, 0.0, 1.0));
+        let north = (pole - d * pole.dot(d)).unit();
+        let east = north.cross(d);
+        let pa = n.pa_deg as f64 * DEG;
+        let along = d + (north * pa.cos() + east * pa.sin()) * (1e-3 * n.major_deg as f64 * DEG).max(1e-9);
+        let Some((ax, ay)) = proj.project(along.unit()) else { return };
+        let len = (ax - x).hypot(ay - y);
+        let (ux, uy) = if len > 0.0 { ((ax - x) / len, (ay - y) / len) } else { (1.0, 0.0) };
+        let k = lux * proj.f * proj.f / (2.0 * PI * sa * sb);
+        let ext = (3.0 * sa).ceil().min(4.0 * (proj.w + proj.h) as f64) as i64 + 1;
+        for_square(proj, x, y, ext, |i, j| {
+            let (dx, dy) = (i as f64 + 0.5 - x, j as f64 + 0.5 - y);
+            let (u, v) = (dx * ux + dy * uy, -dx * uy + dy * ux);
+            let q = u * u / (sa * sa) + v * v / (sb * sb);
+            if q > 18.0 {
+                return;
+            }
+            let l = (k * (-0.5 * q).exp()) as f32;
+            let px = &mut buf[j * proj.w + i];
+            px[0] += l * rgb[0];
+            px[1] += l * rgb[1];
+            px[2] += l * rgb[2];
+        });
+    }
+
+    /// The named stars, galaxies, nebulae and clusters above the horizon, for K: after the bodies of the solar system.
+    pub fn named_bodies(&self, cat: &StarCatalog) -> Vec<SkyBody> {
+        let mut v = self.named_all(cat);
+        v.retain(|b| b.dir.z > 0.0);
+        v
+    }
+
+    /// The named stars and the deep sky in every direction (for a place in space, where Mars hides a part of the sky that is
+    /// not below a horizon).
+    pub fn named_all(&self, cat: &StarCatalog) -> Vec<SkyBody> {
+        cat.named.iter().map(|n| SkyBody { name: n.name, dir: self.to_local.mulv(V3::new(n.dir[0], n.dir[1], n.dir[2])), mag: n.mag }).collect()
     }
 
     /// The bodies that a picture shows as discs with a face: those with maps whose disc is at least `globe::MIN_PX` pixels in
@@ -496,11 +599,9 @@ impl SkyModel {
         }
     }
 
-    /// The exposure for the body that the camera is pointed at: the gain that shows its disc at mid-grey, and how much that
-    /// counts (0 for a body of a few pixels, 1 for one of ten or more). `None` when no disc with a face is in the middle of the
-    /// picture.
-    pub fn spot(&self, resolved: &[&Globe], proj: &Projector, lib: &Library, band: Band) -> Option<(f32, f32)> {
-        let (g, w) = globe::subject(resolved, proj, lib)?;
+    /// The exposure for the body that the camera is pointed at (`globe::subject`: the body and how much it counts): the gain
+    /// that shows its disc at mid-grey, and that weight.
+    pub fn spot(&self, (g, w): (&Globe, f32), lib: &Library, band: Band) -> Option<(f32, f32)> {
         let look = Look { lib, band, extinction: self.extinction(g.dir.z) };
         let l = globe::mean_radiance(g, &look, self.e_dir_n as f64 / (PI * (self.sun_radius as f64).powi(2)));
         (l > 0.0).then(|| (0.25 / l, w))
@@ -523,7 +624,16 @@ impl SkyModel {
     /// A relay orbiter as a point of light: a sphere of 4 m radius and albedo 0.35 lit by the Sun, seen under its
     /// phase angle. `None` in the shadow of Mars and below the horizon.
     pub fn relay_point(&self, s: &RelaySight) -> Option<Point> {
-        if !s.sunlit || s.dir.z <= 0.0 {
+        if s.dir.z <= 0.0 {
+            return None;
+        }
+        self.relay_point_anywhere(s)
+    }
+
+    /// `relay_point` without a horizon: what another spacecraft sees of a relay orbiter (Mars itself hides it in the picture
+    /// where it is in front). `None` in the shadow of Mars.
+    pub fn relay_point_anywhere(&self, s: &RelaySight) -> Option<Point> {
+        if !s.sunlit {
             return None;
         }
         let a = s.phase_deg * DEG;
@@ -535,10 +645,16 @@ impl SkyModel {
     /// What there is to look for in the sky, above the horizon: the Sun, Phobos and Deimos (when they are lit), the
     /// planets, the Earth and its Moon, and the relay orbiters when they are in view.
     pub fn bodies(&self, relay: &[Point]) -> Vec<SkyBody> {
+        let mut v = self.all_bodies(relay);
+        v.retain(|b| b.dir.z > 0.0);
+        v
+    }
+
+    /// `bodies` in every direction, those below the horizon too.
+    pub fn all_bodies(&self, relay: &[Point]) -> Vec<SkyBody> {
         let mut v = vec![SkyBody { name: "Sun", dir: self.sun, mag: (-2.5 * (self.e_top as f64 / LUX_MAG0).log10()) as f32 }];
         v.extend(self.discs.iter().filter(|d| d.lit).map(|d| SkyBody { name: d.name, dir: d.dir, mag: d.mag }));
         v.extend(self.points.iter().chain(relay).map(|p| SkyBody { name: p.name, dir: p.dir, mag: p.mag }));
-        v.retain(|b| b.dir.z > 0.0);
         v
     }
 
@@ -939,7 +1055,7 @@ pub(crate) mod tests {
     /// A catalogue holding one star of magnitude `mag` in the direction `STAR_LOCAL`.
     fn one_star(m: &SkyModel, mag: f32) -> StarCatalog {
         let d = m.to_icrf.mulv(STAR_LOCAL);
-        StarCatalog { stars: vec![crate::stars::Star { dir: [d.x as f32, d.y as f32, d.z as f32], mag, rgb: [1.0, 1.0, 1.0] }] }
+        StarCatalog { stars: vec![crate::stars::Star { dir: [d.x as f32, d.y as f32, d.z as f32], mag, rgb: [1.0, 1.0, 1.0] }], named: Vec::new() }
     }
 
     #[test]
@@ -964,6 +1080,77 @@ pub(crate) mod tests {
         let peak_d = buf2.iter().map(|c| lum(*c)).fold(0.0f32, f32::max) * gain_d;
         assert!(peak_d < 0.05, "stars must vanish in daylight: {}", peak_d);
         assert!(day.star_limit(gain_d, 256.0) < night.star_limit(gain, 256.0) - 4.0);
+    }
+
+    #[test]
+    fn a_galaxy_is_a_soft_ellipse_of_its_size_and_angle_with_the_light_of_its_magnitude_and_k_finds_it() {
+        let night = model(-50.0, 0.4);
+        let d = night.to_icrf.mulv(STAR_LOCAL);
+        let galaxy = |mag: f32, major_deg: f32, minor_deg: f32, pa_deg: f32| crate::stars::Named {
+            name: "M31 Andromeda Galaxy",
+            dir: [d.x, d.y, d.z],
+            mag,
+            rgb: crate::stars::DeepKind::Galaxy.rgb(),
+            deep: Some(crate::stars::DeepKind::Galaxy),
+            major_deg,
+            minor_deg,
+            pa_deg,
+        };
+        let p = Projector::new(STAR_LOCAL.x.atan2(STAR_LOCAL.y), STAR_LOCAL.z.asin(), 8.0 * DEG, 256, 256);
+        let gain = 0.18 / night.meter();
+        let draw = |n: crate::stars::Named| {
+            let cat = StarCatalog { stars: Vec::new(), named: vec![n] };
+            let mut buf = vec![[0.0f32; 3]; 256 * 256];
+            night.draw_bodies(&mut buf, &p, Some(&cat), gain, 10.0, &[]);
+            buf
+        };
+        // the whole light of a magnitude is there, spread or not: as a point (smaller than a pixel) and as a 3 degree ellipse
+        let total = |b: &[Rgb]| b.iter().map(|c| lum(*c) as f64).sum::<f64>();
+        let point = total(&draw(galaxy(4.0, 0.001, 0.001, 0.0)));
+        let wide_buf = draw(galaxy(4.0, 3.0, 1.0, 35.0));
+        let wide = total(&wide_buf);
+        assert!(point > 0.0 && (wide / point - 1.0).abs() < 0.03, "{} {}", point, wide);
+        // the long axis lies along the position angle: its second moments make an ellipse about three times longer than wide,
+        // turned from the north of the picture by some 35 degrees (north is up, east to the left, as the sky is seen)
+        let (mut m, mut sx, mut sy) = (0.0, 0.0, 0.0);
+        for (k, c) in wide_buf.iter().enumerate() {
+            let w = lum(*c) as f64;
+            m += w;
+            sx += w * ((k % 256) as f64 + 0.5);
+            sy += w * ((k / 256) as f64 + 0.5);
+        }
+        let (cx, cy) = (sx / m, sy / m);
+        let (mut xx, mut yy, mut xy) = (0.0, 0.0, 0.0);
+        for (k, c) in wide_buf.iter().enumerate() {
+            let w = lum(*c) as f64;
+            let (dx, dy) = ((k % 256) as f64 + 0.5 - cx, (k / 256) as f64 + 0.5 - cy);
+            xx += w * dx * dx;
+            yy += w * dy * dy;
+            xy += w * dx * dy;
+        }
+        let (xx, yy, xy) = (xx / m, yy / m, xy / m);
+        let tr = xx + yy;
+        let det = xx * yy - xy * xy;
+        let l1 = tr / 2.0 + (tr * tr / 4.0 - det).sqrt();
+        let l2 = tr / 2.0 - (tr * tr / 4.0 - det).sqrt();
+        assert!(((l1 / l2).sqrt() - 3.0).abs() < 0.3, "axes {} {}", l1.sqrt(), l2.sqrt());
+        let axis = (0.5 * (2.0 * xy).atan2(xx - yy)) / DEG;
+        let (north_x, north_y) = {
+            let pole = night.to_local.mulv(V3::new(0.0, 0.0, 1.0));
+            let n = (pole - STAR_LOCAL * pole.dot(STAR_LOCAL)).unit();
+            let (a, b) = p.project((STAR_LOCAL + n * 1e-3).unit()).unwrap();
+            let (c, e) = p.project(STAR_LOCAL).unwrap();
+            (a - c, b - e)
+        };
+        let north = north_y.atan2(north_x) / DEG;
+        let turn = wrap180(axis - north);
+        assert!((turn.abs() - 35.0).abs() < 4.0 || (turn.abs() - 145.0).abs() < 4.0, "axis {} north {} turn {}", axis, north, turn);
+        // K finds it above the horizon, and not below
+        let cat = StarCatalog { stars: Vec::new(), named: vec![galaxy(4.0, 3.0, 1.0, 35.0)] };
+        assert_eq!(night.named_bodies(&cat).iter().map(|b| b.name).collect::<Vec<_>>(), ["M31 Andromeda Galaxy"]);
+        let below = night.to_icrf.mulv(V3::new(0.5, 0.0, -0.866));
+        let cat = StarCatalog { stars: Vec::new(), named: vec![crate::stars::Named { dir: [below.x, below.y, below.z], ..galaxy(4.0, 3.0, 1.0, 35.0) }] };
+        assert!(night.named_bodies(&cat).is_empty());
     }
 
     #[test]

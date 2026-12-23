@@ -476,6 +476,28 @@ fn flux_down(p: &ThermalParams, mu: f64) -> f64 {
 
 /// Integrates the soil heat equation for several sols and returns the surface temperatures.
 pub fn thermal_solve(p: &ThermalParams) -> Thermal {
+    thermal_run(p).0
+}
+
+/// The surface temperature (K) over the last sol of the integration of `thermal_solve`, at `n` hour angles of the Sun evenly
+/// spread from -180 degrees (midnight) to just before +180: element k is at the hour angle -pi + 2 pi k / n (0 is noon). One
+/// solve gives the whole day, where a picture from orbit sees every local time at once.
+pub fn thermal_day(p: &ThermalParams, n: usize) -> Vec<f32> {
+    const SOL: f64 = 88_775.244;
+    let (_, hist, dt) = thermal_run(p);
+    let len = hist.len();
+    (0..n)
+        .map(|k| {
+            let h = -std::f64::consts::PI + TAU * k as f64 / n as f64;
+            // how far back from the end of the integration (at `hour_now`) that hour angle was last
+            let back = (p.hour_now - h).rem_euclid(TAU) / TAU * SOL / dt;
+            hist[len - 1 - (back.round() as usize).min(len - 1)]
+        })
+        .collect()
+}
+
+/// `thermal_solve`, with the temperatures of its last sol (one per step) and its step (s).
+fn thermal_run(p: &ThermalParams) -> (Thermal, Vec<f32>, f64) {
     const SOL: f64 = 88_775.244;
     const RHO_C: f64 = 1.2e6;
     const N: usize = 14;
@@ -559,7 +581,7 @@ pub fn thermal_solve(p: &ThermalParams) -> Thermal {
     // the heat of the last ten minutes, so that a step of the solver does not show
     let window = ((600.0 / dt) as usize).clamp(1, latent_hist.len().max(1));
     let latent = latent_hist.iter().rev().take(window).sum::<f32>() / window as f32;
-    Thermal {
+    let out = Thermal {
         t_now: now,
         t_lag: lag,
         t_mean: (sum / cnt.max(1) as f64) as f32,
@@ -567,7 +589,8 @@ pub fn thermal_solve(p: &ThermalParams) -> Thermal {
         t_max: tmax as f32,
         frost: frost_steps as f64 > 0.5 * cnt as f64,
         latent,
-    }
+    };
+    (out, hist, dt)
 }
 
 // ---------------------------------------------------------------------------------------------

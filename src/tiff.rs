@@ -34,6 +34,14 @@ pub struct Tiff {
     /// The file is placed by a ModelTransformationTag (34264), which is not read: `pixel_scale` and `tiepoint` do not hold
     /// its georeferencing.
     pub model_transform: bool,
+    /// The file holds more than the one image that is read: further pages (a next directory) or sub-images (SubIFDs).
+    pub more_images: bool,
+    /// PhotometricInterpretation (262): 0 white is zero, 1 black is zero, 2 RGB, 3 palette, ...; `None` without the tag.
+    pub photometric: Option<u16>,
+    /// The file has a colour map (320): its samples are indexes of colours.
+    pub palette: bool,
+    /// Orientation (274): 1 is rows from the top, columns from the left.
+    pub orientation: u16,
 }
 
 /// The largest strip that is decoded into memory.
@@ -274,6 +282,9 @@ impl Tiff {
             return Err(bad("TIFF directory is too large"));
         }
         let table = r.bytes(ifd_off.saturating_add(cnt_sz as u64), count * esz)?;
+        // the offset of the next directory follows the entries; 0 ends the chain
+        let next_at = ifd_off.saturating_add((cnt_sz + count * esz) as u64);
+        let next_ifd = if r.big { r.bytes(next_at, 8).map(|b| r.u64(&b)) } else { r.bytes(next_at, 4).map(|b| r.u32(&b) as u64) }.unwrap_or(0);
         let mut entries = Vec::new();
         for e in table.chunks_exact(esz) {
             let (cnt, field) = if r.big {
@@ -329,6 +340,10 @@ impl Tiff {
             .transpose()?
             .and_then(|v| v.get(0..6).map(|s| [s[0], s[1], s[2], s[3], s[4], s[5]]));
         let sample_format = one(339, 1)? as u16;
+        let more_images = next_ifd != 0 || get(330).is_some();
+        let photometric = get(262).map(|e| e.ints(&r)).transpose()?.and_then(|v| v.first().map(|&p| p as u16));
+        let palette = get(320).is_some();
+        let orientation = one(274, 1)? as u16;
         Ok(Tiff {
             file,
             width,
@@ -348,6 +363,10 @@ impl Tiff {
             pixel_scale,
             tiepoint,
             model_transform: get(34264).is_some(),
+            more_images,
+            photometric,
+            palette,
+            orientation,
         })
     }
 

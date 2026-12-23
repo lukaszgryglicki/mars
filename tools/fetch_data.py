@@ -4,8 +4,10 @@ images as JPEG XL.
 
 The game itself needs about 63 GB of it (the files of spice/de440s, spice/mar099s, dem, imagery, sky and objects):
   tools/fetch_data.py dem imagery de440s mar099s naif0012 pck00011 sky objects
-The other 4 GB are the pictures of the Sun, the planets and their moons (data/bodies) and the kernels jup365 and sat441, for the
-sky bodies at the highest zoom (see below); without them the game works as before and the bodies are plain discs.
+The other 6 GB are the pictures of the Sun, the planets, the dwarf planets, the asteroids Ceres and Vesta and the moons (data/bodies),
+the kernels jup365, sat441, ura184 (part 3), nep097, plu060 and codes_300ast for their orbits, and the OpenNGC catalogue of
+galaxies, for the sky bodies at the highest zoom of the cameras and the telescopes (see below); without them the game works as
+before and the bodies are plain discs.
 
 usage: tools/fetch_data.py [--data DIR] [--conns N] [--list] [--no-convert] [name-substring ...]
   --data DIR       where the data goes (default: $MARS_DATA, else ./data in this repository)
@@ -16,7 +18,7 @@ usage: tools/fetch_data.py [--data DIR] [--conns N] [--list] [--no-convert] [nam
 Run it again after an interruption: finished files are skipped and partial ones are resumed.
 The USGS host limits every connection to about 1 MB/s, so each big file is split in N ranges
 that are fetched in parallel with curl and written in place (sparse .part file + .state file).
-The pictures of the Sun, the planets and their moons (data/bodies, about 4 GB, with the kernels jup365 and sat441)
+The pictures of the Sun, the planets and their moons (data/bodies, about 6 GB with the kernels)
 are turned into the maps that the game shows at the highest zoom by tools/make_bodies.py (make bodies).
 
 Every raster image (TIFF, PNG, JPEG, FITS, OpenEXR) is stored as JPEG XL once it is downloaded: `marsrover convert-data` (the game,
@@ -116,6 +118,46 @@ SMALL += [(OPAL + "/cycle24/jupiter/hlsp_opal_hst_wfc3-uvis_jupiter-2017b_f343n_
           (OPAL + "/cycle25/saturn/hlsp_opal_hst_wfc3-uvis_saturn-2018_all_v2_readme.txt", "bodies/saturn/opal_readme.txt"),
           (OPAL + "/cycle22/uranus/hlsp_opal_hst_wfc3-uvis_uranus-2014_all_v2_readme.txt", "bodies/uranus/opal_readme.txt"),
           (OPAL + "/cycle23/neptune/hlsp_opal_hst_wfc3-uvis_neptune-2016_all_v3_readme.txt", "bodies/neptune/opal_readme.txt")]
+
+# What the telescopes of the orbiters (and the rover's cameras at their highest zoom) find in the sky besides: the dwarf planets,
+# the two largest asteroids, the larger moons of Saturn, Uranus and Neptune, their orbits, and the galaxies of the OpenNGC
+# catalogue (CC BY-SA 4.0, Mattia Verga; pinned to one commit so that the file does not change under the game).
+NAIF_AST = NAIF + "/spk/asteroids"
+TMAPS = "https://maps.jpl.nasa.gov/tmaps/pix"
+FILES += [
+    (SAT + "/plu060.bsp", "spice/plu060.bsp"),
+    (SAT + "/ura184_part-3.bsp", "spice/ura184_part-3.bsp"),
+    (SAT + "/nep097.bsp", "spice/nep097.bsp"),
+    (NAIF_AST + "/codes_300ast_20100725.bsp", "spice/codes_300ast_20100725.bsp"),
+    (USGS + "/Ceres_Dawn_FC_DLR_global_20ppd_Oct2015.tif", "bodies/ceres/dawn_fc_dlr_global_20ppd.tif"),
+    (USGS + "/Vesta_Dawn_FC_HAMO_Mosaic_Global_74ppd.tif", "bodies/vesta/dawn_fc_hamo_global_74ppd.tif"),
+    (USGS + "/Pluto_NewHorizons_Global_Mosaic_300m_Jul2017_8bit.tif", "bodies/pluto/new_horizons_global_300m.tif"),
+    (USGS + "/Charon_NewHorizons_Global_Mosaic_300m_Jul2017_8bit.tif", "bodies/charon/new_horizons_global_300m.tif"),
+    (USGS + "/Enceladus_Cassini_mosaic_global_110m.tif", "bodies/enceladus/cassini_global_110m.tif"),
+    (USGS + "/Tethys_Cassini_mosaic_global_293m.tif", "bodies/tethys/cassini_global_293m.tif"),
+    (USGS + "/Dione_Cassini_Voyager_mosaic_global_154m.tif", "bodies/dione/cassini_voyager_global_154m.tif"),
+    (USGS + "/Rhea_Cassini_Voyager_mosaic_global_417m.tif", "bodies/rhea/cassini_voyager_global_417m.tif"),
+    (USGS + "/Iapetus_Cassini_Voyager_mosaic_global_783m.tif", "bodies/iapetus/cassini_voyager_global_783m.tif"),
+]
+SMALL += [
+    ("https://assets.science.nasa.gov/content/dam/science/psd/solar/2023/09/p/i/a/1/PIA17214_unlabeled.png", "bodies/mimas/cassini_pia17214.png"),
+    ("https://assets.science.nasa.gov/content/dam/science/psd/photojournal/pia/pia07/pia07775/PIA07775.jpg", "bodies/phoebe/cassini_pia07775.jpg"),
+    (TMAPS + "/ura1vuu2.jpg", "bodies/ariel/voyager_jpl_1440.jpg"),
+    (TMAPS + "/ura2vuu2.jpg", "bodies/umbriel/voyager_jpl_1440.jpg"),
+    (TMAPS + "/ura3vuu2.jpg", "bodies/titania/voyager_jpl_1440.jpg"),
+    (TMAPS + "/ura4vuu2.jpg", "bodies/oberon/voyager_jpl_1440.jpg"),
+    (TMAPS + "/ura5vuu2.jpg", "bodies/miranda/voyager_jpl_1440.jpg"),
+    (TMAPS + "/nep1vuu2.jpg", "bodies/triton/voyager_jpl_1440.jpg"),
+    ("https://raw.githubusercontent.com/mattiaverga/OpenNGC/d839b002484f4de9b3c3ead060df2bf12bc1e072/database_files/NGC.csv", "sky/openngc_NGC.csv"),
+]
+
+# The gravity field of Mars for the gravity sensor (JPL MRO120G, Konopliv et al., PDS Geosciences Node; public domain): the
+# spherical harmonic coefficients to degree and order 120, a table kept as it is.
+PDS_GRAVITY = "https://pds-geosciences.wustl.edu/mro/mro-m-rss-5-sdp-v1/mrors_1xxx/data/shadr"
+SMALL += [
+    (PDS_GRAVITY + "/jgmro_120g_sha.tab", "gravity/jgmro_120g_sha.tab"),
+    (PDS_GRAVITY + "/jgmro_120g_sha.lbl", "gravity/jgmro_120g_sha.lbl"),
+]
 
 
 def utc():

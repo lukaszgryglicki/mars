@@ -1,6 +1,7 @@
 //! Commands, system, objects and settings pages.
 
 use crate::chaos::Chaos;
+use crate::comms::Node;
 use crate::game::*;
 use crate::gfx::*;
 use crate::mappage::route_length;
@@ -207,6 +208,11 @@ pub fn commands_key(g: &mut Game, k: Key) -> bool {
 
 /// Keys that act on commands on any page where the plan matters (camera, map, commands).
 pub fn command_key(g: &mut Game, k: Key, m: Mods) -> bool {
+    // an orbiter takes no commands: the plan can be made while looking through one, and is sent from the rover
+    if g.on_orbiter() && matches!(k, Key::Enter | Key::Char('s') | Key::Char('v') | Key::Char('x') | Key::Char('t')) {
+        g.say(&g.viewer_only_text());
+        return true;
+    }
     let result = match k {
         Key::Enter => g.send_plan().map(|id| format!("command #{} sent: it reaches the rover in {}", id, fmt_duration(g.sim.uplink_s()))),
         Key::Char('s') => g.send_stop().map(|id| format!("STOP #{} sent", id)),
@@ -250,10 +256,13 @@ pub fn system(d: &mut Draw, g: &mut Game) {
         txt(d.c, 20, CONTENT_Y + 20, "no telemetry yet", pal::DIM);
         return;
     };
-    let pose = g.sim.view_pose();
+    // an orbiter on show: its own moment, place and power; it drives nothing and takes no commands
+    let orbiter = g.on_orbiter().then(|| (g.vehicle, r.env.lux > 0.0));
+    let rover_pose = g.sim.view_pose();
+    let pose = if orbiter.is_some() { r.pose } else { rover_pose };
     // everything here is what the rover reported one light time ago, like the pose
     let (health, odometer) = (r.health, r.odometer);
-    let (x, y) = g.sim.ground().to_xy(pose.lon, pose.lat);
+    let (x, y) = g.sim.ground().to_xy(rover_pose.lon, rover_pose.lat);
     let mat = g.sim.ground().material(x, y);
     let queue = g.sim.cmds.iter().filter(|cmd| matches!(cmd.state_at(g.sim.earth_time()), CmdState::InFlight | CmdState::Received | CmdState::Executing)).count();
     let c = &mut *d.c;
@@ -263,14 +272,21 @@ pub fn system(d: &mut Draw, g: &mut Game) {
     panel(c, power, "POWER (RTG)");
     let x0 = power.x + 8;
     label_value(c, x0, power.y + 10, "RTG power level", &format!("{:.7} %", r.rtg_frac * 100.0), pal::GREEN, 150);
-    label_value(c, x0, power.y + 24, "RTG electric output", &u.fmt(Q::Power, r.rtg_w), pal::TEXT, 150);
+    label_value(c, x0, power.y + 24, "RTG electric output", &u.fmt_sig(Q::Power, r.rtg_w, crate::telemetry::RTG_OUTPUT_SIG), pal::TEXT, 150);
     label_value(c, x0, power.y + 38, "Power in use", &u.fmt(Q::Power, r.use_w), pal::TEXT, 150);
     bar(c, Rect::new(x0, power.y + 54, 370, 12), (r.use_w / r.rtg_w.max(1.0)) as f32, if r.use_w > r.rtg_w * 0.9 { pal::AMBER } else { pal::CYAN });
     txt(c, x0, power.y + 70, &format!("{:.0} % of the output is used", r.use_w / r.rtg_w.max(1.0) * 100.0), pal::DIM);
-    label_value(c, x0, power.y + 88, "Rover health", &format!("{:.0} %", health), if health < 60.0 { pal::RED } else { pal::GREEN }, 150);
+    let who = orbiter.map_or("Rover", |(n, _)| n.short());
+    label_value(c, x0, power.y + 88, &format!("{} health", who), &format!("{:.0} %", health), if health < 60.0 { pal::RED } else { pal::GREEN }, 150);
     bar(c, Rect::new(x0, power.y + 104, 370, 12), health / 100.0, if health < 60.0 { pal::RED } else { pal::GREEN });
-    label_value(c, x0, power.y + 124, "Odometer", &u.fmt(Q::Length, odometer), pal::TEXT, 150);
-    label_value(c, x0, power.y + 138, "Under the wheels", crate::rover::surface_label(mat), pal::TEXT, 150);
+    if let Some((_, sunlit)) = orbiter {
+        label_value(c, x0, power.y + 124, "Odometer", "none: it keeps to its orbit", pal::DIM, 150);
+        let sun = if sunlit { "in sunlight" } else { "in the shadow of Mars" };
+        label_value(c, x0, power.y + 138, "Sun on it", sun, pal::TEXT, 150);
+    } else {
+        label_value(c, x0, power.y + 124, "Odometer", &u.fmt(Q::Length, odometer), pal::TEXT, 150);
+        label_value(c, x0, power.y + 138, "Under the wheels", crate::rover::surface_label(mat), pal::TEXT, 150);
+    }
     label_value(c, x0, power.y + 152, "Power to spare", &u.fmt(Q::Power, (r.rtg_w - r.use_w).max(0.0)), pal::TEXT, 150);
 
     let link = Rect::new(400, CONTENT_Y + 4, 396, 168);
@@ -280,12 +296,27 @@ pub fn system(d: &mut Draw, g: &mut Game) {
     // the rate is what the quality leaves of the real link's, never more
     let rate = l.rate_kbps * if l.quality > 0.0 { (rq / l.quality).min(1.0) } else { 0.0 };
     let x1 = link.x + 8;
-    label_value(c, x1, link.y + 10, "Path", match l.kind { crate::comms::LinkKind::Direct => "direct to Earth", crate::comms::LinkKind::Relay => "via the equatorial orbiter", crate::comms::LinkKind::Relay2 => "via the polar orbiter", crate::comms::LinkKind::None => "NONE" }, link_colour(l.kind), 170);
+    let path = if l.up() { l.route.text() } else { "NONE".to_string() };
+    label_value(c, x1, link.y + 10, "Path", &ellipsize(&path, 40), link_colour(l.kind), 170);
     label_value(c, x1, link.y + 24, "Quality", &format!("{:.0} %   {:.0} kbit/s   radio {:.2}", rq * 100.0, rate, d.prefs.radio), pal::TEXT, 170);
     bar(c, Rect::new(x1, link.y + 40, 370, 10), rq, if rq < 0.35 { pal::AMBER } else { pal::GREEN });
-    label_value(c, x1, link.y + 56, "Earth in the sky", &format!("az {:.0}\u{b0}  el {:+.1}\u{b0}  terrain {:+.1}\u{b0}", l.earth_az_deg, l.earth_el_deg, l.terrain_mask_deg), pal::TEXT, 170);
-    label_value(c, x1, link.y + 70, "Equatorial orbiter", &format!("{:+.1}\u{b0}  sees Earth: {}", l.relay_el_deg, if l.relay_sees_earth { "yes" } else { "no" }), pal::TEXT, 170);
-    label_value(c, x1, link.y + 84, "Polar orbiter", &format!("{:+.1}\u{b0}  {:.0} km  sees Earth: {}", l.relay2_el_deg, l.relay2_range_km, if l.relay2_sees_earth { "yes" } else { "no" }), pal::TEXT, 170);
+    let yn = |b: bool| if b { "yes" } else { "no" };
+    match orbiter.map(|(n, _)| n) {
+        Some(me) => {
+            // seen from an orbiter: the other orbiter and the rover, which of them it reaches and which of them sees Earth
+            let (other, el) = if me == Node::Lmo { (Node::Mpo, l.relay2_el_deg) } else { (Node::Lmo, l.relay_el_deg) };
+            let other_earth = l.sees_earth[if other == Node::Lmo { 1 } else { 2 }];
+            let rover_pair = if me == Node::Lmo { 0 } else { 1 };
+            label_value(c, x1, link.y + 56, "Earth in the sky", &format!("az {:.0}\u{b0}  el {:+.1}\u{b0}", l.earth_az_deg, l.earth_el_deg), pal::TEXT, 170);
+            label_value(c, x1, link.y + 70, &format!("Orbiter {}", other.short()), &format!("{:+.1}\u{b0}  reach {}  Earth {}", el, yn(l.pairs[2]), yn(other_earth)), pal::TEXT, 170);
+            label_value(c, x1, link.y + 84, "The rover", &format!("reach {}  Earth {}", yn(l.pairs[rover_pair]), yn(l.sees_earth[0])), pal::TEXT, 170);
+        }
+        None => {
+            label_value(c, x1, link.y + 56, "Earth in the sky", &format!("az {:.0}\u{b0}  el {:+.1}\u{b0}  terrain {:+.1}\u{b0}", l.earth_az_deg, l.earth_el_deg, l.terrain_mask_deg), pal::TEXT, 170);
+            label_value(c, x1, link.y + 70, "Equatorial orbiter", &format!("{:+.1}\u{b0}  sees Earth: {}", l.relay_el_deg, yn(l.relay_sees_earth)), pal::TEXT, 170);
+            label_value(c, x1, link.y + 84, "Polar orbiter", &format!("{:+.1}\u{b0}  {:.0} km  sees Earth: {}", l.relay2_el_deg, l.relay2_range_km, yn(l.relay2_sees_earth)), pal::TEXT, 170);
+        }
+    }
     label_value(c, x1, link.y + 98, "Sun-Earth-Mars angle", &format!("{:.1}\u{b0}", l.sep_deg), if l.sep_deg < 8.0 { pal::AMBER } else { pal::TEXT }, 170);
     let delay = if l.delay_s > 0.0 { format!("  (incl. {:.0} s relay delay)", l.delay_s) } else { String::new() };
     label_value(c, x1, link.y + 112, "Light time one way", &format!("{}{}", fmt_duration(l.owlt_s), delay), pal::CYAN, 170);
@@ -298,20 +329,28 @@ pub fn system(d: &mut Draw, g: &mut Game) {
     txt(c, x1, link.y + 153, &ellipsize(&if shown.is_empty() { "none in the next 36 hours".to_string() } else { shown.join("  ") }, 62), pal::TEXT);
 
     let rv = Rect::new(4, CONTENT_Y + 178, 392, 166);
-    panel(c, rv, "ROVER");
+    panel(c, rv, orbiter.map_or("ROVER", |(n, _)| n.short()));
     let x2 = rv.x + 8;
     label_value(c, x2, rv.y + 10, "Speed", &u.fmt(Q::RoverSpeed, pose.speed as f64), pal::TEXT, 150);
     label_value(c, x2, rv.y + 24, "Heading", &format!("{:03.0}\u{b0} {}", pose.heading, compass_point(pose.heading as f64)), pal::TEXT, 150);
     label_value(c, x2, rv.y + 38, "Position", &format!("{} {}", u.coord(pose.lat, true), u.coord(pose.lon, false)), pal::TEXT, 150);
     label_value(c, x2, rv.y + 52, "Altitude", &u.fmt(Q::Length, pose.alt as f64), pal::TEXT, 150);
-    label_value(c, x2, rv.y + 66, "Slope under it", &u.fmt(Q::Slope, r.slope_deg as f64), pal::TEXT, 150);
-    label_value(c, x2, rv.y + 80, "Commands in the pipeline", &format!("{}", queue), pal::TEXT, 150);
-    label_value(c, x2, rv.y + 94, "Speed limit set", &format!("{} km/h", trim_num(g.speed_kmh, 2)), pal::DIM, 150);
-    label_value(c, x2, rv.y + 108, "Camera", &format!("{}  fov {}", g.cam.mode.label(), g.cam.fov_text()), pal::DIM, 150);
-    label_value(c, x2, rv.y + 122, "Picture", &format!("{} ms per frame", g.render_ms as i32), pal::DIM, 150);
-    label_value(c, x2, rv.y + 136, "Terrain", if g.rebuilding() { "re-centring..." } else { "ready" }, pal::DIM, 150);
-    let low = g.sim.gear_known(g.sim.earth_time());
-    label_value(c, x2, rv.y + 150, "Gear", if low { "LOW RANGE (reductor)" } else { "normal" }, if low { pal::AMBER } else { pal::DIM }, 150);
+    if orbiter.is_some() {
+        label_value(c, x2, rv.y + 66, "Speed is", "in orbit, heading of the ground track", pal::DIM, 150);
+        label_value(c, x2, rv.y + 80, "Commands", "none: viewer only (O next vehicle)", pal::DIM, 150);
+        label_value(c, x2, rv.y + 94, "Rover commands", &format!("{} in the pipeline", queue), pal::DIM, 150);
+        label_value(c, x2, rv.y + 108, "Camera", &format!("{}  fov {}", g.cam.mode.label(), g.cam.fov_text()), pal::DIM, 150);
+        label_value(c, x2, rv.y + 122, "Picture", &format!("{} ms per frame", g.render_ms as i32), pal::DIM, 150);
+    } else {
+        label_value(c, x2, rv.y + 66, "Slope under it", &u.fmt(Q::Slope, r.slope_deg as f64), pal::TEXT, 150);
+        label_value(c, x2, rv.y + 80, "Commands in the pipeline", &format!("{}", queue), pal::TEXT, 150);
+        label_value(c, x2, rv.y + 94, "Speed limit set", &format!("{} km/h", trim_num(g.speed_kmh, 2)), pal::DIM, 150);
+        label_value(c, x2, rv.y + 108, "Camera", &format!("{}  fov {}", g.cam.mode.label(), g.cam.fov_text()), pal::DIM, 150);
+        label_value(c, x2, rv.y + 122, "Picture", &format!("{} ms per frame", g.render_ms as i32), pal::DIM, 150);
+        label_value(c, x2, rv.y + 136, "Terrain", if g.rebuilding() { "re-centring..." } else { "ready" }, pal::DIM, 150);
+        let low = g.sim.gear_known(g.sim.earth_time());
+        label_value(c, x2, rv.y + 150, "Gear", if low { "LOW RANGE (reductor)" } else { "normal" }, if low { pal::AMBER } else { pal::DIM }, 150);
+    }
 
     let game = Rect::new(400, CONTENT_Y + 178, 396, 166);
     panel(c, game, "THIS GAME");
@@ -321,7 +360,8 @@ pub fn system(d: &mut Draw, g: &mut Game) {
     label_value(c, x3, game.y + 38, "Max slope (sand)", &u.fmt(Q::Slope, g.sim.max_slope()), pal::TEXT, 134);
     label_value(c, x3, game.y + 52, "Game started (Earth)", &utc(g.sim.start_e), pal::TEXT, 134);
     label_value(c, x3, game.y + 66, "Earth time now", &utc(g.sim.earth_time()), pal::TEXT, 134);
-    label_value(c, x3, game.y + 80, "Telemetry samples", &format!("{} (every 10 s)", g.sim.history.len()), pal::DIM, 134);
+    let samples = g.history().len();
+    label_value(c, x3, game.y + 80, "Telemetry samples", &format!("{} {} (every 10 s)", samples, g.vehicle.short()), pal::DIM, 134);
     label_value(c, x3, game.y + 94, "Path points", &format!("{}", g.sim.track.len()), pal::DIM, 134);
     label_value(c, x3, game.y + 108, "Real time elapsed", &fmt_duration(g.real_t), pal::DIM, 134);
     txt(c, x3, game.y + 128, "Time runs 1 s per second. Esc: menu, save, load.", pal::DIM);
@@ -329,7 +369,7 @@ pub fn system(d: &mut Draw, g: &mut Game) {
 
     let dl = Rect::new(4, CONTENT_Y + 350, 792, 164);
     panel(c, dl, "5 m CTX IMAGERY AND OTHER MAP DATA");
-    let here = crate::ctx::TileId::containing(pose.lon, pose.lat);
+    let here = crate::ctx::TileId::containing(rover_pose.lon, rover_pose.lat);
     let ready = here.is_some_and(|t| g.assets.geo.ctx.is_ready(t));
     let in_use = here.is_some_and(|t| g.terrain.gen.tiles.contains(t));
     let (state, colour) = if in_use {

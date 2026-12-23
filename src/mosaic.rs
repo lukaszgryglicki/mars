@@ -217,6 +217,9 @@ pub struct Verified {
 pub struct Index {
     pub source: String,
     pub source_bytes: u64,
+    /// When the original was last changed (nanoseconds since 1970), as it was when the set was made from it; sets made
+    /// before this was recorded have none.
+    pub source_mtime_ns: Option<u64>,
     pub kind: Kind,
     pub distance: f64,
     pub effort: u8,
@@ -256,10 +259,14 @@ fn floats<const N: usize>(v: &Value, key: &str) -> io::Result<Option<[f64; N]>> 
 impl Index {
     pub fn to_json(&self) -> Value {
         let l = &self.layout;
+        let mut source = json!({ "name": self.source, "bytes": self.source_bytes });
+        if let Some(t) = self.source_mtime_ns {
+            source["mtime_ns"] = json!(t);
+        }
         json!({
             "format": FORMAT,
             "complete": self.complete,
-            "source": { "name": self.source, "bytes": self.source_bytes },
+            "source": source,
             "kind": self.kind.name(),
             "distance": self.distance,
             "effort": self.effort,
@@ -316,6 +323,7 @@ impl Index {
         Ok(Index {
             source: field(source, "name")?.as_str().unwrap_or_default().to_string(),
             source_bytes: num(source, "bytes")?,
+            source_mtime_ns: source.get("mtime_ns").and_then(Value::as_u64),
             kind,
             distance: real(v, "distance")?,
             effort: num(v, "effort")? as u8,
@@ -380,8 +388,8 @@ pub fn set_path(original: &Path) -> PathBuf {
 }
 
 /// The set that stands for `original`, if there is one and it is whole. It must have been made from a file of that name,
-/// and an original that is still there must be the file the set was made from (another size is a newer file: the set is
-/// out of date).
+/// and an original that is still there must be the file the set was made from: another size or another time of its last
+/// change is a newer file, and the set is out of date (the game reads the file, and `convert-data` makes the set again).
 pub fn whole_set(original: &Path) -> Option<(PathBuf, Index)> {
     let dir = set_path(original);
     let index = Index::read(&dir).ok()?;
@@ -391,11 +399,33 @@ pub fn whole_set(original: &Path) -> Option<(PathBuf, Index)> {
         return None;
     }
     if let Ok(m) = fs::metadata(original) {
-        if m.len() != index.source_bytes {
+        if !index.made_from(&m, &dir) {
             return None;
         }
     }
     Some((dir, index))
+}
+
+/// When the file was last changed, in nanoseconds since 1970.
+pub fn mtime_ns(m: &fs::Metadata) -> Option<u64> {
+    m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_nanos() as u64)
+}
+
+impl Index {
+    /// Whether a file of these metadata is the original this set (in `dir`) was made from: of the same size and the same
+    /// time of its last change. A set that did not record the time must be younger than the file.
+    pub fn made_from(&self, m: &fs::Metadata, dir: &Path) -> bool {
+        if m.len() != self.source_bytes {
+            return false;
+        }
+        match self.source_mtime_ns {
+            Some(t) => mtime_ns(m) == Some(t),
+            None => match (m.modified(), fs::metadata(dir.join(INDEX)).and_then(|i| i.modified())) {
+                (Ok(file), Ok(set)) => file <= set,
+                _ => true,
+            },
+        }
+    }
 }
 
 /// Whether the raster is there: as the original file, or as a whole set that was made from it.
@@ -748,6 +778,7 @@ mod tests {
         let index = Index {
             source: "a.tif".into(),
             source_bytes: 123,
+            source_mtime_ns: None,
             kind: Kind::Lossless,
             distance: 0.0,
             effort: 7,
@@ -763,6 +794,9 @@ mod tests {
         let back = Index::from_json(&index.to_json()).unwrap();
         assert_eq!(back.to_json(), index.to_json());
         assert_eq!((back.layout.clone(), back.tiles.clone(), back.verified.clone(), back.offset), (index.layout.clone(), index.tiles.clone(), index.verified.clone(), 32768));
+        assert_eq!(back.source_mtime_ns, None, "a set of before the time was recorded");
+        let timed = Index { source_mtime_ns: Some(1_600_000_000_123_456_789), ..index.clone() };
+        assert_eq!(Index::from_json(&timed.to_json()).unwrap().source_mtime_ns, Some(1_600_000_000_123_456_789));
         let mut v = index.to_json();
         v["format"] = json!(99);
         assert!(Index::from_json(&v).is_err(), "another version is not guessed at");

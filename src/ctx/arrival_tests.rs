@@ -120,24 +120,24 @@ fn a_tile_that_arrives_is_taken_in_once_and_grounds_made_before_it_do_not_see_it
         return;
     }
     let dir = scratch("take_in");
-    let store = CtxStore::new(&dir);
+    let store = Arc::new(CtxStore::new(&dir));
     install(&store, &dir, A, 64, 64, &flat(100));
-    store.begin_game();
-    let before = store.view();
+    let game = GameTiles::begin(&store);
+    let before = game.view();
     assert!(before.contains(A) && !before.contains(B) && before.fresh().is_empty());
 
     // the tile arrives: the ground that is on show, and the one that is built from the set it has, do not see it
     install(&store, &dir, B, 64, 64, &flat(160));
-    assert!(!store.view().contains(B), "nothing is taken in by itself");
+    assert!(!game.view().contains(B), "nothing is taken in by itself");
     let mut old = store.sampler_in(&before);
     assert!(old.sample(138.0, -6.0, 5.0).is_some());
     assert!(old.sample(138.0, -2.0, 5.0).is_none(), "a sampler of the old set does not read the new tile");
     assert!(store.sample(138.0, -2.0, 5.0).is_some(), "the store itself has it");
 
     // the game takes it in once, with the place the rover is expected at (it is near the next tile east of B too)
-    assert_eq!(store.take_in(139.8, -3.9), vec![B]);
-    assert!(store.take_in(139.8, -3.9).is_empty(), "a tile is taken in once");
-    let now = store.view();
+    assert_eq!(game.take_in(139.8, -3.9), vec![B]);
+    assert!(game.take_in(139.8, -3.9).is_empty(), "a tile is taken in once");
+    let now = game.view();
     assert!(now.contains(A) && now.contains(B) && now.len() == 2);
     assert_eq!(now.fresh().len(), 1);
     assert_eq!((now.fresh()[0].tile, now.fresh()[0].lon, now.fresh()[0].lat), (B, 139.8, -3.9));
@@ -146,22 +146,74 @@ fn a_tile_that_arrives_is_taken_in_once_and_grounds_made_before_it_do_not_see_it
 
     // the rover drove on while the ground was built: the place of the arrival moves, for that tile only
     install(&store, &dir, C, 64, 64, &flat(90));
-    assert_eq!(store.take_in(139.8, -3.9), vec![C]);
-    store.reanchor(&[B], 139.801, -3.89);
-    let moved: Vec<(TileId, f64, f64)> = store.view().fresh().iter().map(|f| (f.tile, f.lon, f.lat)).collect();
+    assert_eq!(game.take_in(139.8, -3.9), vec![C]);
+    game.reanchor(&[B], 139.801, -3.89);
+    let moved: Vec<(TileId, f64, f64)> = game.view().fresh().iter().map(|f| (f.tile, f.lon, f.lat)).collect();
     assert!(moved.contains(&(B, 139.801, -3.89)) && moved.contains(&(C, 139.8, -3.9)), "{:?}", moved);
-    assert!(store.view().contains(B) && store.view().contains(C));
+    assert!(game.view().contains(B) && game.view().contains(C));
+
+    // another game that begins (a new one being prepared beside this one) is made from every tile that is here, none of
+    // them an arrival, and it changes nothing of this game's set
+    let kept = game.view();
+    let next = GameTiles::begin(&store);
+    assert!(next.view().contains(C) && next.view().fresh().is_empty());
+    assert!(next.take_in(139.8, -3.9).is_empty());
+    next.reanchor(&[B, C], 1.0, 1.0);
+    assert!(Arc::ptr_eq(&kept, &game.view()), "preparing another game leaves this one's ground as it was");
 
     // an arrival that is far behind the rover is forgotten: a ground made from now on has the tile in full
-    assert!(store.take_in(139.8, -3.9 + 0.1).is_empty());
-    assert!(store.view().fresh().is_empty() && store.view().contains(B) && store.view().contains(C));
-    store.reanchor(&[B], 1.0, 1.0);
-    assert!(store.view().fresh().is_empty());
+    assert!(game.take_in(139.8, -3.9 + 0.1).is_empty());
+    assert!(game.view().fresh().is_empty() && game.view().contains(B) && game.view().contains(C));
+    // a ground built from that set that the rover would drive on without B, though, has B arrive at the rover again
+    game.reanchor(&[B], 1.0, 1.0);
+    assert_eq!(game.view().fresh().iter().map(|f| (f.tile, f.lon, f.lat)).collect::<Vec<_>>(), vec![(B, 1.0, 1.0)]);
 
-    // a game that begins is made from every tile that is here, none of them an arrival
-    store.begin_game();
-    assert!(store.view().contains(C) && store.view().fresh().is_empty());
-    assert!(store.take_in(139.8, -3.9).is_empty());
+    // the ground the simulation moves by itself: the tiles the ground under the rover lacks count from where the rover is,
+    // those it has stay as they are
+    let have = TileSet::from_parts(vec![A, C], vec![Fresh { tile: C, lon: 139.8, lat: -3.9 }]);
+    let at = game.view_at(Some(&have), 138.5, -4.5);
+    let fresh: Vec<(TileId, f64, f64)> = at.fresh().iter().map(|f| (f.tile, f.lon, f.lat)).collect();
+    assert_eq!(fresh, vec![(B, 138.5, -4.5)]);
+    assert_eq!(at.weight(B, 138.5, -4.5), 0.0);
+    assert!(Arc::ptr_eq(&at, &game.view()), "the game keeps that place");
+    assert!(Arc::ptr_eq(&game.view_at(Some(&have), 138.5, -4.5), &at), "and nothing changes when it is asked again");
+    assert!(Arc::ptr_eq(&game.view_at(None, 0.0, 0.0), &at), "a ground without imagery says nothing");
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_saved_game_goes_on_with_the_tiles_it_was_saved_with_and_tiles_that_came_since_arrive_at_the_rover() {
+    if !jxl::tools_available() {
+        eprintln!("skipped: cjxl/djxl missing");
+        return;
+    }
+    let dir = scratch("resume_tiles");
+    let store = Arc::new(CtxStore::new(&dir));
+    install(&store, &dir, A, 64, 64, &flat(100));
+    install(&store, &dir, C, 64, 64, &flat(90));
+    // saved: made from A and C, with C an arrival not yet in full at the place it came at
+    let saved = TileSet::from_parts(vec![A, C], vec![Fresh { tile: C, lon: 139.9, lat: -4.1 }]);
+    // since the save, B came near the rover, a tile far away came too, and C was deleted
+    install(&store, &dir, B, 64, 64, &flat(160));
+    let far = TileId { lon0: -100, lat0: 0 };
+    install(&store, &dir, far, 64, 64, &flat(120));
+    fs::remove_dir_all(store.tile_dir(C)).unwrap();
+    let (game, gone) = GameTiles::resume(&store, &saved, 137.9, -4.05);
+    let v = game.view();
+    assert_eq!(gone, vec![C], "a tile of the saved ground that is no longer here is told about");
+    assert!(v.contains(A) && v.contains(B) && !v.contains(C) && !v.contains(far));
+    let fresh: Vec<(TileId, f64, f64)> = v.fresh().iter().map(|f| (f.tile, f.lon, f.lat)).collect();
+    assert_eq!(fresh, vec![(B, 137.9, -4.05)], "B arrives at the rover, not under it");
+    assert_eq!(v.weight(B, 137.9, -4.05), 0.0);
+
+    // C is back: the saved arrival keeps its place, and B (here now, within reach of the rover) arrives at the rover
+    install(&store, &dir, C, 64, 64, &flat(90));
+    let (game, gone) = GameTiles::resume(&store, &saved, 139.9, -4.1);
+    assert!(gone.is_empty());
+    let v = game.view();
+    assert!(v.contains(A) && v.contains(C) && v.contains(B) && !v.contains(far));
+    let fresh: Vec<(TileId, f64, f64)> = v.fresh().iter().map(|f| (f.tile, f.lon, f.lat)).collect();
+    assert_eq!(fresh, vec![(C, 139.9, -4.1), (B, 139.9, -4.1)]);
     fs::remove_dir_all(&dir).ok();
 }
 
@@ -182,24 +234,24 @@ fn a_tile_that_is_ready_far_from_the_rover_waits_until_the_rover_is_near_and_dis
         return;
     }
     let dir = scratch("take_in_far");
-    let store = CtxStore::new(&dir);
+    let store = Arc::new(CtxStore::new(&dir));
     install(&store, &dir, A, 64, 64, &flat(100));
-    store.begin_game();
+    let game = GameTiles::begin(&store);
     // something else finished a tile on the other side of the planet (a download of presets runs beside the game)
     let far = TileId { lon0: -100, lat0: 0 };
     install(&store, &dir, far, 64, 64, &flat(120));
-    assert!(store.take_in(138.0, -6.0).is_empty(), "a tile a hundred degrees away is no reason to build the ground again");
-    assert!(!store.view().contains(far) && store.view().fresh().is_empty());
+    assert!(game.take_in(138.0, -6.0).is_empty(), "a tile a hundred degrees away is no reason to build the ground again");
+    assert!(!game.view().contains(far) && game.view().fresh().is_empty());
     // a tile at the edge of the range is taken in, one beyond it is not
     let (edge, beyond) = (TileId { lon0: 144, lat0: -8 }, TileId { lon0: 148, lat0: -8 });
     install(&store, &dir, edge, 64, 64, &flat(110));
     install(&store, &dir, beyond, 64, 64, &flat(130));
     // the rover is 25 km west of the tile `edge` (144 to 148 degrees east): that one is within range, `beyond` (148 to 152) is not
     let (lon, lat) = destination(144.0, -6.0, 270.0, 25_000.0);
-    assert_eq!(store.take_in(lon, lat), vec![edge], "the tile that is 25 km away is taken in, the one that is 4 degrees farther is not");
+    assert_eq!(game.take_in(lon, lat), vec![edge], "the tile that is 25 km away is taken in, the one that is 4 degrees farther is not");
     // the rover comes near the one that waited, and a tile that has been waiting is taken in like any other
-    assert_eq!(store.take_in(-98.0, 2.0), vec![far]);
-    assert!(store.view().contains(far) && store.view().contains(edge) && !store.view().contains(beyond));
+    assert_eq!(game.take_in(-98.0, 2.0), vec![far]);
+    assert!(game.view().contains(far) && game.view().contains(edge) && !game.view().contains(beyond));
     fs::remove_dir_all(&dir).ok();
 }
 

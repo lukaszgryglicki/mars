@@ -426,9 +426,13 @@ impl Units {
     }
 
     pub fn parts(&self, q: Quantity, si: f64) -> Shown {
+        self.parts_sig(q, si, self.def(q).sig as usize)
+    }
+
+    /// As `parts`, with `sig` significant digits instead of the unit's own (a reading whose slow change must show).
+    pub fn parts_sig(&self, q: Quantity, si: f64, sig: usize) -> Shown {
         let d = self.def(q);
         let v = d.conv.apply(si);
-        let sig = d.sig as usize;
         if !v.is_finite() {
             let text = if matches!(d.conv, Conv::Ratio) { "flat".to_string() } else { sig_text(v, sig) };
             return Shown { text, unit: d.symbol.to_string() };
@@ -464,6 +468,10 @@ impl Units {
 
     pub fn fmt(&self, q: Quantity, si: f64) -> String {
         self.parts(q, si).joined()
+    }
+
+    pub fn fmt_sig(&self, q: Quantity, si: f64, sig: usize) -> String {
+        self.parts_sig(q, si, sig).joined()
     }
 
     /// Scale and symbol for a chart axis whose largest magnitude is `max_si` (one prefix for the whole axis).

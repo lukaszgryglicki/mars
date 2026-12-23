@@ -1,0 +1,1297 @@
+//! The view from a relay orbiter: the rover's cameras, every mode of them, looking down on Mars from orbit and out into space.
+//!
+//! Mars is the reference ellipsoid with the relief of the elevation model on it, ray-marched from the orbiter for each pixel,
+//! so that it is seen in 3D as from a high mountain: the planet curves away to its limb, a volcano or a canyon wall stands up
+//! against the limb and its shading, and the ground is lit by the Sun through the dust of the air, with a soft terminator. The
+//! air shows as a glowing layer over the limb (dust, and a thin high haze of ice), it veils the ground more the more slanting
+//! the view, and storms of dust and clouds of ice (the aphelion belt, the polar hoods, the clouds of the volcanoes; from the
+//! same weather as the rover's sky) drift over it. The ground is made from the finest data that covers each pixel: the 3D ground
+//! around the rover for the closest looks, windows of the global rasters at the place the camera looks at closely (and those
+//! around the rover), and the whole-planet map. Mars hides the stars, the Sun and the other bodies behind it; the rest of the
+//! sky is that of open space, drawn as the rover's is (the bodies with maps as discs with a face).
+
+use crate::astro::{enu, ltst_hours, surface_radius, Astro, Enu, BODY_SUN, MARS_A};
+use crate::bodies::Library;
+use crate::chaos::Chaos;
+use crate::clock::et_from_unix;
+use crate::comms::{RelaySight, RELAY2_NAME, RELAY_NAME};
+use crate::env::{cloud_state, declination, dust_tau, thermal_day, Site, SkyState, ThermalParams, P_DATUM};
+use crate::globe;
+use crate::mapview::{local_elevation_colour, slope_colour};
+use crate::orbiter::Fix;
+use crate::overview::Overview;
+use crate::region::Region;
+use crate::render::{analysis_sky, band_of, hillshade, ironbow, lum, rainbow, tone, CamMode, Image, Settings, NIGHT_SKY_RADIANCE};
+use crate::sky::{mix3, tint, Point, Projector, Rgb, SkyBody, SkyModel};
+use crate::stars::{MilkyWay, StarCatalog};
+use crate::terrain::{Terrain, LEVELS};
+use crate::util::*;
+use rayon::prelude::*;
+
+/// The highest ground of Mars stands less than this far above the equatorial radius (Olympus Mons, 21.9 km over the datum).
+const RELIEF_TOP_KM: f64 = 22.5;
+/// Above this height the air is too thin to be seen against space.
+const AIR_TOP_KM: f64 = 120.0;
+/// The scale height of the dusty lower air (km), and how much longer a path that grazes the planet is than one straight down
+/// through the air (the Chapman factor of a grazing ray, sqrt(2 pi R / H)).
+const DUST_H_KM: f64 = 11.1;
+const GRAZE: f64 = 43.8;
+/// The high haze of water ice that shows as a thin layer detached from the limb: its height and its thickness (km) and its
+/// optical depth along a grazing line of sight.
+const ICE_HAZE_KM: f64 = 45.0;
+const ICE_HAZE_W_KM: f64 = 6.0;
+const ICE_HAZE_TAU: f64 = 0.35;
+/// The steepest relief that the march allows for between two looks at the ground (rise over run): a step never jumps a hill.
+const SLOPE_GUARD: f64 = 0.6;
+/// The slopes warm and cool the ground fully once the Sun is this high over flat ground (sine of its elevation); towards the
+/// terminator their effect fades out with the sunlight.
+const SLOPE_SUN_MU: f32 = 0.3;
+const MAX_MARCH: usize = 700;
+/// The weather of the whole planet is worked out on a grid of this many degrees.
+const WEATHER_DEG: f64 = 2.0;
+const WNX: usize = 180;
+const WNY: usize = 90;
+
+/// The dust, the clouds and the light of the whole planet at one moment, on a coarse grid: what the orbiter's cameras see of
+/// the weather that the rover lives in (`env::dust_tau` and `env::cloud_state` at each place).
+pub struct Weather {
+    pub unix: f64,
+    /// Unit vector to the Sun in the body-fixed frame.
+    pub sun_bf: V3,
+    pub ls_deg: f64,
+    pub sun_au: f64,
+    /// Per cell: dust opacity, cloud cover, cloud opacity and cloud height (m above the ground).
+    cells: Vec<[f32; 4]>,
+    /// The mean dust opacity of the planet.
+    pub mean_tau: f32,
+}
+
+impl Weather {
+    pub fn new(astro: &Astro, chaos: &Chaos, unix: f64, overview: Option<&Overview>) -> Option<Weather> {
+        let et = et_from_unix(unix);
+        let frame = astro.frame(et);
+        let sun_bf = frame.m.mulv(astro.mars_to(BODY_SUN, et)?).unit();
+        let ls = astro.ls_deg(et)?;
+        let my = astro.mars_date(unix, 0.0)?.year;
+        let sun_au = astro.sun_distance_au(et)?;
+        let cells: Vec<[f32; 4]> = (0..WNX * WNY)
+            .into_par_iter()
+            .map(|k| {
+                let (lon, lat) = (-180.0 + ((k % WNX) as f64 + 0.5) * WEATHER_DEG, -90.0 + ((k / WNX) as f64 + 0.5) * WEATHER_DEG);
+                let alt_m = overview.map_or(0.0, |o| o.elevation(lon, lat) as f64);
+                let site = Site { lon, lat, alt_m };
+                let sun_el = enu(lon, lat).u.dot(sun_bf).clamp(-1.0, 1.0).asin();
+                let sky = SkyState { unix, sun_el, sun_az: 0.0, ltst_h: ltst_hours(sun_bf, lon), ls_deg: ls, sun_au, mars_year: my, moon_lux: 0.0 };
+                let tau = dust_tau(&site, ls, my, unix, chaos);
+                let c = cloud_state(&site, &sky, tau, chaos);
+                [tau, c.cover, c.tau, c.base_m]
+            })
+            .collect();
+        // the mean over the area of the planet (the cells near the poles are small)
+        let (mut sum, mut wsum) = (0.0f64, 0.0f64);
+        for (k, c) in cells.iter().enumerate() {
+            let w = ((-90.0 + ((k / WNX) as f64 + 0.5) * WEATHER_DEG) * DEG).cos();
+            sum += c[0] as f64 * w;
+            wsum += w;
+        }
+        Some(Weather { unix, sun_bf, ls_deg: ls, sun_au, cells, mean_tau: (sum / wsum.max(1e-9)) as f32 })
+    }
+
+    /// The weather of a place, bilinear between the cells (round the planet in longitude).
+    pub fn at(&self, lon: f64, lat: f64) -> [f32; 4] {
+        let gx = (wrap180(lon) + 180.0) / WEATHER_DEG - 0.5;
+        let gy = ((lat.clamp(-90.0, 90.0) + 90.0) / WEATHER_DEG - 0.5).clamp(0.0, (WNY - 1) as f64);
+        let (x0, y0) = (gx.floor(), gy.floor());
+        let (fx, fy) = ((gx - x0) as f32, (gy - y0) as f32);
+        let (x0, y0) = (x0 as i64, y0 as usize);
+        let y1 = (y0 + 1).min(WNY - 1);
+        let cell = |x: i64, y: usize| self.cells[y * WNX + x.rem_euclid(WNX as i64) as usize];
+        let (a, b, c, d) = (cell(x0, y0), cell(x0 + 1, y0), cell(x0, y1), cell(x0 + 1, y1));
+        [0, 1, 2, 3].map(|k| lerp(lerp(a[k], b[k], fx), lerp(c[k], d[k], fx), fy))
+    }
+}
+
+/// The surface temperature of Mars at every latitude and local time of a season (`env::thermal_day` for a few thermal
+/// inertias and albedos), for the thermal cameras of the orbiters, which see the morning, the afternoon and the night of the
+/// planet in one picture.
+pub struct ThermalTable {
+    pub ls_deg: f64,
+    pub tau: f32,
+    /// [latitude row][inertia][albedo][hour]
+    rows: Vec<[[[f32; HOURS]; 2]; 3]>,
+    /// The frost point of the air at the datum (K): ground at it is under frost of CO2.
+    pub t_frost: f32,
+}
+
+const HOURS: usize = 48;
+const LAT_STEP: f64 = 5.0;
+const LAT_ROWS: usize = 37;
+const TABLE_TI: [f32; 3] = [60.0, 200.0, 600.0];
+const TABLE_ALB: [f32; 2] = [0.12, 0.30];
+
+impl ThermalTable {
+    pub fn new(ls_deg: f64, sun_au: f64, tau: f32) -> ThermalTable {
+        let decl = declination(ls_deg);
+        let solved: Vec<Vec<f32>> = (0..LAT_ROWS * 6)
+            .into_par_iter()
+            .map(|k| {
+                let (row, ti, alb) = (k / 6, (k % 6) / 2, k % 2);
+                let p = ThermalParams { lat_deg: (-90.0 + row as f64 * LAT_STEP).clamp(-89.5, 89.5), decl, r_au: sun_au, tau: tau as f64, albedo: TABLE_ALB[alb] as f64, ti: TABLE_TI[ti] as f64, pressure: P_DATUM, hour_now: 0.0, ice: 0.0 };
+                thermal_day(&p, HOURS)
+            })
+            .collect();
+        let mut rows = vec![[[[0.0f32; HOURS]; 2]; 3]; LAT_ROWS];
+        for (k, day) in solved.iter().enumerate() {
+            let (row, ti, alb) = (k / 6, (k % 6) / 2, k % 2);
+            rows[row][ti][alb].copy_from_slice(day);
+        }
+        ThermalTable { ls_deg, tau, rows, t_frost: crate::env::frost_point_k(P_DATUM) as f32 }
+    }
+
+    /// The temperature (K) of ground of an albedo and a thermal inertia at a latitude, at the hour angle `h` of the Sun there
+    /// (radians, 0 at noon).
+    pub fn at(&self, lat: f64, h: f64, albedo: f32, ti: f32) -> f32 {
+        let gy = ((lat + 90.0) / LAT_STEP).clamp(0.0, (LAT_ROWS - 1) as f64);
+        let y0 = (gy.floor() as usize).min(LAT_ROWS - 2);
+        let fy = (gy - y0 as f64) as f32;
+        let gh = (h + std::f64::consts::PI).rem_euclid(TAU) / TAU * HOURS as f64;
+        let h0 = gh.floor() as usize % HOURS;
+        let (h1, fh) = ((h0 + 1) % HOURS, (gh - gh.floor()) as f32);
+        let lti = ti.clamp(TABLE_TI[0], TABLE_TI[2]).ln();
+        let (i0, fi) = if lti <= TABLE_TI[1].ln() { (0, (lti - TABLE_TI[0].ln()) / (TABLE_TI[1].ln() - TABLE_TI[0].ln())) } else { (1, (lti - TABLE_TI[1].ln()) / (TABLE_TI[2].ln() - TABLE_TI[1].ln())) };
+        let fa = ((albedo - TABLE_ALB[0]) / (TABLE_ALB[1] - TABLE_ALB[0])).clamp(-0.5, 1.5);
+        let row = |y: usize| {
+            let at_ti = |i: usize| {
+                let day = |a: usize| lerp(self.rows[y][i][a][h0], self.rows[y][i][a][h1], fh);
+                day(0) + (day(1) - day(0)) * fa
+            };
+            lerp(at_ti(i0), at_ti(i0 + 1), fi)
+        };
+        lerp(row(y0), row(y0 + 1), fy).max(self.t_frost)
+    }
+}
+
+/// What the ground of Mars is made from: the finest source that has data for the size of a pixel there.
+pub struct Ground<'a> {
+    pub overview: Option<&'a Overview>,
+    /// Windows of the global rasters: around the place the camera looks at closely, and around the rover.
+    pub regions: Vec<&'a Region>,
+    /// The 3D ground around the rover, for the closest looks.
+    pub terrain: Option<&'a Terrain>,
+}
+
+#[derive(Clone, Copy)]
+enum Src<'a> {
+    Terrain(&'a Terrain),
+    Near(&'a Region),
+    Far(&'a Region),
+    Overview(&'a Overview),
+    Flat,
+}
+
+/// Linear albedo from the 8-bit colour of the Viking mosaic, as the map shows it.
+fn viking_albedo(c: [f32; 3]) -> [f32; 3] {
+    let lin = |v: f32| (v / 255.0).clamp(0.0, 1.0).powi(2) * 1.12;
+    [lin(c[0]), lin(c[1]), lin(c[2]) * 0.55]
+}
+
+const DEFAULT_ALBEDO: [f32; 3] = [0.25, 0.15, 0.09];
+
+impl<'a> Ground<'a> {
+    fn pick(&self, lon: f64, lat: f64, fp_m: f64) -> Src<'a> {
+        if fp_m <= 25.0 {
+            if let Some(t) = self.terrain {
+                let (x, y) = t.gen.world.to_xy(lon, lat);
+                if t.levels[LEVELS - 1].covers(x, y) {
+                    return Src::Terrain(t);
+                }
+            }
+        }
+        if fp_m <= 600.0 {
+            if let Some(r) = self.regions.iter().find(|r| r.dem_near.contains(lon, lat)) {
+                return Src::Near(r);
+            }
+        }
+        if fp_m <= 2500.0 {
+            if let Some(r) = self.regions.iter().find(|r| r.dem_far.contains(lon, lat)) {
+                return Src::Far(r);
+            }
+        }
+        self.overview.map_or(Src::Flat, Src::Overview)
+    }
+
+    fn native_m(src: Src) -> f64 {
+        match src {
+            Src::Terrain(_) => 0.5,
+            Src::Near(_) => 200.0,
+            Src::Far(_) => 800.0,
+            Src::Overview(_) => 7400.0,
+            Src::Flat => 10_000.0,
+        }
+    }
+
+    fn height(src: Src, lon: f64, lat: f64) -> f64 {
+        let v = match src {
+            Src::Terrain(t) => {
+                let (x, y) = t.gen.world.to_xy(lon, lat);
+                t.height(x, y)
+            }
+            Src::Near(r) => r.dem_near.sample(0, lon, lat),
+            Src::Far(r) => r.dem_far.sample(0, lon, lat),
+            Src::Overview(o) => o.elevation(lon, lat),
+            Src::Flat => 0.0,
+        };
+        if v.is_finite() {
+            v as f64
+        } else {
+            0.0
+        }
+    }
+
+    fn albedo(&self, src: Src, lon: f64, lat: f64) -> [f32; 3] {
+        let from_layer = |l: Option<&crate::region::Layer>| {
+            let l = l?;
+            let c = [l.sample(0, lon, lat), l.sample(1, lon, lat), l.sample(2, lon, lat)];
+            c.iter().all(|v| v.is_finite()).then(|| viking_albedo(c))
+        };
+        let found = match src {
+            Src::Terrain(t) => {
+                let (x, y) = t.gen.world.to_xy(lon, lat);
+                Some(t.sample(x, y).albedo)
+            }
+            Src::Near(r) => from_layer(r.rgb_near.as_ref()),
+            Src::Far(r) => from_layer(r.rgb_far.as_ref()),
+            _ => None,
+        };
+        found.or_else(|| self.overview.and_then(|o| o.colour(lon, lat)).map(viking_albedo)).unwrap_or(DEFAULT_ALBEDO)
+    }
+
+    /// The brightness (0..1, as the map layers show it) of the daytime or the night-time infrared mosaic, 0 without data.
+    fn infrared(&self, src: Src, night: bool, lon: f64, lat: f64) -> f32 {
+        let pick = |r: &Region, near: bool| -> Option<f32> {
+            let l = match (night, near) {
+                (true, true) => r.night_near.as_ref(),
+                (true, false) => r.night_far.as_ref(),
+                (false, true) => r.day_near.as_ref(),
+                (false, false) => r.day_far.as_ref(),
+            }?;
+            Some(l.sample(0, lon, lat)).filter(|v| v.is_finite())
+        };
+        let v = match src {
+            Src::Near(r) => pick(r, true),
+            Src::Far(r) => pick(r, false),
+            _ => None,
+        }
+        .or_else(|| self.overview.and_then(|o| o.infrared(night, lon, lat)));
+        v.map_or(0.0, |v| ((v - 30.0) / 205.0).clamp(0.0, 1.0).powf(0.9))
+    }
+
+    /// The thermal inertia of the ground: from the 3D ground where it is used, else from its brightness (bright dust holds
+    /// little heat, dark sand and rock more), as the terrain makes it.
+    fn inertia(src: Src, lon: f64, lat: f64, alb: [f32; 3]) -> f32 {
+        if let Src::Terrain(t) = src {
+            let (x, y) = t.gen.world.to_xy(lon, lat);
+            return t.sample(x, y).ti;
+        }
+        (420.0 - 1100.0 * (lum(alb) - 0.1)).clamp(40.0, 700.0)
+    }
+}
+
+/// Where a body-fixed point is: longitude, latitude (degrees) and its distance from the centre of Mars (km).
+fn lonlat(q: V3) -> (f64, f64, f64) {
+    let r = q.norm();
+    (q.y.atan2(q.x) / DEG, (q.z / r).clamp(-1.0, 1.0).asin() / DEG, r)
+}
+
+/// The radius of the ground (km) at a place with a height (m).
+fn ground_r(lat: f64, h_m: f64) -> f64 {
+    (surface_radius(lat) + h_m) / 1000.0
+}
+
+/// The nearer meeting of the ray `p + d t` (d a unit vector) with a sphere of radius `r` round the centre, as the distances
+/// at which it enters and leaves it; None when it misses it or it is wholly behind.
+fn sphere(p: V3, d: V3, r: f64) -> Option<(f64, f64)> {
+    let b = p.dot(d);
+    let disc = b * b - (p.dot(p) - r * r);
+    if disc < 0.0 {
+        return None;
+    }
+    let s = disc.sqrt();
+    let (t0, t1) = (-b - s, -b + s);
+    (t1 > 0.0).then_some((t0.max(0.0), t1))
+}
+
+/// What a ray of a pixel meets.
+#[derive(Clone, Copy)]
+struct Cast {
+    /// The ground: distance (km), place, height (m), the normal in the frame of the place (east, north, up), its frame and
+    /// the size of a pixel there (m).
+    hit: Option<GroundHit>,
+    /// The ray misses the ground: how near it passes over it (km above the ellipsoid) and where.
+    limb: Option<(f64, f64, f64, V3)>,
+}
+
+#[derive(Clone, Copy)]
+struct GroundHit {
+    t_km: f64,
+    lon: f64,
+    lat: f64,
+    h_m: f64,
+    n_local: [f32; 3],
+    n_bf: V3,
+    up: V3,
+    fp_m: f64,
+}
+
+/// The ray of a pixel against the ground: marched through the shell of the relief in steps that no hill of `SLOPE_GUARD`
+/// can hide between, and the crossing found by halving.
+fn cast(ground: &Ground, p: V3, d: V3, px_ang: f64) -> Cast {
+    let r_top = MARS_A / 1000.0 + RELIEF_TOP_KM;
+    let limb = || {
+        let tc = -p.dot(d);
+        if tc <= 0.0 {
+            return None;
+        }
+        let c = p + d * tc;
+        let (lon, lat, r) = lonlat(c);
+        let z = r - surface_radius(lat) / 1000.0;
+        (z < AIR_TOP_KM).then_some((z, lon, lat, c * (1.0 / r)))
+    };
+    let Some((t0, t1)) = sphere(p, d, r_top) else { return Cast { hit: None, limb: limb() } };
+    let gap_at = |t: f64| -> (f64, f64, f64, f64, f64) {
+        let q = p + d * t;
+        let (lon, lat, r) = lonlat(q);
+        let fp = (px_ang * t * 1000.0).max(0.01);
+        let src = ground.pick(lon, lat, fp);
+        let h = Ground::height(src, lon, lat);
+        (r - ground_r(lat, h), lon, lat, h, fp)
+    };
+    let mut t = t0;
+    let mut prev = t;
+    let mut hit = None;
+    for _ in 0..MAX_MARCH {
+        let (gap, ..) = gap_at(t);
+        if gap <= 0.0 {
+            // halve between the last point above the ground and this one
+            let (mut a, mut b) = (prev, t);
+            for _ in 0..24 {
+                let m = 0.5 * (a + b);
+                if gap_at(m).0 > 0.0 {
+                    a = m;
+                } else {
+                    b = m;
+                }
+                if b - a < 1e-6 {
+                    break;
+                }
+            }
+            hit = Some(b);
+            break;
+        }
+        let q = (p + d * t).unit();
+        let mu = -q.dot(d);
+        let fp_km = px_ang * t;
+        let step = (gap / (mu.max(0.0) + SLOPE_GUARD * (1.0 - mu * mu).max(0.0).sqrt())).max(0.5 * fp_km).max(1e-5);
+        prev = t;
+        t += step;
+        if t > t1 {
+            break;
+        }
+    }
+    let Some(t) = hit else { return Cast { hit: None, limb: limb() } };
+    let (_, lon, lat, h, fp) = gap_at(t);
+    let src = ground.pick(lon, lat, fp);
+    // the slope over the size of a pixel, and never finer than the data
+    let dm = fp.max(Ground::native_m(src));
+    let (dl, dp) = (dm / (M_PER_DEG * (lat * DEG).cos().abs().max(0.02)), dm / M_PER_DEG);
+    let hx = (Ground::height(src, lon + dl, lat) - Ground::height(src, lon - dl, lat)) / (2.0 * dm);
+    let hy = (Ground::height(src, lon, (lat + dp).min(90.0)) - Ground::height(src, lon, (lat - dp).max(-90.0))) / (2.0 * dm);
+    let nl = V3::new(-hx, -hy, 1.0).unit();
+    let e = enu(lon, lat);
+    let n_bf = (e.e * nl.x + e.n * nl.y + e.u * nl.z).unit();
+    Cast { hit: Some(GroundHit { t_km: t, lon, lat, h_m: h, n_local: [nl.x as f32, nl.y as f32, nl.z as f32], n_bf, up: e.u, fp_m: fp }), limb: None }
+}
+
+/// How a camera band sees the ground and the air: the albedo of the ground in it, and how much more or less the dust, the
+/// clouds and the gas of the air show in it than in visible light.
+#[derive(Clone, Copy)]
+struct Look {
+    mode: CamMode,
+    dust: f64,
+    cloud: f32,
+    gas: f32,
+}
+
+impl Look {
+    fn of(mode: CamMode) -> Look {
+        match mode {
+            CamMode::Nir => Look { mode, dust: 0.5, cloud: 0.6, gas: 0.2 },
+            CamMode::Uv => Look { mode, dust: 1.8, cloud: 1.6, gas: 6.0 },
+            _ => Look { mode, dust: 1.0, cloud: 1.0, gas: 1.0 },
+        }
+    }
+
+    fn albedo(&self, a: [f32; 3]) -> [f32; 3] {
+        match self.mode {
+            CamMode::Nir => {
+                let r = (1.35 * a[0]).min(0.9);
+                [r, r, r]
+            }
+            CamMode::Uv => {
+                let u = (0.28 * a[2] + 0.02).min(0.5);
+                [u, u, u]
+            }
+            _ => a,
+        }
+    }
+
+    /// Radiance (cd/m^2) in this band of a colour of the air or of a cloud.
+    fn colour(&self, c: Rgb) -> Rgb {
+        match self.mode {
+            CamMode::Nir => {
+                let y = lum(c) * 0.9;
+                [y, y, y]
+            }
+            CamMode::Uv => {
+                let y = lum(c) * 0.7;
+                [y * 0.8, y * 0.9, y]
+            }
+            _ => c,
+        }
+    }
+}
+
+const DUST_COL: Rgb = [0.95, 0.68, 0.46];
+const ICE_COL: Rgb = [0.80, 0.86, 1.0];
+const GAS_COL: Rgb = [0.25, 0.45, 1.0];
+/// The optical depth of the gas of the air straight down at the datum in visible light (Rayleigh scattering, tiny on Mars).
+const GAS_TAU: f64 = 0.006;
+const CLOUD_COL: Rgb = [1.0, 0.98, 0.96];
+
+/// Everything that the picture of an orbiter is made from.
+pub struct OrbitScene<'a> {
+    pub fix: &'a Fix,
+    /// The frame of the place under the orbiter (east, north, up): the camera turns in it, as the rover's in its own.
+    pub enu: Enu,
+    /// The sky of open space at the orbiter (`SkyModel::space`), in that frame.
+    pub sky: &'a SkyModel,
+    pub stars: Option<&'a StarCatalog>,
+    pub milky: Option<&'a MilkyWay>,
+    pub bodies: Option<&'a Library>,
+    /// The other relay orbiter, as a point of light when it is in view and lit.
+    pub relay: Vec<Point>,
+    pub ground: Ground<'a>,
+    pub weather: &'a Weather,
+    pub thermal: &'a ThermalTable,
+    pub seed: u32,
+}
+
+/// The camera of an orbiter: where it looks in the frame of the place under it (azimuth clockwise from north, elevation up
+/// from the horizontal, -90 straight down) and its horizontal field of view (radians).
+#[derive(Clone, Copy, Debug)]
+pub struct OrbitCam {
+    pub yaw: f64,
+    pub pitch: f64,
+    pub fov: f64,
+}
+
+/// The value of a pixel: the ground's (`ground`), or the glow of the air in front of the sky and how much of the sky it
+/// lets through.
+#[derive(Clone, Copy)]
+struct Px {
+    v: [f32; 3],
+    ground: bool,
+    trans: f32,
+    depth: f32,
+    /// Luminance of the ground in visible light (cd/m^2), for the exposure.
+    seen: f32,
+    h: f32,
+    /// The normal of the ground in the frame of its place (east, north, up).
+    n: [f32; 3],
+    lit: bool,
+}
+
+impl OrbitScene<'_> {
+    fn to_bf(&self, d: V3) -> V3 {
+        (self.enu.e * d.x + self.enu.n * d.y + self.enu.u * d.z).unit()
+    }
+
+    fn e_top(&self) -> f64 {
+        self.sky.e_top as f64
+    }
+
+    /// Light falling on the ground of a hit (lux): the Sun through the dust, the glow of the dusty sky, and twilight past the
+    /// terminator; and how high the Sun is there.
+    fn ground_light(&self, g: &GroundHit, tau: f64, look: &Look) -> (f64, f64, f64) {
+        let s = self.fix.sun;
+        let mu_flat = g.up.dot(s);
+        let mu = g.n_bf.dot(s);
+        let e = self.e_top();
+        let up = smoothstep(-0.02, 0.03, mu_flat as f32) as f64;
+        let direct = e * mu.max(0.0) * up * (-0.4 * tau * look.dust / mu_flat.max(0.05)).exp();
+        let sky = e * mu_flat.max(0.0) * (0.08 + 0.3 * (1.0 - (-tau * look.dust / 1.1).exp()));
+        // what the dusty air scatters past the terminator (`env::flux_down`)
+        let twilight = if mu_flat <= 0.05 { 12.0 * crate::sky::LM_PER_W * (mu_flat.min(0.0) * 25.0).exp() * (-0.1 * tau).exp() } else { 0.0 };
+        (direct, sky + twilight, mu_flat)
+    }
+
+    /// The radiance of the ground of a hit seen from the orbiter in a band, after the air and the clouds in between.
+    fn light_ground(&self, g: &GroundHit, d: V3, alb: [f32; 3], look: &Look) -> Rgb {
+        let w = self.weather.at(g.lon, g.lat);
+        let tau = w[0] as f64;
+        let (direct, diffuse, mu_flat) = self.ground_light(g, tau, look);
+        let sun_col = mix3(tint(1.0, 0.62, 0.36), tint(1.0, 0.93, 0.84), smoothstep(0.0, 0.5, mu_flat as f32));
+        let sky_col = tint(1.0, 0.74, 0.50);
+        let alb = look.albedo(alb);
+        let mut l = [0.0f32; 3];
+        for c in 0..3 {
+            l[c] = alb[c] / std::f32::consts::PI * (direct as f32 * sun_col[c] + diffuse as f32 * sky_col[c]);
+        }
+        // the air between the ground and space: it dims the ground the more the more slanting the view, and glows where the Sun
+        // lights it
+        let mu_v = (-d.dot(g.up)).max(0.05);
+        let t_dust = (-tau * look.dust * 0.6 / mu_v).exp() as f32;
+        let t_gas = (-GAS_TAU * look.gas as f64 / mu_v).exp() as f32;
+        let lit_air = smoothstep(-0.15, 0.2, mu_flat as f32);
+        let e = self.e_top() as f32 / std::f32::consts::PI * lit_air;
+        let dust = look.colour(DUST_COL);
+        let gas = look.colour(GAS_COL);
+        for c in 0..3 {
+            l[c] = l[c] * t_dust * t_gas + e * (0.18 * dust[c] * (1.0 - t_dust) + 0.5 * gas[c] * (1.0 - t_gas));
+        }
+        self.cloud_over(l, g.t_km, d, w, mu_v, look)
+    }
+
+    /// The clouds over a hit: a patchy layer at their height above the ground, its pattern drawn on the sphere, lit by the Sun
+    /// at that height (they shine a little after sunset below them).
+    fn cloud_over(&self, l: Rgb, t_ground: f64, d: V3, w: [f32; 4], mu_v: f64, look: &Look) -> Rgb {
+        let (cover, ctau, base) = (w[1], w[2], w[3] as f64);
+        if cover < 0.01 || ctau < 0.005 {
+            return l;
+        }
+        let p = self.fix.pos;
+        let rc = MARS_A / 1000.0 + base / 1000.0;
+        let t_c = sphere(p, d, rc).map_or(t_ground, |(t0, _)| t0.min(t_ground));
+        let q = p + d * t_c;
+        let u = q.unit();
+        let dens = self.cloud_density(u, cover);
+        if dens <= 0.0 {
+            return l;
+        }
+        let tc = (ctau * look.cloud * dens) as f64;
+        let trans = (-tc / mu_v.max(0.1)).exp() as f32;
+        let mu = u.dot(self.fix.sun);
+        let lit = smoothstep(-0.12, 0.08, mu as f32) * (0.15 + 0.85 * (mu.max(0.0) as f32).sqrt());
+        let lc = look.colour(CLOUD_COL);
+        let k = self.e_top() as f32 / std::f32::consts::PI * 0.62 * lit;
+        [0, 1, 2].map(|c| l[c] * trans + lc[c] * k * (1.0 - trans))
+    }
+
+    /// How much of the cloud cover is at a point of the sphere (0..1): a pattern of patches of a few tens to a few hundred km,
+    /// thicker where the cover is greater.
+    fn cloud_density(&self, u: V3, cover: f32) -> f32 {
+        let s = 3389.5 / 140.0;
+        let seed = self.seed;
+        let n = 0.5 * (fbm(u.x * s, u.y * s, 5, 0.55, seed ^ 0xC10D) + fbm(u.y * s + 31.7, u.z * s - 7.3, 5, 0.55, seed ^ 0xC10E));
+        let n = 0.5 + 0.5 * n;
+        let thr = 1.0 - cover * 1.05;
+        smoothstep(thr, thr + 0.3, n)
+    }
+
+    /// The glow of the air over the limb, for a ray that passes over the ground at the height `z` (km) at the place `up`, and
+    /// how much of what lies behind it gets through: dust thinning out with its scale height, the thin high haze of ice and the
+    /// gas, lit by the Sun at that place (and a little beyond the terminator, where the high air still sees it).
+    fn limb_glow(&self, z: f64, lon: f64, lat: f64, up: V3, look: &Look) -> (Rgb, f32, f64) {
+        let tau0 = self.weather.at(lon, lat)[0] as f64 * look.dust;
+        let tau_dust = tau0 * GRAZE * (-z / DUST_H_KM).exp();
+        let tau_ice = ICE_HAZE_TAU * (-((z - ICE_HAZE_KM) / ICE_HAZE_W_KM).powi(2)).exp() * look.cloud as f64;
+        let tau_gas = GAS_TAU * look.gas as f64 * GRAZE * (-z / DUST_H_KM).exp();
+        let mu = up.dot(self.fix.sun);
+        let lit = smoothstep(-0.25, 0.05, mu as f32);
+        let e = self.e_top() as f32 / std::f32::consts::PI * 0.35 * lit;
+        let (dust, ice, gas) = (look.colour(DUST_COL), look.colour(ICE_COL), look.colour(GAS_COL));
+        let a = |t: f64| (1.0 - (-t).exp()) as f32;
+        let glow = [0, 1, 2].map(|c| e * (dust[c] * a(tau_dust) + ice[c] * a(tau_ice) + gas[c] * a(tau_gas)));
+        (glow, (-(tau_dust + tau_ice + tau_gas)).exp() as f32, tau_dust + tau_ice)
+    }
+
+    /// The temperature (K) of the ground of a hit for the thermal camera, through the clouds (cold ice).
+    fn temperature(&self, g: &GroundHit, alb: [f32; 3], ti: f32, d: V3) -> f32 {
+        let s = self.fix.sun;
+        let hour = (ltst_hours(s, g.lon) - 12.0) * TAU / 24.0;
+        let a = (lum(alb) * 1.15).clamp(0.05, 0.45);
+        let t0 = self.thermal.at(g.lat, hour, a, ti);
+        // slopes that face the Sun are warmer by day, those turned away cooler, as much as the Sun warms the ground: flat ground
+        // keeps the temperature of the table, and the slopes fade into it towards the terminator
+        let mu_flat = g.up.dot(s);
+        let t = if mu_flat > 0.0 {
+            let q = (g.n_bf.dot(s).max(0.0) / mu_flat.max(1e-3)).clamp(0.0, 1.6) as f32;
+            let base = self.thermal.t_frost.max(t0 - 60.0);
+            let sloped = base + (t0 - base) * (0.35 + 0.65 * q);
+            lerp(t0, sloped, smoothstep(0.0, SLOPE_SUN_MU, mu_flat as f32))
+        } else {
+            t0
+        };
+        let w = self.weather.at(g.lon, g.lat);
+        let u = (self.fix.pos + d * g.t_km).unit();
+        let dens = self.cloud_density(u, w[1]);
+        let e = 1.0 - (-(w[2] * dens) as f64 * 0.5).exp() as f32;
+        lerp(t, 175.0, e).max(self.thermal.t_frost)
+    }
+
+    /// How much of the ground of a hit is under frost of CO2: where the ground is held at the frost point, with patches at
+    /// the edge.
+    fn frost(&self, g: &GroundHit, t: f32) -> f32 {
+        let f = smoothstep(self.thermal.t_frost + 4.0, self.thermal.t_frost + 0.5, t);
+        if f <= 0.0 || f >= 1.0 {
+            return f;
+        }
+        let u = enu(g.lon, g.lat).u * (3389.5 / 60.0);
+        let n = 0.5 + 0.5 * fbm(u.x + u.z, u.y - u.z, 4, 0.5, self.seed ^ 0xF205);
+        smoothstep(1.0 - f - 0.15, 1.0 - f + 0.15, n)
+    }
+
+    fn pixel(&self, proj: &Projector, i: usize, j: usize, px_ang: f64, look: &Look) -> Px {
+        let dl = proj.dir(i as f64 + 0.5, j as f64 + 0.5);
+        let d = self.to_bf(dl);
+        let c = cast(&self.ground, self.fix.pos, d, px_ang);
+        let mode = look.mode;
+        if let Some(g) = c.hit {
+            let src = self.ground.pick(g.lon, g.lat, g.fp_m);
+            let alb0 = self.ground.albedo(src, g.lon, g.lat);
+            let ti = Ground::inertia(src, g.lon, g.lat, alb0);
+            let temp = self.temperature(&g, alb0, ti, d);
+            let fr = self.frost(&g, temp);
+            let alb = if fr > 0.0 { mix3(alb0, crate::polar::FROST_RGB, fr) } else { alb0 };
+            let depth = (g.t_km * 1000.0) as f32;
+            let v = match mode {
+                CamMode::Thermal => [temp, 0.0, 0.0],
+                CamMode::ThermalTriple => [temp, self.ground.infrared(src, false, g.lon, g.lat), self.ground.infrared(src, true, g.lon, g.lat)],
+                CamMode::Radar => {
+                    let cos_i = (-g.n_bf.dot(d)).max(0.02) as f32;
+                    let rock = ((ti - 300.0) / 400.0).clamp(0.0, 1.0) * 0.6;
+                    let rough = 0.12 + (1.0 - g.n_local[2]).min(0.3) * 2.0;
+                    let ice = if fr > 0.5 { 0.6 } else { 0.0 };
+                    [(rough + 1.6 * rock) * cos_i.powf(1.2) + 0.8 * rock * rock + ice, 0.0, 0.0]
+                }
+                CamMode::Lidar => [g.t_km as f32, (-g.n_bf.dot(d)).max(0.0) as f32, 0.0],
+                CamMode::Elevation3d | CamMode::Slope3d => [g.h_m as f32, g.n_local[2], 0.0],
+                _ => self.light_ground(&g, d, alb, look),
+            };
+            let seen = if mode.is_light() { lum(v) } else { 0.0 };
+            let lit = g.up.dot(self.fix.sun) > 0.0;
+            return Px { v, ground: true, trans: 0.0, depth, seen, h: g.h_m as f32, n: g.n_local, lit };
+        }
+        let (glow, trans, tau) = match c.limb {
+            Some((z, lon, lat, up)) => self.limb_glow(z, lon, lat, up, look),
+            None => ([0.0; 3], 1.0, 0.0),
+        };
+        let v = match mode {
+            // cold space, and the air over the limb a little warmer
+            CamMode::Thermal | CamMode::ThermalTriple => [3.0 + 160.0 * (1.0 - (-0.3 * tau).exp() as f32), 0.0, 0.0],
+            CamMode::Radar | CamMode::Lidar => [0.0, 0.0, -1.0],
+            CamMode::Elevation3d | CamMode::Slope3d => analysis_sky(dl),
+            _ => glow,
+        };
+        Px { v, ground: false, trans, depth: f32::INFINITY, seen: if mode.is_light() { lum(glow) } else { 0.0 }, h: 0.0, n: [0.0, 0.0, 1.0], lit: false }
+    }
+
+    /// Whether Mars hides what lies at `dist_km` from the orbiter in the direction `d` (east, north, up).
+    pub fn hidden(&self, d: V3, dist_km: f64) -> bool {
+        hidden_from(self.fix.pos, self.to_bf(d), dist_km)
+    }
+}
+
+/// The mean radius of Mars (km), as the radio links take it.
+const MARS_MEAN_RADIUS_KM: f64 = 3389.5;
+
+/// Whether Mars (a sphere of its mean radius) is in the way from `p` (body-fixed, km) along the unit vector `d` to what lies at
+/// `dist_km`.
+pub fn hidden_from(p: V3, d: V3, dist_km: f64) -> bool {
+    match sphere(p, d, MARS_MEAN_RADIUS_KM) {
+        Some((t0, _)) => t0 > 0.0 && t0 < dist_km,
+        None => false,
+    }
+}
+
+/// Distances (km) of the bodies of a space sky that are near enough for Mars to stand behind them (its moons, the other
+/// orbiter); the others are as good as infinitely far.
+fn body_dist(sky: &SkyModel, name: &str, relay: &[(&'static str, f64)]) -> f64 {
+    if let Some((_, d)) = relay.iter().find(|(n, _)| *n == name) {
+        return *d;
+    }
+    sky.globes.iter().find(|g| g.name == name).map_or(f64::INFINITY, |g| g.dist_km)
+}
+
+/// The bodies of the sky that an orbiter sees (not behind Mars): the Sun, the lit moons, the planets and the smaller bodies, the
+/// other orbiter, then the named stars and the deep sky. `relay` is the other orbiter as a point and its distance.
+pub fn visible_bodies(sky: &SkyModel, fix: &Fix, e: &Enu, relay: &[(Point, f64)], cat: Option<&StarCatalog>) -> Vec<SkyBody> {
+    let to_bf = |d: V3| (e.e * d.x + e.n * d.y + e.u * d.z).unit();
+    let pts: Vec<Point> = relay.iter().map(|(p, _)| p.clone()).collect();
+    let dists: Vec<(&'static str, f64)> = relay.iter().map(|(p, d)| (p.name, *d)).collect();
+    let mut v: Vec<SkyBody> = sky.all_bodies(&pts).into_iter().filter(|b| !hidden_from(fix.pos, to_bf(b.dir), body_dist(sky, b.name, &dists))).collect();
+    if let Some(cat) = cat {
+        v.extend(sky.named_all(cat).into_iter().filter(|b| !hidden_from(fix.pos, to_bf(b.dir), f64::INFINITY)));
+    }
+    v
+}
+
+/// The other relay orbiter seen from one at `fix`: where it is (in the frame `e`), how far, and as what point of light.
+pub fn other_orbiter(sky: &SkyModel, fix: &Fix, other: &Fix, e: &Enu, other_is_polar: bool) -> Option<(Point, f64)> {
+    let rel = other.pos - fix.pos;
+    let range_km = rel.norm();
+    let dir = e.local(rel.unit());
+    let to_obs = (fix.pos - other.pos).unit();
+    let phase_deg = other.sun.dot(to_obs).clamp(-1.0, 1.0).acos() / DEG;
+    let name = if other_is_polar { RELAY2_NAME } else { RELAY_NAME };
+    let s = RelaySight { name, dir, range_km, phase_deg, sunlit: other.sunlit };
+    sky.relay_point_anywhere(&s).map(|p| (p, range_km))
+}
+
+/// Where a place on the ground (longitude, latitude, height in m) is in a picture of `w` x `h` of the camera `cam` of the orbiter
+/// at `fix` (frame `e`), and how far it is (km): None when it is on the far side of Mars or out of the picture.
+pub fn project_ground(fix: &Fix, e: &Enu, cam: &OrbitCam, w: usize, h: usize, lon: f64, lat: f64, h_m: f64) -> Option<(f64, f64, f64)> {
+    let q = enu(lon, lat).u * ground_r(lat, h_m);
+    let rel = q - fix.pos;
+    // the place sees the orbiter above its horizon
+    if (fix.pos - q).dot(q.unit()) <= 0.0 {
+        return None;
+    }
+    let proj = Projector::new(cam.yaw, cam.pitch, cam.fov, w, h);
+    let (x, y) = proj.project(e.local(rel.unit()))?;
+    (x >= 0.0 && y >= 0.0 && x < w as f64 && y < h as f64).then_some((x, y, rel.norm()))
+}
+
+/// Where the middle of the picture of `cam` (`w` pixels wide) meets the ground of the global map, and the size of a pixel
+/// there (m): None when it looks past Mars.
+pub fn aim(fix: &Fix, e: &Enu, cam: &OrbitCam, w: usize, overview: Option<&Overview>) -> Option<(f64, f64, f64)> {
+    let proj = Projector::new(cam.yaw, cam.pitch, cam.fov, w.max(1), 1);
+    let dl = proj.dir(w.max(1) as f64 / 2.0, 0.5);
+    let d = (e.e * dl.x + e.n * dl.y + e.u * dl.z).unit();
+    let ground = Ground { overview, regions: Vec::new(), terrain: None };
+    cast(&ground, fix.pos, d, (cam.fov / w.max(1) as f64).max(1e-9)).hit.map(|g| (g.lon, g.lat, g.fp_m))
+}
+
+/// The value at the given quantile of the finite values of a list (0 when there are none).
+fn quantile(v: &mut [f32], q: f64) -> f32 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    let k = ((v.len() - 1) as f64 * q).round() as usize;
+    v.select_nth_unstable_by(k, f32::total_cmp);
+    v[k]
+}
+
+/// Renders the picture of an orbiter's camera.
+pub fn render(scene: &OrbitScene, cam: &OrbitCam, set: &Settings) -> Image {
+    let (w, h) = (set.w, set.h);
+    let proj = Projector::new(cam.yaw, cam.pitch, cam.fov, w, h);
+    let px_ang = (cam.fov / w as f64).max(1e-9);
+    let sky = scene.sky;
+    let modes: Vec<CamMode> = if set.mode == CamMode::Multispectrum { vec![CamMode::Nir, CamMode::Visible, CamMode::Uv] } else { vec![set.mode] };
+    let layers: Vec<Vec<Px>> = modes
+        .iter()
+        .map(|&m| {
+            let look = Look::of(m);
+            (0..w * h).into_par_iter().map(|k| scene.pixel(&proj, k % w, k / w, px_ang, &look)).collect()
+        })
+        .collect();
+    let main = &layers[if set.mode == CamMode::Multispectrum { 1 } else { 0 }];
+
+    // the exposure: the lit ground of Mars when there is some, else the dark of space, where the stars show
+    let light = set.mode.is_light();
+    let mut seen: Vec<f32> = main.iter().filter(|p| p.ground && p.lit && p.seen > 1e-3).map(|p| p.seen).collect();
+    let space_gain = 0.012 / NIGHT_SKY_RADIANCE * if set.mode == CamMode::LowLight { 5.0 } else { 1.0 };
+    let mut gain = if seen.len() * 50 >= w * h {
+        // the bright side as a photographer exposes it: mid-grey a little under its brighter part
+        let level = quantile(&mut seen, 0.7).max(1e-6);
+        (0.3 / level) * if set.mode == CamMode::LowLight { 4.0 } else { 1.0 }
+    } else {
+        let glow: Vec<f32> = main.iter().filter(|p| !p.ground && p.seen > 1e-4).map(|p| p.seen).collect();
+        let peak = glow.iter().copied().fold(0.0f32, f32::max);
+        let mut g = if peak > 0.0 { space_gain.min(0.6 / peak) } else { space_gain };
+        // the ground in the twilight past the terminator: as the rover's camera does, the exposure brings it to mid-grey at
+        // most (it would be blown out at the exposure of the dark of space), and the deep night stays dark
+        let mut dim: Vec<f32> = main.iter().filter(|p| p.ground && p.seen > 0.0).map(|p| p.seen).collect();
+        if dim.len() * 50 >= w * h {
+            let level = quantile(&mut dim, 0.7).max(1e-9);
+            g = g.min((0.3 / level) * if set.mode == CamMode::LowLight { 4.0 } else { 1.0 });
+        }
+        g
+    };
+
+    // the bodies that the camera magnifies into discs with a face, and the one it is pointed at (spot metering)
+    let lib = scene.bodies.filter(|_| light || matches!(set.mode, CamMode::Thermal | CamMode::ThermalTriple));
+    let resolved = lib.map(|l| sky.resolved(&proj, l)).unwrap_or_default();
+    let sees = |dir: V3, x: f64, y: f64| {
+        let (i, j) = (x.floor() as i64, y.floor() as i64);
+        if i < 0 || j < 0 || i >= w as i64 || j >= h as i64 {
+            return !scene.hidden(dir, f64::INFINITY);
+        }
+        !main[j as usize * w + i as usize].ground
+    };
+    let subject = lib.and_then(|l| globe::subject(&resolved, &proj, l, &sees));
+    if light {
+        if let Some((spot, weight)) = lib.zip(subject).and_then(|(l, s)| sky.spot(s, l, band_of(set.mode))) {
+            gain = (gain.max(1e-30).ln() * (1.0 - weight) + spot.ln() * weight).exp();
+        }
+    }
+    let gain = gain.clamp(1e-7, 6e5);
+
+    // stars, planets, moons and the Sun, and the discs in the maps of each band
+    let mut bodies = vec![[0.0f32; 3]; w * h];
+    let mut by_band: Vec<(crate::bodies::Band, Vec<Rgb>)> = Vec::new();
+    if light {
+        let cap = if set.mode == CamMode::LowLight { 9.0 } else { 7.8 };
+        sky.draw_bodies_with(&mut bodies, &proj, scene.stars, gain, cap, &scene.relay, &resolved);
+        if let (Some(l), false) = (lib, resolved.is_empty()) {
+            for &m in &modes {
+                let band = band_of(m);
+                if by_band.iter().all(|(b, _)| *b != band) {
+                    let mut buf = bodies.clone();
+                    sky.paint_globes(&mut buf, &proj, &resolved, l, band);
+                    by_band.push((band, buf));
+                }
+            }
+        }
+    }
+    let mut tbodies: Vec<[f32; 3]> = Vec::new();
+    if let (Some(l), true) = (lib, matches!(set.mode, CamMode::Thermal | CamMode::ThermalTriple) && !resolved.is_empty()) {
+        tbodies = vec![[0.0f32; 3]; w * h];
+        sky.paint_thermal_globes(&mut tbodies, &proj, &resolved, l);
+    }
+
+    // the ranges that the false-colour displays are spread over: those of the ground in the picture
+    let ground_vals = |f: &dyn Fn(&Px) -> f32| -> Vec<f32> { main.iter().filter(|p| p.ground).map(f).collect() };
+    let spread = |mut v: Vec<f32>, min_half: f32| -> (f32, f32) {
+        if v.len() < 2 {
+            return (0.0, 2.0 * min_half);
+        }
+        let (lo, hi) = (quantile(&mut v, 0.02), quantile(&mut v, 0.98));
+        let mid = 0.5 * (lo + hi);
+        let half = (0.5 * (hi - lo)).max(min_half);
+        (mid - half, mid + half)
+    };
+    let t_range = match (set.mode, subject) {
+        (CamMode::Thermal | CamMode::ThermalTriple, Some((g, weight))) if weight > 0.5 => globe::thermal_range(g),
+        (CamMode::Thermal | CamMode::ThermalTriple, _) => spread(ground_vals(&|p| p.v[0]), 10.0),
+        _ => (100.0, 300.0),
+    };
+    let elev = if set.mode == CamMode::Elevation3d { spread(ground_vals(&|p| p.h), 1.0) } else { (0.0, 1.0) };
+    let r_range = if set.mode == CamMode::Lidar { spread(ground_vals(&|p| p.v[0]), 0.001) } else { (0.0, 1.0) };
+    let level = |t: f32| ((t - t_range.0) / (t_range.1 - t_range.0)).clamp(0.0, 1.0);
+
+    let compose = |layer: &[Px], m: CamMode, k: usize| -> [f32; 3] {
+        let p = &layer[k];
+        let dl = proj.dir((k % w) as f64 + 0.5, (k / w) as f64 + 0.5);
+        match m {
+            CamMode::Thermal => {
+                if p.ground {
+                    p.v
+                } else {
+                    tbodies.get(k).filter(|b| b[0] > 0.0).map_or(p.v, |b| [b[0], 0.0, 0.0])
+                }
+            }
+            CamMode::ThermalTriple => {
+                if p.ground {
+                    [level(p.v[0]), p.v[1], p.v[2]]
+                } else {
+                    tbodies.get(k).filter(|b| b[0] > 0.0).map_or([level(p.v[0]), 0.0, 0.0], |b| [level(b[0]), level(b[1]), level(b[2])])
+                }
+            }
+            CamMode::Elevation3d | CamMode::Slope3d => {
+                if !p.ground {
+                    return p.v;
+                }
+                let shade = hillshade(p.n);
+                let (base, k) = if m == CamMode::Elevation3d {
+                    (local_elevation_colour((p.h - elev.0) / (elev.1 - elev.0).max(1.0)), shade)
+                } else {
+                    (slope_colour(p.n[2].clamp(-1.0, 1.0).acos().to_degrees()), 1.0 + 0.5 * (shade - 1.0))
+                };
+                [0, 1, 2].map(|c| (base[c] as f32 / 255.0 * k).clamp(0.0, 1.0))
+            }
+            CamMode::Radar | CamMode::Lidar => p.v,
+            _ => {
+                if p.ground {
+                    p.v
+                } else {
+                    let buf = by_band.iter().find(|(b, _)| *b == band_of(m)).map_or(&bodies, |(_, v)| v);
+                    let b = buf[k];
+                    let mw = scene.milky.map_or([0.0; 3], |mw| sky.milky_way(mw, dl));
+                    [0, 1, 2].map(|c| p.v[c] + (b[c] + mw[c]) * p.trans)
+                }
+            }
+        }
+    };
+
+    let mut rgb = vec![0u8; w * h * 3];
+    let mut depth = vec![f32::INFINITY; w * h];
+    rgb.par_chunks_mut(w * 3).zip(depth.par_chunks_mut(w)).enumerate().for_each(|(j, (row, drow))| {
+        for i in 0..w {
+            let k = j * w + i;
+            let c = match set.mode {
+                CamMode::Multispectrum => {
+                    let (r, v, b) = (compose(&layers[0], CamMode::Nir, k), compose(&layers[1], CamMode::Visible, k), compose(&layers[2], CamMode::Uv, k));
+                    [tone(lum(r) * gain), tone(lum(v) * gain), tone(lum(b) * gain)]
+                }
+                m => finish(m, compose(main, m, k), gain, t_range, r_range, set.frame, i, j),
+            };
+            drow[i] = main[k].depth;
+            let n = hash2f(i as i64, j as i64, 0xD17) - 0.5;
+            for c3 in 0..3 {
+                row[i * 3 + c3] = (c[c3] * 255.0 + n + 0.5).clamp(0.0, 255.0) as u8;
+            }
+        }
+    });
+    Image { w, h, rgb, depth, mode: set.mode, range: (set.mode == CamMode::Elevation3d).then_some(elev) }
+}
+
+/// The colour of a value of a mode (`render::Frame::finish` for the orbiter's ranges).
+#[allow(clippy::too_many_arguments)]
+fn finish(mode: CamMode, v: [f32; 3], g: f32, t_range: (f32, f32), r_range: (f32, f32), frame: u32, i: usize, j: usize) -> [f32; 3] {
+    match mode {
+        CamMode::Visible | CamMode::Multispectrum => [tone(v[0] * g), tone(v[1] * g), tone(v[2] * g)],
+        CamMode::ThermalTriple | CamMode::Elevation3d | CamMode::Slope3d => [v[0].clamp(0.0, 1.0), v[1].clamp(0.0, 1.0), v[2].clamp(0.0, 1.0)],
+        CamMode::LowLight => {
+            let y = tone(lum(v) * g);
+            [y * 0.35, y, y * 0.42]
+        }
+        CamMode::Nir => {
+            let y = tone(lum(v) * g);
+            [y, y * 0.96, y * 0.90]
+        }
+        CamMode::Uv => {
+            let y = tone(lum(v) * g);
+            [y * 0.72, y * 0.58, y]
+        }
+        CamMode::Thermal => ironbow((v[0] - t_range.0) / (t_range.1 - t_range.0)),
+        CamMode::Radar => {
+            if v[2] < 0.0 {
+                return [0.0, 0.02, 0.0];
+            }
+            let mut sp = 0.0f32;
+            for look in 0..4u32 {
+                sp -= hash2f(i as i64, j as i64, frame.wrapping_mul(7) ^ (0x5EC1E + look)).max(1e-4).ln();
+            }
+            let db = 10.0 * (v[0].max(1e-4) * sp / 4.0).log10();
+            let y = ((db + 22.0) / 24.0).clamp(0.0, 1.0);
+            [y, y * 0.78, y * 0.18]
+        }
+        CamMode::Lidar => {
+            if v[2] < 0.0 {
+                return [0.0, 0.0, 0.03];
+            }
+            let t = ((v[0] - r_range.0) / (r_range.1 - r_range.0)).clamp(0.0, 1.0);
+            let c = rainbow(0.78 * t);
+            let s = 0.25 + 0.75 * v[1].clamp(0.0, 1.0);
+            [c[0] * s, c[1] * s, c[2] * s]
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::comms::Node;
+    use crate::session::Assets;
+    use std::path::PathBuf;
+
+    fn fix_at(lon: f64, lat: f64, alt_km: f64) -> Fix {
+        let up = enu(lon, lat).u;
+        Fix { pos: up * (surface_radius(lat) / 1000.0 + alt_km), speed_kms: 3.4, lon, lat, alt_m: alt_km * 1000.0, heading_deg: 0.0, sunlit: true, sun: up }
+    }
+
+    const FLAT: Ground = Ground { overview: None, regions: Vec::new(), terrain: None };
+
+    #[test]
+    fn a_ray_straight_down_meets_the_ground_at_the_height_of_the_orbit() {
+        let f = fix_at(30.0, 10.0, 400.0);
+        let hit = cast(&FLAT, f.pos, -f.pos.unit(), 1e-4).hit.expect("the ground below");
+        assert!((hit.t_km - 400.0).abs() < 0.01, "{} km", hit.t_km);
+        assert!((hit.lon - 30.0).abs() < 1e-6 && (hit.lat - 10.0).abs() < 1e-6, "{} {}", hit.lon, hit.lat);
+        assert!(hit.n_local[2] > 0.9999);
+        // straight up there is nothing, not even air
+        let up = cast(&FLAT, f.pos, f.pos.unit(), 1e-4);
+        assert!(up.hit.is_none() && up.limb.is_none());
+    }
+
+    #[test]
+    fn a_ray_past_the_limb_misses_the_ground_and_says_how_high_it_passes() {
+        let f = fix_at(0.0, 0.0, 400.0);
+        let r = f.pos.norm();
+        let r0 = surface_radius(0.0) / 1000.0;
+        for z in [5.0, 50.0, 110.0] {
+            let c = (r0 + z) / r;
+            let d = V3::new(-(1.0 - c * c).sqrt(), c, 0.0);
+            let cast = cast(&FLAT, f.pos, d, 1e-4);
+            assert!(cast.hit.is_none(), "{} km over the limb", z);
+            let (zz, ..) = cast.limb.expect("the air over the limb");
+            assert!((zz - z).abs() < 0.5, "{} km for {}", zz, z);
+        }
+        // just under the limb the ray meets the ground far off
+        let c = (r0 - 2.0) / r;
+        assert!(cast(&FLAT, f.pos, V3::new(-(1.0 - c * c).sqrt(), c, 0.0), 1e-4).hit.is_some_and(|h| h.t_km > 1500.0));
+    }
+
+    #[test]
+    fn flat_ground_cools_smoothly_through_the_terminator_and_slopes_warm_only_in_the_sun() {
+        let Some(r) = real() else { return };
+        let a = &r.assets;
+        let unix = crate::clock::unix_from_ymdhms(2026, 12, 23, 0, 0, 0.0);
+        let f = crate::orbiter::fix(&a.astro, unix, Node::Mpo).unwrap();
+        let e = enu(f.lon, f.lat);
+        let snap = a.astro.snapshot(et_from_unix(unix)).unwrap();
+        let sky = SkyModel::space(&Site { lon: f.lon, lat: f.lat, alt_m: f.alt_m }, &snap, &e, f.sunlit, 7);
+        let w = Weather::new(&a.astro, &Chaos::deterministic(), unix, Some(&r.overview)).unwrap();
+        let th = ThermalTable::new(w.ls_deg, w.sun_au, w.mean_tau);
+        let scene = OrbitScene { fix: &f, enu: e, sky: &sky, stars: None, milky: None, bodies: None, relay: Vec::new(), ground: Ground { overview: Some(&r.overview), regions: Vec::new(), terrain: None }, weather: &w, thermal: &th, seed: 7 };
+        // the ground on the equator east of the Sun, from mid-afternoon into the night, flat or tilted 30 degrees to the west
+        // (towards the Sun) or to the east; the same albedo and thermal inertia everywhere
+        let sun_lon = w.sun_bf.y.atan2(w.sun_bf.x) / DEG;
+        let at = |lon: f64, tilt: f64| {
+            let le = enu(lon, 0.0);
+            let n_bf = (le.u * (tilt * DEG).cos() + le.e * (tilt * DEG).sin()).unit();
+            let q = le.u * MARS_MEAN_RADIUS_KM;
+            let d = (q - f.pos).unit();
+            let g = GroundHit { t_km: (q - f.pos).norm(), lon, lat: 0.0, h_m: 0.0, n_local: [0.0, 0.0, 1.0], n_bf, up: le.u, fp_m: 1000.0 };
+            (le.u.dot(w.sun_bf), scene.temperature(&g, [0.25; 3], 250.0, d))
+        };
+        let mut last = f32::INFINITY;
+        for k in 0..=120 {
+            let lon = sun_lon + 45.0 + 0.5 * k as f64;
+            let (mu, t) = at(lon, 0.0);
+            assert!(t <= last + 2.0, "flat ground warms again from {} K to {} K at mu {:.3} ({} east of the Sun)", last, t, mu, lon - sun_lon);
+            last = t;
+            let (_, west) = at(lon, -30.0);
+            let (_, east) = at(lon, 30.0);
+            if mu > 0.5 {
+                assert!(west > t + 5.0 && east < t - 5.0, "in the afternoon the slope facing the Sun is warmer: {} {} {}", west, t, east);
+            }
+            if mu < 0.02 {
+                assert!((west - t).abs() < 1.5 && (east - t).abs() < 1.5, "at the terminator and in the night the slopes are as warm as flat ground: {} {} {} at mu {:.3}", west, t, east, mu);
+            }
+        }
+    }
+
+    #[test]
+    fn mars_hides_only_what_is_behind_it() {
+        let p = V3::new(MARS_MEAN_RADIUS_KM + 400.0, 0.0, 0.0);
+        assert!(hidden_from(p, V3::new(-1.0, 0.0, 0.0), f64::INFINITY));
+        assert!(!hidden_from(p, V3::new(1.0, 0.0, 0.0), f64::INFINITY));
+        // between the orbiter and Mars
+        assert!(!hidden_from(p, V3::new(-1.0, 0.0, 0.0), 100.0));
+        // along the horizon, a little above and a little below
+        let c = (MARS_MEAN_RADIUS_KM + 1.0) / p.norm();
+        assert!(!hidden_from(p, V3::new(-(1.0 - c * c).sqrt(), c, 0.0), f64::INFINITY));
+        let c = (MARS_MEAN_RADIUS_KM - 1.0) / p.norm();
+        assert!(hidden_from(p, V3::new(-(1.0 - c * c).sqrt(), c, 0.0), f64::INFINITY));
+    }
+
+    #[test]
+    fn a_camera_looking_straight_down_has_the_place_below_in_the_middle_north_up_and_east_right() {
+        let f = fix_at(30.0, 10.0, 400.0);
+        let e = enu(f.lon, f.lat);
+        let cam = OrbitCam { yaw: 0.0, pitch: -90.0 * DEG, fov: 40.0 * DEG };
+        let (x, y, d) = project_ground(&f, &e, &cam, 640, 336, 30.0, 10.0, 0.0).expect("below");
+        assert!((x - 320.0).abs() < 1.0 && (y - 168.0).abs() < 1.0 && (d - 400.0).abs() < 0.01, "{} {} {}", x, y, d);
+        let (xe, ye, _) = project_ground(&f, &e, &cam, 640, 336, 31.0, 10.0, 0.0).expect("east");
+        assert!(xe > 330.0 && (ye - 168.0).abs() < 2.0, "east at {} {}", xe, ye);
+        let (xn, yn, _) = project_ground(&f, &e, &cam, 640, 336, 30.0, 11.0, 0.0).expect("north");
+        assert!(yn < 158.0 && (xn - 320.0).abs() < 2.0, "north at {} {}", xn, yn);
+        assert!(project_ground(&f, &e, &cam, 640, 336, -150.0, -10.0, 0.0).is_none(), "the far side");
+        // the picture agrees: the middle pixel looks at the place below
+        let proj = Projector::new(cam.yaw, cam.pitch, cam.fov, 640, 336);
+        let d = (e.e * proj.dir(320.0, 168.0).x + e.n * proj.dir(320.0, 168.0).y + e.u * proj.dir(320.0, 168.0).z).unit();
+        let hit = cast(&FLAT, f.pos, d, 1e-3).hit.expect("ground");
+        assert!((hit.lon - 30.0).abs() < 0.01 && (hit.lat - 10.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn the_temperature_table_follows_the_day() {
+        let t = ThermalTable::new(90.0, 1.6, 0.3);
+        let noon = t.at(0.0, 0.0, 0.2, 200.0);
+        let night = t.at(0.0, std::f64::consts::PI, 0.2, 200.0);
+        let early = t.at(0.0, -0.75 * std::f64::consts::PI, 0.2, 200.0);
+        assert!(noon > 250.0 && noon < 300.0, "noon {}", noon);
+        assert!(night < noon - 50.0 && early < night + 5.0, "night {} early morning {}", night, early);
+        // sand that holds little heat swings more than rock
+        assert!(t.at(0.0, 0.0, 0.2, 60.0) > t.at(0.0, 0.0, 0.2, 600.0) && t.at(0.0, std::f64::consts::PI, 0.2, 60.0) < t.at(0.0, std::f64::consts::PI, 0.2, 600.0));
+        // the winter pole is held at the frost point
+        assert!((t.at(-85.0, 0.0, 0.2, 200.0) - t.t_frost).abs() < 0.5);
+    }
+
+    struct Real {
+        assets: Assets,
+        overview: Overview,
+    }
+
+    fn real() -> Option<Real> {
+        let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data");
+        let Ok(overview) = Overview::load(&crate::overview::path(&data)) else {
+            eprintln!("SKIP: the global map cache is not on this computer");
+            return None;
+        };
+        let assets = Assets::open(&data).ok()?;
+        Some(Real { assets, overview })
+    }
+
+    /// The first moment from `from` (every minute) at which the orbiter is over ground where the Sun is higher (`day`) or
+    /// lower than 30 degrees below the horizon.
+    fn over(a: &Assets, node: Node, from: f64, day: bool) -> f64 {
+        let mut t = from;
+        loop {
+            let f = crate::orbiter::fix(&a.astro, t, node).unwrap();
+            let s = f.pos.unit().dot(f.sun);
+            if (day && s > 0.7) || (!day && s < -0.5) {
+                return t;
+            }
+            t += 60.0;
+            assert!(t < from + 86_400.0);
+        }
+    }
+
+    fn shoot(r: &Real, node: Node, unix: f64, cam: OrbitCam, mode: CamMode, name: &str) -> (Image, Fix) {
+        let a = &r.assets;
+        let f = crate::orbiter::fix(&a.astro, unix, node).unwrap();
+        let e = enu(f.lon, f.lat);
+        let snap = a.astro.snapshot(et_from_unix(unix)).unwrap();
+        let sky = SkyModel::space(&Site { lon: f.lon, lat: f.lat, alt_m: f.alt_m }, &snap, &e, f.sunlit, 7);
+        let t0 = std::time::Instant::now();
+        let w = Weather::new(&a.astro, &Chaos::deterministic(), unix, Some(&r.overview)).unwrap();
+        let t1 = std::time::Instant::now();
+        let th = ThermalTable::new(w.ls_deg, w.sun_au, w.mean_tau);
+        let t2 = std::time::Instant::now();
+        let scene = OrbitScene {
+            fix: &f,
+            enu: e,
+            sky: &sky,
+            stars: a.sky.as_ref().map(|s| &s.catalog),
+            milky: a.sky.as_ref().and_then(|s| s.milkyway.as_ref()),
+            bodies: Some(&a.bodies),
+            relay: Vec::new(),
+            ground: Ground { overview: Some(&r.overview), regions: Vec::new(), terrain: None },
+            weather: &w,
+            thermal: &th,
+            seed: 7,
+        };
+        let img = render(&scene, &cam, &Settings { w: 640, h: 336, mode, gain: 1.0, frame: 1, max_range: 0.0 });
+        let t3 = std::time::Instant::now();
+        eprintln!(
+            "{} {} at {:.1} {:.1} {:.0} km: weather {:.0} ms, temperatures {:.0} ms, picture {:.0} ms; Ls {:.0}, below {:?}",
+            name,
+            node.short(),
+            f.lon,
+            f.lat,
+            f.alt_m / 1000.0,
+            (t1 - t0).as_secs_f64() * 1000.0,
+            (t2 - t1).as_secs_f64() * 1000.0,
+            (t3 - t2).as_secs_f64() * 1000.0,
+            w.ls_deg,
+            w.at(f.lon, f.lat)
+        );
+        if let Ok(dir) = std::env::var("MARS_ORBVIEW_PNG") {
+            let _ = write_png(&PathBuf::from(dir).join(format!("{}.png", name)), img.w, img.h, 3, &img.rgb);
+        }
+        (img, f)
+    }
+
+    fn mean(img: &Image, rows: std::ops::Range<usize>) -> f64 {
+        let mut s = 0.0;
+        for j in rows.clone() {
+            s += img.rgb[j * img.w * 3..(j + 1) * img.w * 3].iter().map(|&v| v as f64).sum::<f64>();
+        }
+        s / (rows.len() * img.w * 3) as f64
+    }
+
+    #[test]
+    fn the_terminator_is_where_the_sun_is_at_the_moment_of_the_picture_not_at_that_of_the_weather() {
+        let Some(r) = real() else { return };
+        let a = &r.assets;
+        // the weather of the planet is made again only every ten minutes of the game; here it is 50 minutes old, in which
+        // Mars turns by some 12 degrees
+        let t0 = crate::clock::unix_from_ymdhms(2026, 12, 23, 0, 0, 0.0);
+        let t1 = t0 + 3000.0;
+        let w = Weather::new(&a.astro, &Chaos::deterministic(), t0, None).unwrap();
+        let th = ThermalTable::new(w.ls_deg, w.sun_au, w.mean_tau);
+        let f = crate::orbiter::fix(&a.astro, t1, Node::Lmo).unwrap();
+        let e = enu(f.lon, f.lat);
+        let snap = a.astro.snapshot(et_from_unix(t1)).unwrap();
+        let sky = SkyModel::space(&Site { lon: f.lon, lat: f.lat, alt_m: f.alt_m }, &snap, &e, f.sunlit, 7);
+        let scene = OrbitScene { fix: &f, enu: e, sky: &sky, stars: None, milky: None, bodies: None, relay: Vec::new(), ground: FLAT, weather: &w, thermal: &th, seed: 7 };
+        let look = Look::of(CamMode::Visible);
+        // the evening terminator on the equator at the moment of the picture: 90 degrees east of the place under the Sun
+        let sunset = f.sun.y.atan2(f.sun.x) / DEG + 90.0;
+        let at = |lon: f64| {
+            let le = enu(lon, 0.0);
+            let g = GroundHit { t_km: 1000.0, lon, lat: 0.0, h_m: 0.0, n_local: [0.0, 0.0, 1.0], n_bf: le.u, up: le.u, fp_m: 1000.0 };
+            (scene.ground_light(&g, 0.3, &look), le.u.dot(w.sun_bf), scene.temperature(&g, [0.25; 3], 250.0, -le.u))
+        };
+        let ((day, _, mu_day), _, t_day) = at(sunset - 3.0);
+        let ((night, _, mu_night), old_mu, t_night) = at(sunset + 3.0);
+        assert!(old_mu > 0.1, "the old weather's Sun still shines 3 degrees past the sunset of the picture: {}", old_mu);
+        assert!(mu_day > 0.0 && day > 0.0, "the Sun is up just before the sunset: mu {} direct {}", mu_day, day);
+        assert!(mu_night < 0.0 && night == 0.0, "and down just after it: mu {} direct {}", mu_night, night);
+        assert!(t_day > t_night, "the ground cools past the terminator of the picture: {} K then {} K", t_day, t_night);
+    }
+
+    #[test]
+    fn twilit_ground_straight_below_is_exposed_like_the_rover_s_camera_does_not_blown_out() {
+        let Some(r) = real() else { return };
+        let start = crate::clock::unix_from_ymdhms(2026, 12, 23, 0, 0, 0.0);
+        // the first minute at which the Sun is 10 to 15 degrees below the horizon of the place under LMO
+        let mut t = start;
+        loop {
+            let f = crate::orbiter::fix(&r.assets.astro, t, Node::Lmo).unwrap();
+            let s = f.pos.unit().dot(f.sun);
+            if s < -(10.0 * DEG).sin() && s > -(15.0 * DEG).sin() {
+                break;
+            }
+            t += 60.0;
+            assert!(t < start + 86_400.0);
+        }
+        let (img, _) = shoot(&r, Node::Lmo, t, OrbitCam { yaw: 0.0, pitch: -90.0 * DEG, fov: 40.0 * DEG }, CamMode::Visible, "lmo_twilight_nadir");
+        let m = mean(&img, 0..img.h);
+        let white = img.rgb.chunks(3).filter(|p| p.iter().all(|&v| v > 235)).count();
+        assert!(m < 160.0 && white * 20 < img.w * img.h, "the twilight is not blown out: mean {:.0}, {} white pixels", m, white);
+        assert!(m > 3.0, "nor black: mean {:.1}", m);
+    }
+
+    #[test]
+    fn an_orbiter_sees_the_lit_ground_below_and_the_stars_over_the_night_limb() {
+        let Some(r) = real() else { return };
+        let start = crate::clock::unix_from_ymdhms(2026, 12, 23, 0, 0, 0.0);
+        let day = over(&r.assets, Node::Lmo, start, true);
+        let (img, _) = shoot(&r, Node::Lmo, day, OrbitCam { yaw: 0.0, pitch: -90.0 * DEG, fov: 40.0 * DEG }, CamMode::Visible, "lmo_day_nadir");
+        let m = mean(&img, 0..img.h);
+        assert!(m > 40.0 && m < 200.0, "the lit ground below is exposed for: mean {}", m);
+        assert!(img.depth.iter().all(|d| d.is_finite()), "the whole view straight down is ground");
+
+        // over the night side the camera looks up over the limb: the ground is dark and the stars are out
+        let night = over(&r.assets, Node::Lmo, start, false);
+        let (img, f) = shoot(&r, Node::Lmo, night, OrbitCam { yaw: 90.0 * DEG, pitch: -18.0 * DEG, fov: 60.0 * DEG }, CamMode::Visible, "lmo_night_limb");
+        assert!(!f.sunlit || f.pos.unit().dot(f.sun) < -0.4);
+        let space = img.depth.iter().filter(|d| d.is_infinite()).count();
+        assert!(space > img.w * img.h / 4, "most of the upper picture is space: {}", space);
+        let stars = (0..img.w * img.h).filter(|&k| img.depth[k].is_infinite() && img.rgb[3 * k..3 * k + 3].iter().any(|&v| v > 120)).count();
+        assert!(stars >= 5, "{} star pixels", stars);
+    }
+
+    #[test]
+    fn the_limb_of_a_dusty_planet_glows_and_the_other_cameras_draw() {
+        let Some(r) = real() else { return };
+        let start = crate::clock::unix_from_ymdhms(2026, 12, 23, 0, 0, 0.0);
+        let day = over(&r.assets, Node::Mpo, start, true);
+        // the horizon from 4600 km is some 40 degrees below the horizontal
+        let f = crate::orbiter::fix(&r.assets.astro, day, Node::Mpo).unwrap();
+        let dip = (MARS_A / 1000.0 / f.pos.norm()).acos() / DEG;
+        let cam = OrbitCam { yaw: 0.0, pitch: -dip * DEG, fov: 30.0 * DEG };
+        let (img, _) = shoot(&r, Node::Mpo, day, cam, CamMode::Visible, "mpo_day_limb");
+        assert!(img.depth[(img.h - 4) * img.w + img.w / 2].is_finite() && img.depth[4 * img.w + img.w / 2].is_infinite(), "ground below, space above");
+        for (mode, name) in [(CamMode::Thermal, "mpo_thermal"), (CamMode::Nir, "mpo_nir"), (CamMode::Uv, "mpo_uv"), (CamMode::Multispectrum, "mpo_multi"), (CamMode::Elevation3d, "mpo_elev"), (CamMode::Slope3d, "mpo_slope"), (CamMode::Radar, "mpo_radar"), (CamMode::Lidar, "mpo_lidar"), (CamMode::ThermalTriple, "mpo_ttriple"), (CamMode::LowLight, "mpo_night")] {
+            let (img, _) = shoot(&r, Node::Mpo, day, OrbitCam { yaw: 0.0, pitch: -(dip + 8.0) * DEG, fov: 40.0 * DEG }, mode, name);
+            let m = mean(&img, img.h / 2..img.h);
+            assert!(m > 8.0 && m < 245.0, "{:?}: mean {}", mode, m);
+        }
+    }
+}

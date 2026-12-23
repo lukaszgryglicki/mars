@@ -4,7 +4,7 @@
 use crate::astro::Astro;
 use crate::bodies::Library;
 use crate::chaos::Chaos;
-use crate::ctx::{self, TileId};
+use crate::ctx::{self, GameTiles, TileId, TileSet};
 use crate::geo::Geo;
 use crate::ground::{Ground, PlanetGround};
 use crate::objects::Catalog;
@@ -119,23 +119,26 @@ impl Assets {
 /// Farther than this from the anchor of the local frame, the frame gets a new anchor (the flat map stretches with distance).
 pub const REANCHOR_M: f64 = 400_000.0;
 
-/// Map windows around a place and the terrain generator. The procedural detail stays on the frame anchored at `anchor`
-/// (the start of the game), so the ground does not change when the windows follow the rover or a game is loaded.
-pub fn build_generator(geo: &Geo, chaos: Chaos, anchor: (f64, f64), lon: f64, lat: f64) -> Result<Arc<Generator>, String> {
+/// Map windows around a place and the terrain generator, made from the 5 m imagery `tiles` (the game's, see
+/// `ctx::GameTiles`). The procedural detail stays on the frame anchored at `anchor` (the start of the game), so the ground
+/// does not change when the windows follow the rover or a game is loaded.
+pub fn build_generator(geo: &Geo, tiles: Arc<TileSet>, chaos: Chaos, anchor: (f64, f64), lon: f64, lat: f64) -> Result<Arc<Generator>, String> {
     let region = Region::load(geo, lon, lat).map_err(|e| format!("cannot load the map windows: {}", e))?;
     let anchor = if crate::util::dist_bearing(anchor.0, anchor.1, lon, lat).0 > REANCHOR_M { (lon, lat) } else { anchor };
-    Ok(Arc::new(Generator::new(World::new(anchor.0, anchor.1), region, geo.ctx.clone(), chaos)))
+    Ok(Arc::new(Generator::with_tiles(World::new(anchor.0, anchor.1), region, geo.ctx.clone(), tiles, chaos)))
 }
 
-pub fn build_ground(geo: &Geo, chaos: Chaos, anchor: (f64, f64), lon: f64, lat: f64) -> Result<Arc<dyn Ground>, String> {
-    let gen = build_generator(geo, chaos, anchor, lon, lat)?;
+pub fn build_ground(geo: &Geo, tiles: Arc<TileSet>, chaos: Chaos, anchor: (f64, f64), lon: f64, lat: f64) -> Result<Arc<dyn Ground>, String> {
+    let gen = build_generator(geo, tiles, chaos, anchor, lon, lat)?;
     Ok(Arc::new(PlanetGround::new(gen)))
 }
 
-/// The closure the simulation uses to move the map windows to the rover (arguments: longitude, latitude, anchor, randomness).
-pub fn ground_factory(assets: &Assets) -> GroundFactory {
+/// The closure the simulation uses to move the map windows to the rover (arguments: longitude, latitude, anchor,
+/// randomness, the 5 m tiles of the ground the rover is on), with the imagery of the game's `tiles` as they are then: a
+/// tile that ground lacks arrives where the rover is (see `GameTiles::view_at`).
+pub fn ground_factory(assets: &Assets, tiles: Arc<GameTiles>) -> GroundFactory {
     let geo = assets.geo.clone();
-    Box::new(move |lon, lat, anchor, chaos| build_ground(&geo, chaos, anchor, lon, lat).ok())
+    Box::new(move |lon, lat, anchor, chaos, have| build_ground(&geo, tiles.view_at(have, lon, lat), chaos, anchor, lon, lat).ok())
 }
 
 pub enum Request {
@@ -146,6 +149,9 @@ pub enum Request {
 pub struct Loaded {
     pub sim: Sim,
     pub terrain: Terrain,
+    /// The 5 m imagery of this game (see `ctx::GameTiles`): it is the game's from the moment it is put in use, and a
+    /// loading that is cancelled changes no other game's.
+    pub tiles: Arc<GameTiles>,
 }
 
 /// A game being prepared in a background thread.
@@ -226,14 +232,27 @@ fn run(assets: &Assets, req: Request, job: &Job) -> Result<Loaded, String> {
     }
     // 2. map windows and terrain generator
     job.say("reading the elevation and colour maps");
-    // this game is made from every tile that is here now, the one that was just fetched included: none of them arrives
-    // while it runs (see `TileSet`)
-    assets.geo.ctx.begin_game();
+    // a new game is made from every tile that is here now, the one that was just fetched included: none of them arrives
+    // while it runs; a saved one from the tiles of the ground it was saved with (see `GameTiles`). Either belongs to this
+    // loading only until the game is put in use.
+    let tiles = Arc::new(match &req {
+        Request::Resume(st) if st.tiles.is_some() => {
+            let (tiles, gone) = GameTiles::resume(&assets.geo.ctx, st.tiles.as_ref().unwrap(), lon, lat);
+            if !gone.is_empty() {
+                if let Ok(mut w) = job.warnings.lock() {
+                    let names: Vec<String> = gone.iter().map(|t| t.name()).collect();
+                    w.push(format!("CTX imagery {} of the saved game is no longer here: the ground has the 232 m map there until it is fetched again", names.join(", ")));
+                }
+            }
+            tiles
+        }
+        _ => GameTiles::begin(&assets.geo.ctx),
+    });
     let anchor = match &req {
         Request::New { spec, .. } => (spec.lon, spec.lat),
         Request::Resume(st) => st.anchor,
     };
-    let gen = build_generator(&assets.geo, chaos, anchor, lon, lat)?;
+    let gen = build_generator(&assets.geo, tiles.view(), chaos, anchor, lon, lat)?;
     job.step.store(2, Ordering::Relaxed);
     job.say("building the 3D terrain");
     let (cx, cy) = gen.world.to_xy(lon, lat);
@@ -249,10 +268,10 @@ fn run(assets: &Assets, req: Request, job: &Job) -> Result<Loaded, String> {
         Request::New { spec, chaos } => Sim::new(assets.astro.clone(), assets.catalog.clone(), ground, chaos, &spec)?,
         Request::Resume(st) => Sim::restore(assets.astro.clone(), assets.catalog.clone(), ground, *st)?,
     };
-    sim.set_ground_factory(ground_factory(assets));
+    sim.set_ground_factory(ground_factory(assets, tiles.clone()));
     sim.set_async_rebase(true);
     job.step.store(LOAD_STEPS, Ordering::Relaxed);
-    Ok(Loaded { sim, terrain })
+    Ok(Loaded { sim, terrain, tiles })
 }
 
 pub fn start(assets: Arc<Assets>, req: Request) -> Arc<Job> {

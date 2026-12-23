@@ -238,14 +238,13 @@ impl Generator {
     /// Small impact craters from 6 m to 1.5 km: (height change, boulder boost).
     fn craters(&self, x: f64, y: f64, cell: f64, density: f64) -> (f32, f32) {
         let (mut dh, mut boost) = (0.0f32, 1.0f32);
-        for c in 0..CRATER_CLASSES {
+        for (c, &seed) in self.seed_crater.iter().enumerate() {
             let dc = 6.0 * 2f64.powi(c as i32);
             if dc < 3.0 * cell {
                 continue;
             }
             let s = 4.0 * dc;
             let (ix, iy) = ((x / s).floor() as i64, (y / s).floor() as i64);
-            let seed = self.seed_crater[c];
             let p = 12.0 * 3e-4 * density;
             if hash2f(ix, iy, seed) as f64 >= p {
                 continue;
@@ -279,7 +278,7 @@ impl Generator {
         let q = 1.79 + 0.152 / k as f64;
         let big = k as f64 / 0.1;
         let (mut best_h, mut tone) = (0.0f32, -1.0f32);
-        for c in 0..ROCK_CLASSES {
+        for (c, &seed) in self.seed_rock.iter().enumerate() {
             let ds = 0.25 * 2f64.powi(c as i32);
             if ds < 2.0 * cell || (ds > 0.9 && r0 < 12.0 + 3.0 * ds) {
                 continue;
@@ -293,7 +292,6 @@ impl Generator {
             let s = 2.2 * 2.0 * ds;
             let p = frac * (s * s) / (std::f64::consts::FRAC_PI_4 * 2.25 * ds * ds);
             let (ix, iy) = ((x / s).floor() as i64, (y / s).floor() as i64);
-            let seed = self.seed_rock[c];
             if hash2f(ix, iy, seed) as f64 >= p {
                 continue;
             }
@@ -944,15 +942,14 @@ mod tests {
         let ctx = Arc::new(CtxStore::new(&dir));
         let (a, b) = (TileId { lon0: 136, lat0: -8 }, TileId { lon0: 136, lat0: -4 });
         install(&ctx, &dir, a, 256, 256, &checker(70, 190, 3));
-        ctx.begin_game();
-        let then = ctx.view();
+        let game = crate::ctx::GameTiles::begin(&ctx);
+        let then = game.view();
         // the tile north of the border arrives while the rover is 590 m north of it
         install(&ctx, &dir, b, 256, 256, &checker(190, 70, 3));
         let (lon0, lat0) = (138.0, -3.99);
-        assert_eq!(ctx.take_in(lon0, lat0), vec![b]);
-        let now = ctx.view();
-        ctx.begin_game();
-        let always = ctx.view();
+        assert_eq!(game.take_in(lon0, lat0), vec![b]);
+        let now = game.view();
+        let always = crate::ctx::GameTiles::begin(&ctx).view();
         let world = World::new(lon0, lat0);
         let make = |set: &Arc<TileSet>| Generator::with_tiles(world, Region::flat(lon0, lat0, 0.0), ctx.clone(), set.clone(), Chaos::new(1.0, 12345));
         let (g_then, g_now, g_always) = (make(&then), make(&now), make(&always));

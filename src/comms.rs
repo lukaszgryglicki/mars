@@ -42,19 +42,144 @@ const RELAY2_RANGE_DB_PER_DECADE: f64 = 3.0;
 /// top of the light time. The operator's view of the rover slips back by this much, slowly, when the link changes to it.
 pub const RELAY2_DELAY_S: f64 = 3.0;
 
+/// What the rover needs to take in, store and send on what an orbiter gives it, seconds on top of the light time.
+pub const ROVER_RELAY_DELAY_S: f64 = 2.0;
+/// The most that the relays of one route hold the data on its way: the two slowest of them.
+pub const MAX_RELAY_DELAY_S: f64 = RELAY2_DELAY_S + ROVER_RELAY_DELAY_S;
+/// A link between the two orbiters passes no lower than this above the reference sphere: the air below it bends and
+/// dims the radio wave.
+const CROSSLINK_CLEAR_KM: f64 = 120.0;
+
+/// The three spacecraft at Mars that can carry data to Earth, each for the others too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Node {
+    Rover,
+    /// The equatorial relay orbiter, the Low Mars Orbiter.
+    Lmo,
+    /// The polar relay orbiter, the Mars Polar Orbiter.
+    Mpo,
+}
+
+impl Node {
+    pub const ALL: [Node; 3] = [Node::Rover, Node::Lmo, Node::Mpo];
+
+    pub fn short(self) -> &'static str {
+        match self {
+            Node::Rover => "ROVER",
+            Node::Lmo => "LMO",
+            Node::Mpo => "MPO",
+        }
+    }
+
+    pub fn long(self) -> &'static str {
+        match self {
+            Node::Rover => "the rover",
+            Node::Lmo => "the equatorial orbiter LMO",
+            Node::Mpo => "the polar orbiter MPO",
+        }
+    }
+
+    /// What the node needs to pass on the data of another one, seconds on top of the light time.
+    pub fn relay_delay_s(self) -> f64 {
+        match self {
+            Node::Rover => ROVER_RELAY_DELAY_S,
+            Node::Lmo => 0.0,
+            Node::Mpo => RELAY2_DELAY_S,
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// The way the data of one of the three take to Earth: from `from` through the relays `via` (in order; at most two, so that
+/// at most three bodies at Mars carry it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Route {
+    pub from: Node,
+    pub via: [Option<Node>; 2],
+}
+
+impl Route {
+    pub fn direct(from: Node) -> Route {
+        Route { from, via: [None, None] }
+    }
+
+    pub fn relays(&self) -> impl Iterator<Item = Node> + '_ {
+        self.via.iter().flatten().copied()
+    }
+
+    /// The bodies at Mars the data pass, the source first.
+    pub fn nodes(&self) -> Vec<Node> {
+        std::iter::once(self.from).chain(self.relays()).collect()
+    }
+
+    /// For the console: "DIRECT", "VIA LMO", "VIA MPO+ROVER".
+    pub fn short_text(&self) -> String {
+        let r: Vec<&str> = self.relays().map(Node::short).collect();
+        if r.is_empty() {
+            "DIRECT".to_string()
+        } else {
+            format!("VIA {}", r.join("+"))
+        }
+    }
+
+    /// For the top bar, as short as the old "VIA RELAY": "DIRECT", "VIA LMO", "MPO+ROVER".
+    pub fn bar_text(&self) -> String {
+        match self.via {
+            [Some(a), Some(b)] => format!("{}+{}", a.short(), b.short()),
+            _ => self.short_text(),
+        }
+    }
+
+    /// In words: "direct to Earth", "via the polar orbiter MPO, then the rover".
+    pub fn text(&self) -> String {
+        let r: Vec<&str> = self.relays().map(Node::long).collect();
+        match r.as_slice() {
+            [] => "direct to Earth".to_string(),
+            [a] => format!("via {}", a),
+            [a, b] => format!("via {}, then {}", a, b),
+            _ => unreachable!(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkKind {
     None,
     Direct,
-    /// Via the equatorial relay orbiter.
+    /// Via the equatorial relay orbiter (LMO) alone.
     Relay,
-    /// Via the polar relay orbiter.
+    /// Via the polar relay orbiter (MPO) alone.
     Relay2,
+    /// Via the rover alone (the data of an orbiter).
+    ViaRover,
+    /// Through two of the others: three bodies at Mars carry the data, see `LinkState::route`.
+    Chain,
+}
+
+impl LinkKind {
+    fn of(route: &Route) -> LinkKind {
+        match route.via {
+            [None, _] => LinkKind::Direct,
+            [Some(Node::Lmo), None] => LinkKind::Relay,
+            [Some(Node::Mpo), None] => LinkKind::Relay2,
+            [Some(Node::Rover), None] => LinkKind::ViaRover,
+            _ => LinkKind::Chain,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct LinkState {
     pub kind: LinkKind,
+    /// The way the data take (the direct one when there is no link).
+    pub route: Route,
+    /// Which of the rover, the LMO and the MPO (in that order) can be heard on Earth at this moment, and which pairs of them
+    /// hear each other: rover - LMO, rover - MPO, LMO - MPO.
+    pub sees_earth: [bool; 3],
+    pub pairs: [bool; 3],
     pub earth_az_deg: f64,
     pub earth_el_deg: f64,
     pub terrain_mask_deg: f64,
@@ -212,95 +337,300 @@ pub fn relay_sights(astro: &Astro, et: f64, lon: f64, lat: f64, alt_m: f64) -> V
 }
 
 /// What a relay orbiter at `sat_eq` (in the Mars-equator inertial frame, km) is like for a rover: where it stands in the
-/// sky, how far it is, whether Mars hides Earth from it, and how long the way rover - orbiter - Earth is.
+/// sky and how far it is.
 struct RelayView {
     el_deg: f64,
     az_deg: f64,
     range_km: f64,
-    occulted: bool,
-    path_km: f64,
 }
 
-fn relay_view(frame: &MarsFrame, enu: &Enu, rover_bf: V3, earth: V3, sat_eq: V3) -> RelayView {
+fn relay_view(frame: &MarsFrame, enu: &Enu, rover_bf: V3, sat_eq: V3) -> RelayView {
     let v = M3::rz(frame.w).mulv(sat_eq) - rover_bf;
     let el_deg = (enu.u.dot(v) / v.norm()).clamp(-1.0, 1.0).asin() / DEG;
     let (az, _) = az_el(enu.local(v.unit()));
-    let along = sat_eq.dot(frame.eq.mulv(earth.unit()));
-    let occulted = along < 0.0 && sat_eq.dot(sat_eq) - along * along < MARS_MEAN_RADIUS_KM * MARS_MEAN_RADIUS_KM;
-    let sat_icrf = frame.eq.transpose().mulv(sat_eq);
-    RelayView { el_deg, az_deg: az / DEG, range_km: v.norm(), occulted, path_km: v.norm() + (earth - sat_icrf).norm() }
+    RelayView { el_deg, az_deg: az / DEG, range_km: v.norm() }
 }
 
 /// Everything about the radio geometry at one instant. `mask` returns the terrain horizon elevation
 /// (degrees) towards an azimuth (degrees) as seen from the rover.
 pub fn link_state(astro: &Astro, et: f64, lon: f64, lat: f64, alt_m: f64, tau: f32, mask: &dyn Fn(f64) -> f64) -> Option<LinkState> {
+    let site = RoverSite { lon, lat, alt_m, tau, mask };
+    route_state(astro, et, Node::Rover, Some(&site))
+}
+
+/// The rover as one of the three that carry data: where it is, how dusty its air, and what the ground around it hides
+/// (the elevation of the horizon towards an azimuth, degrees).
+pub struct RoverSite<'a> {
+    pub lon: f64,
+    pub lat: f64,
+    pub alt_m: f64,
+    pub tau: f32,
+    pub mask: &'a dyn Fn(f64) -> f64,
+}
+
+/// Where an orbiter is in the Mars-equator inertial frame (km); None for the rover.
+pub fn orbiter_eq(node: Node, et: f64) -> Option<V3> {
+    match node {
+        Node::Rover => None,
+        Node::Lmo => Some(relay_eq(et)),
+        Node::Mpo => Some(relay2_eq(et)),
+    }
+}
+
+/// Where an orbiter is in the body-fixed frame of Mars (km) at the moment of a frame.
+pub fn orbiter_bf(frame: &MarsFrame, node: Node) -> Option<V3> {
+    orbiter_eq(node, frame.et).map(|v| M3::rz(frame.w).mulv(v))
+}
+
+/// The link of an orbiter's own data to Earth: direct, or through the other orbiter, the rover (`rover`, None when there is
+/// no rover to pass it on) or both.
+pub fn orbiter_link(astro: &Astro, et: f64, from: Node, rover: Option<&RoverSite>) -> Option<LinkState> {
+    debug_assert!(from != Node::Rover);
+    route_state(astro, et, from, rover)
+}
+
+/// The rover in the network: its frame and what it sees of Earth and of the two orbiters.
+struct RoverGeo {
+    az_deg: f64,
+    el_deg: f64,
+    terrain: f64,
+    views: [RelayView; 2],
+}
+
+/// The four at one moment: where the three at Mars are, which can be heard on Earth and which hear each other.
+struct Net {
+    /// Mars -> Earth (ICRF, km), and Earth's angle from the Sun as seen from Mars.
+    earth: V3,
+    sep: f64,
+    sun_au: f64,
+    tau: f32,
+    /// The bodies at Mars (ICRF, from the centre of Mars, km); None for a rover that is not there.
+    pos: [Option<V3>; 3],
+    sees_earth: [bool; 3],
+    pairs: [bool; 3],
+    pair_km: [f64; 3],
+    rover: Option<RoverGeo>,
+}
+
+fn pair_index(a: Node, b: Node) -> usize {
+    match (a.min_node(b), a.max_node(b)) {
+        (Node::Rover, Node::Lmo) => 0,
+        (Node::Rover, Node::Mpo) => 1,
+        _ => 2,
+    }
+}
+
+impl Node {
+    fn min_node(self, o: Node) -> Node {
+        if self.index() <= o.index() {
+            self
+        } else {
+            o
+        }
+    }
+
+    fn max_node(self, o: Node) -> Node {
+        if self.index() > o.index() {
+            self
+        } else {
+            o
+        }
+    }
+}
+
+/// Whether the straight line between two points (km from the centre of Mars) passes clear of a sphere of radius `r`.
+fn clear_of(a: V3, b: V3, r: f64) -> bool {
+    let d = b - a;
+    let len2 = d.dot(d).max(1e-12);
+    let t = (-a.dot(d) / len2).clamp(0.0, 1.0);
+    (a + d * t).norm() >= r
+}
+
+fn net(astro: &Astro, et: f64, rover: Option<&RoverSite>) -> Option<Net> {
     let frame = astro.frame(et);
     let earth = astro.mars_to(BODY_EARTH, et)?;
     let sun_au = astro.sun_distance_au(et)?;
-    let enu = enu(lon, lat);
-    let r_km = (surface_radius(lat) + alt_m) / 1000.0;
-    let rover_bf = enu.u * r_km;
-    let rover_icrf = frame.m.transpose().mulv(rover_bf);
-    let to_earth = earth - rover_icrf;
-    let dist = to_earth.norm();
-    let (az, el) = az_el(enu.local(frame.m.mulv(to_earth.unit())));
-    let (az_deg, el_deg) = (az / DEG, el / DEG);
-    let terrain = mask(az_deg);
     let sep = astro.sep_deg(et)?;
-    let conj = sep < CONJUNCTION_DEG;
-    let direct_clear = el_deg > DTE_MIN_ELEVATION_DEG.max(terrain + 1.0);
+    let eq_earth = frame.eq.mulv(earth.unit());
+    let sats = [relay_eq(et), relay2_eq(et)];
+    let to_icrf = |v_eq: V3| frame.eq.transpose().mulv(v_eq);
+    let mut pos = [None, Some(to_icrf(sats[0])), Some(to_icrf(sats[1]))];
+    let mut sees_earth = [false; 3];
+    for (k, s) in sats.iter().enumerate() {
+        let along = s.dot(eq_earth);
+        sees_earth[k + 1] = !(along < 0.0 && s.dot(*s) - along * along < MARS_MEAN_RADIUS_KM * MARS_MEAN_RADIUS_KM);
+    }
+    let mut pairs = [false, false, clear_of(sats[0], sats[1], MARS_MEAN_RADIUS_KM + CROSSLINK_CLEAR_KM)];
+    let mut pair_km = [0.0, 0.0, (sats[0] - sats[1]).norm()];
+    let rover_geo = rover.map(|r| {
+        let enu = enu(r.lon, r.lat);
+        let rover_bf = enu.u * ((surface_radius(r.lat) + r.alt_m) / 1000.0);
+        let rover_icrf = frame.m.transpose().mulv(rover_bf);
+        pos[0] = Some(rover_icrf);
+        let (az, el) = az_el(enu.local(frame.m.mulv((earth - rover_icrf).unit())));
+        let (az_deg, el_deg) = (az / DEG, el / DEG);
+        let terrain = (r.mask)(az_deg);
+        let views = [relay_view(&frame, &enu, rover_bf, sats[0]), relay_view(&frame, &enu, rover_bf, sats[1])];
+        for (k, v) in views.iter().enumerate() {
+            pairs[k] = v.el_deg > RELAY_MIN_ELEVATION_DEG.max((r.mask)(v.az_deg) + 1.0);
+            pair_km[k] = v.range_km;
+        }
+        sees_earth[0] = el_deg > DTE_MIN_ELEVATION_DEG.max(terrain + 1.0);
+        RoverGeo { az_deg, el_deg, terrain, views }
+    });
+    Some(Net { earth, sep, sun_au, tau: rover.map_or(0.0, |r| r.tau), pos, sees_earth, pairs, pair_km, rover: rover_geo })
+}
 
-    // the two relay satellites: the equatorial one is preferred, the polar one is the way when that is out of view
-    let r1 = relay_view(&frame, &enu, rover_bf, earth, relay_eq(et));
-    let relay_clear = r1.el_deg > RELAY_MIN_ELEVATION_DEG.max(mask(r1.az_deg) + 1.0) && !r1.occulted;
-    let r2 = relay_view(&frame, &enu, rover_bf, earth, relay2_eq(et));
-    let relay2_clear = r2.el_deg > RELAY_MIN_ELEVATION_DEG.max(mask(r2.az_deg) + 1.0) && !r2.occulted;
+impl Net {
+    fn earth_km(&self, n: Node) -> f64 {
+        self.pos[n.index()].map_or(f64::INFINITY, |p| (self.earth - p).norm())
+    }
 
-    // link budget: reference 25 dB at 1 AU, 1/r^2 loss, dust and Sun-noise penalties
-    let au = dist / AU_KM;
-    let sun_noise = if sep < 8.0 { (8.0 - sep) * 1.6 } else { 0.0 };
-    let base_db = 25.0 - 20.0 * au.log10() - 0.9 * tau as f64 - sun_noise;
-    let (kind, path_km, db, reason) = if conj {
-        (LinkKind::None, dist, base_db, "SOLAR CONJUNCTION")
-    } else if direct_clear {
-        let low = if el_deg < 12.0 { (12.0 - el_deg) * 0.6 } else { 0.0 };
-        (LinkKind::Direct, dist, base_db - low, "")
-    } else if relay_clear {
-        (LinkKind::Relay, r1.path_km, base_db - 6.0 - 20.0 * (r1.range_km / 1000.0).log10().max(0.0), "")
-    } else if relay2_clear {
-        (LinkKind::Relay2, r2.path_km, base_db - 6.0 - RELAY2_EXTRA_LOSS_DB - RELAY2_RANGE_DB_PER_DECADE * (r2.range_km / 1000.0).log10().max(0.0), "")
-    } else if el_deg <= 0.0 {
-        (LinkKind::None, dist, base_db, "EARTH BELOW HORIZON, NO RELAY IN VIEW")
-    } else if terrain + 1.0 <= DTE_MIN_ELEVATION_DEG {
-        (LinkKind::None, dist, base_db, "EARTH TOO LOW, NO RELAY IN VIEW")
+    fn open(&self, route: &Route) -> bool {
+        let nodes = route.nodes();
+        self.sep >= CONJUNCTION_DEG
+            && nodes.iter().all(|n| self.pos[n.index()].is_some())
+            && nodes.windows(2).all(|w| self.pairs[pair_index(w[0], w[1])])
+            && self.sees_earth[nodes[nodes.len() - 1].index()]
+    }
+
+    /// The link budget of a route (dB), its length (km), what its relays add to the light time (s) and its rate (kbit/s).
+    /// The rover's own three ways are those of the time before the chains: a reference 25 dB at 1 AU, the loss with the
+    /// square of the distance, the dust over the rover, the noise of a Sun close to Earth, a low Earth over the rover, and
+    /// for a relay 6 dB and the loss of the way to it.
+    fn budget(&self, route: &Route) -> (f64, f64, f64, f32) {
+        let nodes = route.nodes();
+        let last = nodes[nodes.len() - 1];
+        let earth_km = self.earth_km(last);
+        let path = nodes.windows(2).map(|w| self.pair_km[pair_index(w[0], w[1])]).sum::<f64>() + earth_km;
+        let sun_noise = if self.sep < 8.0 { (8.0 - self.sep) * 1.6 } else { 0.0 };
+        let mut db = 25.0 - 20.0 * (earth_km / AU_KM).log10() - sun_noise;
+        if nodes.contains(&Node::Rover) {
+            db -= 0.9 * self.tau as f64;
+        }
+        if let (Node::Rover, Some(r)) = (last, &self.rover) {
+            if r.el_deg < 12.0 {
+                db -= (12.0 - r.el_deg) * 0.6;
+            }
+        }
+        if nodes.contains(&Node::Mpo) {
+            db -= RELAY2_EXTRA_LOSS_DB;
+        }
+        let relays = route.relays().count();
+        if relays >= 1 {
+            db -= 6.0;
+        }
+        if relays >= 2 {
+            db -= 3.0;
+        }
+        for w in nodes.windows(2) {
+            let decades = (self.pair_km[pair_index(w[0], w[1])] / 1000.0).log10().max(0.0);
+            db -= match pair_index(w[0], w[1]) {
+                0 => 20.0 * decades,
+                _ => RELAY2_RANGE_DB_PER_DECADE * decades,
+            };
+        }
+        let rate_of = |n: Node| -> Option<f64> {
+            match n {
+                Node::Lmo => Some(1800.0 * (10f64.powf((db - 14.0) / 20.0).clamp(0.1, 1.5) as f32 as f64)),
+                Node::Mpo => Some(400.0 * (10f64.powf((db - 10.0) / 20.0).clamp(0.1, 1.5) as f32 as f64)),
+                Node::Rover if n == last => Some(600.0 * (10f64.powf((db - 20.0) / 20.0).clamp(0.1, 2.0) as f32 as f64)),
+                Node::Rover => None,
+            }
+        };
+        let rate = nodes.iter().filter_map(|n| rate_of(*n)).fold(f64::INFINITY, f64::min);
+        let delay = route.relays().map(Node::relay_delay_s).sum();
+        (db, path, delay, rate as f32)
+    }
+}
+
+/// The ways for the data of `from`, in the order they are taken: direct, through one of the others, through both. The
+/// rover's are those of the time before the chains (direct, the equatorial relay, the polar relay) and then the chains.
+fn candidates(from: Node) -> [Route; 5] {
+    let (a, b) = match from {
+        Node::Rover => (Node::Lmo, Node::Mpo),
+        Node::Lmo => (Node::Mpo, Node::Rover),
+        Node::Mpo => (Node::Lmo, Node::Rover),
+    };
+    [
+        Route::direct(from),
+        Route { from, via: [Some(a), None] },
+        Route { from, via: [Some(b), None] },
+        Route { from, via: [Some(a), Some(b)] },
+        Route { from, via: [Some(b), Some(a)] },
+    ]
+}
+
+fn route_state(astro: &Astro, et: f64, from: Node, rover: Option<&RoverSite>) -> Option<LinkState> {
+    let n = net(astro, et, rover)?;
+    if from == Node::Rover && n.rover.is_none() {
+        return None;
+    }
+    let conj = n.sep < CONJUNCTION_DEG;
+    let open = candidates(from).into_iter().find(|r| n.open(r));
+    let route = open.unwrap_or(Route::direct(from));
+    let (db, path_km, delay_s, rate) = n.budget(&route);
+    let kind = if open.is_some() { LinkKind::of(&route) } else { LinkKind::None };
+    // the sky of the one whose link it is: Earth and the two orbiters over its horizon
+    let frame = astro.frame(et);
+    let (earth_az_deg, earth_el_deg, terrain_mask_deg, rel) = match (&n.rover, from) {
+        (Some(r), Node::Rover) => (r.az_deg, r.el_deg, r.terrain, [(r.views[0].el_deg, r.views[0].range_km), (r.views[1].el_deg, r.views[1].range_km)]),
+        _ => {
+            let me = n.pos[from.index()].unwrap_or(V3::new(0.0, 0.0, 0.0));
+            let me_bf = frame.m.mulv(me);
+            let up = me_bf.unit();
+            let (lon, lat) = (up.y.atan2(up.x) / DEG, up.z.clamp(-1.0, 1.0).asin() / DEG);
+            let e = enu(lon, lat);
+            let look = |target: V3| {
+                let (az, el) = az_el(e.local(frame.m.mulv((target - me).unit())));
+                (az / DEG, el / DEG)
+            };
+            let (az, el) = look(n.earth);
+            let other = |k: usize| match n.pos[k] {
+                Some(p) if k != from.index() => (look(p).1, (p - me).norm()),
+                _ => (f64::NAN, 0.0),
+            };
+            (az, el, 0.0, [other(1), other(2)])
+        }
+    };
+    let reason = if open.is_some() {
+        ""
+    } else if conj {
+        "SOLAR CONJUNCTION"
+    } else if let (Node::Rover, Some(r)) = (from, &n.rover) {
+        if r.el_deg <= 0.0 {
+            "EARTH BELOW HORIZON, NO RELAY IN VIEW"
+        } else if r.terrain + 1.0 <= DTE_MIN_ELEVATION_DEG {
+            "EARTH TOO LOW, NO RELAY IN VIEW"
+        } else {
+            "TERRAIN MASKS EARTH, NO RELAY IN VIEW"
+        }
     } else {
-        (LinkKind::None, dist, base_db, "TERRAIN MASKS EARTH, NO RELAY IN VIEW")
+        "EARTH BEHIND MARS, NO RELAY IN REACH"
     };
     let quality = ((db - 4.0) / 18.0).clamp(0.0, 1.0) as f32;
-    let rate = match kind {
-        LinkKind::None => 0.0,
-        LinkKind::Direct => 600.0 * 10f64.powf((db - 20.0) / 20.0).clamp(0.1, 2.0) as f32 as f64,
-        LinkKind::Relay => 1800.0 * 10f64.powf((db - 14.0) / 20.0).clamp(0.1, 1.5) as f32 as f64,
-        LinkKind::Relay2 => 400.0 * 10f64.powf((db - 10.0) / 20.0).clamp(0.1, 1.5) as f32 as f64,
-    } as f32;
-    let delay_s = if kind == LinkKind::Relay2 { RELAY2_DELAY_S } else { 0.0 };
+    let up = kind != LinkKind::None;
+    let distance_km = n.earth_km(from);
     Some(LinkState {
         kind,
-        earth_az_deg: az_deg,
-        earth_el_deg: el_deg,
-        terrain_mask_deg: terrain,
-        relay_el_deg: r1.el_deg,
-        relay_sees_earth: !r1.occulted,
-        relay2_el_deg: r2.el_deg,
-        relay2_sees_earth: !r2.occulted,
-        relay2_range_km: r2.range_km,
-        sep_deg: sep,
-        owlt_s: path_km / C_KM_S + delay_s,
-        delay_s,
-        distance_km: dist,
-        sun_au,
-        quality: if kind == LinkKind::None { 0.0 } else { quality.max(0.08) },
-        rate_kbps: rate,
+        route,
+        sees_earth: if conj { [false; 3] } else { n.sees_earth },
+        pairs: n.pairs,
+        earth_az_deg,
+        earth_el_deg,
+        terrain_mask_deg,
+        relay_el_deg: rel[0].0,
+        relay_sees_earth: n.sees_earth[1],
+        relay2_el_deg: rel[1].0,
+        relay2_sees_earth: n.sees_earth[2],
+        relay2_range_km: rel[1].1,
+        sep_deg: n.sep,
+        owlt_s: if up { path_km } else { distance_km } / C_KM_S + if up { delay_s } else { 0.0 },
+        delay_s: if up { delay_s } else { 0.0 },
+        distance_km,
+        sun_au: n.sun_au,
+        quality: if up { quality.max(0.08) } else { 0.0 },
+        rate_kbps: if up { rate } else { 0.0 },
         reason,
     })
 }
@@ -332,7 +662,7 @@ mod tests {
         let t0 = unix_from_ymdhms(2021, 3, 10, 0, 0, 0.0);
         let flat = |_az: f64| 0.0;
         for (lat, expect_relay) in [(0.0, true), (45.0, false)] {
-            let (mut direct, mut relay, mut polar, mut none, mut n) = (0, 0, 0, 0, 0);
+            let (mut direct, mut relay, mut polar, mut chain, mut none, mut n) = (0, 0, 0, 0, 0, 0);
             for k in 0..(88775 / 60) {
                 let et = et_from_unix(t0 + k as f64 * 60.0);
                 let s = link_state(&a, et, 77.0, lat, 0.0, 0.5, &flat).unwrap();
@@ -340,13 +670,15 @@ mod tests {
                     LinkKind::Direct => direct += 1,
                     LinkKind::Relay => relay += 1,
                     LinkKind::Relay2 => polar += 1,
+                    LinkKind::Chain => chain += 1,
+                    LinkKind::ViaRover => panic!("the rover's own data do not go through the rover"),
                     LinkKind::None => none += 1,
                 }
                 n += 1;
             }
             let dfrac = direct as f64 / n as f64;
             assert!((0.3..0.7).contains(&dfrac), "lat {} direct fraction {}", lat, dfrac);
-            assert!(none + polar > 0, "lat {}: the moments without Earth and the equatorial relay", lat);
+            assert!(none + polar + chain > 0, "lat {}: the moments without Earth and the equatorial relay", lat);
             assert_eq!(relay > 0, expect_relay, "lat {} relay {}", lat, relay);
         }
     }
@@ -469,8 +801,8 @@ mod tests {
     /// How a site's link was over a number of sols (one sample every `step` seconds): for none, direct, equatorial and
     /// polar relay the number of samples and the sum of their quality.
     struct Scan {
-        n: [u32; 4],
-        q: [f64; 4],
+        n: [u32; 5],
+        q: [f64; 5],
         total: u32,
     }
 
@@ -478,10 +810,11 @@ mod tests {
     const DIRECT: usize = 1;
     const EQUATORIAL: usize = 2;
     const POLAR: usize = 3;
+    const CHAIN: usize = 4;
 
     fn scan(a: &Astro, lon: f64, lat: f64, sols: f64, step: f64) -> Scan {
         let t0 = unix_from_ymdhms(2021, 3, 10, 0, 0, 0.0);
-        let mut s = Scan { n: [0; 4], q: [0.0; 4], total: 0 };
+        let mut s = Scan { n: [0; 5], q: [0.0; 5], total: 0 };
         for k in 0..(sols * 88775.0 / step) as usize {
             let l = link_state(a, et_from_unix(t0 + k as f64 * step), lon, lat, 0.0, 0.5, &|_| 0.0).unwrap();
             let i = match l.kind {
@@ -489,6 +822,8 @@ mod tests {
                 LinkKind::Direct => DIRECT,
                 LinkKind::Relay => EQUATORIAL,
                 LinkKind::Relay2 => POLAR,
+                LinkKind::Chain => CHAIN,
+                LinkKind::ViaRover => unreachable!(),
             };
             s.n[i] += 1;
             s.q[i] += l.quality as f64;
@@ -599,6 +934,8 @@ mod tests {
                         assert!(l.owlt_s >= light - 1e-6);
                         equatorial.push((l.quality as f64, l.rate_kbps as f64));
                     }
+                    // a chain of the two orbiters has the polar one in it, and its delay
+                    LinkKind::Chain => assert_eq!(l.delay_s, RELAY2_DELAY_S),
                     _ => assert_eq!(l.delay_s, 0.0),
                 }
             }
@@ -624,15 +961,25 @@ mod tests {
                 let direct = l.earth_el_deg > DTE_MIN_ELEVATION_DEG && l.sep_deg >= CONJUNCTION_DEG;
                 let equatorial = l.relay_el_deg > RELAY_MIN_ELEVATION_DEG && l.relay_sees_earth && l.sep_deg >= CONJUNCTION_DEG;
                 let polar = l.relay2_el_deg > RELAY_MIN_ELEVATION_DEG && l.relay2_sees_earth && l.sep_deg >= CONJUNCTION_DEG;
+                // the chains: up to the one orbiter, across to the other, which sees Earth
+                let cross = l.pairs[2] && l.sep_deg >= CONJUNCTION_DEG;
+                let chain_lm = l.relay_el_deg > RELAY_MIN_ELEVATION_DEG && cross && l.relay2_sees_earth;
+                let chain_ml = l.relay2_el_deg > RELAY_MIN_ELEVATION_DEG && cross && l.relay_sees_earth;
                 let expect = if direct {
                     LinkKind::Direct
                 } else if equatorial {
                     LinkKind::Relay
                 } else if polar {
                     LinkKind::Relay2
+                } else if chain_lm || chain_ml {
+                    LinkKind::Chain
                 } else {
                     LinkKind::None
                 };
+                if l.kind == LinkKind::Chain {
+                    let want = if chain_lm { [Some(Node::Lmo), Some(Node::Mpo)] } else { [Some(Node::Mpo), Some(Node::Lmo)] };
+                    assert_eq!(l.route, Route { from: Node::Rover, via: want });
+                }
                 assert_eq!(l.kind, expect, "lat {} minute {}", lat, k * 3 / 2);
                 equatorial_over_polar += (l.kind == LinkKind::Relay && polar) as u32;
                 direct_over_polar += (l.kind == LinkKind::Direct && polar) as u32;
@@ -661,6 +1008,126 @@ mod tests {
         }
         assert!(high > 40, "{} of 400 samples with the polar relay above 10 degrees", high);
         assert_eq!(relay_sights(&a, et_from_unix(t0), 77.0, 78.0, 0.0).iter().map(|s| s.name).collect::<Vec<_>>(), [RELAY_NAME, RELAY2_NAME]);
+    }
+
+    #[test]
+    fn three_bodies_at_mars_carry_the_data_when_no_single_relay_can_and_each_hop_adds_its_light_time_and_its_delay() {
+        let Some(a) = astro() else { return };
+        let t0 = unix_from_ymdhms(2021, 3, 10, 0, 0, 0.0);
+        let (mut chains, mut checked) = (0, 0);
+        for (lon, lat) in [(77.0, 0.0), (300.0, -8.0), (150.0, 15.0), (20.0, 5.0)] {
+            for k in 0..(3 * 88775 / 60) {
+                let et = et_from_unix(t0 + k as f64 * 60.0);
+                let l = link_state(&a, et, lon, lat, 0.0, 0.5, &|_| 0.0).unwrap();
+                checked += 1;
+                assert!(l.route.nodes().len() <= 3, "at most three bodies at Mars: {:?}", l.route);
+                assert!(l.delay_s <= MAX_RELAY_DELAY_S && l.delay_s >= 0.0);
+                if l.kind != LinkKind::Chain {
+                    continue;
+                }
+                chains += 1;
+                let net = net(&a, et, Some(&RoverSite { lon, lat, alt_m: 0.0, tau: 0.5, mask: &|_| 0.0 })).unwrap();
+                let [first, second] = [l.route.via[0].unwrap(), l.route.via[1].unwrap()];
+                // the chain is taken only when Earth, the LMO alone and the MPO alone are all no way
+                assert!(!net.sees_earth[0], "Earth is in view");
+                assert!(!(net.pairs[0] && net.sees_earth[1]) && !(net.pairs[1] && net.sees_earth[2]), "a single relay would do");
+                assert!(net.pairs[pair_index(Node::Rover, first)] && net.pairs[2] && net.sees_earth[second.index()]);
+                // light time along the three hops, plus what the two relays hold the data
+                let pos = |n: Node| net.pos[n.index()].unwrap();
+                let path = (pos(first) - pos(Node::Rover)).norm() + (pos(second) - pos(first)).norm() + (net.earth - pos(second)).norm();
+                assert!((l.owlt_s - (path / C_KM_S + first.relay_delay_s() + second.relay_delay_s())).abs() < 1e-6, "{} against {}", l.owlt_s, path / C_KM_S);
+                assert!(l.owlt_s > l.distance_km / C_KM_S, "the way round is longer than the straight one");
+                // and the link is weaker than a single relay at the same ranges would be: one more hop to lose in
+                assert!(l.quality >= 0.08 && l.rate_kbps > 0.0 && l.rate_kbps <= 400.0 * 1.5 + 1e-3, "{} {}", l.quality, l.rate_kbps);
+                // the line between the two orbiters passes clear of Mars and its air
+                assert!(clear_of(pos(first), pos(second), MARS_MEAN_RADIUS_KM + CROSSLINK_CLEAR_KM));
+            }
+        }
+        eprintln!("{} chains in {} minutes", chains, checked);
+        assert!(chains > 50, "the three-body way is not tested when it never happens: {}", chains);
+    }
+
+    #[test]
+    fn an_orbiter_sends_its_own_data_direct_or_through_the_other_orbiter_or_the_rover_and_never_through_more_than_two() {
+        let Some(a) = astro() else { return };
+        let t0 = unix_from_ymdhms(2021, 3, 10, 0, 0, 0.0);
+        let flat = |_az: f64| 0.0;
+        for from in [Node::Lmo, Node::Mpo] {
+            let other = if from == Node::Lmo { Node::Mpo } else { Node::Lmo };
+            let mut kinds = std::collections::HashMap::new();
+            let (mut n, mut via_rover_without_rover) = (0, 0);
+            for k in 0..(3 * 88775 / 60) {
+                let et = et_from_unix(t0 + k as f64 * 60.0);
+                let site = RoverSite { lon: 77.0, lat: 0.0, alt_m: 0.0, tau: 0.5, mask: &flat };
+                let l = orbiter_link(&a, et, from, Some(&site)).unwrap();
+                let alone = orbiter_link(&a, et, from, None).unwrap();
+                let net = net(&a, et, Some(&site)).unwrap();
+                n += 1;
+                *kinds.entry(format!("{:?}", l.kind)).or_insert(0) += 1;
+                assert_eq!(l.route.from, from);
+                assert!(l.route.nodes().len() <= 3 && !l.route.relays().any(|r| r == from), "{:?}", l.route);
+                assert!(!alone.route.relays().any(|r| r == Node::Rover), "there is no rover to pass it on");
+                via_rover_without_rover += (alone.kind == LinkKind::ViaRover) as u32;
+                // the order: direct, the other orbiter, the rover, then the chains
+                let open = |r: &Route| net.open(r);
+                let expect = candidates(from).into_iter().find(open);
+                assert_eq!(l.kind != LinkKind::None, expect.is_some(), "minute {}", k);
+                if let Some(e) = expect {
+                    assert_eq!(l.route, e, "minute {}", k);
+                }
+                if l.kind == LinkKind::Direct {
+                    assert!(net.sees_earth[from.index()]);
+                    assert!((l.owlt_s - l.distance_km / C_KM_S).abs() < 1e-6 && l.delay_s == 0.0);
+                }
+                if l.kind == LinkKind::ViaRover {
+                    assert!((l.delay_s - ROVER_RELAY_DELAY_S).abs() < 1e-12);
+                }
+                if l.route.via[0] == Some(other) && l.route.via[1].is_none() {
+                    assert!(net.pairs[2] && net.sees_earth[other.index()] && !net.sees_earth[from.index()]);
+                    assert!((l.delay_s - other.relay_delay_s()).abs() < 1e-12);
+                }
+            }
+            eprintln!("{:?}: {:?} of {}", from, kinds, n);
+            assert_eq!(via_rover_without_rover, 0);
+            let direct = *kinds.get("Direct").unwrap_or(&0) as f64 / n as f64;
+            match from {
+                // the low orbiter is behind Mars for about a third of each orbit; the other orbiter takes its data then
+                Node::Lmo => {
+                    assert!((0.55..0.8).contains(&direct), "{}", direct);
+                    assert!(*kinds.get("Relay2").unwrap_or(&0) > 0);
+                }
+                // the high one sees Earth nearly all the time
+                _ => assert!(direct > 0.85, "{}", direct),
+            }
+        }
+    }
+
+    #[test]
+    fn an_orbiter_is_where_its_orbit_puts_it_and_the_link_names_its_way() {
+        let Some(a) = astro() else { return };
+        let et = et_from_unix(unix_from_ymdhms(2021, 3, 10, 0, 0, 0.0));
+        let f = a.frame(et);
+        let lmo = orbiter_bf(&f, Node::Lmo).unwrap();
+        assert!((lmo.norm() - relay_radius_km()).abs() < 1e-6);
+        assert!(wrap180(lmo.y.atan2(lmo.x) / DEG - relay_lon_deg(&f)).abs() < 1e-6);
+        let mpo = orbiter_bf(&f, Node::Mpo).unwrap();
+        let (rp, ra) = relay2_radii_km();
+        assert!(mpo.norm() >= rp - 1e-6 && mpo.norm() <= ra + 1e-6);
+        assert!(orbiter_bf(&f, Node::Rover).is_none());
+        assert_eq!(Route::direct(Node::Lmo).short_text(), "DIRECT");
+        let r = Route { from: Node::Rover, via: [Some(Node::Mpo), Some(Node::Lmo)] };
+        assert_eq!(r.short_text(), "VIA MPO+LMO");
+        assert_eq!(r.bar_text(), "MPO+LMO");
+        assert_eq!(Route { from: Node::Lmo, via: [Some(Node::Rover), None] }.bar_text(), "VIA ROVER");
+        assert_eq!(r.text(), "via the polar orbiter MPO, then the equatorial orbiter LMO");
+        assert_eq!(r.nodes(), [Node::Rover, Node::Mpo, Node::Lmo]);
+        assert_eq!(LinkKind::of(&r), LinkKind::Chain);
+        assert_eq!(LinkKind::of(&Route { from: Node::Lmo, via: [Some(Node::Rover), None] }), LinkKind::ViaRover);
+        // a line from one side of Mars to the other does not pass; one beside it does
+        let r0 = MARS_MEAN_RADIUS_KM;
+        assert!(!clear_of(V3::new(-2.0 * r0, 0.0, 0.0), V3::new(2.0 * r0, 0.0, 0.0), r0));
+        assert!(clear_of(V3::new(-2.0 * r0, 1.1 * r0, 0.0), V3::new(2.0 * r0, 1.1 * r0, 0.0), r0));
+        assert!(clear_of(V3::new(2.0 * r0, 0.0, 0.0), V3::new(3.0 * r0, 0.0, 0.0), r0), "both on the same side");
     }
 
     #[test]

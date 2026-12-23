@@ -31,6 +31,8 @@ pub mod mappage;
 pub mod mapview;
 pub mod mosaic;
 pub mod objects;
+pub mod orbiter;
+pub mod orbview;
 pub mod overview;
 pub mod pages;
 pub mod panels;

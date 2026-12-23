@@ -28,6 +28,23 @@ pub enum Body {
     Titan,
     Uranus,
     Neptune,
+    Ceres,
+    Vesta,
+    Pluto,
+    Charon,
+    Mimas,
+    Enceladus,
+    Tethys,
+    Dione,
+    Rhea,
+    Iapetus,
+    Phoebe,
+    Ariel,
+    Umbriel,
+    Titania,
+    Oberon,
+    Miranda,
+    Triton,
 }
 
 /// The pole (right ascension, declination: value at J2000 and change per Julian century, degrees) and the prime meridian
@@ -43,7 +60,7 @@ struct Row {
     airless: bool,
 }
 
-const ROWS: [Row; 16] = [
+const ROWS: [Row; 33] = [
     Row { body: Body::Sun, name: "Sun", ra: [286.13, 0.0], dec: [63.87, 0.0], pm: [84.176, 14.1844], axes: [695_700.0, 695_700.0, 695_700.0], airless: false },
     Row { body: Body::Mercury, name: "Mercury", ra: [281.0103, -0.0328], dec: [61.4155, -0.0049], pm: [329.5988, 6.1385108], axes: [2440.53, 2440.53, 2438.26], airless: true },
     Row { body: Body::Venus, name: "Venus", ra: [272.76, 0.0], dec: [67.16, 0.0], pm: [160.20, -1.4813688], axes: [6051.8, 6051.8, 6051.8], airless: false },
@@ -60,10 +77,27 @@ const ROWS: [Row; 16] = [
     Row { body: Body::Titan, name: "Titan", ra: [39.4827, 0.0], dec: [83.4279, 0.0], pm: [186.5855, 22.5769768], axes: [2575.15, 2574.78, 2574.47], airless: false },
     Row { body: Body::Uranus, name: "Uranus", ra: [257.311, 0.0], dec: [-15.175, 0.0], pm: [203.81, -501.1600928], axes: [25_559.0, 25_559.0, 24_973.0], airless: false },
     Row { body: Body::Neptune, name: "Neptune", ra: [299.36, 0.0], dec: [43.46, 0.0], pm: [249.978, 541.1397757], axes: [24_764.0, 24_764.0, 24_341.0], airless: false },
+    Row { body: Body::Ceres, name: "Ceres", ra: [291.418, 0.0], dec: [66.764, 0.0], pm: [170.650, 952.1532], axes: [487.3, 487.3, 446.0], airless: true },
+    Row { body: Body::Vesta, name: "Vesta", ra: [309.031, 0.0], dec: [42.235, 0.0], pm: [285.39, 1617.3329428], axes: [289.0, 280.0, 229.0], airless: true },
+    Row { body: Body::Pluto, name: "Pluto", ra: [132.993, 0.0], dec: [-6.163, 0.0], pm: [302.695, 56.3625225], axes: [1188.3, 1188.3, 1188.3], airless: true },
+    Row { body: Body::Charon, name: "Charon", ra: [132.993, 0.0], dec: [-6.163, 0.0], pm: [122.695, 56.3625225], axes: [605.0, 605.0, 605.0], airless: true },
+    Row { body: Body::Mimas, name: "Mimas", ra: [40.66, -0.036], dec: [83.52, -0.004], pm: [333.46, 381.9945550], axes: [207.8, 196.7, 190.6], airless: true },
+    Row { body: Body::Enceladus, name: "Enceladus", ra: [40.66, -0.036], dec: [83.52, -0.004], pm: [6.32, 262.7318996], axes: [256.6, 251.4, 248.3], airless: true },
+    Row { body: Body::Tethys, name: "Tethys", ra: [40.66, -0.036], dec: [83.52, -0.004], pm: [8.95, 190.6979085], axes: [538.4, 528.3, 526.3], airless: true },
+    Row { body: Body::Dione, name: "Dione", ra: [40.66, -0.036], dec: [83.52, -0.004], pm: [357.6, 131.5349316], axes: [563.4, 561.3, 559.6], airless: true },
+    Row { body: Body::Rhea, name: "Rhea", ra: [40.38, -0.036], dec: [83.55, -0.004], pm: [235.16, 79.6900478], axes: [765.0, 763.1, 762.4], airless: true },
+    Row { body: Body::Iapetus, name: "Iapetus", ra: [318.16, -3.949], dec: [75.03, -1.143], pm: [355.2, 4.5379572], axes: [745.7, 745.7, 712.1], airless: true },
+    Row { body: Body::Phoebe, name: "Phoebe", ra: [356.90, 0.0], dec: [77.80, 0.0], pm: [178.58, 931.639], axes: [109.4, 108.5, 101.8], airless: true },
+    Row { body: Body::Ariel, name: "Ariel", ra: [257.43, 0.0], dec: [-15.10, 0.0], pm: [156.22, -142.8356681], axes: [581.1, 577.9, 577.7], airless: true },
+    Row { body: Body::Umbriel, name: "Umbriel", ra: [257.43, 0.0], dec: [-15.10, 0.0], pm: [108.05, -86.8688923], axes: [584.7, 584.7, 584.7], airless: true },
+    Row { body: Body::Titania, name: "Titania", ra: [257.43, 0.0], dec: [-15.10, 0.0], pm: [77.74, -41.3514316], axes: [788.9, 788.9, 788.9], airless: true },
+    Row { body: Body::Oberon, name: "Oberon", ra: [257.43, 0.0], dec: [-15.10, 0.0], pm: [6.77, -26.7394932], axes: [761.4, 761.4, 761.4], airless: true },
+    Row { body: Body::Miranda, name: "Miranda", ra: [257.43, 0.0], dec: [-15.08, 0.0], pm: [30.70, -254.6906892], axes: [240.4, 234.2, 232.9], airless: true },
+    Row { body: Body::Triton, name: "Triton", ra: [299.36, 0.0], dec: [41.17, 0.0], pm: [296.53, -61.2572637], axes: [1352.6, 1352.6, 1352.6], airless: true },
 ];
 
 impl Body {
-    pub const ALL: [Body; 16] = [
+    pub const ALL: [Body; 33] = [
         Body::Sun,
         Body::Mercury,
         Body::Venus,
@@ -80,6 +114,23 @@ impl Body {
         Body::Titan,
         Body::Uranus,
         Body::Neptune,
+        Body::Ceres,
+        Body::Vesta,
+        Body::Pluto,
+        Body::Charon,
+        Body::Mimas,
+        Body::Enceladus,
+        Body::Tethys,
+        Body::Dione,
+        Body::Rhea,
+        Body::Iapetus,
+        Body::Phoebe,
+        Body::Ariel,
+        Body::Umbriel,
+        Body::Titania,
+        Body::Oberon,
+        Body::Miranda,
+        Body::Triton,
     ];
 
     fn row(self) -> &'static Row {
@@ -472,7 +523,10 @@ mod tests {
             rest[open + 1..close].split_whitespace().map(|v| v.parse().unwrap_or_else(|_| panic!("{} is not a number", v))).collect()
         };
         let ids = [(Body::Sun, 10), (Body::Mercury, 199), (Body::Venus, 299), (Body::Earth, 399), (Body::Moon, 301), (Body::Phobos, 401), (Body::Deimos, 402), (Body::Jupiter, 599), (Body::Io, 501), (Body::Europa, 502), (Body::Ganymede, 503), (Body::Callisto, 504), (Body::Saturn, 699), (Body::Titan, 606), (Body::Uranus, 799), (Body::Neptune, 899)];
-        for (body, id) in ids {
+        let smaller = [(Body::Ceres, 2_000_001), (Body::Vesta, 2_000_004), (Body::Pluto, 999), (Body::Charon, 901), (Body::Mimas, 601), (Body::Enceladus, 602), (Body::Tethys, 603), (Body::Dione, 604), (Body::Rhea, 605), (Body::Iapetus, 608), (Body::Phoebe, 609), (Body::Ariel, 701), (Body::Umbriel, 702), (Body::Titania, 703), (Body::Oberon, 704), (Body::Miranda, 705), (Body::Triton, 801)];
+        assert_eq!(ids.len() + smaller.len(), Body::ALL.len(), "every body is checked");
+        for (body, id) in ids.into_iter().chain(smaller) {
+            assert_eq!(crate::astro::SMALL_BODIES.iter().find(|b| b.0 == id).map_or(body.name(), |b| b.1), body.name(), "the sky model names {} as its row", id);
             let r = body.row();
             let (ra, dec, pm, radii) = (values(id, "POLE_RA"), values(id, "POLE_DEC"), values(id, "PM"), values(id, "RADII"));
             assert!((ra[0] - r.ra[0]).abs() < 1e-6 && (ra[1] - r.ra[1]).abs() < 1e-9, "{} pole ra {:?} {:?}", r.name, ra, r.ra);

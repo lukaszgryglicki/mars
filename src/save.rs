@@ -1,12 +1,14 @@
 //! Saved games: any number of slots, each a folder `saves/slotN/` with `meta.txt` (readable summary for the slot
 //! list) and `state.bin` (the complete simulation state, checksummed). The world itself is not stored: terrain,
-//! weather and hazards are pure functions of the seed and randomness level and of the anchor of the local frame,
-//! which are part of the state.
+//! weather and hazards are pure functions of the seed and randomness level, of the anchor of the local frame and of the
+//! 5 m imagery tiles the ground was made from, which are part of the state.
 
 use crate::chaos::Chaos;
-use crate::comms::LinkKind;
+use crate::comms::{LinkKind, Node};
+use crate::ctx::{Fresh, TileId, TileSet};
 use crate::ground::{Ground, HorizonMask};
 use crate::objects::Catalog;
+use crate::orbiter::{OrbiterLog, ORBITERS};
 use crate::recover::RecoverPlan;
 use crate::rover::{Plan, Rover, SLOPE_DEFAULT_DEG, SLOPE_MAX_DEG, SLOPE_MIN_DEG};
 use crate::sim::*;
@@ -17,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"MARSSAVE";
-const VERSION: u32 = 6;
+const VERSION: u32 = 8;
 /// Slot 0 is the autosave; the manual slots are 1..=MAX_SLOT.
 pub const MAX_SLOT: u32 = 20;
 const REASONS: [&str; 5] = ["SOLAR CONJUNCTION", "EARTH BELOW HORIZON, NO RELAY IN VIEW", "TERRAIN MASKS EARTH, NO RELAY IN VIEW", "NO SIGNAL", "EARTH TOO LOW, NO RELAY IN VIEW"];
@@ -77,6 +79,41 @@ pub struct SimState {
     /// away slowly (`comms::lag_step`), so a game saved on the way must go on from there, or the operator's view jumps. None in
     /// saves before version 6: they start with the full delay of the link they are on.
     pub lag: Option<(f64, f64)>,
+    /// What the rover holds between sensor samples and at the ground it has looked at. None in saves before version 7: the
+    /// game takes them from the last sensor sample before the save (`Sim::hold_last_sample`).
+    pub held: Option<Held>,
+    /// The 5 m imagery tiles the ground the rover drives on was made from, with the arrivals it kept the old ground for
+    /// (`ctx::TileSet`): a game that is loaded drives on the same ground. None for a ground without imagery and in saves
+    /// before version 7: such a game is made from every tile that is here.
+    pub tiles: Option<TileSet>,
+    /// What Earth has of the two relay orbiters (`orbiter::OrbiterLog`). None in saves before version 8: the game starts
+    /// their records two hours before the moment of the save, as a new game does.
+    pub orbiters: Option<Vec<OrbiterState>>,
+}
+
+/// The record of a relay orbiter in a save: its sensor history, its sampling clock, when its link was last worked out and
+/// the delay of the relays on its way now and the one it is heading for.
+#[derive(Clone, Debug)]
+pub struct OrbiterState {
+    pub node: Node,
+    pub history: Vec<Stamped<[f32; NCH]>>,
+    pub next_sample_t: f64,
+    pub link_t: f64,
+    pub lag: (f64, f64),
+}
+
+/// The state of the ice under the rover that the physics of driving use between two sensor samples, and the latches of the
+/// polar dangers: a game that is loaded must drive on the ground the one that went on drives on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Held {
+    /// `Rover::frost`, 0..1.
+    pub frost: f64,
+    /// `Rover::thaw`, 0..1.
+    pub thaw: f64,
+    /// The cell of the ground where the crust was last looked at: it is not looked at again while the rover stays in it.
+    pub crust_cell: Option<(i64, i64)>,
+    /// The gas jet seen at the last sensor sample (0 for none): one that goes on is not reported again.
+    pub jet_id: Option<i64>,
 }
 
 impl Sim {
@@ -128,6 +165,9 @@ impl Sim {
             gear_low: self.gear_low,
             radio: None,
             lag: Some((self.link.delay_s, self.lag_goal)),
+            held: Some(Held { frost: self.rover.frost, thaw: self.rover.thaw, crust_cell: self.rover.crust_cell, jet_id: self.jet_id }),
+            tiles: self.ground.generator().map(|g| (*g.tiles).clone()),
+            orbiters: Some(self.orbiters.iter().map(|o| OrbiterState { node: o.node, history: o.history.clone(), next_sample_t: o.next_sample_t, link_t: o.link_t, lag: (o.link.delay_s, o.lag_goal) }).collect()),
         }
     }
 
@@ -146,6 +186,9 @@ impl Sim {
         rover.power_use_w = st.power_use_w;
         rover.plan = Plan { offset: st.plan.0, since_check: st.plan.1, missed: st.plan.2, fresh: st.plan.3 };
         rover.max_slope = st.max_slope;
+        if let Some(h) = st.held {
+            (rover.frost, rover.thaw, rover.crust_cell) = (h.frost, h.thaw, h.crust_cell);
+        }
         let n = st.cmds.len();
         if st.inflight.iter().chain(st.queue.iter()).any(|&i| i >= n) || st.exec.is_some_and(|(c, _)| c >= n) {
             return Err("damaged save: command index out of range".to_string());
@@ -237,12 +280,33 @@ impl Sim {
             fast_forward: false,
             step_acc: st.step_acc,
             ff_limit_s: FF_LIMIT_S,
-            jet_id: None,
+            jet_id: st.held.and_then(|h| h.jet_id),
+            orbiters: Vec::new(),
+            watch_rover: true,
         };
+        if st.held.is_none() {
+            sim.hold_last_sample();
+        }
         // the link was down when the game was saved and is up now: what was stored arrives before anything new is stamped
         if sim.link.up() && sim.has_unsent() {
             sim.flush_downlink(sim.earth);
             sim.down_since = None;
+        }
+        match st.orbiters {
+            Some(list) => {
+                for o in list {
+                    let mut link = sim.orbiter_link_at(o.link_t, o.node).ok_or("the planetary ephemeris does not cover the saved date")?;
+                    let (lag, lag_goal) = o.lag;
+                    link.owlt_s += lag - link.delay_s;
+                    link.delay_s = lag;
+                    let unsent = first_pending(&o.history.iter().map(|s| s.known).collect::<Vec<_>>());
+                    let mut log = OrbiterLog { node: o.node, history: o.history, unsent, link, link_t: o.link_t, lag_goal, next_sample_t: o.next_sample_t };
+                    // as for the rover: stored data whose way is open now arrive before anything new
+                    log.flush(sim.earth);
+                    sim.orbiters.push(log);
+                }
+            }
+            None => sim.start_orbiters(sim.earth - PRE_HISTORY_S),
         }
         Ok(sim)
     }
@@ -272,6 +336,12 @@ fn validate(st: &SimState) -> Result<(), String> {
     }
     if st.lag.is_some_and(|(now, goal)| ![now, goal].iter().all(|d| (0.0..=crate::comms::RELAY2_DELAY_S).contains(d))) {
         return bad("the relay delay is out of range");
+    }
+    if st.held.is_some_and(|h| !(0.0..=1.0).contains(&h.frost) || !(0.0..=1.0).contains(&h.thaw)) {
+        return bad("the ice under the rover is out of range");
+    }
+    if st.tiles.as_ref().is_some_and(|s| s.fresh().iter().any(|f| !f.lon.is_finite() || !f.lat.is_finite() || f.lat.abs() > 90.0 || !s.contains(f.tile))) {
+        return bad("an arrival of 5 m imagery is not a place of a tile of the ground");
     }
     // the clocks of the simulation never run ahead of the game, and the sampling of sensors keeps up with it
     if st.last_pose_t > st.earth + 1.0 || st.link_t > st.earth + 1.0 || st.scan_t > st.earth + 1.0 {
@@ -315,6 +385,23 @@ fn validate(st: &SimState) -> Result<(), String> {
     let places = st.inflight.iter().chain(st.queue.iter()).copied().chain(st.exec.map(|(c, _)| c));
     if places.into_iter().any(|i| !placed.insert(i)) {
         return bad("a command is in two places");
+    }
+    if let Some(list) = &st.orbiters {
+        // both orbiters, once each, in their order
+        if list.iter().map(|o| o.node).ne(ORBITERS.iter().copied()) {
+            return bad("the orbiters are not the two relay orbiters");
+        }
+        for o in list {
+            if ![o.next_sample_t, o.link_t, o.lag.0, o.lag.1].iter().all(|v| v.is_finite()) || o.history.iter().any(|s| !times_ok(s.t, s.known)) {
+                return bad("a time of an orbiter is not a time");
+            }
+            if ![o.lag.0, o.lag.1].iter().all(|d| (0.0..=crate::comms::MAX_RELAY_DELAY_S).contains(d)) {
+                return bad("the relay delay of an orbiter is out of range");
+            }
+            if o.link_t > st.earth + 1.0 || o.next_sample_t < st.earth - day || o.next_sample_t > st.earth + day {
+                return bad("the clock of an orbiter is far from the game's");
+            }
+        }
     }
     Ok(())
 }
@@ -632,9 +719,100 @@ pub fn encode(s: &SimState) -> Vec<u8> {
         }
         None => w.bool(false),
     }
+    match s.held {
+        Some(h) => {
+            w.bool(true);
+            w.f64(h.frost);
+            w.f64(h.thaw);
+            w.bool(h.crust_cell.is_some());
+            let (cx, cy) = h.crust_cell.unwrap_or((0, 0));
+            w.u64(cx as u64);
+            w.u64(cy as u64);
+            w.bool(h.jet_id.is_some());
+            w.u64(h.jet_id.unwrap_or(0) as u64);
+        }
+        None => w.bool(false),
+    }
+    match &s.tiles {
+        Some(set) => {
+            w.bool(true);
+            let tiles = set.sorted();
+            w.len(tiles.len());
+            for t in tiles {
+                w.u32(t.lon0 as u32);
+                w.u32(t.lat0 as u32);
+            }
+            w.len(set.fresh().len());
+            for f in set.fresh() {
+                w.u32(f.tile.lon0 as u32);
+                w.u32(f.tile.lat0 as u32);
+                w.f64(f.lon);
+                w.f64(f.lat);
+            }
+        }
+        None => w.bool(false),
+    }
+    put_orbiters(&mut w, &s.orbiters);
     let sum = fnv64(&w.0);
     w.u64(sum);
     w.0
+}
+
+/// The records of the orbiters (version 8): whether there are any, then of each its node, its clocks, its delays and its
+/// sensor history.
+fn put_orbiters(w: &mut W, orbiters: &Option<Vec<OrbiterState>>) {
+    let Some(list) = orbiters else {
+        w.bool(false);
+        return;
+    };
+    w.bool(true);
+    w.len(list.len());
+    for o in list {
+        w.u8(match o.node {
+            Node::Rover => 0,
+            Node::Lmo => 1,
+            Node::Mpo => 2,
+        });
+        for v in [o.next_sample_t, o.link_t, o.lag.0, o.lag.1] {
+            w.f64(v);
+        }
+        w.len(o.history.len());
+        for h in &o.history {
+            w.f64(h.t);
+            w.f64(h.known);
+            for &v in h.v.iter() {
+                w.f32(v);
+            }
+        }
+    }
+}
+
+fn get_orbiters(r: &mut R) -> Res<Option<Vec<OrbiterState>>> {
+    if !r.bool()? {
+        return Ok(None);
+    }
+    let n = r.len(1 + 32 + 4)?;
+    let mut list = Vec::with_capacity(n);
+    for _ in 0..n {
+        let node = match r.u8()? {
+            1 => Node::Lmo,
+            2 => Node::Mpo,
+            _ => return Err("damaged save: not an orbiter".to_string()),
+        };
+        let (next_sample_t, link_t, lag, goal) = (r.f64()?, r.f64()?, r.f64()?, r.f64()?);
+        let nh = r.len(16 + 4 * NCH)?;
+        let mut history = Vec::with_capacity(nh);
+        for _ in 0..nh {
+            let (t, known) = (r.f64()?, r.f64()?);
+            let mut v = [0f32; NCH];
+            for x in v.iter_mut() {
+                *x = r.f32()?;
+            }
+            history.push(Stamped { t, known, v });
+        }
+        list.push(OrbiterState { node, history, next_sample_t, link_t, lag: (lag, goal) });
+    }
+    Ok(Some(list))
 }
 
 pub fn decode(bytes: &[u8]) -> Res<SimState> {
@@ -786,6 +964,39 @@ pub fn decode(bytes: &[u8]) -> Res<SimState> {
     let radio = if version >= 5 { Some(r.f32()?) } else { None };
     // saves before version 6 do not know the delay of the polar relay at the moment of the save
     let lag = if version >= 6 && r.bool()? { Some((r.f64()?, r.f64()?)) } else { None };
+    // saves before version 7 do not know what the rover held of the ice between two samples
+    let held = if version >= 7 && r.bool()? {
+        let (frost, thaw) = (r.f64()?, r.f64()?);
+        let has_cell = r.bool()?;
+        let cell = (r.u64()? as i64, r.u64()? as i64);
+        let has_jet = r.bool()?;
+        let jet = r.u64()? as i64;
+        Some(Held { frost, thaw, crust_cell: has_cell.then_some(cell), jet_id: has_jet.then_some(jet) })
+    } else {
+        None
+    };
+    let tiles = if version >= 7 && r.bool()? {
+        let tile = |r: &mut R| -> Res<TileId> {
+            let (lon0, lat0) = (r.u32()? as i32, r.u32()? as i32);
+            TileId::parse(&TileId { lon0, lat0 }.name()).filter(|t| *t == TileId { lon0, lat0 }).ok_or_else(|| "damaged save: not a CTX tile".to_string())
+        };
+        let n = r.len(8)?;
+        let mut tiles = Vec::with_capacity(n);
+        for _ in 0..n {
+            tiles.push(tile(&mut r)?);
+        }
+        let n = r.len(24)?;
+        let mut fresh = Vec::with_capacity(n);
+        for _ in 0..n {
+            let t = tile(&mut r)?;
+            fresh.push(Fresh { tile: t, lon: r.f64()?, lat: r.f64()? });
+        }
+        Some(TileSet::from_parts(tiles, fresh))
+    } else {
+        None
+    };
+    // saves before version 8 have no records of the orbiters
+    let orbiters = if version >= 8 { get_orbiters(&mut r)? } else { None };
     Ok(SimState {
         level,
         seed,
@@ -829,6 +1040,9 @@ pub fn decode(bytes: &[u8]) -> Res<SimState> {
         gear_low,
         radio,
         lag,
+        held,
+        tiles,
+        orbiters,
     })
 }
 
@@ -1049,6 +1263,8 @@ impl LinkKind {
             LinkKind::Direct => "DIRECT",
             LinkKind::Relay => "RELAY",
             LinkKind::Relay2 => "POLAR RELAY",
+            LinkKind::ViaRover => "VIA ROVER",
+            LinkKind::Chain => "TWO RELAYS",
         }
     }
 }
@@ -1588,11 +1804,35 @@ mod tests {
         assert_eq!((st.max_slope, st.gear_low, st.radio), (40.0, true, None), "the simulation does not know the radio level");
         st.radio = Some(1.75);
         let now = encode(&st);
+        // what version 8 appends to version 7: the records of the two orbiters
+        let v8 = {
+            let mut w = W(Vec::new());
+            put_orbiters(&mut w, &st.orbiters);
+            w.0.len()
+        };
+        assert!(v8 > 1 + 4 + 2 * (1 + 32 + 4), "the records of both orbiters are written");
+        // what version 7 appends to version 6: whether the hold of the ice is known (1 byte), frost and thaw (16 bytes), the
+        // crust cell (1 + 16 bytes) and the gas jet (1 + 8 bytes), and whether the 5 m tiles of the ground are known (1 byte:
+        // this ground has no imagery)
+        let v7 = 44 + v8;
         // what version 6 appends to version 5: whether the relay delay is known (1 byte), and the two delays (16 bytes)
-        let lag = 17;
+        let lag = 17 + v7;
         // the current version keeps all three
         let same = decode(&now).unwrap();
-        assert_eq!((same.max_slope, same.gear_low, same.radio, same.lag), (40.0, true, Some(1.75), st.lag));
+        assert_eq!((same.max_slope, same.gear_low, same.radio, same.lag, same.held), (40.0, true, Some(1.75), st.lag, st.held));
+        // version 7 is the current one without the orbiters: their records start two hours before the save
+        let back = decode(&as_version(&now, 7, v8)).unwrap();
+        assert_eq!((back.lag, back.held, back.orbiters.is_none()), (st.lag, st.held, true));
+        let sim7 = restore_state(&a, back).unwrap();
+        assert_eq!(sim7.orbiters.len(), 2);
+        for o in &sim7.orbiters {
+            assert!((o.history[0].t - (sim7.earth_time() - PRE_HISTORY_S)).abs() <= SAMPLE_PERIOD, "the record of {:?} starts two hours back", o.node);
+            assert!(o.history.last().unwrap().t <= sim7.earth_time() && o.next_sample_t > sim7.earth_time());
+        }
+        // version 6 is the current one without the hold of the ice: it is taken from the last sensor sample
+        let back = decode(&as_version(&now, 6, v7)).unwrap();
+        assert_eq!((back.lag, back.held), (st.lag, None));
+        assert!(restore_state(&a, back).is_ok());
         // version 5 is the current one without the relay delay: the game starts with the full delay of its link
         let back = decode(&as_version(&now, 5, lag)).unwrap();
         assert_eq!((back.max_slope, back.gear_low, back.radio, back.lag), (40.0, true, Some(1.75), None));
@@ -1612,7 +1852,99 @@ mod tests {
         // a version that is cut at the wrong place is damaged, not guessed
         assert!(decode(&as_version(&now, 4, lag + 9)).is_err());
         assert!(decode(&as_version(&now, 5, lag + 4)).is_err());
-        assert!(decode(&as_version(&now, 6, 9)).is_err());
+        assert!(decode(&as_version(&now, 6, v7 + 9)).is_err());
+        assert!(decode(&as_version(&now, 7, v8 + 9)).is_err());
+        assert!(decode(&as_version(&now, 8, 9)).is_err());
+    }
+
+    #[test]
+    fn the_5_m_tiles_of_the_ground_and_their_arrivals_are_saved_and_a_damaged_list_is_refused() {
+        let Some(a) = astro() else { return };
+        let mut st = busy_sim(&a).state();
+        assert!(st.tiles.is_none(), "a ground without imagery has no tiles");
+        let (t1, t2) = (TileId { lon0: 136, lat0: -8 }, TileId { lon0: -180, lat0: 84 });
+        st.tiles = Some(TileSet::from_parts(vec![t2, t1], vec![Fresh { tile: t2, lon: -179.5, lat: 85.25 }]));
+        let back = decode(&encode(&st)).unwrap();
+        let set = back.tiles.as_ref().expect("the tiles come back");
+        assert_eq!(set.sorted(), st.tiles.as_ref().unwrap().sorted());
+        assert_eq!(set.fresh().iter().map(|f| (f.tile, f.lon, f.lat)).collect::<Vec<_>>(), vec![(t2, -179.5, 85.25)]);
+        assert!(restore_state(&a, back).is_ok());
+        // an arrival of a tile the ground is not made from, or at no place, is refused
+        for fresh in [Fresh { tile: TileId { lon0: 0, lat0: 0 }, lon: 1.0, lat: 1.0 }, Fresh { tile: t1, lon: f64::NAN, lat: -6.0 }, Fresh { tile: t1, lon: 137.0, lat: 95.0 }] {
+            let mut bad = st.clone();
+            bad.tiles = Some(TileSet::from_parts(vec![t1], vec![fresh]));
+            let e = restore_state(&a, decode(&encode(&bad)).unwrap()).err().expect("refused");
+            assert!(e.contains("5 m imagery"), "{}", e);
+        }
+        // a name that is no tile of the 4 degree grid is damage
+        let mut bad = st.clone();
+        bad.tiles = Some(TileSet::from_parts(vec![TileId { lon0: 137, lat0: -8 }], vec![]));
+        assert!(decode(&encode(&bad)).err().is_some_and(|e| e.contains("not a CTX tile")));
+    }
+
+    #[test]
+    fn a_drive_on_thawing_polar_ice_saved_between_two_sensor_samples_goes_on_as_if_it_had_not_been_saved() {
+        use crate::rover::DriveCtx;
+        use crate::sim::{CmdState, StartSpec};
+        let Some(a) = astro() else { return };
+        let cat = Arc::new(Catalog::builtin());
+        let mut spring = unix_from_ymdhms(2021, 2, 12, 0, 0, 0.0);
+        while a.ls_deg(et_from_unix(spring)).unwrap() < 45.0 {
+            spring += 86_400.0;
+        }
+        // a sandy slope of 11 degrees climbed with an ability of 14: near the north pole in its spring (a slab of CO2 ice
+        // that thaws, which costs the wheels 4 degrees) and on the equator, with no ice (the control)
+        for (lon, lat, icy) in [(20.0, 85.0, true), (77.0, 0.0, false)] {
+            let slope = 11f64.to_radians().tan();
+            let g = FnGround::new(lon, lat, move |_, y| (y * slope) as f32).with_sand(|_, _| true);
+            let start = linked_start_on(&a, &g, lon, lat, spring, 100);
+            let g: Arc<dyn Ground> = Arc::new(g);
+            let spec = StartSpec { lon, lat, unix: start, heading_deg: 0.0, max_slope_deg: 14.0 };
+            let mut live = Sim::new(a.clone(), cat.clone(), g.clone(), Chaos::deterministic(), &spec).unwrap();
+            live.send_drive(vec![destination(lon, lat, 0.0, 2000.0)], 4.0).unwrap();
+            let begun = live.cmds[0].arrive + 2.0;
+            while live.earth_time() < begun || live.state().next_sample_t - live.earth_time() < 3.0 {
+                live.update(0.5);
+            }
+            assert!(matches!(live.cmds[0].truth_state(), CmdState::Executing));
+            let r = live.rover();
+            assert!(if icy { r.frost > 0.99 && r.thaw > 0.05 } else { r.frost == 0.0 && r.thaw == 0.0 }, "{}: frost {} thaw {}", lat, r.frost, r.thaw);
+            let saved = live.state();
+            let mut back = Sim::restore(a.clone(), cat.clone(), g.clone(), decode(&encode(&saved)).unwrap()).unwrap();
+            let chaos = Chaos::deterministic();
+            let ctx = DriveCtx { ground: &*g, chaos: &chaos, rtg_w: 52_000.0, sensing_m: 22.0, low_range: false };
+            let held = |s: &Sim| {
+                let r = s.rover();
+                (r.frost, r.thaw, r.crust_cell, s.jet_id, r.limits(&ctx).climb(r.mat))
+            };
+            assert_eq!(held(&back), held(&live), "{}: the ice under the wheels as it was held", lat);
+            if icy {
+                assert!(held(&live).4 < 14.0 - 3.0, "the ice takes some of the climb ability: {}", held(&live).4);
+            }
+            let pose = |s: &Sim| {
+                let r = s.rover();
+                [r.x, r.y, r.z, r.pitch, r.roll, r.speed]
+            };
+            assert!(pose(&back).iter().zip(pose(&live)).all(|(b, l)| (b - l).abs() < 1e-6), "{}: settled as it was: {:?} {:?}", lat, pose(&back), pose(&live));
+            // through the next sensor sample and on: the same speed, place and command
+            let next = saved.next_sample_t;
+            while live.earth_time() < next + 6.0 {
+                live.update(0.5);
+                back.update(0.5);
+                let (l, b) = (pose(&live), pose(&back));
+                assert!((l[0] - b[0]).hypot(l[1] - b[1]) < 1e-3 && (l[5] - b[5]).abs() < 1e-3, "{}: the loaded game drove elsewhere: {:?} against {:?}", lat, b, l);
+                assert_eq!(held(&back), held(&live));
+                assert_eq!(live.cmds[0].truth_state(), back.cmds[0].truth_state());
+            }
+            assert!(live.rover().odometer > 1.0, "the rover drove");
+            // a save of an older version does not know the hold of the ice: it is taken from the last sensor sample
+            let mut old = saved.clone();
+            old.held = None;
+            let c = Sim::restore(a.clone(), cat.clone(), g.clone(), old).unwrap();
+            let (want, got) = (saved.held.unwrap(), (c.rover().frost, c.rover().thaw));
+            assert!((got.0 - want.frost).abs() < 1e-3 && (got.1 - want.thaw).abs() < 1e-3, "{}: {:?} against {:?}", lat, got, want);
+            assert_eq!(c.jet_id, Some(0), "no jet was seen at the last sample");
+        }
     }
 
     #[test]
@@ -1673,6 +2005,16 @@ mod tests {
         assert_eq!(x.log.len(), y.log.len(), "{}: the log", what);
         assert!(x.log.iter().zip(&y.log).all(|(p, q)| p.v == q.v && close(p.t, q.t) && close(p.known, q.known)), "{}: the log", what);
         assert_eq!((x.hist_unsent, x.track_unsent, x.log_unsent, x.pending_cmd.len()), (y.hist_unsent, y.track_unsent, y.log_unsent, y.pending_cmd.len()), "{}: what waits for the link", what);
+        // and of the orbiters: their telemetry, its stamps and their own delays
+        assert_eq!(x.orbiters.len(), y.orbiters.len(), "{}: the orbiters", what);
+        for (o, p) in x.orbiters.iter().zip(&y.orbiters) {
+            assert_eq!((o.node, o.history.len(), o.unsent), (p.node, p.history.len(), p.unsent), "{}: the record of {:?}", what, o.node);
+            for (s, q) in o.history.iter().zip(&p.history) {
+                let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+                assert!(close(s.t, q.t) && close(s.known, q.known) && bits(&s.v) == bits(&q.v), "{}: {:?} telemetry at {}: known {} against {}", what, o.node, s.t, s.known, q.known);
+            }
+            assert!(close(o.link.owlt_s, p.link.owlt_s) && close(o.link.delay_s, p.link.delay_s) && close(o.lag_goal, p.lag_goal), "{}: the link of {:?}", what, o.node);
+        }
     }
 
     #[test]

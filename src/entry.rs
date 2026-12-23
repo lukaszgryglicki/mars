@@ -259,7 +259,7 @@ pub fn open(target: Target, g: &Game, prefs: &Prefs) -> Result<Entry, String> {
         Target::Volume => vec![Field::number("SOUND VOLUME", "%", prefs.volume as f64 * 100.0, 1, 0.0, 100.0)],
         Target::Aim => vec![
             Field::number("AZIMUTH", "degrees", g.cam.az, 5, -3600.0, 3600.0).said("from 0 to 360, north is 0, east 90"),
-            Field::number("ELEVATION", "degrees", g.cam.el, 5, -45.0, CameraView::EL_MAX),
+            Field::number("ELEVATION", "degrees", g.cam.el, 5, g.cam.el_min, CameraView::EL_MAX),
             Field::number("FIELD OF VIEW", "degrees", g.cam.fov, 5, CameraView::FOV_MIN, CameraView::FOV_MAX),
         ],
         Target::Speed => vec![Field::number("SPEED LIMIT", "km/h", g.speed_kmh, 2, MIN_SPEED_KMH, MAX_SPEED_KMH)],
@@ -314,7 +314,7 @@ pub fn apply(e: &Entry, g: &mut Game, prefs: &mut Prefs) -> Result<String, Strin
         }
         Target::Aim => {
             g.cam.az = wrap360(v[0]);
-            g.cam.el = v[1].clamp(-45.0, CameraView::EL_MAX);
+            g.cam.el = v[1].clamp(g.cam.el_min, CameraView::EL_MAX);
             g.cam.fov = v[2].clamp(CameraView::FOV_MIN, CameraView::FOV_MAX);
             g.dirty = true;
             let dec = g.cam.aim_decimals();

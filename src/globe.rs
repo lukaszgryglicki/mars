@@ -309,6 +309,14 @@ fn estimate(body: Body, sun_au: f64) -> (f32, f32) {
         Body::Uranus => (76.0, 76.0),
         Body::Neptune => (72.0, 72.0),
         Body::Titan => (94.0, 94.0),
+        // the ices of nitrogen hold Pluto and Triton near their frost point day and night
+        Body::Pluto => (45.0, 38.0),
+        Body::Triton => (38.0, 38.0),
+        // the bright ices of the moons of Saturn and Uranus keep them colder than dark rock at their distance
+        Body::Mimas | Body::Enceladus | Body::Tethys | Body::Dione | Body::Rhea => (0.80 * rock, 0.45 * 0.80 * rock),
+        Body::Ceres | Body::Vesta | Body::Charon | Body::Iapetus | Body::Phoebe | Body::Ariel | Body::Umbriel | Body::Titania | Body::Oberon | Body::Miranda => {
+            (0.95 * rock, 0.45 * 0.95 * rock)
+        }
     }
 }
 
@@ -390,24 +398,51 @@ pub fn mean_radiance(g: &Globe, look: &Look, sun_l0: f64) -> f32 {
     rho * (g.lux / PI * look.extinction) as f32 * 0.5 * if look.band == Band::Uv { UV_SUN } else { 1.0 }
 }
 
-/// The body that the camera is pointed at: one with a map, lit, a few pixels wide and in the middle of the picture (the
-/// biggest of them), and how much it counts, 0 (a speck) to 1 (a disc of ten pixels or more).
-pub fn subject<'a>(globes: &[&'a Globe], proj: &Projector, lib: &Library) -> Option<(&'a Globe, f32)> {
-    let mut best: Option<(&Globe, f64)> = None;
+/// The body that the camera is pointed at, and how much it counts, 0 to 1. Of the lit bodies with a map and a disc of a few
+/// pixels, it is the one that shows the most of itself in the middle half of the picture (the metering area). What a disc shows
+/// there is sampled over the part of it that lies in that area: a sample counts when the picture sees the sky in its direction
+/// (`sees(dir, x, y)`: no ground and no object in front of it) and no nearer body covers it. The weight is that of the size (0
+/// for a speck of 2 pixels, 1 for a disc of ten or more) times that of the part shown, measured against what the disc could
+/// show at most (all of it, or all of the area for a disc bigger than the area): a body hidden behind the ground or an object
+/// counts for nothing, one that fills the picture counts in full wherever its centre is, and one that leaves the area or goes
+/// behind something fades out smoothly.
+pub fn subject<'a>(globes: &[&'a Globe], proj: &Projector, lib: &Library, sees: &dyn Fn(V3, f64, f64) -> bool) -> Option<(&'a Globe, f32)> {
+    const N: usize = 32;
+    let (hw, hh) = (proj.w as f64 * 0.25, proj.h as f64 * 0.25);
+    let (ax0, ax1, ay0, ay1) = (proj.cx - hw, proj.cx + hw, proj.cy - hh, proj.cy + hh);
+    let mut best: Option<(&Globe, f64, f32)> = None;
     for g in globes.iter().copied() {
         let r = g.px_radius(proj);
         if r < 2.0 || !g.lit || !lib.has(g.body) {
             continue;
         }
         let Some((x, y)) = proj.project(g.dir) else { continue };
-        if (x - proj.cx).abs() > proj.w as f64 * 0.25 || (y - proj.cy).abs() > proj.h as f64 * 0.25 {
+        // a box round the disc (a little wider: a wide lens bends it), within the area; the samples decide what is in the disc
+        let reach = r * 1.2 + 1.0;
+        let (x0, x1, y0, y1) = ((x - reach).max(ax0), (x + reach).min(ax1), (y - reach).max(ay0), (y + reach).min(ay1));
+        if x0 >= x1 || y0 >= y1 {
             continue;
         }
-        if best.is_none_or(|(_, br)| r > br) {
-            best = Some((g, r));
+        let rim = g.angular_radius().cos();
+        let nearer: Vec<(V3, f64)> = globes.iter().filter(|o| o.dist_km < g.dist_km).map(|o| (o.dir, o.angular_radius().cos())).collect();
+        let mut shown = 0usize;
+        for a in 0..N {
+            for b in 0..N {
+                let (sx, sy) = (x0 + (a as f64 + 0.5) / N as f64 * (x1 - x0), y0 + (b as f64 + 0.5) / N as f64 * (y1 - y0));
+                let d = proj.dir(sx, sy);
+                if d.dot(g.dir) >= rim && nearer.iter().all(|&(od, orim)| d.dot(od) < orim) && sees(d, sx, sy) {
+                    shown += 1;
+                }
+            }
+        }
+        let area = shown as f64 / (N * N) as f64 * (x1 - x0) * (y1 - y0);
+        let share = (area / (PI * r * r).min((ax1 - ax0) * (ay1 - ay0))).min(1.0);
+        let weight = smoothstep(2.0, 10.0, r as f32) * smoothstep(0.0, 0.5, share as f32);
+        if weight > 0.0 && best.is_none_or(|(_, ba, _)| area > ba) {
+            best = Some((g, area, weight));
         }
     }
-    best.map(|(g, r)| (g, smoothstep(2.0, 10.0, r as f32)))
+    best.map(|(g, _, w)| (g, w))
 }
 
 #[cfg(test)]
@@ -650,18 +685,70 @@ mod tests {
         let mut earth = globe(Body::Earth, &proj, 30.0, -proj.fwd);
         earth.lux = 5.6e4;
         let globes = [&earth];
-        let (g, w) = subject(&globes, &proj, &lib).expect("Earth is the subject");
+        let all = |_: V3, _: f64, _: f64| true;
+        let (g, w) = subject(&globes, &proj, &lib, &all).expect("Earth is the subject");
         assert_eq!(g.name, "Earth");
         assert!(w > 0.9, "{}", w);
         // the same body far away is a speck: no subject
         let mut far = earth.clone();
         far.dist_km = 1.0e10;
-        assert!(subject(&[&far], &proj, &lib).is_none());
-        // a body outside the middle of the picture is not the subject either: the camera turned 0.008 degrees away
+        assert!(subject(&[&far], &proj, &lib, &all).is_none());
+        // a body that leaves the middle of the picture counts less and less: the camera turned 0.008 degrees away leaves a rim
+        // of it in the metering area (it moves 69 pixels), at 0.01 degrees none
         let side = Projector::new(PI + 0.008 * DEG, 30f64.to_radians(), 0.02f64.to_radians(), 200, 100);
-        assert!(subject(&globes, &side, &lib).is_none());
+        let rim = subject(&globes, &side, &lib, &all).map_or(0.0, |(_, w)| w);
+        assert!(rim > 0.0 && rim < 0.5, "{}", rim);
+        let away = Projector::new(PI + 0.01 * DEG, 30f64.to_radians(), 0.02f64.to_radians(), 200, 100);
+        assert!(subject(&globes, &away, &lib, &all).is_none());
         let look = Look { lib: &lib, band: Band::Vis, extinction: 1.0 };
         let l = mean_radiance(&earth, &look, 1e9);
         assert!((l - 0.35 * 5.6e4 / PI as f32 * 0.5).abs() < 1.0, "{}", l);
+    }
+
+    #[test]
+    fn a_disc_bigger_than_the_picture_is_metered_wherever_its_centre_is_and_what_hides_it_takes_its_weight_away_smoothly() {
+        let lib = Library::from_maps(vec![
+            (Body::Moon, Band::Vis, meta(1.0, 0.12), Map::new(2, 1, 1, vec![30, 30], true, 0.12, 0.0)),
+            (Body::Phobos, Band::Vis, meta(1.0, 0.07), Map::new(2, 1, 1, vec![18, 18], true, 0.07, 0.0)),
+        ]);
+        let all = |_: V3, _: f64, _: f64| true;
+        // a disc of 2000 pixels in radius in a picture of 200 x 100: the camera turns from its centre to beyond its limb, 2
+        // pixels at a time (a turn of the yaw moves the picture by its cosine of the elevation of 30 degrees)
+        let proj = view(0.02);
+        let moon = globe(Body::Moon, &proj, 2000.0, -proj.fwd);
+        let mut last = 1.0f32;
+        for k in 0..=1120 {
+            let px = 2.0 * k as f64;
+            let turned = Projector::new(PI + px / (proj.f * 30f64.to_radians().cos()), 30f64.to_radians(), 0.02f64.to_radians(), 200, 100);
+            let w = subject(&[&moon], &turned, &lib, &all).map_or(0.0, |(_, w)| w);
+            if px <= 1900.0 {
+                // its surface fills the middle of the picture: it is the subject in full, wherever its centre is
+                assert!(w > 0.999, "{} pixels off its centre: weight {}", px, w);
+            }
+            if px >= 2120.0 {
+                assert_eq!(w, 0.0, "{} pixels off its centre the disc has left the middle of the picture", px);
+            }
+            assert!((w - last).abs() < 0.15, "{} pixels off its centre the weight jumps from {} to {}", px, last, w);
+            last = w;
+        }
+        // what hides a part of the disc takes away its share, and the weight follows the part that shows: an edge that uncovers
+        // it from the left lets it count more and more, without a jump
+        let centre = proj.cx;
+        let mut last = 0.0f32;
+        for k in 0..=50 {
+            let edge = centre - 50.0 + 2.0 * k as f64;
+            let w = subject(&[&moon], &proj, &lib, &|_, x, _| x < edge).map_or(0.0, |(_, w)| w);
+            assert!(w >= last - 1e-6 && w - last < 0.15, "a hiding edge at x {}: weight {} after {}", edge, w, last);
+            last = w;
+        }
+        assert!(last > 0.999, "{}", last);
+        let half = subject(&[&moon], &proj, &lib, &|_, x, _| x < centre).map_or(0.0, |(_, w)| w);
+        let sliver = subject(&[&moon], &proj, &lib, &|_, x, _| x > centre + 45.0).map_or(0.0, |(_, w)| w);
+        assert!(half > 0.95 && sliver > 0.0 && sliver < 0.1, "half shown {}, a sliver {}", half, sliver);
+        assert!(subject(&[&moon], &proj, &lib, &|_, _, _| false).is_none(), "a disc that is hidden all over is no subject");
+        // a nearer body in front of it: what shows is the nearer one
+        let phobos = globe(Body::Phobos, &proj, 400.0, -proj.fwd);
+        let (g, w) = subject(&[&moon, &phobos], &proj, &lib, &all).expect("a subject");
+        assert!(g.body == Body::Phobos && w > 0.999, "{:?} {}", g.body, w);
     }
 }

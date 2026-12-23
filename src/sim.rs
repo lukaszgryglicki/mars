@@ -9,11 +9,16 @@
 //! While the link is down the rover keeps its sensor history and path but the camera pictures are lost. The
 //! operator's picture goes black ("blackout"); the simulation skips ahead until data flows again and the stored
 //! sensor history arrives in one burst.
+//!
+//! The two relay orbiters are vehicles of their own on the same timeline (see `orbiter`): they sample their sensors as the
+//! rover does and send them to Earth on their own way, so each has its own view time. Only a gap in the rover's data
+//! blacks the screen out, and only while the operator watches the rover.
 
 use crate::astro::Astro;
 use crate::chaos::Chaos;
 use crate::clock::et_from_unix;
-use crate::comms::{link_state, LinkKind, LinkState};
+use crate::comms::{link_state, orbiter_link, LinkState, Node, RoverSite};
+use crate::orbiter::{OrbiterLog, ORBITERS};
 use crate::env::{Env, Site};
 use crate::ground::{Ground, HorizonMask};
 use crate::objects::Catalog;
@@ -258,8 +263,8 @@ pub(crate) struct Exec {
 
 /// Builds a ground whose map data is centred on a longitude and latitude (used when the rover has left the area the
 /// current one covers); the third argument is the anchor of the current local frame, the fourth the randomness of the game
-/// as it is then (it can change while the game runs).
-pub type GroundFactory = Box<dyn Fn(f64, f64, (f64, f64), Chaos) -> Option<Arc<dyn Ground>> + Send + Sync>;
+/// as it is then (it can change while the game runs), the fifth the 5 m tiles of the ground the rover is on.
+pub type GroundFactory = Box<dyn Fn(f64, f64, (f64, f64), Chaos, Option<&crate::ctx::TileSet>) -> Option<Arc<dyn Ground>> + Send + Sync>;
 
 pub struct Sim {
     pub astro: Arc<Astro>,
@@ -320,6 +325,12 @@ pub struct Sim {
     /// The gas jet last seen near the rover (0: none); `None` until the first look, so that a jet already blowing when a game
     /// starts or is loaded is not taken for a new one (not saved).
     pub(crate) jet_id: Option<i64>,
+    /// The relay orbiters as vehicles of their own, in the order of `orbiter::ORBITERS`: what each has measured and when
+    /// Earth gets it.
+    pub(crate) orbiters: Vec<OrbiterLog>,
+    /// The operator watches the rover, not an orbiter: only then does a gap in the rover's data black the screen out
+    /// (not saved; a game starts and is loaded watching the rover).
+    pub(crate) watch_rover: bool,
 }
 
 impl Sim {
@@ -381,6 +392,8 @@ impl Sim {
             step_acc: 0.0,
             ff_limit_s: FF_LIMIT_S,
             jet_id: None,
+            orbiters: Vec::new(),
+            watch_rover: true,
         };
         sim.prehistory()?;
         sim.check_blackout();
@@ -449,6 +462,7 @@ impl Sim {
         self.refresh_link(e0, false);
         let rp = self.ring_point(e0);
         self.ring.push_back(rp);
+        self.start_orbiters(first);
         let cat = self.catalog.clone();
         for p in cat.near(e0, lon, lat, 40.0) {
             self.ignored.insert(p.idx);
@@ -539,6 +553,83 @@ impl Sim {
     }
 
     // ---------------------------------------------------------------------------------------------
+    // the relay orbiters as vehicles
+
+    /// The link of an orbiter's own data at `t`: direct, or passed on by the other orbiter or the rover where it is now
+    /// (a lost rover passes nothing on).
+    pub(crate) fn orbiter_link_at(&self, t: f64, node: Node) -> Option<LinkState> {
+        let (lon, lat) = self.ground.to_lonlat(self.rover.x, self.rover.y);
+        let grid_deg = self.ground.convergence(self.rover.x, self.rover.y) / DEG;
+        let mask = &self.mask;
+        let horizon = |az: f64| mask.at(az - grid_deg);
+        let site = RoverSite { lon, lat, alt_m: self.rover.z, tau: self.tau, mask: &horizon };
+        orbiter_link(&self.astro, et_from_unix(t), node, (self.rover.dead.is_none()).then_some(&site))
+    }
+
+    /// Starts the records of the orbiters at `first` and samples them up to the game time, as the rover's prehistory does.
+    pub(crate) fn start_orbiters(&mut self, first: f64) {
+        let first = (first / SAMPLE_PERIOD).floor() * SAMPLE_PERIOD;
+        self.orbiters = ORBITERS.iter().filter_map(|&node| self.orbiter_link_at(first, node).map(|ls| OrbiterLog::new(node, ls, first, first))).collect();
+        let e0 = self.earth;
+        self.sample_orbiters(e0);
+    }
+
+    /// Takes the sensor samples of the orbiters that are due by `t`, each with the link it has at its moment.
+    fn sample_orbiters(&mut self, t: f64) {
+        for k in 0..self.orbiters.len() {
+            while self.orbiters[k].next_sample_t <= t {
+                let (node, ts) = (self.orbiters[k].node, self.orbiters[k].next_sample_t);
+                self.orbiters[k].next_sample_t += SAMPLE_PERIOD;
+                if let Some(ls) = self.orbiter_link_at(ts, node) {
+                    self.orbiters[k].set_link(ls, ts);
+                }
+                let link = self.orbiters[k].link;
+                if let Some(r) = crate::orbiter::reading(&self.astro, &self.chaos, ts, node, link, self.start_e) {
+                    self.orbiters[k].push(ts, r.values());
+                }
+            }
+        }
+    }
+
+    /// What Earth has of an orbiter (None for the rover).
+    pub fn orbiter(&self, node: Node) -> Option<&OrbiterLog> {
+        self.orbiters.iter().find(|o| o.node == node)
+    }
+
+    /// The moment of an orbiter that the operator sees now (one light time of its own way ago); the rover's for the rover.
+    pub fn view_time_of(&self, node: Node) -> f64 {
+        match self.orbiter(node) {
+            Some(o) => self.earth - o.link.owlt_s,
+            None => self.view_time(),
+        }
+    }
+
+    /// The light time (with the delays of the relays) of a vehicle's data now.
+    pub fn owlt_of(&self, node: Node) -> f64 {
+        self.orbiter(node).map_or(self.link.owlt_s, |o| o.link.owlt_s)
+    }
+
+    /// The sensor history of a vehicle that has reached Earth.
+    pub fn history_of(&self, node: Node) -> &[Stamped<[f32; NCH]>] {
+        match self.orbiter(node) {
+            Some(o) => o.visible(self.earth),
+            None => self.history_visible(),
+        }
+    }
+
+    /// Whether the operator watches the rover (true) or an orbiter. An orbiter has no gap to black out: a blackout of the
+    /// rover that is on ends when the operator turns to an orbiter (the time it has skipped stays skipped), and one begins,
+    /// if the rover's data are still missing, when the operator turns back to the rover.
+    pub fn set_watch_rover(&mut self, on: bool) {
+        self.watch_rover = on;
+        if on {
+            self.check_blackout();
+        } else {
+            self.blackout = None;
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
     // what the operator can see
 
     pub fn history_visible(&self) -> &[Stamped<[f32; NCH]>] {
@@ -625,10 +716,29 @@ impl Sim {
     fn sample_reading(&mut self, t: f64, rp: &RingPt) -> Option<Reading> {
         let r = self.reading_for(t, rp, self.link)?;
         self.tau = r.env.tau;
-        self.rover.frost = r.env.ice_cover as f64;
-        // the sunlight that turns to gas, against the 120 W/m2 of a full thaw (nothing while the gas freezes out)
-        self.rover.thaw = (r.env.sublimation as f64 / 3600.0 * polar::LATENT_J_KG / 120.0).clamp(0.0, 1.0);
+        self.hold_ice(&r.env);
         Some(r)
+    }
+
+    /// What the rover holds of the ice under it until the next sensor sample.
+    fn hold_ice(&mut self, env: &Env) {
+        self.rover.frost = env.ice_cover as f64;
+        // the sunlight that turns to gas, against the 120 W/m2 of a full thaw (nothing while the gas freezes out)
+        self.rover.thaw = (env.sublimation as f64 / 3600.0 * polar::LATENT_J_KG / 120.0).clamp(0.0, 1.0);
+    }
+
+    /// For a game saved before the rover's hold of the ice was saved: the ice and the gas jet as the last sensor sample before
+    /// the save found them, which is what the game held until its next sample.
+    pub(crate) fn hold_last_sample(&mut self) {
+        let ts = self.next_sample_t - SAMPLE_PERIOD;
+        if self.silent || !ts.is_finite() {
+            return;
+        }
+        let rp = self.ring_point(ts);
+        if let Some(r) = self.reading_for(ts, &rp, self.link) {
+            self.hold_ice(&r.env);
+            self.jet_id = Some(if r.env.outburst >= 0.05 { r.env.outburst_id } else { 0 });
+        }
     }
 
     fn sample_values(&mut self, t: f64, rp: &RingPt) -> Option<[f32; NCH]> {
@@ -789,11 +899,7 @@ impl Sim {
             self.flush_downlink(t);
             if announce && self.rover.dead.is_none() {
                 let gap = self.down_since.map_or(0.0, |d| t - d);
-                let via = match ls.kind {
-                    LinkKind::Relay => "VIA RELAY ORBITER",
-                    LinkKind::Relay2 => "VIA POLAR RELAY ORBITER",
-                    _ => "DIRECT",
-                };
+                let via = ls.route.short_text();
                 self.say(t, Level::Info, format!("LINK RESTORED {} AFTER {} - STORED SENSOR DATA RECEIVED, CAMERA PICTURES LOST", via, crate::units::fmt_duration(gap)));
             }
             self.down_since = None;
@@ -1162,7 +1268,9 @@ impl Sim {
             if self.async_rebase && !self.fast_forward {
                 self.rebase_req = Some((lon, lat));
             } else {
-                match self.factory.as_ref().and_then(|f| f(lon, lat, self.ground.origin(), self.chaos)) {
+                // the 5 m tiles of the ground the rover is on: what the new ground has besides them stays off the ground under it
+                let have = self.ground.generator().map(|g| g.tiles.clone());
+                match self.factory.as_ref().and_then(|f| f(lon, lat, self.ground.origin(), self.chaos, have.as_deref())) {
                     Some(g) => self.install_ground(g),
                     None => self.rebase_retry_t = t + 600.0,
                 }
@@ -1209,6 +1317,9 @@ impl Sim {
         let lag = crate::comms::lag_step(self.link.delay_s, self.lag_goal, dt);
         self.link.owlt_s += lag - self.link.delay_s;
         self.link.delay_s = lag;
+        for o in &mut self.orbiters {
+            o.step_lag(dt);
+        }
         self.deliver(t);
         if !self.silent {
             self.drive(dt, t);
@@ -1217,6 +1328,7 @@ impl Sim {
                 self.silent = true;
             }
         }
+        self.sample_orbiters(t);
         self.earth = t;
     }
 
@@ -1262,7 +1374,7 @@ impl Sim {
     }
 
     fn check_blackout(&mut self) {
-        if self.game_over().is_some() || self.blackout.is_some() {
+        if self.game_over().is_some() || self.blackout.is_some() || !self.watch_rover {
             return;
         }
         let tv = self.view_time();
@@ -1319,6 +1431,7 @@ impl Sim {
 pub(crate) mod tests {
     use super::*;
     use crate::clock::*;
+    use crate::comms::LinkKind;
     use crate::ground::FnGround;
     use crate::rover::SLOPE_DEFAULT_DEG;
     use std::path::PathBuf;

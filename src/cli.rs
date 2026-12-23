@@ -68,7 +68,8 @@ SCREENSHOT OPTIONS (besides the place options above)
   --screen game|menu|setup|help   default game          --overlay pause|help|saves
   --page 1..8        console page (F1..F8)              --advance SECONDS   let the game run first (0..604800)
   --mode 1..11       camera: visible night near-IR thermal UV radar lidar multispectrum thermal-triple 3D-elevation 3D-slope
-  --az DEG --el DEG --fov DEG      camera direction (el up to 90 = the zenith), field of view 0.01..180 (default 70)
+  --vehicle rover|lmo|mpo         look through the rover (default) or a relay orbiter (straight down at first)
+  --az DEG --el DEG --fov DEG      camera direction (el up to 90 = the zenith, down to -45, -90 from orbit), field of view 0.01..180
   --labels           name the Sun, moons, planets and the relay orbiters in the picture
   --map-layer 1..5   colour, IR day, IR night, elevation, slope        --map-zoom 0..11   --map-km KM (0.03 .. 4000, 0 = planet)
   --chart N          selected reading on the charts page               --chart-window 1..7
@@ -284,7 +285,7 @@ fn settle(app: &mut App, frames: usize) {
 
 fn screenshot(args: &[String]) -> Result<(), String> {
     let mut valued = COMMON.to_vec();
-    valued.extend(["out", "screen", "overlay", "page", "advance", "mode", "az", "el", "fov", "map-layer", "map-zoom", "map-km", "chart", "chart-window"]);
+    valued.extend(["out", "screen", "overlay", "page", "advance", "mode", "az", "el", "fov", "map-layer", "map-zoom", "map-km", "chart", "chart-window", "vehicle"]);
     let f = Flags::parse(args, &valued, &["labels", "allow-params-edit"])?;
     let out = PathBuf::from(f.get("out").ok_or("screenshot needs --out FILE.png")?);
     let (data, saves) = dirs(&f);
@@ -312,6 +313,18 @@ fn screenshot(args: &[String]) -> Result<(), String> {
                 }
             }
             let g = app.game_mut().ok_or("no game")?;
+            if let Some(v) = f.get("vehicle") {
+                let node = match v.to_ascii_lowercase().as_str() {
+                    "rover" => crate::comms::Node::Rover,
+                    "lmo" => crate::comms::Node::Lmo,
+                    "mpo" => crate::comms::Node::Mpo,
+                    _ => return Err("--vehicle is rover, lmo or mpo".to_string()),
+                };
+                g.look_through(node);
+                if g.vehicle != node {
+                    return Err(format!("{} is not in this game", node.short()));
+                }
+            }
             if let Some(n) = f.num::<u8>("page")? {
                 g.page = Page::from_f(n).ok_or("--page is 1 to 8")?;
             }
@@ -322,7 +335,7 @@ fn screenshot(args: &[String]) -> Result<(), String> {
                 g.cam.az = v.rem_euclid(360.0);
             }
             if let Some(v) = f.num::<f64>("el")? {
-                g.cam.el = v.clamp(-45.0, crate::game::CameraView::EL_MAX);
+                g.cam.el = v.clamp(g.cam.el_min, crate::game::CameraView::EL_MAX);
             }
             g.cam.labels = f.has("labels");
             if let Some(v) = f.num::<f64>("fov")? {
@@ -358,6 +371,18 @@ fn screenshot(args: &[String]) -> Result<(), String> {
         other => return Err(format!("--screen: unknown {:?} (game, menu, setup or help)", other)),
     }
     settle(&mut app, 4);
+    // a close look from orbit is drawn again once the windows of the global maps around the place are read (in the
+    // background, as in the game)
+    let t0 = std::time::Instant::now();
+    if app.game().is_some_and(|g| g.reading_patch()) {
+        while app.game().is_some_and(|g| g.reading_patch()) && t0.elapsed().as_secs() < 120 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if let Some(g) = app.game_mut() {
+                g.update(0.0);
+            }
+        }
+        settle(&mut app, 4);
+    }
     app.screenshot(&out)?;
     println!("screenshot written to {}", out.display());
     Ok(())
@@ -491,6 +516,11 @@ fn selftest(args: &[String]) -> Result<(), String> {
         Ok(()) => {}
         Err(e) => rep.check(false, &format!("telescope scenario: {}", e)),
     }
+    rep.lines.push("the relay orbiters as viewers (O)".to_string());
+    match orbiter_scenario(&mut app, &out, &mut rep) {
+        Ok(()) => {}
+        Err(e) => rep.check(false, &format!("orbiter scenario: {}", e)),
+    }
     if let Some(g) = app.game_mut() {
         g.cam = crate::game::CameraView::new(g.sim.view_pose().heading as f64);
     }
@@ -540,6 +570,63 @@ fn selftest(args: &[String]) -> Result<(), String> {
     } else {
         Err(format!("selftest failed: {}", rep.failures.join("; ")))
     }
+}
+
+/// O through the rover, LMO and MPO: each orbiter draws Mars from its orbit (and the close maps around where it looks), its
+/// sensors read space, K lists what Mars does not hide, and it refuses commands (pictures `23_lmo*.png`, `24_mpo*.png`).
+fn orbiter_scenario(app: &mut App, out: &std::path::Path, rep: &mut Report) -> Result<(), String> {
+    use crate::comms::Node;
+    let wait_for_maps = |app: &mut App| {
+        let t0 = std::time::Instant::now();
+        while app.game().is_some_and(|g| g.reading_patch()) && t0.elapsed().as_secs() < 120 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if let Some(g) = app.game_mut() {
+                g.update(0.0);
+            }
+        }
+    };
+    if let Some(g) = app.game_mut() {
+        g.page = Page::Camera;
+        g.cam.mode = CamMode::Visible;
+    }
+    let sent = app.game().map(|g| g.sim.commands_len()).ok_or("no game")?;
+    app.handle(Ev::Key(Key::Char('o'), Mods::NONE));
+    rep.check(app.game().is_some_and(|g| g.vehicle == Node::Lmo), "O looks through LMO");
+    let ms = shot(app, out, "23_lmo", rep, 200_000)?;
+    rep.check(ms < 400.0, &format!("an LMO picture takes {:.0} ms (below 400 ms)", ms));
+    wait_for_maps(app);
+    shot(app, out, "23_lmo_close", rep, 200_000)?;
+    {
+        let g = app.game().ok_or("no game")?;
+        let f = g.orbiter_fix().ok_or("LMO has no place")?;
+        let aim = g.orbit_aim().ok_or("LMO's camera meets no ground")?;
+        rep.lines.push(format!("  LMO at {:.0} km over {:.2} {:.2}, a pixel of {:.0} m below, {} bodies for K", f.alt_m / 1000.0, f.lon, f.lat, aim.2, g.sky_bodies().len()));
+        rep.check(f.alt_m > 250e3 && f.alt_m < 600e3 && aim.2 < 2500.0, "LMO looks down from a low orbit at the close maps");
+        rep.check(g.picture.is_some() && !g.reading_patch(), "LMO's close look is drawn");
+    }
+    app.handle(Ev::Key(Key::Enter, Mods::NONE));
+    rep.check(app.game().is_some_and(|g| g.sim.commands_len() == sent && g.toast_text().is_some_and(|t| t.contains("viewer only"))), "an orbiter takes no commands");
+    app.handle(Ev::Key(Key::Char('o'), Mods::NONE));
+    rep.check(app.game().is_some_and(|g| g.vehicle == Node::Mpo), "O again looks through MPO");
+    shot(app, out, "24_mpo", rep, 200_000)?;
+    {
+        let g = app.game().ok_or("no game")?;
+        let f = g.orbiter_fix().ok_or("MPO has no place")?;
+        rep.check(f.alt_m > 15e6 && g.sky_bodies().len() > 100, "MPO sees the whole disc from high orbit and K has the sky");
+    }
+    if let Some(g) = app.game_mut() {
+        g.page = Page::Sensors;
+    }
+    shot(app, out, "24_mpo_sensors", rep, 25_000)?;
+    {
+        let g = app.game_mut().ok_or("no game")?;
+        let r = g.reading().cloned().ok_or("MPO has no readings")?;
+        rep.check(r.env.pressure_pa < 1e-3 && r.env.wind_ms == 0.0, "MPO's sensors read space");
+        g.page = Page::Camera;
+    }
+    app.handle(Ev::Key(Key::Char('o'), Mods::NONE));
+    rep.check(app.game().is_some_and(|g| g.vehicle == Node::Rover), "O a third time looks through the rover again");
+    Ok(())
 }
 
 /// K to the bodies of the sky and the field of view of a telescope: the camera follows each body that is above the horizon, and

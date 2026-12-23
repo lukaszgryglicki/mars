@@ -28,8 +28,13 @@ const ITEMS: &[Item] = &[
     Item { what: "Milky Way", files: &[MILKYWAY_FILE, MILKYWAY_EXR], gb: 0.4, without: Some("the night sky has no Milky Way") },
     Item { what: "human objects", files: &["objects/mars-sites.json"], gb: 0.004, without: Some("no landers, rovers or traverses to see and drive to (F7)") },
     Item { what: "moons of Jupiter", files: &["spice/jup365.bsp"], gb: 1.14, without: Some("Io, Europa, Ganymede and Callisto are not in the sky") },
-    Item { what: "moons of Saturn", files: &["spice/sat441.bsp"], gb: 0.66, without: Some("Titan is not in the sky") },
-    Item { what: "faces of the bodies", files: &["bodies/maps/bodies.json"], gb: 2.5, without: Some("the Sun, the planets and the moons are plain discs at the highest zoom (`make data` fetches the pictures, `make bodies` makes the maps)") },
+    Item { what: "moons of Saturn", files: &["spice/sat441.bsp"], gb: 0.66, without: Some("Titan, Mimas, Enceladus, Tethys, Dione, Rhea, Iapetus and Phoebe are not in the sky") },
+    Item { what: "Pluto and Charon", files: &["spice/plu060.bsp"], gb: 0.135, without: Some("Pluto and Charon are not in the sky") },
+    Item { what: "moons of Uranus", files: &["spice/ura184_part-3.bsp"], gb: 0.387, without: Some("Ariel, Umbriel, Titania, Oberon and Miranda are not in the sky") },
+    Item { what: "Triton", files: &["spice/nep097.bsp"], gb: 0.105, without: Some("Triton is not in the sky") },
+    Item { what: "largest asteroids", files: &["spice/codes_300ast_20100725.bsp"], gb: 0.062, without: Some("Ceres, Vesta, Pallas, Juno and Hygiea are not in the sky") },
+    Item { what: "galaxies and nebulae", files: &[crate::stars::NGC_CSV], gb: 0.004, without: Some("no galaxies, nebulae or clusters to find with K") },
+    Item { what: "faces of the bodies", files: &["bodies/maps/bodies.json"], gb: 3.8, without: Some("the Sun, the planets and the moons are plain discs at the highest zoom (`make data` fetches the pictures, `make bodies` makes the maps)") },
 ];
 
 /// What the check found.
@@ -165,7 +170,10 @@ mod tests {
         put(&dir, STARS_FILE);
         assert!(check(&dir, &tools).text.contains("ok       stars"));
         // everything, and then a tool that is not there
-        for f in [MDIM_FILE, THEMIS_DAY_FILE, THEMIS_NIGHT_FILE, MILKYWAY_FILE, "objects/mars-sites.json", "spice/jup365.bsp", "spice/sat441.bsp", "bodies/maps/bodies.json"] {
+        for f in [MDIM_FILE, THEMIS_DAY_FILE, THEMIS_NIGHT_FILE, MILKYWAY_FILE, "objects/mars-sites.json", "spice/jup365.bsp", "spice/sat441.bsp", "bodies/maps/bodies.json"]
+            .into_iter()
+            .chain(["spice/plu060.bsp", "spice/ura184_part-3.bsp", "spice/nep097.bsp", "spice/codes_300ast_20100725.bsp", crate::stars::NGC_CSV])
+        {
             put(&dir, f);
         }
         let r = check(&dir, &tools);
@@ -184,10 +192,12 @@ mod tests {
         std::fs::write(dir.join(DEM_FILE), b"").unwrap();
         let r = check(&dir, &|_: &str| None);
         assert!(r.text.contains("MISSING  elevation model"), "{}", r.text);
-        // the whole data set is about 67 GB, as the README says, 63 GB of it what the game cannot do well without
+        // the whole data set is about 69 GB, as the README says, 63 GB of it what the game cannot do well without (the bodies of the
+        // sky beyond the planets are extras)
         let all: f64 = ITEMS.iter().map(|i| i.gb).sum();
-        assert!((66.0..68.0).contains(&all), "{}", all);
-        let game: f64 = ITEMS.iter().filter(|i| !i.files[0].starts_with("bodies/") && !i.files[0].contains("jup365") && !i.files[0].contains("sat441")).map(|i| i.gb).sum();
+        assert!((68.5..70.0).contains(&all), "{}", all);
+        let extra = |i: &&Item| i.files[0].starts_with("bodies/") || i.files[0] == crate::stars::NGC_CSV || (i.files[0].starts_with("spice/") && i.without.is_some());
+        let game: f64 = ITEMS.iter().filter(|i| !extra(i)).map(|i| i.gb).sum();
         assert!((62.0..64.0).contains(&game), "{}", game);
         let _ = std::fs::remove_dir_all(&dir);
     }

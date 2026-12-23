@@ -946,6 +946,18 @@ pub struct TileSet {
 }
 
 impl TileSet {
+    /// A set of these tiles, with these arrivals (a saved game's, see `GameTiles::resume`).
+    pub fn from_parts(tiles: impl IntoIterator<Item = TileId>, fresh: Vec<Fresh>) -> TileSet {
+        TileSet { tiles: tiles.into_iter().collect(), fresh }
+    }
+
+    /// The tiles, in order.
+    pub fn sorted(&self) -> Vec<TileId> {
+        let mut v: Vec<TileId> = self.tiles.iter().copied().collect();
+        v.sort();
+        v
+    }
+
     pub fn contains(&self, t: TileId) -> bool {
         self.tiles.contains(&t)
     }
@@ -973,6 +985,98 @@ impl TileSet {
 
 static DOWNLOAD_LOCK: Mutex<()> = Mutex::new(());
 
+/// The tiles one game's ground is made from, and the arrivals it keeps the old ground for (see `TileSet`). It belongs to
+/// that game alone: preparing another game (a new one, or a saved one that is being loaded and may be cancelled) never
+/// changes it, and it goes into the saved game with the ground (`save::SimState::tiles`).
+pub struct GameTiles {
+    store: Arc<CtxStore>,
+    view: Mutex<Arc<TileSet>>,
+}
+
+impl GameTiles {
+    /// A new game: it is made from every tile that is here, and none of them is an arrival.
+    pub fn begin(store: &Arc<CtxStore>) -> GameTiles {
+        GameTiles { store: store.clone(), view: Mutex::new(store.view()) }
+    }
+
+    /// A saved game, with the rover at (`lon`, `lat`): the tiles its ground was made from and the arrivals it kept the old
+    /// ground for, as when it was saved. A tile that came into the store since and is near the rover is an arrival at the
+    /// rover (the ground under it stays as it was saved); one that is far waits for the rover as in a game that goes on
+    /// (`take_in`). Also returns the tiles of the saved ground that are no longer here: the ground has the 232 m map
+    /// where they were.
+    pub fn resume(store: &Arc<CtxStore>, saved: &TileSet, lon: f64, lat: f64) -> (GameTiles, Vec<TileId>) {
+        let ready: HashSet<TileId> = store.ready_tiles().into_iter().collect();
+        let gone: Vec<TileId> = saved.sorted().into_iter().filter(|t| !ready.contains(t)).collect();
+        let mut set = TileSet { tiles: saved.tiles.intersection(&ready).copied().collect(), fresh: saved.fresh.iter().filter(|f| ready.contains(&f.tile)).copied().collect() };
+        let mut came: Vec<TileId> = ready.iter().copied().filter(|t| !saved.tiles.contains(t) && t.distance_m(lon, lat) <= TAKE_IN_RANGE_M).collect();
+        came.sort();
+        for t in came {
+            set.tiles.insert(t);
+            set.fresh.push(Fresh { tile: t, lon, lat });
+        }
+        (GameTiles { store: store.clone(), view: Mutex::new(Arc::new(set)) }, gone)
+    }
+
+    /// The tiles a ground built now for this game is made from.
+    pub fn view(&self) -> Arc<TileSet> {
+        self.view.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The game takes in the tiles that are ready and that it does not have yet, with the rover at (`lon`, `lat`): what a
+    /// ground built from now on is made from. Returns those tiles (the ones within `TAKE_IN_RANGE_M` of the rover; the
+    /// others wait); the arrival of a tile far behind the rover is forgotten (see `FRESH_FORGET_M`).
+    pub fn take_in(&self, lon: f64, lat: f64) -> Vec<TileId> {
+        let ready = self.store.ready_tiles();
+        let mut v = self.view.lock().unwrap_or_else(|e| e.into_inner());
+        let new: Vec<TileId> = ready.into_iter().filter(|t| !v.tiles.contains(t) && t.distance_m(lon, lat) <= TAKE_IN_RANGE_M).collect();
+        let near = |f: &Fresh| dist_bearing(f.lon, f.lat, lon, lat).0 < FRESH_FORGET_M;
+        if new.is_empty() && v.fresh.iter().all(near) {
+            return new;
+        }
+        let mut set = (**v).clone();
+        set.fresh.retain(near);
+        for t in &new {
+            set.tiles.insert(*t);
+            set.fresh.push(Fresh { tile: *t, lon, lat });
+        }
+        *v = Arc::new(set);
+        new
+    }
+
+    /// Moves the place where tiles that were taken in count last to (`lon`, `lat`): the rover has driven on since, and the
+    /// ground made from them has not been put in use yet. A tile of the set whose arrival was forgotten arrives there again.
+    pub fn reanchor(&self, tiles: &[TileId], lon: f64, lat: f64) {
+        let mut v = self.view.lock().unwrap_or_else(|e| e.into_inner());
+        let mut set = (**v).clone();
+        for f in set.fresh.iter_mut().filter(|f| tiles.contains(&f.tile)) {
+            f.lon = lon;
+            f.lat = lat;
+        }
+        for t in tiles {
+            if set.tiles.contains(t) && !set.fresh.iter().any(|f| f.tile == *t) {
+                set.fresh.push(Fresh { tile: *t, lon, lat });
+            }
+        }
+        *v = Arc::new(set);
+    }
+
+    /// The tiles a ground built now with the rover at (`lon`, `lat`) is made from, when the ground it drives on is made
+    /// from `have`: every tile `have` lacks counts from where the rover is (an arrival there), so the ground under it stays
+    /// as it is. For the ground the simulation moves by itself (through a blackout it skips), where the rover is not
+    /// guessed: it is there. The set of the game keeps those places.
+    pub fn view_at(&self, have: Option<&TileSet>, lon: f64, lat: f64) -> Arc<TileSet> {
+        let Some(have) = have else { return self.view() };
+        let new: Vec<TileId> = {
+            let v = self.view.lock().unwrap_or_else(|e| e.into_inner());
+            v.tiles.iter().copied().filter(|t| !have.contains(*t) && !v.fresh.iter().any(|f| f.tile == *t && dist_bearing(f.lon, f.lat, lon, lat).0 < 1e-3)).collect()
+        };
+        if !new.is_empty() {
+            self.reanchor(&new, lon, lat);
+        }
+        self.view()
+    }
+}
+
 pub struct CtxStore {
     root: PathBuf,
     work: PathBuf,
@@ -993,8 +1097,6 @@ pub struct CtxStore {
     offline: AtomicBool,
     /// The program is closing: jobs are cancelled as they start.
     closing: AtomicBool,
-    /// The tiles the running game's ground is made from (`None` until first asked for: every tile that is here).
-    view: Mutex<Option<Arc<TileSet>>>,
     /// Where the tiles are fetched from instead of the Murray Lab (tests).
     base: Mutex<Option<String>>,
 }
@@ -1070,7 +1172,6 @@ impl CtxStore {
             epoch: AtomicU64::new(0),
             missing: Mutex::new(HashSet::new()),
             closing: AtomicBool::new(false),
-            view: Mutex::new(None),
             base: Mutex::new(None),
             offline: AtomicBool::new(std::env::var_os("MARS_OFFLINE").is_some_and(|v| !v.is_empty() && v != "0")),
         }
@@ -1105,52 +1206,10 @@ impl CtxStore {
         found.into_iter().filter(|t| self.is_ready(*t)).collect()
     }
 
-    /// The tiles a ground built now is made from: those the running game has taken in. Before any game began, every
-    /// tile that is here.
+    /// The tiles a ground that belongs to no game is made from (a picture of the terrain, a tool): every tile that is
+    /// here. A game keeps its own (`GameTiles`).
     pub fn view(&self) -> Arc<TileSet> {
-        let mut v = self.view.lock().unwrap_or_else(|e| e.into_inner());
-        v.get_or_insert_with(|| Arc::new(TileSet { tiles: self.ready_tiles().into_iter().collect(), fresh: Vec::new() })).clone()
-    }
-
-    /// A new game begins: it is made from every tile that is here, and none of them is an arrival.
-    pub fn begin_game(&self) {
-        let set = Arc::new(TileSet { tiles: self.ready_tiles().into_iter().collect(), fresh: Vec::new() });
-        *self.view.lock().unwrap_or_else(|e| e.into_inner()) = Some(set);
-    }
-
-    /// The running game takes in the tiles that are ready and that it does not have yet, with the rover at (`lon`,
-    /// `lat`): what a ground built from now on is made from. Returns those tiles (the ones within `TAKE_IN_RANGE_M` of
-    /// the rover; the others wait); the arrival of a tile far behind the rover is forgotten (see `FRESH_FORGET_M`).
-    pub fn take_in(&self, lon: f64, lat: f64) -> Vec<TileId> {
-        let ready = self.ready_tiles();
-        let mut v = self.view.lock().unwrap_or_else(|e| e.into_inner());
-        let current = v.get_or_insert_with(|| Arc::new(TileSet { tiles: ready.iter().copied().collect(), fresh: Vec::new() })).clone();
-        let new: Vec<TileId> = ready.into_iter().filter(|t| !current.tiles.contains(t) && t.distance_m(lon, lat) <= TAKE_IN_RANGE_M).collect();
-        let near = |f: &Fresh| dist_bearing(f.lon, f.lat, lon, lat).0 < FRESH_FORGET_M;
-        if new.is_empty() && current.fresh.iter().all(near) {
-            return new;
-        }
-        let mut set = (*current).clone();
-        set.fresh.retain(near);
-        for t in &new {
-            set.tiles.insert(*t);
-            set.fresh.push(Fresh { tile: *t, lon, lat });
-        }
-        *v = Some(Arc::new(set));
-        new
-    }
-
-    /// Moves the place where tiles that were taken in count last to (`lon`, `lat`): the rover has driven on since, and the
-    /// ground made from them has not been put in use yet.
-    pub fn reanchor(&self, tiles: &[TileId], lon: f64, lat: f64) {
-        let mut v = self.view.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(current) = v.as_ref() else { return };
-        let mut set = (**current).clone();
-        for f in set.fresh.iter_mut().filter(|f| tiles.contains(&f.tile)) {
-            f.lon = lon;
-            f.lat = lat;
-        }
-        *v = Some(Arc::new(set));
+        Arc::new(TileSet { tiles: self.ready_tiles().into_iter().collect(), fresh: Vec::new() })
     }
 
     pub fn tile_dir(&self, t: TileId) -> PathBuf {

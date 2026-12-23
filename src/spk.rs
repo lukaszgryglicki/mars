@@ -53,6 +53,93 @@ fn bad(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
 }
 
+/// The frames of the segments read: J2000 (1), the ecliptic of J2000 (17) and the ecliptic of J2000 of DE405 (1900017,
+/// the frame of the kernel of the 300 asteroids, an ecliptic of 84381.412" defined in that kernel's comments).
+const FRAME_J2000: i32 = 1;
+const FRAME_ECLIPJ2000: i32 = 17;
+const FRAME_ECLIPJ2000_DE405: i32 = 1_900_017;
+/// The most states a type 13 window takes (SPICE allows a degree of up to 27).
+const MAX_WINDOW: usize = 14;
+
+/// The obliquity of the ecliptic of a frame, radians; None for J2000 itself.
+fn ecliptic_of(frame: i32) -> Option<f64> {
+    match frame {
+        FRAME_ECLIPJ2000 => Some(84_381.448 / 3600.0 * crate::util::DEG),
+        FRAME_ECLIPJ2000_DE405 => Some(84_381.412 / 3600.0 * crate::util::DEG),
+        _ => None,
+    }
+}
+
+/// From an ecliptic frame to J2000.
+fn from_ecliptic(v: V3, eps: f64) -> V3 {
+    let (s, c) = eps.sin_cos();
+    V3::new(v.x, c * v.y - s * v.z, s * v.y + c * v.z)
+}
+
+/// A segment of type 13 (states at times not equally apart, a sliding window of Hermite interpolation): N states of six
+/// words, their N times, a directory of every 100th time, the window size less one and N. None for a frame not read.
+#[allow(clippy::too_many_arguments)]
+fn hermite_segment(file: &File, size: u64, target: i32, center: i32, frame: i32, start: f64, end: f64, a0: i64, a1: i64) -> io::Result<Option<Segment>> {
+    if frame != FRAME_J2000 && ecliptic_of(frame).is_none() {
+        return Ok(None);
+    }
+    if !(start.is_finite() && end.is_finite() && start <= end) {
+        return Err(bad(&format!("the segment of body {} covers {} to {}", target, start, end)));
+    }
+    if a0 < 1 || a1 < a0 + 8 {
+        return Err(bad(&format!("the segment of body {} has the addresses {} to {}", target, a0, a1)));
+    }
+    if a1 as u64 * 8 > size {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("the segment of body {} ends at word {}, beyond the end of the file", target, a1)));
+    }
+    let mut tail = [0u8; 16];
+    file.read_exact_at(&mut tail, (a1 as u64 - 2) * 8)?;
+    let window = whole(f64_at(&tail, 0)?, "the window size")? + 1;
+    let n = whole(f64_at(&tail, 8)?, "the number of states")?;
+    let words = (a1 - a0 + 1) as u64;
+    let need = n.checked_mul(7).and_then(|w| w.checked_add(n.saturating_sub(1) / 100 + 2));
+    if window as usize > MAX_WINDOW || n < window || need != Some(words) {
+        return Err(bad(&format!("the segment of body {} has {} states for a window of {} in {} words", target, n, window, words)));
+    }
+    Ok(Some(Segment {
+        target,
+        center,
+        frame,
+        dtype: 13,
+        start,
+        end,
+        data_begin: (a0 as u64 - 1) * 8,
+        init: 0.0,
+        intlen: 0.0,
+        rsize: window as usize,
+        n: n as usize,
+        cache: Mutex::new(None),
+    }))
+}
+
+/// The Hermite polynomial through the values `f` and slopes `d` at the times `t` (all different), and its slope, at `x`.
+fn hermite(t: &[f64], f: &[f64], d: &[f64], x: f64) -> (f64, f64) {
+    let m = 2 * t.len();
+    let mut z = [0.0; 2 * MAX_WINDOW];
+    let mut c = [0.0; 2 * MAX_WINDOW];
+    for i in 0..m {
+        z[i] = t[i / 2];
+        c[i] = f[i / 2];
+    }
+    // the divided differences in place, from the bottom up; a repeated time takes the slope there
+    for j in 1..m {
+        for i in (j..m).rev() {
+            c[i] = if j == 1 && i % 2 == 1 { d[i / 2] } else { (c[i] - c[i - 1]) / (z[i] - z[i - j]) };
+        }
+    }
+    let (mut p, mut dp) = (c[m - 1], 0.0);
+    for k in (0..m - 1).rev() {
+        dp = dp * (x - z[k]) + p;
+        p = p * (x - z[k]) + c[k];
+    }
+    (p, dp)
+}
+
 /// Whether a read failed because the file is not a whole kernel (and not because there is none, or it may not be read).
 pub fn damaged(e: &io::Error) -> bool {
     matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof)
@@ -117,6 +204,10 @@ impl Spk {
                 let ints = off + 16;
                 let (target, center, frame, dtype) = (i32_at(&rec, ints)?, i32_at(&rec, ints + 4)?, i32_at(&rec, ints + 8)?, i32_at(&rec, ints + 12)?);
                 let (a0, a1) = (i32_at(&rec, ints + 16)? as i64, i32_at(&rec, ints + 20)? as i64);
+                if dtype == 13 {
+                    segments.extend(hermite_segment(&file, size, target, center, frame, start, end, a0, a1)?);
+                    continue;
+                }
                 if dtype != 2 && dtype != 3 {
                     continue;
                 }
@@ -161,10 +252,17 @@ impl Spk {
         Ok(Spk { file, segments })
     }
 
-    /// Position (km) and velocity (km/s) of the segment target relative to its center.
+    /// Position (km) and velocity (km/s) of the segment target relative to its center, in J2000.
     pub fn eval(&self, seg: &Segment, et: f64) -> Option<(V3, V3)> {
         if et < seg.start - 1e-6 || et > seg.end + 1e-6 {
             return None;
+        }
+        if seg.dtype == 13 {
+            let (p, v) = self.eval_hermite(seg, et)?;
+            return Some(match ecliptic_of(seg.frame) {
+                Some(eps) => (from_ecliptic(p, eps), from_ecliptic(v, eps)),
+                None => (p, v),
+            });
         }
         let idx = (((et - seg.init) / seg.intlen).floor() as i64).clamp(0, seg.n as i64 - 1) as usize;
         let mut guard = seg.cache.lock().ok()?;
@@ -208,6 +306,53 @@ impl Spk {
                 let vb = 2 + (c + 3) * ncoef;
                 v[c] = (0..ncoef).map(|k| rec[vb + k] * t[k]).sum();
             }
+        }
+        Some((V3::new(p[0], p[1], p[2]), V3::new(v[0], v[1], v[2])))
+    }
+
+    /// A type 13 segment at `et`: the window of states as centred on `et` as the segment allows, through which a Hermite
+    /// polynomial goes for each axis (SPICE's SPKR13/SPKE13). The segment is read whole the first time (some 200 kB a body).
+    fn eval_hermite(&self, seg: &Segment, et: f64) -> Option<(V3, V3)> {
+        let mut guard = seg.cache.lock().ok()?;
+        if guard.is_none() {
+            let mut raw = vec![0u8; seg.n * 7 * 8];
+            self.file.read_exact_at(&mut raw, seg.data_begin).ok()?;
+            let words: Vec<f64> = raw.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect();
+            let times = &words[seg.n * 6..];
+            if !times.iter().all(|t| t.is_finite()) || !times.windows(2).all(|w| w[0] < w[1]) {
+                return None;
+            }
+            *guard = Some((usize::MAX, words));
+        }
+        let words = &guard.as_ref()?.1;
+        let (states, times) = words.split_at(seg.n * 6);
+        let w = seg.rsize;
+        let after = times.partition_point(|&t| t <= et);
+        let first = if w % 2 == 0 {
+            after as i64 - (w / 2) as i64
+        } else {
+            let near = if after == 0 || (after < seg.n && times[after] - et < et - times[after - 1]) { after } else { after - 1 };
+            near as i64 - (w / 2) as i64
+        }
+        .clamp(0, (seg.n - w) as i64) as usize;
+        let t0 = times[first];
+        let scale = (times[first + w - 1] - t0).max(1.0);
+        let mut ts = [0.0; MAX_WINDOW];
+        for (k, t) in ts.iter_mut().take(w).enumerate() {
+            *t = (times[first + k] - t0) / scale;
+        }
+        let x = (et - t0) / scale;
+        let (mut p, mut v) = ([0.0; 3], [0.0; 3]);
+        for c in 0..3 {
+            let mut f = [0.0; MAX_WINDOW];
+            let mut d = [0.0; MAX_WINDOW];
+            for k in 0..w {
+                f[k] = states[(first + k) * 6 + c];
+                d[k] = states[(first + k) * 6 + 3 + c] * scale;
+            }
+            let (pc, dc) = hermite(&ts[..w], &f[..w], &d[..w], x);
+            p[c] = pc;
+            v[c] = dc / scale;
         }
         Some((V3::new(p[0], p[1], p[2]), V3::new(v[0], v[1], v[2])))
     }
@@ -597,6 +742,104 @@ mod tests {
         }
         if read == 0 {
             eprintln!("skipped: SPICE kernels not downloaded");
+        }
+    }
+
+    /// A kernel with one type 13 segment of body 2000001 about the Sun in the ecliptic frame of `frame`: `n` states at the times
+    /// `t(i)` (not equally apart), on the path `path(t)` (position, velocity), the window `window`.
+    fn hermite_kernel(frame: i32, n: usize, window: usize, t: impl Fn(usize) -> f64, path: impl Fn(f64) -> (V3, V3)) -> Vec<u8> {
+        let words = n * 7 + (n - 1) / 100 + 2;
+        let mut b = vec![0u8; 2048 + words * 8];
+        b[0..8].copy_from_slice(b"DAF/SPK ");
+        put_i32(&mut b, 8, 2);
+        put_i32(&mut b, 12, 6);
+        put_i32(&mut b, 76, 2);
+        put_i32(&mut b, 80, 2);
+        b[88..96].copy_from_slice(b"LTL-IEEE");
+        put_f64(&mut b, 1040, 1.0);
+        put_f64(&mut b, 1048, t(0));
+        put_f64(&mut b, 1056, t(n - 1));
+        for (k, x) in [2_000_001, 10, frame, 13, 257, 256 + words as i32].into_iter().enumerate() {
+            put_i32(&mut b, 1064 + 4 * k, x);
+        }
+        for i in 0..n {
+            let (p, v) = path(t(i));
+            for (k, x) in [p.x, p.y, p.z, v.x, v.y, v.z].into_iter().enumerate() {
+                put_f64(&mut b, 2048 + (i * 6 + k) * 8, x);
+            }
+            put_f64(&mut b, 2048 + (n * 6 + i) * 8, t(i));
+        }
+        for d in 0..(n - 1) / 100 {
+            put_f64(&mut b, 2048 + (n * 7 + d) * 8, t(100 * (d + 1) - 1));
+        }
+        put_f64(&mut b, 2048 + (words - 2) * 8, (window - 1) as f64);
+        put_f64(&mut b, 2048 + (words - 1) * 8, n as f64);
+        b
+    }
+
+    #[test]
+    fn states_at_unequal_times_are_joined_by_hermite_polynomials_in_the_frame_of_the_segment() {
+        let dir = Scratch::new("hermite");
+        // times growing ever further apart; a path of degree 7 is what a window of 4 states (degree 7) gives back exactly
+        let t = |i: usize| -5e8 + 1e6 * (i as f64) + 3e3 * (i as f64).powi(2);
+        let poly = |x: f64| {
+            let s = x / 1e8;
+            let p = V3::new(1e8 + 3e7 * s - 2e6 * s.powi(3) + 4e5 * s.powi(7), -2e8 + 1e6 * s * s, 5e7 * s.powi(5));
+            let v = V3::new((3e7 - 6e6 * s * s + 2.8e6 * s.powi(6)) / 1e8, 2e6 * s / 1e8, 2.5e8 * s.powi(4) / 1e8);
+            (p, v)
+        };
+        let n = 250;
+        let spk = Spk::open(&dir.file(&hermite_kernel(FRAME_J2000, n, 4, t, poly))).unwrap();
+        assert_eq!(spk.segments.len(), 1);
+        let seg = &spk.segments[0];
+        assert_eq!((seg.target, seg.center, seg.dtype), (2_000_001, 10, 13));
+        // between the states, on them, at the two ends and where the window cannot be centred
+        for et in [t(0), t(0) + 1.0, 0.5 * (t(10) + t(11)), t(117), t(200) + 1234.5, 0.5 * (t(n - 2) + t(n - 1)), t(n - 1)] {
+            let (p, v) = spk.eval(seg, et).unwrap();
+            let (p0, v0) = poly(et);
+            assert!((p - p0).norm() < 1e-3, "at {}: {:?} != {:?}", et, p, p0);
+            assert!((v - v0).norm() < 1e-8, "at {}: {:?} != {:?}", et, v, v0);
+        }
+        assert!(spk.eval(seg, t(n - 1) + 10.0).is_none(), "nothing after the end");
+        // the same states in the ecliptic frame of DE405 come out turned to J2000 by its obliquity; an unknown frame is left out
+        let eps = 84_381.412 / 3600.0 * crate::util::DEG;
+        let ecl = Spk::open(&dir.file(&hermite_kernel(FRAME_ECLIPJ2000_DE405, n, 4, t, poly))).unwrap();
+        let (p, _) = ecl.eval(&ecl.segments[0], t(150)).unwrap();
+        let (q, _) = poly(t(150));
+        let want = V3::new(q.x, eps.cos() * q.y - eps.sin() * q.z, eps.sin() * q.y + eps.cos() * q.z);
+        assert!((p - want).norm() < 1e-3 && (p - q).norm() > 1e6, "{:?} {:?}", p, want);
+        assert!(Spk::open(&dir.file(&hermite_kernel(13, n, 4, t, poly))).unwrap().segments.is_empty());
+        // a window larger than the states, or a segment whose length does not fit its count, is a damaged kernel
+        let mut short = hermite_kernel(FRAME_J2000, n, 4, t, poly);
+        put_f64(&mut short, 2048 + (n * 7 + (n - 1) / 100 + 1) * 8, (n + 5) as f64);
+        refused(&dir, &short, "a count of states beyond the segment");
+        refused(&dir, &hermite_kernel(FRAME_J2000, 8, 12, t, poly), "a window of more states than there are");
+    }
+
+    #[test]
+    fn ceres_and_vesta_are_where_an_independent_hermite_interpolation_puts_them() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/spice/codes_300ast_20100725.bsp");
+        if !path.exists() {
+            eprintln!("skipped: codes_300ast_20100725.bsp not downloaded");
+            return;
+        }
+        let spk = Spk::open(&path).unwrap();
+        assert_eq!(spk.segments.len(), 300);
+        // scipy's KroghInterpolator on the same window of states, turned from the ecliptic of DE405 to J2000 (km)
+        let reference = [
+            (2_000_001, 0.0, [-355_942_372.849188, 81_631_208.865501, 110_885_697.302927]),
+            (2_000_001, 851_472_000.0, [-92_174_881.566828, 335_960_863.191019, 177_230_822.512025]),
+            (2_000_001, 1_234_567_890.0, [408_648_253.788559, -112_615_431.596793, -136_457_789.706809]),
+            (2_000_004, 0.0, [-202_492_726.560312, -242_431_789.497127, -70_066_609.541078]),
+            (2_000_004, 978_307_200.5, [128_910_966.996782, 342_265_352.092474, 119_626_383.364994]),
+        ];
+        for (body, et, want) in reference {
+            let seg = spk.segments.iter().find(|s| s.target == body).unwrap();
+            let (p, v) = spk.eval(seg, et).unwrap();
+            let err = (p - V3::new(want[0], want[1], want[2])).norm();
+            assert!(err < 0.01, "{} at {}: {:?}, {} km off", body, et, p, err);
+            let r_au = p.norm() / crate::util::AU_KM;
+            assert!((2.1..3.0).contains(&r_au) && (15.0..25.0).contains(&v.norm()), "{}: {} AU, {} km/s", body, r_au, v.norm());
         }
     }
 }

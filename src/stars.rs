@@ -117,6 +117,218 @@ pub fn build_star_cache(csv: &Path, out: &Path) -> io::Result<usize> {
 pub struct StarCatalog {
     /// Brightest first.
     pub stars: Vec<Star>,
+    /// What K finds beyond the solar system: the brightest stars with a name, then the galaxies, nebulae and clusters
+    /// (`Named::deep`), each brightest first.
+    pub named: Vec<Named>,
+}
+
+pub const NGC_CSV: &str = "sky/openngc_NGC.csv";
+/// The stars with a proper name of the catalogue (name, right ascension in hours, declination, magnitude, colour index), made
+/// from it once as the star cache is.
+pub const NAMES_FILE: &str = "sky/star_names.tsv";
+/// The named stars that K turns to: as bright as this or brighter (some 150 of them).
+pub const NAMED_MAG_LIMIT: f32 = 3.0;
+/// The galaxies that K turns to, besides every Messier object and every one with a common name; and the nebulae and clusters.
+const DEEP_GALAXY_MAG: f32 = 10.0;
+const DEEP_OTHER_MAG: f32 = 6.0;
+
+/// What a deep-sky object is: it decides its colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeepKind {
+    Galaxy,
+    OpenCluster,
+    GlobularCluster,
+    Nebula,
+    ReflectionNebula,
+    PlanetaryNebula,
+}
+
+impl DeepKind {
+    fn of(code: &str) -> Option<DeepKind> {
+        Some(match code {
+            "G" | "GPair" | "GTrpl" | "GGroup" => DeepKind::Galaxy,
+            "OCl" | "*Ass" => DeepKind::OpenCluster,
+            "GCl" => DeepKind::GlobularCluster,
+            "Neb" | "EmN" | "HII" | "Cl+N" | "SNR" => DeepKind::Nebula,
+            "RfN" => DeepKind::ReflectionNebula,
+            "PN" => DeepKind::PlanetaryNebula,
+            _ => return None,
+        })
+    }
+
+    /// The colour of its light (the mean of 1 in luminance is made by the drawing): the old stars of a galaxy or a globular
+    /// cluster yellowish, young clusters and reflection nebulae blue, the hydrogen of a nebula red, the oxygen of a planetary
+    /// nebula green-blue.
+    pub fn rgb(self) -> [f32; 3] {
+        match self {
+            DeepKind::Galaxy => [1.0, 0.90, 0.76],
+            DeepKind::GlobularCluster => [1.0, 0.94, 0.82],
+            DeepKind::OpenCluster => [0.82, 0.90, 1.0],
+            DeepKind::Nebula => [1.0, 0.52, 0.62],
+            DeepKind::ReflectionNebula => [0.62, 0.74, 1.0],
+            DeepKind::PlanetaryNebula => [0.55, 1.0, 0.88],
+        }
+    }
+}
+
+/// A star with a name, or a galaxy, nebula or cluster with its extent on the sky (the axes of its ellipse in degrees, the
+/// position angle of the long one from north through east).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Named {
+    pub name: &'static str,
+    /// Unit vector in the ICRF.
+    pub dir: [f64; 3],
+    pub mag: f32,
+    pub rgb: [f32; 3],
+    pub deep: Option<DeepKind>,
+    pub major_deg: f32,
+    pub minor_deg: f32,
+    pub pa_deg: f32,
+}
+
+fn unit_radec(ra_deg: f64, dec_deg: f64) -> [f64; 3] {
+    let (sd, cd) = (dec_deg * DEG).sin_cos();
+    let (sr, cr) = (ra_deg * DEG).sin_cos();
+    [cd * cr, cd * sr, sd]
+}
+
+/// The names of the sky are made once and kept for the life of the program (a few hundred short strings).
+fn intern(s: &str) -> &'static str {
+    static NAMES: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<&'static str>>> = std::sync::OnceLock::new();
+    let mut set = NAMES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&n) = set.get(s) {
+        return n;
+    }
+    let n: &'static str = Box::leak(s.to_string().into_boxed_str());
+    set.insert(n);
+    n
+}
+
+fn open_lines(path: &Path) -> io::Result<Box<dyn BufRead>> {
+    let file = fs::File::open(path)?;
+    Ok(if path.extension().is_some_and(|e| e == "gz") {
+        Box::new(BufReader::with_capacity(1 << 20, flate2::read::GzDecoder::new(file)))
+    } else {
+        Box::new(BufReader::with_capacity(1 << 20, file))
+    })
+}
+
+/// Writes the stars of the catalogue that have a proper name to `out` (see `NAMES_FILE`); the number written.
+pub fn build_star_names(csv: &Path, out: &Path) -> io::Result<usize> {
+    let mut lines = open_lines(csv)?.lines();
+    let header = lines.next().ok_or_else(|| bad("empty catalogue"))??;
+    let cols = csv_fields(&header);
+    let find = |name: &str| cols.iter().position(|c| c.trim() == name).ok_or_else(|| bad("missing catalogue column"));
+    let (i_name, i_ra, i_dec, i_mag, i_ci) = (find("proper")?, find("ra")?, find("dec")?, find("mag")?, find("ci")?);
+    let tmp = out.with_extension("tmp");
+    let mut n = 0;
+    {
+        let mut w = BufWriter::new(fs::File::create(&tmp)?);
+        for line in lines {
+            let line = line?;
+            let f = csv_fields(&line);
+            let name = f.get(i_name).map(|s| s.trim()).unwrap_or("");
+            let get = |i: usize| f.get(i).and_then(|s| s.trim().parse::<f32>().ok());
+            let (Some(ra), Some(dec), Some(mag)) = (get(i_ra), get(i_dec), get(i_mag)) else { continue };
+            // the Sun is in the catalogue as a star with a name
+            if name.is_empty() || name.contains('\t') || mag < -5.0 || mag > MAG_LIMIT {
+                continue;
+            }
+            writeln!(w, "{}\t{}\t{}\t{}\t{}", name, ra, dec, mag, get(i_ci).unwrap_or(0.65))?;
+            n += 1;
+        }
+        w.flush()?;
+    }
+    fs::rename(tmp, out)?;
+    Ok(n)
+}
+
+/// The named stars of `NAMES_FILE` as bright as `NAMED_MAG_LIMIT`, brightest first.
+pub fn load_star_names(path: &Path) -> io::Result<Vec<Named>> {
+    let mut v = Vec::new();
+    for line in open_lines(path)?.lines() {
+        let line = line?;
+        let f: Vec<&str> = line.split('\t').collect();
+        let num = |i: usize| f.get(i).and_then(|s| s.parse::<f64>().ok());
+        let (Some(ra_h), Some(dec), Some(mag)) = (num(1), num(2), num(3)) else { continue };
+        if mag as f32 > NAMED_MAG_LIMIT || f[0].is_empty() {
+            continue;
+        }
+        let rgb = bv_to_rgb(num(4).unwrap_or(0.65) as f32);
+        v.push(Named { name: intern(f[0]), dir: unit_radec(ra_h * 15.0, dec), mag: mag as f32, rgb, deep: None, major_deg: 0.0, minor_deg: 0.0, pa_deg: 0.0 });
+    }
+    v.sort_by(|a, b| a.mag.total_cmp(&b.mag));
+    Ok(v)
+}
+
+/// "hh:mm:ss.s" or "+dd:mm:ss.s" as hours or degrees.
+fn sexagesimal(s: &str) -> Option<f64> {
+    let s = s.trim();
+    let neg = s.starts_with('-');
+    let mut parts = s.trim_start_matches(['+', '-']).split(':').map(|p| p.parse::<f64>().ok());
+    let (a, b, c) = (parts.next()??, parts.next().flatten().unwrap_or(0.0), parts.next().flatten().unwrap_or(0.0));
+    let v = a + b / 60.0 + c / 3600.0;
+    Some(if neg { -v } else { v })
+}
+
+/// "NGC0253" as "NGC 253".
+fn designation(s: &str) -> String {
+    let split = s.find(|c: char| c.is_ascii_digit()).unwrap_or(s.len());
+    let (cat, num) = s.split_at(split);
+    let num = num.trim_start_matches('0');
+    format!("{} {}", cat, if num.is_empty() { "0" } else { num })
+}
+
+/// The galaxies, nebulae and clusters of the OpenNGC catalogue (`NGC_CSV`, semicolons between the fields) that K turns to: every
+/// Messier object, every one with a common name, the galaxies as bright as `DEEP_GALAXY_MAG` and the others as bright as
+/// `DEEP_OTHER_MAG`; and the Magellanic Clouds and the Pleiades, which the catalogue has not. Brightest first.
+pub fn load_deep_sky(path: &Path) -> io::Result<Vec<Named>> {
+    let mut lines = open_lines(path)?.lines();
+    let header = lines.next().ok_or_else(|| bad("empty catalogue"))??;
+    let cols: Vec<&str> = header.split(';').collect();
+    let find = |name: &str| cols.iter().position(|c| c.trim() == name).ok_or_else(|| bad("missing catalogue column"));
+    let (i_name, i_type, i_ra, i_dec, i_maj, i_min, i_pa) = (find("Name")?, find("Type")?, find("RA")?, find("Dec")?, find("MajAx")?, find("MinAx")?, find("PosAng")?);
+    let (i_b, i_v, i_m, i_common) = (find("B-Mag")?, find("V-Mag")?, find("M")?, find("Common names")?);
+    let mut v = Vec::new();
+    for line in lines {
+        let line = line?;
+        let f: Vec<&str> = line.split(';').collect();
+        let field = |i: usize| f.get(i).map(|s| s.trim()).unwrap_or("");
+        let num = |i: usize| field(i).parse::<f32>().ok();
+        let Some(kind) = DeepKind::of(field(i_type)) else { continue };
+        let (Some(ra_h), Some(dec)) = (sexagesimal(field(i_ra)), sexagesimal(field(i_dec))) else { continue };
+        let messier = field(i_m).trim_start_matches('0');
+        let common = field(i_common).split(',').next().unwrap_or("").trim();
+        // the visual magnitude, or the blue one made visual by the colour of old stars
+        let mag = num(i_v).or(num(i_b).map(|b| b - 0.8));
+        let bright = mag.is_some_and(|m| m <= if kind == DeepKind::Galaxy { DEEP_GALAXY_MAG } else { DEEP_OTHER_MAG });
+        if messier.is_empty() && common.is_empty() && !bright {
+            continue;
+        }
+        let id = if messier.is_empty() { designation(field(i_name)) } else { format!("M{}", messier) };
+        let name = if common.is_empty() { id } else { format!("{} {}", id, common) };
+        let major = num(i_maj).unwrap_or(1.0).max(0.05);
+        let minor = num(i_min).unwrap_or(major).clamp(0.05, major);
+        v.push(Named {
+            name: intern(&name),
+            dir: unit_radec(ra_h * 15.0, dec),
+            mag: mag.unwrap_or(9.0),
+            rgb: kind.rgb(),
+            deep: Some(kind),
+            major_deg: major / 60.0,
+            minor_deg: minor / 60.0,
+            pa_deg: num(i_pa).unwrap_or(0.0),
+        });
+    }
+    for (name, ra_h, dec, mag, major_arcmin, minor_arcmin, pa, kind) in [
+        ("Large Magellanic Cloud", 5.3929, -69.756, 0.9, 645.0, 550.0, 170.0, DeepKind::Galaxy),
+        ("Small Magellanic Cloud", 0.8791, -72.829, 2.7, 320.0, 185.0, 45.0, DeepKind::Galaxy),
+        ("M45 Pleiades", 3.79, 24.117, 1.6, 110.0, 110.0, 0.0, DeepKind::OpenCluster),
+    ] {
+        v.push(Named { name, dir: unit_radec(ra_h * 15.0, dec), mag, rgb: kind.rgb(), deep: Some(kind), major_deg: major_arcmin / 60.0, minor_deg: minor_arcmin / 60.0, pa_deg: pa });
+    }
+    v.sort_by(|a, b| a.mag.total_cmp(&b.mag));
+    Ok(v)
 }
 
 impl StarCatalog {
@@ -138,7 +350,7 @@ impl StarCatalog {
             let (sr, cr) = ra.sin_cos();
             stars.push(Star { dir: [cd * cr, cd * sr, sd], mag, rgb: bv_to_rgb(bv) });
         }
-        Ok(StarCatalog { stars })
+        Ok(StarCatalog { stars, named: Vec::new() })
     }
 
     /// Number of stars at or brighter than `mag_limit`.
@@ -326,8 +538,32 @@ impl Sky {
         } else {
             None
         };
-        Ok(Sky { catalog: StarCatalog::load(&stars)?, milkyway })
+        let mut catalog = StarCatalog::load(&stars)?;
+        catalog.named = named_sky(data_dir);
+        Ok(Sky { catalog, milkyway })
     }
+}
+
+/// The named stars (their list made from the catalogue the first time) and the deep sky; what cannot be read is left out.
+fn named_sky(data_dir: &Path) -> Vec<Named> {
+    let names = data_dir.join(NAMES_FILE);
+    let csv = data_dir.join(CATALOG_CSV);
+    if !names.exists() && csv.exists() {
+        eprintln!("listing the named stars of {} ...", csv.display());
+        match build_star_names(&csv, &names) {
+            Ok(n) => eprintln!("  {} named stars", n),
+            Err(e) => eprintln!("the named stars cannot be listed ({}): K finds no stars", e),
+        }
+    }
+    let mut named = load_star_names(&names).unwrap_or_default();
+    let ngc = data_dir.join(NGC_CSV);
+    if ngc.exists() {
+        match load_deep_sky(&ngc) {
+            Ok(deep) => named.extend(deep),
+            Err(e) => eprintln!("the catalogue of galaxies {} cannot be read ({}): the sky goes without them", ngc.display(), e),
+        }
+    }
+    named
 }
 
 #[cfg(test)]
@@ -384,6 +620,80 @@ mod tests {
         let dec = (s.dir[2] as f64).asin() / DEG;
         assert!((ra - 6.752).abs() < 1e-3 && (dec + 16.716).abs() < 1e-3, "{} {}", ra, dec);
         fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn the_named_stars_and_the_deep_sky_are_what_k_finds_beyond_the_solar_system() {
+        let dir = tmp("named");
+        fs::create_dir_all(dir.join("sky")).unwrap();
+        let mut enc = flate2::write::GzEncoder::new(fs::File::create(dir.join(CATALOG_CSV)).unwrap(), flate2::Compression::fast());
+        writeln!(enc, "id,ra,dec,mag,ci,proper").unwrap();
+        writeln!(enc, "1,0.0,0.0,-26.74,,Sol").unwrap();
+        writeln!(enc, "2,6.752,-16.716,-1.46,0.0,\"Sirius\"").unwrap();
+        writeln!(enc, "3,18.6156,38.78,0.03,0.0,Vega").unwrap();
+        writeln!(enc, "4,4.5987,16.509,0.87,1.54,Aldebaran").unwrap();
+        writeln!(enc, "5,1.0,10.0,4.5,0.5,Faintstar").unwrap();
+        writeln!(enc, "6,12.0,89.0,2.0,,").unwrap();
+        enc.finish().unwrap();
+        // a few rows of OpenNGC: a Messier galaxy with a common name, a galaxy too faint and without one, a bright nebula, a
+        // duplicate and a star (left out), a bright open cluster without a Messier number
+        let header = "Name;Type;RA;Dec;Const;MajAx;MinAx;PosAng;B-Mag;V-Mag;J-Mag;H-Mag;K-Mag;SurfBr;Hubble;Pax;Pm-RA;Pm-Dec;RadVel;Redshift;Cstar U-Mag;Cstar B-Mag;Cstar V-Mag;M;NGC;IC;Cstar Names;Identifiers;Common names;NED notes;OpenNGC notes;Sources";
+        let rows = [
+            "NGC0224;G;00:42:44.35;+41:16:08.6;And;177.83;69.66;35;4.29;3.44;;;;;;;;;;;;;;031;;;;;Andromeda Galaxy;;;",
+            "IC0002;G;00:11:00.88;-12:49:22.3;Cet;0.98;0.32;142;15.46;;;;;;;;;;;;;;;;;;;;;;;",
+            "NGC1976;Cl+N;05:35:16.48;-05:23:22.8;Ori;90.00;60.00;;4.00;4.00;;;;;;;;;;;;;;042;;;;;Great Orion Nebula,Orion Nebula;;;",
+            "NGC0225;Dup;00:43:31.62;+61:47:00.0;Cas;;;;;;;;;;;;;;;;;;;;;;;;;;;",
+            "NGC0007;*;00:08:20.94;-29:54:54.8;Scl;;;;;;;;;;;;;;;;;;;;;;;;;;;",
+            "NGC0869;OCl;02:19:02.03;+57:08:09.9;Per;18.00;;;;3.70;;;;;;;;;;;;;;;;;;;;;;",
+        ];
+        fs::write(dir.join(NGC_CSV), format!("{}\n{}\n", header, rows.join("\n"))).unwrap();
+        let sky = Sky::open(&dir).unwrap();
+        let named: Vec<&str> = sky.catalog.named.iter().map(|n| n.name).collect();
+        // the stars with a name as bright as the limit, brightest first, and the Sun is no star of the night
+        assert_eq!(&named[..3], &["Sirius", "Vega", "Aldebaran"], "{:?}", named);
+        assert!(!named.contains(&"Sol") && !named.contains(&"Faintstar"));
+        let deep: Vec<&Named> = sky.catalog.named.iter().filter(|n| n.deep.is_some()).collect();
+        let names: Vec<&str> = deep.iter().map(|n| n.name).collect();
+        assert_eq!(names, ["Large Magellanic Cloud", "M45 Pleiades", "Small Magellanic Cloud", "M31 Andromeda Galaxy", "NGC 869", "M42 Great Orion Nebula"], "{:?}", names);
+        let m31 = deep.iter().find(|n| n.name.starts_with("M31")).unwrap();
+        assert_eq!((m31.deep, m31.mag, m31.pa_deg), (Some(DeepKind::Galaxy), 3.44, 35.0));
+        assert!((m31.major_deg - 177.83 / 60.0).abs() < 1e-5 && (m31.minor_deg - 69.66 / 60.0).abs() < 1e-5);
+        let ra = m31.dir[1].atan2(m31.dir[0]).rem_euclid(TAU) / DEG;
+        let dec = m31.dir[2].asin() / DEG;
+        assert!((ra - 10.6848).abs() < 1e-3 && (dec - 41.2691).abs() < 1e-3, "{} {}", ra, dec);
+        // a cluster without a size of its short axis is round; the list of names lasts, and is made once
+        let h = deep.iter().find(|n| n.name == "NGC 869").unwrap();
+        assert_eq!((h.deep, h.major_deg, h.minor_deg), (Some(DeepKind::OpenCluster), 0.3, 0.3));
+        assert!(dir.join(NAMES_FILE).exists());
+        fs::remove_file(dir.join(CATALOG_CSV)).unwrap();
+        assert_eq!(Sky::open(&dir).unwrap().catalog.named.len(), sky.catalog.named.len(), "the list of the named stars is kept");
+        // without the catalogue of galaxies, the named stars are still there
+        fs::remove_file(dir.join(NGC_CSV)).unwrap();
+        assert!(Sky::open(&dir).unwrap().catalog.named.iter().all(|n| n.deep.is_none()));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn the_real_catalogues_name_the_brightest_stars_and_the_messier_objects() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
+        if !data.join(NGC_CSV).exists() || !(data.join(CATALOG_CSV).exists() || data.join(NAMES_FILE).exists()) {
+            eprintln!("skipped: the catalogues of stars and galaxies are not downloaded");
+            return;
+        }
+        let names = data.join(NAMES_FILE);
+        let stars = if names.exists() { load_star_names(&names).unwrap() } else { Vec::new() };
+        let deep = load_deep_sky(&data.join(NGC_CSV)).unwrap();
+        if !stars.is_empty() {
+            assert!((100..300).contains(&stars.len()), "{} named stars", stars.len());
+            assert_eq!(stars[0].name, "Sirius");
+        }
+        let messier = deep.iter().filter(|n| n.name.starts_with('M') && n.name[1..2].chars().all(|c| c.is_ascii_digit())).count();
+        // OpenNGC has 107 of the 110 (no M40, a double star; M45, added here; M102, a duplicate), one an asterism left out
+        assert!(messier >= 105, "{} Messier objects", messier);
+        assert!((200..800).contains(&deep.len()), "{} deep-sky objects", deep.len());
+        for want in ["M31 Andromeda Galaxy", "M1 Crab Nebula", "Large Magellanic Cloud", "M13 Hercules Globular Cluster"] {
+            assert!(deep.iter().any(|n| n.name == want), "{} is missing", want);
+        }
     }
 
     #[test]

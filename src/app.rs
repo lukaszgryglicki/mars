@@ -4,6 +4,7 @@
 use crate::audio::{self, SoundParams};
 use crate::charts::{charts, charts_key};
 use crate::clock;
+use crate::comms::Node;
 use crate::entry::{self, Entry, Outcome, Target};
 use crate::game::*;
 use crate::gfx::*;
@@ -186,6 +187,23 @@ impl App {
     /// Tools that only look at the game (screenshots, self test) must not write saved games.
     pub fn set_autosave(&mut self, on: bool) {
         self.autosave = on;
+    }
+
+    /// The game being prepared, for tests that act at the steps of its loading.
+    #[cfg(test)]
+    pub(crate) fn loading_job(&self) -> Option<Arc<Job>> {
+        self.job.clone()
+    }
+
+    /// Prepares a game as the screens do, coming back to `back` when it is left.
+    #[cfg(test)]
+    pub(crate) fn begin_loading(&mut self, req: Request, back: Screen) {
+        self.begin(req, "a test".to_string(), back, None, None);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn loading_error(&self) -> Option<&str> {
+        self.job_error.as_deref()
     }
 
     pub fn game(&self) -> Option<&Game> {
@@ -1009,6 +1027,18 @@ impl App {
                 return;
             }
             Key::F(12) => return self.take_screenshot(),
+            // the vehicle the operator looks through: an orbiter has no blackout of the rover's, so it is turned to in one
+            Key::Char('o') => {
+                if let Some(g) = self.game.as_mut() {
+                    let node = g.switch_vehicle(if m.shift { -1 } else { 1 });
+                    g.say(&match node {
+                        Node::Rover => "looking through the rover again (O: the next vehicle)".to_string(),
+                        n => format!("looking through {}: a viewer only, every camera and sensor of the rover in orbit (O: next, Shift+O: back)", n.long()),
+                    });
+                    self.drag = Drag::None;
+                }
+                return;
+            }
             _ => {}
         }
         if blackout {
@@ -1646,10 +1676,10 @@ mod tests {
             let assets = a.assets.clone();
             let g = a.game_mut().unwrap();
             let p = g.sim.view_pose();
-            let stale = crate::game::build_world(&assets, g.sim.chaos, stale_origin, p.lon, p.lat).unwrap();
+            let stale = crate::game::build_world(&assets, g.tiles.view(), g.sim.chaos, stale_origin, p.lon, p.lat).unwrap();
             let began_at = g.sim.ground_gen();
             g.inject_finished_rebase(stale, began_at);
-            let ground = session::build_ground(&assets.geo, g.sim.chaos, moved, p.lon, p.lat).unwrap();
+            let ground = session::build_ground(&assets.geo, g.tiles.view(), g.sim.chaos, moved, p.lon, p.lat).unwrap();
             g.sim.install_ground(ground);
         }
         let (mut seen, t0) = (false, std::time::Instant::now());

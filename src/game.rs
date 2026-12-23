@@ -5,7 +5,8 @@ use crate::astro::{az_el, Astro};
 use crate::audio::SoundParams;
 use crate::autocam::{AutoCam, Interest, Surroundings};
 use crate::chaos::Chaos;
-use crate::ctx::{Stage, TileId, FRESH_KEEP_M};
+use crate::comms::Node;
+use crate::ctx::{GameTiles, Stage, TileId, TileSet, FRESH_KEEP_M};
 use crate::env::{declination, Site};
 use crate::ground::{Ground, PlanetGround};
 use crate::mapview::MapState;
@@ -45,6 +46,12 @@ const REBASE_DRAWN_M: f64 = 25_000.0;
 const PREFETCH_RETRY_S: f64 = 600.0;
 /// How long the ground takes to build, as long as no ground has been built yet (s).
 const BUILD_SECS_GUESS: f64 = 5.0;
+/// A ground built for imagery that arrived, which would change the ground under the rover (see `ctx::TileSet`), is built
+/// again at once this many times in a row; after that the next try waits `GUARD_WAIT_S` more for every further one, up to
+/// `GUARD_WAIT_MAX_S` (real seconds). Such a ground is never put in use.
+const GUARD_TRIES_AT_ONCE: u32 = 3;
+const GUARD_WAIT_S: f64 = 2.0;
+const GUARD_WAIT_MAX_S: f64 = 20.0;
 /// The auto camera looks at the landers and rovers of the catalogue this near (m), and is told what there is around the
 /// rover this often (real seconds).
 const AUTO_LOOK_RANGE_M: f64 = 5_000.0;
@@ -101,6 +108,8 @@ pub struct CameraView {
     pub labels: bool,
     /// The body in the sky that the camera was last pointed at (empty: none).
     pub body: &'static str,
+    /// How far down the camera turns, degrees: the rover's mast camera 45 below the horizon, an orbiter's straight down.
+    pub el_min: f64,
 }
 
 impl CameraView {
@@ -109,9 +118,18 @@ impl CameraView {
     pub const FOV_MIN: f64 = 0.01;
     pub const FOV_MAX: f64 = 180.0;
     pub const EL_MAX: f64 = 90.0;
+    pub const EL_MIN: f64 = -45.0;
+    /// Where an orbiter's camera looks at first and after HOME: straight down, with this field of view.
+    pub const ORBIT_FOV: f64 = 40.0;
 
     pub fn new(heading: f64) -> CameraView {
-        CameraView { az: heading, el: 0.0, fov: 70.0, mode: CamMode::Visible, ahead: 1, labels: false, body: "" }
+        CameraView { az: heading, el: 0.0, fov: 70.0, mode: CamMode::Visible, ahead: 1, labels: false, body: "", el_min: Self::EL_MIN }
+    }
+
+    /// The camera of a relay orbiter: it looks straight down at first, north at the top of the picture, and turns all the way
+    /// round.
+    pub fn orbiter() -> CameraView {
+        CameraView { az: 0.0, el: -90.0, fov: Self::ORBIT_FOV, el_min: -90.0, ..CameraView::new(0.0) }
     }
 
     /// The field of view for a readout, with as many decimals as a narrow view needs to be told from the next one.
@@ -153,7 +171,7 @@ impl CameraView {
 
     pub fn turn(&mut self, d_az: f64, d_el: f64) {
         self.az = wrap360(self.az + d_az);
-        self.el = (self.el + d_el).clamp(-45.0, Self::EL_MAX);
+        self.el = (self.el + d_el).clamp(self.el_min, Self::EL_MAX);
     }
 
     pub fn zoom(&mut self, factor: f64) {
@@ -315,16 +333,24 @@ pub struct Game {
     refresh_terrain: bool,
     /// How long the last ground took to build (s): the rover drives on while it is being built.
     build_secs: f64,
-    /// How often a finished ground was built again because the rover had driven out of the place where it leaves the
-    /// ground alone (see `ctx::TileSet`).
+    /// How often in a row a finished ground was built again because the rover had driven out of the place where it leaves
+    /// the ground alone (see `ctx::TileSet`): such a ground is never put in use, and after a few tries the next one waits a
+    /// little.
     guard_tries: u32,
+    /// The 5 m imagery of this game: the tiles its ground is made from and the arrivals it keeps the old ground for.
+    pub tiles: Arc<GameTiles>,
     slow_frames: u32,
     fast_frames: u32,
+    /// The vehicle the operator looks through: the rover, or one of the relay orbiters (key O).
+    pub vehicle: Node,
+    /// The cameras of the vehicles, as they were left when the operator turned to another (in the order of `Node::ALL`).
+    parked: [CameraView; 3],
+    orbit: vehicles::OrbitCache,
 }
 
 impl Game {
     pub fn new(assets: Arc<Assets>, loaded: Loaded) -> Game {
-        let Loaded { sim, terrain } = loaded;
+        let Loaded { sim, terrain, tiles } = loaded;
         let heading = sim.view_pose().heading as f64;
         let seed = sim.chaos.seed ^ 0xA070_CA3D;
         Game {
@@ -367,8 +393,12 @@ impl Game {
             refresh_terrain: false,
             build_secs: BUILD_SECS_GUESS,
             guard_tries: 0,
+            tiles,
             slow_frames: 0,
             fast_frames: 0,
+            vehicle: Node::Rover,
+            parked: [CameraView::new(heading), CameraView::orbiter(), CameraView::orbiter()],
+            orbit: vehicles::OrbitCache::default(),
         }
     }
 
@@ -401,6 +431,7 @@ impl Game {
             }
         }
         self.manage_rebase();
+        self.poll_patch();
         let pose = self.sim.view_pose();
         let (x, y) = self.terrain.gen.world.to_xy(pose.lon, pose.lat);
         self.terrain.update(x, y);
@@ -413,9 +444,9 @@ impl Game {
     }
 
     /// Lets the auto camera move the camera, when it is on and there is something to see (not in a blackout, not after the
-    /// loss of the rover).
+    /// loss of the rover, and only the rover's camera).
     fn drive_auto_camera(&mut self, dt: f64) {
-        if !self.auto.on || self.sim.blackout().is_some() || self.sim.game_over().is_some() {
+        if !self.auto.on || self.on_orbiter() || self.sim.blackout().is_some() || self.sim.game_over().is_some() {
             return;
         }
         if self.auto_sur.as_ref().is_none_or(|(at, _)| self.real_t - at >= AUTO_SURROUNDINGS_S) {
@@ -508,19 +539,31 @@ impl Game {
                 match job.result.lock().ok().and_then(|mut r| r.take()) {
                     Some(Ok((ground, terrain))) => {
                         self.build_secs = (0.5 * self.build_secs + 0.5 * job.started.elapsed().as_secs_f64()).clamp(1.0, 60.0);
-                        // The rover has driven on while the ground was built. A tile that this ground takes in must not count
-                        // at the place where the rover is now (see `ctx::TileSet`), or the ground would change under it:
-                        // it is built again around the place the rover is going to be at.
+                        // The rover has driven on while the ground was built. A tile that this ground has and the one the
+                        // rover drives on lacks must not count at the place where the rover is now (see `ctx::TileSet`), or
+                        // the ground would change under it: it is built again around the place the rover is going to be at.
                         let p = self.sim.truth_pose();
-                        let arrived: Vec<TileId> = ground
-                            .generator()
-                            .map(|g| g.tiles.fresh().iter().filter(|f| !self.terrain.gen.tiles.contains(f.tile) && dist_bearing(f.lon, f.lat, p.lon, p.lat).0 > 0.6 * FRESH_KEEP_M).map(|f| f.tile).collect())
-                            .unwrap_or_default();
-                        if !arrived.is_empty() && self.guard_tries < 3 {
+                        let have = self.sim.ground().generator().map(|g| g.tiles.clone());
+                        let arrived: Vec<TileId> = match (ground.generator(), have) {
+                            (Some(new), Some(have)) => new
+                                .tiles
+                                .sorted()
+                                .into_iter()
+                                .filter(|t| !have.contains(*t) && new.tiles.fresh().iter().find(|f| f.tile == *t).is_none_or(|f| dist_bearing(f.lon, f.lat, p.lon, p.lat).0 > 0.6 * FRESH_KEEP_M))
+                                .collect(),
+                            _ => Vec::new(),
+                        };
+                        if !arrived.is_empty() {
+                            // such a ground is never put in use, however often it comes out so: the rover's ground stays as
+                            // it is, and the tile waits for a ground built around where the rover is going to be next (after
+                            // a few tries in a row, a little later: the rover turns or stops in ways the guess cannot know)
                             self.guard_tries += 1;
                             let (lon, lat) = destination(p.lon, p.lat, p.heading as f64, p.speed as f64 * self.build_secs);
-                            self.assets.geo.ctx.reanchor(&arrived, lon, lat);
+                            self.tiles.reanchor(&arrived, lon, lat);
                             self.refresh_terrain = true;
+                            if self.guard_tries >= GUARD_TRIES_AT_ONCE {
+                                self.rebase_retry_at = self.real_t + (GUARD_WAIT_S * (self.guard_tries + 1 - GUARD_TRIES_AT_ONCE) as f64).min(GUARD_WAIT_MAX_S);
+                            }
                             return;
                         }
                         self.guard_tries = 0;
@@ -572,9 +615,9 @@ impl Game {
         if let Some((lon, lat)) = request {
             let chaos = self.sim.chaos;
             let job = Arc::new(RebaseJob { result: Mutex::new(None), done: AtomicBool::new(false), gen: self.sim.ground_gen(), chaos, started: std::time::Instant::now(), refresh });
-            let (j, assets) = (job.clone(), self.assets.clone());
+            let (j, assets, tiles) = (job.clone(), self.assets.clone(), self.tiles.view());
             std::thread::spawn(move || {
-                let r = build_world(&assets, chaos, anchor, lon, lat);
+                let r = build_world(&assets, tiles, chaos, anchor, lon, lat);
                 if let Ok(mut g) = j.result.lock() {
                     *g = Some(r);
                 }
@@ -637,7 +680,7 @@ impl Game {
         ctx.notice_arrivals();
         // the place the ground is going to be put in use at: the rover drives on while it is built
         let (alon, alat) = destination(p.lon, p.lat, p.heading as f64, p.speed as f64 * self.build_secs);
-        let arrived = ctx.take_in(alon, alat);
+        let arrived = self.tiles.take_in(alon, alat);
         if !arrived.is_empty() {
             self.refresh_terrain = true;
             let names: Vec<String> = arrived.iter().map(|t| t.name()).collect();
@@ -708,8 +751,11 @@ impl Game {
     // ---------------------------------------------------------------------------------------------
     // what the rover reports
 
-    /// The telemetry at the operator's view time, recomputed about once a second.
+    /// The telemetry of the vehicle on show at the operator's view time, recomputed about once a second.
     pub fn reading(&mut self) -> Option<&Reading> {
+        if self.on_orbiter() {
+            return self.orbiter_reading();
+        }
         let tv = self.sim.view_time();
         let stale = self.reading.as_ref().is_none_or(|(t, _)| (tv - t).abs() >= 1.0);
         if stale {
@@ -748,7 +794,7 @@ impl Game {
         let pose = self.sim.view_pose();
         let (x, y) = self.sim.ground().to_xy(pose.lon, pose.lat);
         let sand = if self.sim.ground().material(x, y) == MAT_SAND { 1.0 } else { 0.35 };
-        let speed = self.sim.view_pose().speed;
+        let speed = if self.on_orbiter() { 0.0 } else { self.sim.view_pose().speed };
         let base = SoundParams { volume: prefs.volume, muted: prefs.muted, blackout, sand, speed_ms: speed, ..Default::default() };
         let seen = self.reading().map(|r| (r.env.wind_ms, r.env.pressure_pa, r.env.tau, r.link.quality));
         match seen {
@@ -818,6 +864,9 @@ impl Game {
 
     /// Draws the camera picture for the current view time.
     pub fn render_camera(&mut self, prefs: &Prefs) -> bool {
+        if self.on_orbiter() {
+            return self.render_orbit(prefs);
+        }
         let pose = self.sim.view_pose();
         let tv = self.sim.view_time();
         let (x, y) = self.terrain.gen.world.to_xy(pose.lon, pose.lat);
@@ -890,18 +939,44 @@ impl Game {
         self.cond.as_ref().map(|c| &c.cond)
     }
 
-    /// What is above the horizon now: the Sun, lit moons, planets and the relay orbiters, as seen from the rover.
+    /// What is in view now: the Sun, lit moons, planets, the smaller bodies and the relay orbiters, as seen from the rover
+    /// (above its horizon) or from the orbiter on show (not behind Mars); then the named stars and the galaxies, nebulae and
+    /// clusters.
     pub fn sky_bodies(&self) -> Vec<SkyBody> {
+        if self.on_orbiter() {
+            return self.orbit.sky.as_ref().filter(|s| s.node == self.vehicle).map_or_else(Vec::new, |s| s.bodies.clone());
+        }
         let Some(cc) = self.cond.as_ref() else { return Vec::new() };
         let relay = relay_in_sky(&self.assets.astro, &cc.cond, self.sim.view_time(), &self.sim.view_pose());
-        cc.cond.model.bodies(&relay)
+        let mut v = cc.cond.model.bodies(&relay);
+        if let Some(sky) = self.assets.sky.as_ref() {
+            v.extend(cc.cond.model.named_bodies(&sky.catalog));
+        }
+        v
+    }
+
+    /// Moves the sky of the vehicle on show to its view time when it was placed more than `max_age` seconds from it.
+    fn retime_view(&mut self, max_age: f64) {
+        if self.on_orbiter() {
+            self.refresh_orbit(self.view_time(), max_age);
+        } else {
+            self.retime_sky(self.sim.view_time(), max_age);
+        }
+    }
+
+    /// Where a moon of Mars is while it is dark in the shadow of Mars, in the sky of the vehicle on show.
+    fn dark_moon(&self, name: &str) -> Option<V3> {
+        if self.on_orbiter() {
+            return self.orbit.sky.as_ref().filter(|s| s.node == self.vehicle).and_then(|s| s.model.moon_in_shadow(name));
+        }
+        self.cond.as_ref().and_then(|c| c.cond.model.moon_in_shadow(name))
     }
 
     /// Turns the camera to the next (`step` 1) or previous (-1) body in the sky. Returns what it points at: the name, the
     /// elevation (degrees) and the magnitude; `None` when the sky is not known yet.
     pub fn point_at_body(&mut self, step: i32) -> Option<(&'static str, f64, f32)> {
         // the camera is aimed where the body is now, not where it was when the sky was made
-        self.retime_sky(self.sim.view_time(), 0.0);
+        self.retime_view(0.0);
         let bodies = self.sky_bodies();
         if bodies.is_empty() {
             return None;
@@ -911,7 +986,7 @@ impl Game {
         let b = &bodies[(at + step).rem_euclid(n) as usize];
         let (az, el) = az_el(b.dir);
         self.cam.az = wrap360(az / DEG);
-        self.cam.el = (el / DEG).clamp(-45.0, CameraView::EL_MAX);
+        self.cam.el = (el / DEG).clamp(self.cam.el_min, CameraView::EL_MAX);
         self.cam.body = b.name;
         self.track = Some(Tracking { name: b.name, az: self.cam.az, el: self.cam.el, dark: false });
         self.dirty = true;
@@ -936,20 +1011,20 @@ impl Game {
             return;
         }
         // the sky of this very moment, not of the one made a few seconds ago
-        self.retime_sky(self.sim.view_time(), 0.0);
+        self.retime_view(0.0);
         let lit = self.sky_bodies().into_iter().find(|b| b.name == t.name).map(|b| b.dir);
         // a moon of Mars goes dark in the shadow of Mars and comes out of it: it has not set, and the camera goes on with it
         let dark = lit.is_none();
-        let Some(dir) = lit.or_else(|| self.cond.as_ref().and_then(|c| c.cond.model.moon_in_shadow(t.name))) else {
+        let Some(dir) = lit.or_else(|| self.dark_moon(t.name)) else {
             self.track = None;
-            self.say(&format!("{} has set: the camera stays where it is", t.name));
+            self.say(&format!("{} {}: the camera stays where it is", t.name, if self.on_orbiter() { "is behind Mars" } else { "has set" }));
             return;
         };
         if dark && !t.dark {
             self.say(&format!("{} is in the shadow of Mars: the camera follows it through", t.name));
         }
         let (az, el) = az_el(dir);
-        let (az, el) = (wrap360(az / DEG), (el / DEG).clamp(-45.0, CameraView::EL_MAX));
+        let (az, el) = (wrap360(az / DEG), (el / DEG).clamp(self.cam.el_min, CameraView::EL_MAX));
         // the picture is drawn again when the aim has moved by a pixel or two of it (640 of them make the field of view)
         if wrap180(az - self.cam.az).abs() * (el * DEG).cos() + (el - self.cam.el).abs() > self.cam.fov / 320.0 {
             self.dirty = true;
@@ -1037,8 +1112,13 @@ impl Game {
         self.sim.send_recover()
     }
 
-    /// The panic key: sends the recovery and says so.
+    /// The panic key: sends the recovery and says so (not while an orbiter is on show: it is sent from the rover, like every command).
     pub fn press_recover(&mut self) {
+        if self.on_orbiter() {
+            let text = self.viewer_only_text();
+            self.say(&text);
+            return;
+        }
         let text = match self.send_recover() {
             Ok(id) => format!("RECOVER #{} sent: the rover plans its way out when it arrives, in {}", id, crate::units::fmt_duration(self.sim.uplink_s())),
             Err(e) => e,
@@ -1085,8 +1165,8 @@ fn relay_in_sky(astro: &Astro, cond: &Conditions, unix: f64, pose: &Pose) -> Vec
 
 /// Generator, ground and terrain with the map windows centred on a place, in the frame anchored at `anchor` (the heavy
 /// part of following the rover).
-pub fn build_world(assets: &Assets, chaos: Chaos, anchor: (f64, f64), lon: f64, lat: f64) -> Result<(Arc<dyn Ground>, Terrain), String> {
-    let gen = session::build_generator(&assets.geo, chaos, anchor, lon, lat)?;
+pub fn build_world(assets: &Assets, tiles: Arc<TileSet>, chaos: Chaos, anchor: (f64, f64), lon: f64, lat: f64) -> Result<(Arc<dyn Ground>, Terrain), String> {
+    let gen = session::build_generator(&assets.geo, tiles, chaos, anchor, lon, lat)?;
     let (x, y) = gen.world.to_xy(lon, lat);
     let terrain = Terrain::build(gen.clone(), x, y, &|_| {});
     let ground: Arc<dyn Ground> = Arc::new(PlanetGround::new(gen));
@@ -1095,6 +1175,11 @@ pub fn build_world(assets: &Assets, chaos: Chaos, anchor: (f64, f64), lon: f64, 
 
 #[cfg(test)]
 mod ctx_flow;
+mod vehicles;
+pub use vehicles::LIVE_GAP_S;
+
+#[cfg(test)]
+mod orbit_flow;
 
 #[cfg(test)]
 mod sky_flow;
@@ -1189,7 +1274,7 @@ mod tests {
 
         // a terrain that finishes after the level changed again belongs to the old level: it is dropped, and built once more
         let (anchor, pose) = ((g.terrain.gen.world.lon0, g.terrain.gen.world.lat0), g.sim.view_pose());
-        let stale = build_world(&g.assets, g.sim.chaos, anchor, pose.lon, pose.lat).expect("a world for the stale job");
+        let stale = build_world(&g.assets, g.tiles.view(), g.sim.chaos, anchor, pose.lon, pose.lat).expect("a world for the stale job");
         let gen = g.sim.ground_gen();
         let on_show = Arc::as_ptr(&g.terrain.gen);
         g.inject_finished_rebase(stale, gen);

@@ -143,6 +143,33 @@ class Reading(Sets):
         os.makedirs(self.path("dem/c.jxlset/x"))
         self.assertFalse(jxlset.present(os.path.join(self.root, "dem/c.tif")))
 
+    def test_an_original_that_is_not_the_file_the_set_was_made_from_outdates_the_set(self):
+        arr = np.full((6, 8, 1), 7, dtype=np.uint8)
+        folder = self.make_set("dem/d.tif", arr)
+        d = os.path.join(self.root, "dem/d.tif")
+        idx = json.loads(read(os.path.join(folder, "index.json"), "r"))
+        with open(d, "wb") as f:
+            f.write(b"x" * idx["source"]["bytes"])
+        # a set that recorded the time of its original stands only for a file of that size and that time
+        idx["source"]["mtime_ns"] = 1_600_000_000_000_000_000
+        with open(os.path.join(folder, "index.json"), "w") as f:
+            json.dump(idx, f)
+        os.utime(d, ns=(1_600_000_000_000_000_000, 1_600_000_000_000_000_000))
+        self.assertIsNotNone(jxlset.whole(d))
+        os.utime(d, ns=(1_600_000_001_000_000_000, 1_600_000_001_000_000_000))
+        self.assertIsNone(jxlset.whole(d), "the same length a second later is another file")
+        self.assertIsNotNone(jxlset.whole(folder), "the set folder itself is still whole")
+        # a set from before the time was recorded must be younger than the file
+        del idx["source"]["mtime_ns"]
+        with open(os.path.join(folder, "index.json"), "w") as f:
+            json.dump(idx, f)
+        self.assertIsNotNone(jxlset.whole(d))
+        later = os.stat(os.path.join(folder, "index.json")).st_mtime_ns + 1_000_000_000
+        os.utime(d, ns=(later, later))
+        self.assertIsNone(jxlset.whole(d))
+        os.remove(d)
+        self.assertIsNotNone(jxlset.whole(d), "with the file gone the set is the raster")
+
     def test_every_sample_comes_back_across_the_cuts_and_in_windows(self):
         rng = np.random.default_rng(3)
         for depth, (w, h, c) in ((0, (37, 23, 1)), (1, (41, 29, 3)), (2, (50, 38, 3))):

@@ -51,7 +51,9 @@ def bounds(length, n):
 
 def whole(path):
     """(folder, index) of the set of a raster, or of a set folder, when it is whole: complete, with every tile there and of the
-    size it was made with. None for anything else (no set, a conversion that was interrupted, a tile that is gone)."""
+    size it was made with. None for anything else (no set, a conversion that was interrupted, a tile that is gone). An original
+    that is still there must be the file the set was made from (its size, and the time of its last change when the set
+    recorded it; a set that did not must be younger than the file): a newer file is the raster, not the set (src/mosaic.rs)."""
     d = path if path.rstrip("/").endswith(SUFFIX) else set_dir(path)
     try:
         with open(os.path.join(d, "index.json")) as f:
@@ -66,6 +68,15 @@ def whole(path):
             for i in range(n):
                 if os.path.getsize(os.path.join(d, tile_name(depth, i, j))) != tiles[j * n + i][0]:
                     return None
+        if d != path and os.path.isfile(path):
+            st, src = os.stat(path), idx["source"]
+            if src.get("name") != os.path.basename(path) or st.st_size != src["bytes"]:
+                return None
+            if "mtime_ns" in src:
+                if st.st_mtime_ns != src["mtime_ns"]:
+                    return None
+            elif st.st_mtime_ns > os.stat(os.path.join(d, "index.json")).st_mtime_ns:
+                return None
         return d, idx
     except (OSError, ValueError, KeyError, TypeError, IndexError):
         return None

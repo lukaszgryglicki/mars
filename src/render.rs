@@ -131,7 +131,7 @@ pub fn auto_gain(sky: &SkyModel, mode: CamMode) -> f32 {
 }
 
 /// Radiance (cd/m^2) of the airglow sky overhead on a moonless night.
-const NIGHT_SKY_RADIANCE: f32 = 3.2e-5;
+pub(crate) const NIGHT_SKY_RADIANCE: f32 = 3.2e-5;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Camera {
@@ -567,6 +567,26 @@ struct Visible {
     rad: f64,
 }
 
+/// Where the ray of the pixel (i, j) in the direction `dir` meets the object of `v`, with the object's front and left.
+fn cast_visible(objects: &[ObjInst], v: &Visible, dir: V3, i: i64, j: i64) -> Option<(rayobj::Hit, V3, V3)> {
+    if i < v.x0 || i > v.x1 || j < v.y0 || j > v.y1 {
+        return None;
+    }
+    // quick reject against the bounding sphere
+    if !ray_may_hit(dir, v.rel, v.rad) {
+        return None;
+    }
+    let ob = &objects[v.obj];
+    let (sh, ch) = ob.heading.sin_cos();
+    let fwd = V3::new(sh, ch, 0.0);
+    let left = V3::new(-ch, sh, 0.0);
+    // the camera as the object sees it: the object has sunk with the ground (the same `rel` as its sphere has)
+    let rel = V3::new(-v.rel.x, -v.rel.y, -v.rel.z);
+    let o = [rel.dot(fwd) as f32, rel.dot(left) as f32, rel.z as f32];
+    let d = [dir.dot(fwd) as f32, dir.dot(left) as f32, dir.z as f32];
+    rayobj::cast(ob.parts, o, d).map(|hit| (hit, fwd, left))
+}
+
 struct Frame<'a> {
     scene: &'a Scene<'a>,
     cam: &'a Camera,
@@ -589,17 +609,17 @@ struct Frame<'a> {
 }
 
 #[inline]
-fn lum(c: Rgb) -> f32 {
+pub(crate) fn lum(c: Rgb) -> f32 {
     0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
 }
 
 #[inline]
-fn tone(v: f32) -> f32 {
+pub(crate) fn tone(v: f32) -> f32 {
     let v = v.max(0.0);
     (v / (1.0 + v)).powf(1.0 / 2.2)
 }
 
-fn ironbow(t: f32) -> Rgb {
+pub(crate) fn ironbow(t: f32) -> Rgb {
     const STOPS: [(f32, [f32; 3]); 7] = [
         (0.00, [0.0, 0.0, 0.02]),
         (0.18, [0.12, 0.0, 0.45]),
@@ -619,7 +639,7 @@ fn ironbow(t: f32) -> Rgb {
     STOPS[6].1
 }
 
-fn rainbow(t: f32) -> Rgb {
+pub(crate) fn rainbow(t: f32) -> Rgb {
     let t = t.rem_euclid(1.0) * 5.0;
     let (i, f) = (t.floor() as i32, t - t.floor());
     match i {
@@ -636,14 +656,14 @@ fn rainbow(t: f32) -> Rgb {
 const ANALYSIS_LIGHT: [f32; 3] = [-0.557_196, 0.557_196, 0.615_661];
 
 /// How bright that light makes a surface of the normal `n`, as the elevation map shades its relief: 1.2 for flat ground.
-fn hillshade(n: [f32; 3]) -> f32 {
+pub(crate) fn hillshade(n: [f32; 3]) -> f32 {
     let l = ANALYSIS_LIGHT;
     let dot = n[0] * l[0] + n[1] * l[1] + n[2] * l[2];
     (0.45 + 0.75 * (dot / l[2]).clamp(0.0, 1.6)).clamp(0.25, 1.4)
 }
 
 /// The sky behind a 3D view of a map layer: a plain dark one, a little lighter at the horizon.
-fn analysis_sky(dir: V3) -> [f32; 3] {
+pub(crate) fn analysis_sky(dir: V3) -> [f32; 3] {
     mix3([0.17, 0.18, 0.22], [0.03, 0.04, 0.07], (dir.z.max(0.0) as f32).sqrt())
 }
 
@@ -717,9 +737,11 @@ impl Frame<'_> {
             let wi = w[i];
             wsum += wi;
             acc.depth += p.depth * wi;
-            for c in 0..3 {
-                acc.n[c] += p.n[c] * wi;
-                acc.alb[c] += p.alb[c] * wi;
+            for (n, pn) in acc.n.iter_mut().zip(p.n) {
+                *n += pn * wi;
+            }
+            for (a, pa) in acc.alb.iter_mut().zip(p.alb) {
+                *a += pa * wi;
             }
             acc.shadow += p.shadow * wi;
             acc.ti += p.ti * wi;
@@ -734,13 +756,12 @@ impl Frame<'_> {
         acc.rough *= k;
         acc.rock *= k;
         acc.h *= k;
-        for c in 0..3 {
-            acc.n[c] *= k;
-            acc.alb[c] *= k;
+        for v in acc.n.iter_mut().chain(acc.alb.iter_mut()) {
+            *v *= k;
         }
         let nl = (acc.n[0] * acc.n[0] + acc.n[1] * acc.n[1] + acc.n[2] * acc.n[2]).sqrt().max(1e-6);
-        for c in 0..3 {
-            acc.n[c] /= nl;
+        for v in &mut acc.n {
+            *v /= nl;
         }
         (Some(acc), cover.min(1.0))
     }
@@ -1015,25 +1036,11 @@ impl Frame<'_> {
     fn object_pixel(&self, dir: V3, i: i64, j: i64, ground_depth: f32) -> Option<(f32, [f32; 3])> {
         let mut best: Option<(f32, [f32; 3])> = None;
         for v in self.vis {
-            if i < v.x0 || i > v.x1 || j < v.y0 || j > v.y1 {
-                continue;
-            }
-            // quick reject against the bounding sphere
-            if !ray_may_hit(dir, v.rel, v.rad) {
-                continue;
-            }
-            let ob = &self.scene.objects[v.obj];
-            let (sh, ch) = ob.heading.sin_cos();
-            let fwd = V3::new(sh, ch, 0.0);
-            let left = V3::new(-ch, sh, 0.0);
-            // the camera as the object sees it: the object has sunk with the ground (the same `rel` as its sphere has)
-            let rel = V3::new(-v.rel.x, -v.rel.y, -v.rel.z);
-            let o = [rel.dot(fwd) as f32, rel.dot(left) as f32, rel.z as f32];
-            let d = [dir.dot(fwd) as f32, dir.dot(left) as f32, dir.z as f32];
-            let Some(hit) = rayobj::cast(ob.parts, o, d) else { continue };
+            let Some((hit, fwd, left)) = cast_visible(self.scene.objects, v, dir, i, j) else { continue };
             if best.is_some_and(|b| b.0 <= hit.t) || hit.t >= ground_depth {
                 continue;
             }
+            let ob = &self.scene.objects[v.obj];
             let part = &ob.parts[hit.part];
             let nw = fwd * hit.n[0] as f64 + left * hit.n[1] as f64 + V3::new(0.0, 0.0, hit.n[2] as f64);
             let hit_d = hit.t;
@@ -1130,7 +1137,7 @@ impl Frame<'_> {
 
 /// The band of the maps of the bodies that a camera sees them in: the near infrared, the ultraviolet, or the visible light
 /// (also for the low-light camera and the temperature cameras, which have no map of their own).
-fn band_of(mode: CamMode) -> Band {
+pub(crate) fn band_of(mode: CamMode) -> Band {
     match mode {
         CamMode::Nir => Band::Nir,
         CamMode::Uv => Band::Uv,
@@ -1186,13 +1193,37 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
     // the bodies that the camera magnifies into discs with a face (see `globe.rs`); the others stay points of light
     let lib = scene.bodies.filter(|_| set.mode.is_light() || matches!(set.mode, CamMode::Thermal | CamMode::ThermalTriple));
     let resolved = lib.map(|l| sky.resolved(&proj, l)).unwrap_or_default();
-    // a body that the ground hides (the Sun behind a ridge, a moon that has not risen) is not in the picture: the exposure and
-    // the range of the thermal camera do not follow what the picture does not show
-    let seen: Vec<_> = resolved.iter().copied().filter(|b| geo.sees_sky(&g, cam.yaw, b.dir)).collect();
-    // spot metering: the exposure follows the body that the camera is pointed at, which is a thousand times brighter than the
-    // night around it and has to be photographed as it is
+
+    // objects in view
+    let mut vis = Vec::new();
+    for (k, ob) in scene.objects.iter().enumerate() {
+        let r = ob.parts.iter().map(|p| {
+            let c = p.shape.centre();
+            ((c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt() + p.shape.extent()) as f64
+        }).fold(0.5f64, f64::max);
+        // an object stands on the ground, which a round planet has sunk below the straight line of sight at its distance
+        let (dx, dy) = (ob.x - cam.x, ob.y - cam.y);
+        let rel = V3::new(dx, dy, ob.z - cam.z - sag(dx.hypot(dy)));
+        let dist = rel.norm();
+        if dist < 0.5 || dist > 20_000.0 {
+            continue;
+        }
+        let Some((bx0, bx1, by0, by1)) = object_box(&proj, rel.unit(), dist, r, w as f64, h as f64) else { continue };
+        vis.push(Visible { obj: k, x0: (bx0 - 2.0).floor() as i64, x1: (bx1 + 2.0).ceil() as i64, y0: (by0 - 2.0).floor() as i64, y1: (by1 + 2.0).ceil() as i64, rel, rad: r });
+    }
+
+    // the body that the camera is pointed at, judged by what the picture shows of it: a body that the ground or an object
+    // hides (the Sun behind a ridge or a lander, a moon that has not risen) does not set the exposure or the range of the
+    // thermal camera, and one that fills the picture does wherever its centre is
+    let sees = |dir: V3, x: f64, y: f64| {
+        let (i, j) = (x.floor() as i64, y.floor() as i64);
+        geo.sees_sky(&g, cam.yaw, dir) && !vis.iter().any(|v| cast_visible(scene.objects, v, dir, i, j).is_some())
+    };
+    let subject = lib.and_then(|l| globe::subject(&resolved, &proj, l, &sees));
+    // spot metering: the exposure follows that body, which is a thousand times brighter than the night around it and has to
+    // be photographed as it is
     let metered;
-    let set = match lib.filter(|_| set.mode.is_light()).and_then(|l| sky.spot(&seen, &proj, l, band_of(set.mode))) {
+    let set = match lib.filter(|_| set.mode.is_light()).zip(subject).and_then(|(l, s)| sky.spot(s, l, band_of(set.mode))) {
         Some((spot, weight)) => {
             metered = Settings { gain: (set.gain.max(1e-30).ln() * (1.0 - weight) + spot.ln() * weight).exp(), ..*set };
             &metered
@@ -1227,28 +1258,10 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
     if let (Some(l), true) = (lib, matches!(set.mode, CamMode::Thermal | CamMode::ThermalTriple) && !resolved.is_empty()) {
         tbodies = vec![[0.0f32; 3]; w * h];
         sky.paint_thermal_globes(&mut tbodies, &proj, &resolved, l);
-        if let Some((g, weight)) = globe::subject(&seen, &proj, l) {
+        if let Some((g, weight)) = subject {
             let (lo, hi) = globe::thermal_range(g);
             t_range = (lerp(t_range.0, lo, weight), lerp(t_range.1, hi, weight));
         }
-    }
-
-    // objects in view
-    let mut vis = Vec::new();
-    for (k, ob) in scene.objects.iter().enumerate() {
-        let r = ob.parts.iter().map(|p| {
-            let c = p.shape.centre();
-            ((c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt() + p.shape.extent()) as f64
-        }).fold(0.5f64, f64::max);
-        // an object stands on the ground, which a round planet has sunk below the straight line of sight at its distance
-        let (dx, dy) = (ob.x - cam.x, ob.y - cam.y);
-        let rel = V3::new(dx, dy, ob.z - cam.z - sag(dx.hypot(dy)));
-        let dist = rel.norm();
-        if dist < 0.5 || dist > 20_000.0 {
-            continue;
-        }
-        let Some((bx0, bx1, by0, by1)) = object_box(&proj, rel.unit(), dist, r, w as f64, h as f64) else { continue };
-        vis.push(Visible { obj: k, x0: (bx0 - 2.0).floor() as i64, x1: (bx1 + 2.0).ceil() as i64, y0: (by0 - 2.0).floor() as i64, y1: (by1 + 2.0).ceil() as i64, rel, rad: r });
     }
 
     // the multispectrum picture is three pictures of one scene in one: the near infrared is its red, the visible light its
@@ -1461,8 +1474,13 @@ pub(crate) mod tests {
 
         /// A picture (640 by 336) in `mode` from 2 m above the ground at the origin, the camera `yaw` and `pitch` degrees
         /// from the north and the horizon and `fov` degrees wide, with the discs of the bodies of `lib` (if any).
-        fn photograph(&self, lib: Option<&Library>, mode: CamMode, (yaw, pitch, fov): (f64, f64, f64)) -> Image {
-            let scene = Scene { terrain: &self.terrain, sky: &self.sky, stars: None, milky: None, objects: &[], env: &self.env, thermal: &self.thermal, cloud_shift: (0.0, 0.0), relay: vec![], bodies: lib };
+        fn photograph(&self, lib: Option<&Library>, mode: CamMode, aim: (f64, f64, f64)) -> Image {
+            self.photograph_among(lib, mode, aim, &[])
+        }
+
+        /// `photograph` with `objects` standing about.
+        fn photograph_among(&self, lib: Option<&Library>, mode: CamMode, (yaw, pitch, fov): (f64, f64, f64), objects: &[ObjInst]) -> Image {
+            let scene = Scene { terrain: &self.terrain, sky: &self.sky, stars: None, milky: None, objects, env: &self.env, thermal: &self.thermal, cloud_shift: (0.0, 0.0), relay: vec![], bodies: lib };
             let cam = Camera { x: 0.0, y: 0.0, z: self.terrain.height(0.0, 0.0) as f64 + 2.0, yaw: yaw * DEG, pitch: pitch * DEG, fov: fov * DEG };
             render(&scene, &cam, &Settings { w: 640, h: 336, mode, gain: 1.0, frame: 1, max_range: 80_000.0 })
         }
@@ -1553,6 +1571,64 @@ pub(crate) mod tests {
             let seen = changed(&with, &plain);
             assert!(seen.is_empty(), "{:?}: the Sun behind the rise changes {} pixels of the picture of the rise", mode, seen.len());
             // the same Sun in the open sky is photographed as itself, and that is another picture
+            let free = open.photograph(None, mode, aim);
+            let shown = open.photograph(Some(&sun), mode, aim);
+            assert!(changed(&shown, &free).len() > 1000, "{:?}: the Sun in the open sky changes the picture", mode);
+        }
+    }
+
+    /// The Sun of the fixture as a uniform disc (its picture is two grey texels).
+    fn uniform_sun() -> Library {
+        use crate::bodies::{Body, Map, Meta};
+        let meta = Meta { file: String::new(), rmax: 2.0, kmin: 0.0, kmax: 1.0, mean: [1.0; 3], k: None, real: true };
+        Library::from_maps(vec![(Body::Sun, Band::Vis, meta, Map::new(2, 1, 1, vec![128, 128], true, 2.0, 0.0))])
+    }
+
+    fn mean_level(img: &Image) -> f64 {
+        img.rgb.iter().map(|&v| v as f64).sum::<f64>() / img.rgb.len() as f64
+    }
+
+    #[test]
+    fn a_sun_that_fills_the_picture_keeps_its_exposure_and_thermal_range_while_the_camera_pans_across_it() {
+        // the review's case: the Sun (0.003 radians) 30 degrees up in the east, a field of view of 0.01 degrees: the disc is
+        // 11000 pixels wide and fills the picture until the camera has turned about 0.19 degrees off its centre
+        let open = Lookout::new(|_, _| 0.0);
+        let sun = uniform_sun();
+        for mode in [CamMode::Visible, CamMode::Thermal] {
+            let centred = open.photograph(Some(&sun), mode, (90.0, 30.0, 0.01));
+            let level = mean_level(&centred);
+            assert!(level > 20.0 && level < 235.0, "{:?}: the Sun at the centre is photographed as itself ({})", mode, level);
+            let mut last = level;
+            for off in [0.002, 0.003, 0.006, 0.05, 0.1, 0.15] {
+                let img = open.photograph(Some(&sun), mode, (90.0 + off, 30.0, 0.01));
+                let white = img.rgb.chunks_exact(3).filter(|p| p.iter().all(|&v| v == 255)).count();
+                let black = img.rgb.chunks_exact(3).filter(|p| p.iter().all(|&v| v == 0)).count();
+                let m = mean_level(&img);
+                assert!(white * 100 < img.depth.len() && black * 100 < img.depth.len(), "{:?}, {} degrees off: {} white and {} black pixels", mode, off, white, black);
+                // darker towards the limb at most, never another exposure
+                assert!(m > 0.6 * level && m < 1.1 * level && (m - last).abs() < 0.12 * level, "{:?}, {} degrees off: mean level {} (centred {}, before {})", mode, off, m, level, last);
+                last = m;
+            }
+        }
+    }
+
+    #[test]
+    fn a_body_that_an_object_hides_does_not_change_a_pixel_of_the_picture_or_its_thermal_range() {
+        // the review's case: a warm box 4 m wide, standing 10 m from the camera, 12 m tall, hides the Sun 30 degrees up in the
+        // east from a camera of 2 degrees pointed at it
+        let open = Lookout::new(|_, _| 0.0);
+        let sun = uniform_sun();
+        let parts = [Part { shape: crate::objects::Shape::Box { c: [0.0, 0.0, 6.0], h: [2.0, 0.5, 6.0] }, color: [0.8; 3], mat: Material::Metal, heat: 60.0 }];
+        let boxed = [ObjInst { parts: &parts, x: 10.0, y: 0.0, z: 0.0, heading: 0.0, dust: 0.0, warm: true }];
+        let aim = (90.0, 30.0, 2.0);
+        for mode in [CamMode::Visible, CamMode::Thermal, CamMode::ThermalTriple] {
+            let plain = open.photograph_among(None, mode, aim, &boxed);
+            let with = open.photograph_among(Some(&sun), mode, aim, &boxed);
+            // every pixel is the box (the depth says so): nothing of the Sun is in the picture
+            assert!(with.depth.iter().all(|&d| (9.0..16.0).contains(&d)), "{:?}: depths {:?}", mode, with.depth.iter().fold((f32::INFINITY, 0.0f32), |(a, b), &d| (a.min(d), b.max(d))));
+            let seen = changed(&with, &plain);
+            assert!(seen.is_empty(), "{:?}: the Sun behind the box changes {} pixels of the picture of the box", mode, seen.len());
+            // without the box the Sun is photographed as itself
             let free = open.photograph(None, mode, aim);
             let shown = open.photograph(Some(&sun), mode, aim);
             assert!(changed(&shown, &free).len() > 1000, "{:?}: the Sun in the open sky changes the picture", mode);

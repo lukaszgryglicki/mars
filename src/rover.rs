@@ -32,6 +32,12 @@ pub const LOW_RANGE_SPEED_MS: f64 = MAX_SPEED_MS / 5.0;
 pub const LOW_RANGE_MAX_LEG_M: f64 = 1000.0;
 /// What a slope takes from the speed never stops the rover: close to its limit it creeps on at this speed (m/s).
 const CREEP_MS: f64 = 0.12;
+/// The rover brakes for a waypoint at this rate (m/s^2), and over the last half metre ever more gently (the speed a fixed
+/// share, `ARRIVE_GAIN` per second, of the way left: at the join it brakes with the 2 m/s^2 its brakes have), down to
+/// `ARRIVE_CRAWL_MS` where it stops, `ARRIVE_M` short of the waypoint: it does not come to a dead stop from two metres a second.
+const ARRIVE_BRAKE: f64 = 1.0;
+const ARRIVE_GAIN: f64 = 2.0;
+const ARRIVE_CRAWL_MS: f64 = 0.1;
 /// No ground is climbed beyond this, whatever the ability and the gear.
 const CLIMB_CAP_DEG: f64 = 80.0;
 /// What ground that a slab of CO2 ice covers all over takes from the climb limit of every kind of ground, degrees.
@@ -291,12 +297,13 @@ pub struct Rover {
     pub plan: Plan,
     /// The steepest slope the rover climbs on loose sand, degrees (`Limits` has the rest of its abilities).
     pub max_slope: f64,
-    /// How much of the ground under the wheels a slab of CO2 ice covers, 0..1 (set from the weather at the rover; not saved).
+    /// How much of the ground under the wheels a slab of CO2 ice covers, 0..1 (set from the weather at the rover at every
+    /// sensor sample, and held in between; saved with the game).
     pub frost: f64,
-    /// How fast that slab thaws, 0..1: the sunlight that turns to gas, against 120 W/m2 (not saved).
+    /// How fast that slab thaws, 0..1: the sunlight that turns to gas, against 120 W/m2 (held and saved like `frost`).
     pub thaw: f64,
-    /// The cell of the ground where the crust was last looked at (not saved).
-    crust_cell: Option<(i64, i64)>,
+    /// The cell of the ground where the crust was last looked at (saved with the game, see `save::Held`).
+    pub(crate) crust_cell: Option<(i64, i64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -483,7 +490,8 @@ impl Rover {
         } else if err.abs() > 20.0 * DEG {
             v_t = v_t.min(0.8);
         }
-        v_t = v_t.min(dist / 1.5 + 0.3);
+        let left = (dist - ARRIVE_M).max(0.0);
+        v_t = v_t.min((2.0 * ARRIVE_BRAKE * left).sqrt().min(ARRIVE_GAIN * left).max(ARRIVE_CRAWL_MS));
         let climbing_too_steep = up > limit;
         if climbing_too_steep {
             v_t = 0.25;
@@ -667,6 +675,34 @@ mod tests {
         assert!(t > 300.0 / MAX_SPEED_MS, "cannot beat the speed limit: {} s", t);
         assert!((r.y - 300.0).abs() < ARRIVE_M + 0.5);
         assert!(r.power_use_w >= BASE_LOAD_W);
+    }
+
+    #[test]
+    fn the_rover_brakes_for_a_waypoint_no_harder_than_its_brakes_can_and_stops_from_a_crawl() {
+        let g = FnGround::flat(10.0, 0.0, 100.0);
+        let chaos = Chaos::deterministic();
+        let ctx = DriveCtx { ground: &g, chaos: &chaos, rtg_w: 50_000.0, sensing_m: 20.0, low_range: false };
+        for (target, speed) in [((0.0f64, 300.0f64), MAX_SPEED_MS), ((0.0, 12.0), MAX_SPEED_MS), ((30.0, 40.0), 2.0), ((0.0, 3.0), MAX_SPEED_MS)] {
+            let mut r = Rover::new(&g, 0.0, 0.0, 0.0);
+            r.heading = target.0.atan2(target.1);
+            let (mut v0, mut t, mut top) = (r.speed, 0.0, 0.0f64);
+            loop {
+                let out = r.drive_step(0.1, target, speed, &ctx);
+                let dv = r.speed - v0;
+                assert!(dv >= -2.0 * 0.1 - 1e-9, "to {:?}: {} -> {} m/s in 0.1 s ({:?})", target, v0, r.speed, out);
+                (v0, t, top) = (r.speed, t + 0.1, top.max(r.speed));
+                if out != DriveOutcome::Driving {
+                    assert_eq!(out, DriveOutcome::Arrived);
+                    break;
+                }
+                assert!(t < 600.0);
+            }
+            let d = (r.x - target.0).hypot(r.y - target.1);
+            assert!((ARRIVE_M - 0.2..ARRIVE_M + 1e-9).contains(&d), "it stops where it stopped before, {} m short", d);
+            if target.1 > 100.0 {
+                assert!(top > 3.5 && t < 300.0 / 3.5 + 15.0, "it still drives at its pace: {} m/s, {} s", top, t);
+            }
+        }
     }
 
     #[test]

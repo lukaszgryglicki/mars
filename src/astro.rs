@@ -2,10 +2,10 @@
 //! solar longitude, Martian clocks and a Darian-style calendar locked to the seasons.
 
 use crate::clock::*;
-use crate::spk::Ephemeris;
+use crate::spk::{Ephemeris, Spk};
 use crate::util::*;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const BODY_SUN: i32 = 10;
 pub const BODY_MARS: i32 = 4;
@@ -18,6 +18,35 @@ pub const BODY_EUROPA: i32 = 502;
 pub const BODY_GANYMEDE: i32 = 503;
 pub const BODY_CALLISTO: i32 = 504;
 pub const BODY_TITAN: i32 = 606;
+
+/// The smaller bodies that the optional kernels have (`Astro::open`): their NAIF code, name, mean radius (km), geometric
+/// albedo and colour. With a perfect telescope they are in the sky like the planets: the largest asteroids, the moons of
+/// Saturn but Titan, the five large moons of Uranus, Triton, Pluto and Charon.
+pub const SMALL_BODIES: [(i32, &str, f64, f64, [f32; 3]); 20] = [
+    (2_000_001, "Ceres", 469.7, 0.090, [1.0, 1.0, 1.03]),
+    (2_000_002, "Pallas", 256.0, 0.155, [1.0, 0.99, 0.97]),
+    (2_000_003, "Juno", 123.0, 0.238, [1.0, 0.95, 0.88]),
+    (2_000_004, "Vesta", 262.7, 0.423, [1.0, 0.95, 0.88]),
+    (2_000_010, "Hygiea", 216.5, 0.072, [1.0, 0.99, 0.98]),
+    (601, "Mimas", 198.2, 0.962, [1.0, 0.99, 0.97]),
+    (602, "Enceladus", 252.1, 1.375, [0.97, 0.99, 1.0]),
+    (603, "Tethys", 531.0, 1.229, [1.0, 0.99, 0.97]),
+    (604, "Dione", 561.4, 0.998, [1.0, 0.99, 0.97]),
+    (605, "Rhea", 763.5, 0.949, [1.0, 0.99, 0.97]),
+    (608, "Iapetus", 734.5, 0.250, [1.0, 0.90, 0.78]),
+    (609, "Phoebe", 106.5, 0.081, [1.0, 0.97, 0.94]),
+    (701, "Ariel", 578.9, 0.530, [1.0, 0.99, 0.97]),
+    (702, "Umbriel", 584.7, 0.260, [1.0, 0.99, 0.97]),
+    (703, "Titania", 788.9, 0.350, [1.0, 0.98, 0.96]),
+    (704, "Oberon", 761.4, 0.310, [1.0, 0.97, 0.94]),
+    (705, "Miranda", 235.8, 0.320, [1.0, 0.99, 0.98]),
+    (801, "Triton", 1352.6, 0.720, [1.0, 0.92, 0.84]),
+    (999, "Pluto", 1188.3, 0.520, [1.0, 0.85, 0.70]),
+    (901, "Charon", 606.0, 0.380, [1.0, 0.97, 0.94]),
+];
+
+/// The optional kernels of the smaller bodies; each that is there and whole adds its bodies to the sky.
+const SMALL_KERNELS: [&str; 4] = ["plu060.bsp", "ura184_part-3.bsp", "nep097.bsp", "codes_300ast_20100725.bsp"];
 
 /// Equatorial / polar radii of Mars (m), used for the surface radius at a latitude.
 pub const MARS_A: f64 = 3_396_190.0;
@@ -128,19 +157,28 @@ impl Astro {
     pub fn open(spice_dir: &Path) -> io::Result<Astro> {
         let a = spice_dir.join("de440s.bsp");
         let b = spice_dir.join("mar099s.bsp");
-        // the large moons of Jupiter and Saturn have kernels of their own; without them the sky has none of those moons
-        let moons: Vec<_> = ["jup365.bsp", "sat441.bsp"].iter().map(|f| spice_dir.join(f)).filter(|p| p.is_file()).collect();
-        let mut files = vec![a.as_path(), b.as_path()];
-        files.extend(moons.iter().map(|p| p.as_path()));
-        match Ephemeris::open(&files) {
-            Ok(eph) => Ok(Astro { eph }),
-            Err(e) if files.len() > 2 => {
-                let eph = Ephemeris::open(&files[..2])?;
-                eprintln!("note: {}: the moons of Jupiter and Saturn are left out of the sky", e);
-                Ok(Astro { eph })
+        // the large moons of Jupiter and Saturn and the smaller bodies have kernels of their own; one that is not there or is
+        // damaged leaves its bodies out of the sky and nothing else. The kernels of the smaller bodies go first: where they have
+        // a body of the game's kernels too (the Sun, the Earth, a barycentre), the game's one is taken, as before
+        let usable = |f: &&str| -> Option<PathBuf> {
+            let p = spice_dir.join(f);
+            if !p.is_file() {
+                return None;
             }
-            Err(e) => Err(e),
-        }
+            match Spk::open(&p) {
+                Ok(_) => Some(p),
+                Err(e) => {
+                    eprintln!("note: {}: its bodies are left out of the sky", e);
+                    None
+                }
+            }
+        };
+        let small: Vec<PathBuf> = SMALL_KERNELS.iter().filter_map(usable).collect();
+        let moons: Vec<PathBuf> = ["jup365.bsp", "sat441.bsp"].iter().filter_map(usable).collect();
+        let mut files: Vec<&Path> = small.iter().map(|p| p.as_path()).collect();
+        files.extend([a.as_path(), b.as_path()]);
+        files.extend(moons.iter().map(|p| p.as_path()));
+        Ok(Astro { eph: Ephemeris::open(&files)? })
     }
 
     pub fn frame(&self, et: f64) -> MarsFrame {
@@ -256,6 +294,11 @@ impl Astro {
                 planets.push(self.body_state(id, name, radius, v, sun));
             }
         }
+        for &(id, name, radius, _, _) in &SMALL_BODIES {
+            if let Some(v) = self.mars_to(id, et) {
+                planets.push(self.body_state(id, name, radius, v, sun));
+            }
+        }
         let ph = self.moon_pos(BODY_PHOBOS, et)?;
         let de = self.moon_pos(BODY_DEIMOS, et)?;
         Some(Snapshot {
@@ -316,7 +359,9 @@ impl Astro {
             BODY_CALLISTO => diffuse_mag(r_helio, 0.17, radius_km, dist, phase),
             BODY_TITAN => diffuse_mag(r_helio, 0.22, radius_km, dist, phase),
             BODY_PHOBOS => diffuse_mag(sun.norm() / AU_KM, 0.071, radius_km, dist, phase),
-            _ => diffuse_mag(sun.norm() / AU_KM, 0.068, radius_km, dist, phase),
+            BODY_DEIMOS => diffuse_mag(sun.norm() / AU_KM, 0.068, radius_km, dist, phase),
+            // the smaller bodies by their geometric albedo too
+            _ => diffuse_mag(r_helio, SMALL_BODIES.iter().find(|b| b.0 == id).map_or(0.1, |b| b.3), radius_km, dist, phase),
         };
         BodyState {
             id,
@@ -607,7 +652,7 @@ mod tests {
         let mut wide = 0;
         for k in 0..800 {
             let s = a.snapshot(et(2020, 1, 1, 0, 0) + k as f64 * 5.0 * 86_400.0).unwrap();
-            for p in &s.planets {
+            for p in s.planets.iter().filter(|p| !SMALL_BODIES.iter().any(|b| b.0 == p.id)) {
                 assert!((-6.0..9.5).contains(&p.mag), "{} {:+.1} at phase {:.0} degrees", p.name, p.mag, p.phase_deg);
                 wide += (p.name == "Mercury" && p.phase_deg > 90.0) as i32;
             }
@@ -644,6 +689,33 @@ mod tests {
     }
 
     #[test]
+    fn the_dwarf_planets_asteroids_and_moons_of_the_outer_planets_are_where_their_kernels_put_them_and_as_bright() {
+        let Some(a) = astro() else { return };
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/spice");
+        if SMALL_KERNELS.iter().chain(&["sat441.bsp"]).any(|f| !dir.join(f).exists()) {
+            eprintln!("skipped: the kernels of the smaller bodies are not downloaded");
+            return;
+        }
+        let s = a.snapshot(et(2026, 12, 23, 12, 0)).unwrap();
+        let find = |name: &str| s.planets.iter().find(|p| p.name == name).unwrap_or_else(|| panic!("{} is in the sky model", name));
+        assert!(SMALL_BODIES.iter().all(|b| s.planets.iter().any(|p| p.id == b.0)), "every smaller body is in the sky");
+        // the moons about their planet (semi-major axes: Mimas 185 539 km, Iapetus 3 560 820 km, Miranda 129 900 km, Oberon
+        // 583 520 km, Triton 354 759 km, Charon 19 591 km from Pluto)
+        for (moon, planet, within_km) in [("Mimas", "Saturn", 190_000.0), ("Iapetus", "Saturn", 3_700_000.0), ("Miranda", "Uranus", 135_000.0), ("Oberon", "Uranus", 600_000.0), ("Triton", "Neptune", 360_000.0), ("Charon", "Pluto", 21_000.0)] {
+            let apart = (find(moon).vec - find(planet).vec).norm();
+            assert!(apart < within_km && apart > 0.15 * within_km, "{} is {:.0} km from {}", moon, apart, planet);
+        }
+        // the asteroid belt and the Kuiper belt from Mars; and their brightness (Pluto some 14.5 from the Earth, Vesta
+        // brighter than Ceres at its best, Enceladus some 12, Miranda some 16)
+        for (name, lo_au, hi_au, lo_mag, hi_mag) in [("Ceres", 0.6, 4.5, 5.0, 10.0), ("Vesta", 0.6, 4.2, 4.0, 9.5), ("Pluto", 32.0, 38.0, 13.5, 15.5), ("Enceladus", 7.0, 11.0, 11.0, 13.0), ("Miranda", 17.0, 22.0, 15.0, 17.5), ("Triton", 28.0, 32.0, 12.5, 14.5)] {
+            let p = find(name);
+            let au = p.dist_km / AU_KM;
+            assert!((lo_au..hi_au).contains(&au), "{} is {:.2} AU away", name, au);
+            assert!((lo_mag..hi_mag).contains(&(p.mag as f64)), "{} {:+.2}", name, p.mag);
+        }
+    }
+
+    #[test]
     fn without_the_kernels_of_the_moons_or_with_a_damaged_one_the_sky_is_the_same_without_those_moons() {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/spice");
         if !dir.join("de440s.bsp").exists() || !dir.join("mar099s.bsp").exists() {
@@ -664,6 +736,15 @@ mod tests {
         let a = Astro::open(&scratch).expect("a damaged optional kernel is left out");
         assert_eq!(moons(&a), 0);
         assert!(a.snapshot(et(2026, 12, 23, 12, 0)).is_some());
+        // so is a damaged kernel of the smaller bodies, beside a whole one: Pluto is left out, Ceres is there
+        let asteroids = dir.join("codes_300ast_20100725.bsp");
+        if asteroids.exists() {
+            let _ = std::os::unix::fs::symlink(&asteroids, scratch.join("codes_300ast_20100725.bsp"));
+            std::fs::write(scratch.join("plu060.bsp"), b"DAF/SPK cut short").unwrap();
+            let a = Astro::open(&scratch).expect("a damaged optional kernel is left out");
+            let s = a.snapshot(et(2026, 12, 23, 12, 0)).unwrap();
+            assert!(s.planets.iter().any(|p| p.name == "Ceres") && !s.planets.iter().any(|p| p.name == "Pluto"));
+        }
         // a damaged kernel of the game itself is still an error (the link to the real kernel goes first: nothing is written through it)
         std::fs::remove_file(scratch.join("mar099s.bsp")).unwrap();
         std::fs::write(scratch.join("mar099s.bsp"), b"DAF/SPK cut short").unwrap();

@@ -2,7 +2,9 @@
 """Make the maps of the Sun, the planets and their larger moons that the game draws at the highest zoom of its cameras.
 
 usage: tools/make_bodies.py [--data DIR] [body ...]     (bodies: sun mercury venus earth moon phobos deimos jupiter io europa
-                                                          ganymede callisto saturn titan uranus neptune; default all)
+                                                          ganymede callisto saturn titan uranus neptune ceres vesta pluto charon
+                                                          mimas enceladus tethys dione rhea iapetus phoebe ariel umbriel titania
+                                                          oberon miranda triton; default all)
 
 It reads what `tools/fetch_data.py bodies` put in DIR/bodies and writes DIR/bodies/maps/<body>_<band>.png and
 DIR/bodies/maps/bodies.json, which src/bodies.rs reads. Every map is 8 bit, the longitude grows to the right from -180 to
@@ -22,6 +24,9 @@ What is measured and what is derived (the README says it too):
            methane filters, uv from the 343 nm filter (Uranus and Neptune: derived from the blue filter)
   Io, Europa, Ganymede, Callisto  vis Voyager / Galileo mosaics (USGS); nir, uv derived from them
   Titan    nir the Cassini ISS 938 nm map (the surface that shows through the haze); vis, uv the haze
+  Ceres, Vesta (Dawn), Pluto, Charon (New Horizons), Mimas, Enceladus, Tethys, Dione, Rhea, Iapetus, Phoebe (Cassini, Voyager),
+           Ariel, Umbriel, Titania, Oberon, Miranda (Voyager 2, grey) and Triton (Voyager 2, colour)  vis the global mosaics, grey ones
+           tinted to the body's colour, scaled to its geometric albedo; what was never seen takes the nearest seen ground; nir, uv derived
 """
 import argparse
 import json
@@ -47,7 +52,8 @@ WORK = os.path.join(DATA, "_work")
 GAMMA = 2.2
 LUM = np.array([0.2126, 0.7152, 0.0722], np.float32)
 BODIES = ["sun", "mercury", "venus", "earth", "moon", "phobos", "deimos", "jupiter", "io", "europa", "ganymede", "callisto",
-          "saturn", "titan", "uranus", "neptune"]
+          "saturn", "titan", "uranus", "neptune", "ceres", "vesta", "pluto", "charon", "mimas", "enceladus", "tethys", "dione",
+          "rhea", "iapetus", "phoebe", "ariel", "umbriel", "titania", "oberon", "miranda", "triton"]
 
 
 # ---------------------------------------------------------------------------------------------
@@ -638,9 +644,104 @@ def make_titan(D, w):
     w.reflectance("titan", "uv", 0.03 * (1.0 + 0.02 * (base - 1.0)), "the haze absorbs the ultraviolet", False)
 
 
+def fill_unseen(a, ok, reach=12.0):
+    """What was never observed takes the mean of what was: the nearest observed ground only next to it (fading over `reach`
+    pixels), so that a hemisphere in the dark is an even grey and not streaks drawn out from the edge of the data."""
+    if ok.all():
+        return a
+    idx = ndimage.distance_transform_edt(~ok, return_distances=False, return_indices=True)
+    dist = ndimage.distance_transform_edt(~ok)
+    near = a[idx[0], idx[1]]
+    modes = ["nearest", "wrap"] + ["nearest"] * (a.ndim - 2)
+    near = ndimage.gaussian_filter(near, sigma=(4.0, 4.0) + (0,) * (a.ndim - 2), mode=modes)
+    mean = a[ok].mean(axis=0)
+    t = np.exp(-dist / reach)
+    t = t if a.ndim == 2 else t[..., None]
+    return np.where(ok if a.ndim == 2 else ok[..., None], a, t * near + (1.0 - t) * mean)
+
+
+def small_body(D, w, body, path, size, mean, tint, nir_ratio, uv_ratio, note, signed=True, crop=None, flip=False, black=40.0):
+    """A grey (or colour) global map of a small airless body: the visible map tinted to the body's colour and scaled to its geometric
+    albedo `mean`, the near infrared and the ultraviolet derived from it. A georeferenced TIFF is area averaged by GDAL, its NoData
+    left out; a JPEG or PNG is taken as it is (`crop` the map's frame in it: top, bottom, left, right; its black, with the noise of
+    the JPEG, is what was not seen). What was never observed takes the mean of what was (`fill_unseen`). `signed`: the map is
+    -180..180 east, else 0..360; `flip`: its south is up."""
+    if path.endswith(".tif"):
+        a, ok = gdal_small(path, size[0], size[1])
+        pic = np.repeat(a[0][..., None], 3, axis=2)
+        ok = ok & (a[0] > 5.0)
+    else:
+        pic = load_picture(path)
+        if crop:
+            pic = pic[crop[0]:crop[1], crop[2]:crop[3]]
+        pic = resize(pic, size[0], size[1])
+        ok = ndimage.binary_erosion(ndimage.binary_opening(pic.max(axis=-1) > black, iterations=2), iterations=2)
+    if flip:
+        pic, ok = pic[::-1], ok[::-1]
+    if not signed:
+        pic, ok = roll_to_signed(pic), roll_to_signed(ok)
+    if tint is None:
+        # a colour map: its own colours
+        vis = scale_to_mean(fill_unseen(lin(pic), ok), mean)
+    else:
+        base = fill_unseen(lin(lum(pic)), ok)
+        base = base / max(float(base.mean()), 1e-6)
+        vis = scale_to_mean(base[..., None] * np.array(tint, np.float32)[None, None, :], mean)
+    w.reflectance(body, "vis", vis, note + ("" if tint is None else ", tinted to the colour of the body"), True)
+    w.reflectance(body, "nir", derived(vis, nir_ratio, 1.0), "derived from the visible map", False)
+    w.reflectance(body, "uv", derived(vis, uv_ratio, 1.2), "derived from the visible map", False)
+
+
+def usgs(D, body, name):
+    return os.path.join(D, "bodies", body, name)
+
+
+# geometric albedos (visible) and colours of the small bodies; the icy moons of Saturn are close to white, Pluto is reddish tan,
+# Iapetus' map is grey (its dark side is reddish brown, its bright side white: the tint is a compromise)
+SMALL = {
+    "ceres": ("dawn_fc_dlr_global_20ppd.tif", (2048, 1024), 0.090, (1.0, 1.0, 1.03), 1.05, 0.75, "Dawn FC global mosaic (DLR, USGS)", False),
+    "vesta": ("dawn_fc_hamo_global_74ppd.tif", (2048, 1024), 0.420, (1.0, 0.95, 0.88), 1.10, 0.55, "Dawn FC HAMO global mosaic (USGS)", True),
+    "pluto": ("new_horizons_global_300m.tif", (2048, 1024), 0.520, (1.0, 0.85, 0.70), 1.15, 0.45, "New Horizons LORRI/MVIC global mosaic (USGS); the south was in the dark", False),
+    "charon": ("new_horizons_global_300m.tif", (1024, 512), 0.380, (1.0, 0.97, 0.94), 1.05, 0.70, "New Horizons LORRI/MVIC global mosaic (USGS)", True),
+    "mimas": ("cassini_pia17214.png", (1024, 512), 0.960, (1.0, 0.99, 0.97), 0.95, 0.80, "Cassini ISS global map (PIA17214)", True),
+    "enceladus": ("cassini_global_110m.tif", (1024, 512), 1.000, (0.97, 0.99, 1.0), 0.95, 0.85, "Cassini ISS global mosaic (USGS)", True),
+    "tethys": ("cassini_global_293m.tif", (1024, 512), 1.000, (1.0, 0.99, 0.97), 0.95, 0.80, "Cassini ISS global mosaic (USGS)", True),
+    "dione": ("cassini_voyager_global_154m.tif", (1024, 512), 0.990, (1.0, 0.99, 0.97), 0.95, 0.80, "Cassini ISS / Voyager global mosaic (USGS)", True),
+    "rhea": ("cassini_voyager_global_417m.tif", (1024, 512), 0.950, (1.0, 0.99, 0.97), 0.95, 0.80, "Cassini ISS / Voyager global mosaic (USGS)", True),
+    "iapetus": ("cassini_voyager_global_783m.tif", (1024, 512), 0.250, (1.0, 0.90, 0.78), 1.10, 0.55, "Cassini ISS / Voyager global mosaic (USGS)", True),
+    "ariel": ("voyager_jpl_1440.jpg", (1024, 512), 0.530, (1.0, 0.99, 0.97), 1.0, 0.75, "Voyager 2 map (JPL Solar System Simulator); the north was in the dark", True),
+    "umbriel": ("voyager_jpl_1440.jpg", (1024, 512), 0.260, (1.0, 0.99, 0.97), 1.0, 0.75, "Voyager 2 map (JPL Solar System Simulator); the north was in the dark", True),
+    "titania": ("voyager_jpl_1440.jpg", (1024, 512), 0.350, (1.0, 0.98, 0.96), 1.0, 0.75, "Voyager 2 map (JPL Solar System Simulator); the north was in the dark", True),
+    "oberon": ("voyager_jpl_1440.jpg", (1024, 512), 0.310, (1.0, 0.97, 0.94), 1.0, 0.75, "Voyager 2 map (JPL Solar System Simulator); the north was in the dark", True),
+    "miranda": ("voyager_jpl_1440.jpg", (1024, 512), 0.320, (1.0, 0.99, 0.98), 1.0, 0.75, "Voyager 2 map (JPL Solar System Simulator); the north was in the dark", True),
+}
+
+
+def make_small(name):
+    def make(D, w):
+        f, size, mean, tint, nir, uv, note, signed = SMALL[name]
+        # the map of Mimas has no frame of black: only its darkest shadows are that dark
+        small_body(D, w, name, usgs(D, name, f), size, mean, tint, nir, uv, note, signed=signed, black=3.0 if name == "mimas" else 40.0)
+    return make
+
+
+def make_phoebe(D, w):
+    # a plot with a frame: the map is inside the blue frame (-180..180 east left to right, 90 to -90)
+    small_body(D, w, "phoebe", usgs(D, "phoebe", "cassini_pia07775.jpg"), (512, 256), 0.081, (1.0, 0.97, 0.94), 1.05, 0.75,
+               "Cassini ISS map (PIA07775)", crop=(164, 1644, 169, 3089))
+
+
+def make_triton(D, w):
+    # the map of the JPL Solar System Simulator has the south (the polar cap Voyager 2 saw in the sunlight) up
+    small_body(D, w, "triton", usgs(D, "triton", "voyager_jpl_1440.jpg"), (1024, 512), 0.720, None, 1.0, 0.60,
+               "Voyager 2 colour map (JPL Solar System Simulator); the north was in the dark", flip=True)
+
+
 MAKERS = {"sun": make_sun, "mercury": make_mercury, "venus": make_venus, "earth": make_earth, "moon": make_moon, "phobos": make_phobos,
           "deimos": make_deimos, "jupiter": make_jupiter, "io": make_io, "europa": make_europa, "ganymede": make_ganymede,
-          "callisto": make_callisto, "saturn": make_saturn, "titan": make_titan, "uranus": make_uranus, "neptune": make_neptune}
+          "callisto": make_callisto, "saturn": make_saturn, "titan": make_titan, "uranus": make_uranus, "neptune": make_neptune,
+          "phoebe": make_phoebe, "triton": make_triton}
+MAKERS.update({n: make_small(n) for n in SMALL})
 
 
 def main():

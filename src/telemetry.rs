@@ -8,8 +8,12 @@ use crate::units::{Quantity, Units};
 pub const SAMPLE_PERIOD: f64 = 10.0;
 /// Pu-238 half-life (years). The task text says "about 82"; the physical value is 87.7.
 pub const RTG_HALF_LIFE_YEARS: f64 = 87.7;
-/// Electric output of the RTG bank when new, watts ("at least 50 kW").
+/// Electric output of the RTG bank when new, watts ("at least 50 kW"). It is all the power the rover has: the base load and
+/// the drive take what the decay has left of it at the moment (`rtg_fraction`).
 pub const RTG_ELECTRIC_W: f64 = 52_000.0;
+/// Significant digits of the RTG electric output on the console: as many as the seven decimals of its level have, so that the
+/// decay shows there too (52 kW lose about 13 microwatts a second).
+pub const RTG_OUTPUT_SIG: usize = 10;
 /// Computers, seven 360 degree camera suites, sensors, heaters and radios.
 pub const BASE_LOAD_W: f64 = 3_600.0;
 pub const MAX_SPEED_MS: f64 = 25.0 / 3.6;
@@ -270,15 +274,33 @@ mod tests {
     }
 
     #[test]
-    fn the_rover_draws_about_the_20_kw_of_the_task_at_its_top_speed_on_firm_ground_and_the_rtgs_have_room_for_it() {
+    fn the_rtg_s_52_kw_is_all_the_power_of_the_rover_and_firm_ground_at_top_speed_takes_less_than_half_of_it() {
         use crate::rover::{rolling_resistance, MASS_KG};
-        use crate::terrain::{MAT_REGOLITH, MAT_ROCK};
-        // "rover 20 kW, max speed 25 km/h, RTGs at least 50 kW": the 3.6 kW of electronics is only the base load under the drive
+        use crate::terrain::{MAT_REGOLITH, MAT_ROCK, MAT_SAND};
+        // the electronics (3.6 kW) and the drive take what the RTG gives; on firm ground at 25 km/h that is about 22 kW, so the
+        // base load is not to be "corrected" to a fixed 20 kW (that would leave too little for the drive)
         let total = |mat| BASE_LOAD_W + drive_power_w(MASS_KG, MAX_SPEED_MS, 0.0, rolling_resistance(mat));
-        let (regolith, rock) = (total(MAT_REGOLITH), total(MAT_ROCK));
+        let (regolith, rock, sand) = (total(MAT_REGOLITH), total(MAT_ROCK), total(MAT_SAND));
         assert!((19_000.0..24_000.0).contains(&regolith), "{}", regolith);
         assert!(rock > BASE_LOAD_W && rock < regolith, "{} {}", rock, regolith);
         assert!(regolith < RTG_ELECTRIC_W / 2.0, "the RTGs have twice the room that firm ground needs: {}", regolith);
+        assert!(sand > regolith && sand < RTG_ELECTRIC_W, "loose sand at top speed takes most of the RTG: {}", sand);
+    }
+
+    #[test]
+    fn the_rtg_output_on_the_console_goes_down_with_the_decay_from_minute_to_minute() {
+        let units = Units::new();
+        let shown = |t: f64| units.fmt_sig(Quantity::Power, RTG_ELECTRIC_W * rtg_fraction(t), RTG_OUTPUT_SIG);
+        assert_eq!(shown(0.0), "52.00000000 kW");
+        // about 13 microwatts a second: a minute shows, as the seventh decimal of the level does
+        assert_eq!(shown(60.0), "51.99999922 kW");
+        assert!(shown(1.0) < shown(0.0) && shown(600.0) < shown(60.0));
+        // eleven days and one half-life on
+        assert_eq!(shown(11.0 * 86_400.0), "51.98762401 kW");
+        assert_eq!(shown(RTG_HALF_LIFE_YEARS * 365.25 * 86_400.0), "26.00000000 kW");
+        // the level and the output say the same
+        let level = format!("{:.7}", rtg_fraction(60.0) * 100.0);
+        assert_eq!(level, "99.9999985");
     }
 
     #[test]

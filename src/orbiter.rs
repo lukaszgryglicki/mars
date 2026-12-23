@@ -1,0 +1,187 @@
+//! The two relay orbiters as vehicles of their own: the operator looks through them as through the rover, "a rover in orbit"
+//! with the same cameras, sensors and charts, but they take no commands and keep to their fixed orbits. This module knows
+//! where they are, what their sensors read in space and when their data reach Earth: each has its own way there
+//! (`comms::orbiter_link`, through the other orbiter or the rover when Mars hides Earth from it) and keeps what it measures
+//! on board while it has none.
+
+use crate::astro::{surface_radius, Astro, BODY_SUN, MARS_A};
+use crate::chaos::Chaos;
+use crate::clock::et_from_unix;
+use crate::comms::{lag_step, orbiter_bf, orbiter_eq, LinkState, Node};
+use crate::env::{light_value, radiation_usv_h, Env, Site, Surface, P_DATUM, SCALE_HEIGHT_M, SOLAR_CONST};
+use crate::sim::{Stamped, NEVER};
+use crate::telemetry::{rtg_fraction, Pose, Reading, BASE_LOAD_W, NCH, RTG_ELECTRIC_W};
+use crate::util::*;
+use crate::world;
+
+/// The orbiters, in the order of `Sim::orbiters`.
+pub const ORBITERS: [Node; 2] = [Node::Lmo, Node::Mpo];
+
+/// Above this height the air thins out with the larger scale height of the hot upper atmosphere, metres.
+const THERMOSPHERE_M: f64 = 100_000.0;
+const THERMOSPHERE_SCALE_M: f64 = 20_000.0;
+/// The dose rate of the cosmic rays in open space over that on the ground at the datum: MSL's RAD measured 1.84 mSv a day in
+/// cruise and 0.64 on the ground (Zeitlin et al. 2013, Hassler et al. 2014).
+const CRUISE_OVER_GROUND: f64 = 1.84 / 0.64;
+
+/// Where an orbiter is at a moment, as its sensors and cameras need it.
+#[derive(Clone, Copy, Debug)]
+pub struct Fix {
+    /// Body-fixed position (km from the centre of Mars).
+    pub pos: V3,
+    /// Speed in the inertial frame (km/s).
+    pub speed_kms: f64,
+    pub lon: f64,
+    pub lat: f64,
+    /// Height above the reference ellipsoid, metres.
+    pub alt_m: f64,
+    /// Which way the ground below it moves on, degrees clockwise from north.
+    pub heading_deg: f64,
+    /// The Sun shines on it (it is not in the shadow of Mars).
+    pub sunlit: bool,
+    /// Unit vector to the Sun (body-fixed).
+    pub sun: V3,
+}
+
+/// Where an orbiter is at Unix time `unix`.
+pub fn fix(astro: &Astro, unix: f64, node: Node) -> Option<Fix> {
+    let et = et_from_unix(unix);
+    let frame = astro.frame(et);
+    let pos = orbiter_bf(&frame, node)?;
+    let speed_kms = (orbiter_eq(node, et + 0.5)? - orbiter_eq(node, et - 0.5)?).norm();
+    let ground = orbiter_bf(&astro.frame(et + 0.5), node)? - orbiter_bf(&astro.frame(et - 0.5), node)?;
+    let up = pos.unit();
+    let (lon, lat) = (up.y.atan2(up.x) / DEG, up.z.clamp(-1.0, 1.0).asin() / DEG);
+    let e = crate::astro::enu(lon, lat);
+    let l = e.local(ground);
+    let sun = frame.m.mulv(astro.mars_to(BODY_SUN, et)?).unit();
+    let along = pos.dot(sun);
+    let sunlit = along >= 0.0 || (pos - sun * along).norm() >= MARS_A / 1000.0;
+    Some(Fix { pos, speed_kms, lon, lat, alt_m: pos.norm() * 1000.0 - surface_radius(lat), heading_deg: wrap360(l.x.atan2(l.y) / DEG), sunlit, sun })
+}
+
+/// The pressure of the thin upper air at a height (Pa): the scale height of the lower atmosphere up to 100 km, that of the
+/// hot thermosphere above. Far below what a gauge on the ground could tell from nothing.
+pub fn upper_air_pa(alt_m: f64) -> f64 {
+    let low = alt_m.min(THERMOSPHERE_M);
+    P_DATUM * (-low / SCALE_HEIGHT_M).exp() * (-(alt_m - THERMOSPHERE_M).max(0.0) / THERMOSPHERE_SCALE_M).exp()
+}
+
+/// The share of the sky that Mars fills, seen from `r_km` from its centre: the cosmic rays from there are stopped by it.
+pub fn mars_sky_share(r_km: f64) -> f64 {
+    let s = (MARS_A / 1000.0 / r_km.max(MARS_A / 1000.0)).min(1.0);
+    0.5 * (1.0 - (1.0 - s * s).sqrt())
+}
+
+/// What the sensors of an orbiter read at a moment. `below` is the air and the ground under it, `link` its radio link
+/// (for the readings of the link), `start_e` the start of the game (the RTG decays from it, like the rover's: the orbiters
+/// carry the same platform). The sensors are the rover's, in space: the air is the exosphere (a trace of gas, hot by day),
+/// no wind, no dust or cloud around them; the light, the ultraviolet and the cosmic rays come unfiltered, the Sun's only
+/// outside the shadow of Mars, and the radiometer reads the ground below.
+pub fn reading(astro: &Astro, chaos: &Chaos, unix: f64, node: Node, link: LinkState, start_e: f64) -> Option<Reading> {
+    let f = fix(astro, unix, node)?;
+    let below = world::atmosphere(astro, chaos, &Site { lon: f.lon, lat: f.lat, alt_m: 0.0 }, 0.0, unix, &Surface::default())?;
+    let au = below.sky.sun_au;
+    let sun_w = SOLAR_CONST / (au * au);
+    let lit = if f.sunlit { 1.0 } else { 0.0 };
+    // the exosphere is some 270 K over the day side and 180 K over the night side
+    let day = (below.sky.sun_el.sin()).max(0.0);
+    let exo_k = 180.0 + 90.0 * day;
+    let pressure = upper_air_pa(f.alt_m);
+    // what the ground at the datum gets (the planet blocks half of the sky there) over what open space gets
+    let (dose_ground, sep) = radiation_usv_h(&Site { lon: f.lon, lat: f.lat, alt_m: 0.0 }, P_DATUM, unix, chaos);
+    let dose = dose_ground as f64 * CRUISE_OVER_GROUND * (1.0 - mars_sky_share(f.pos.norm()));
+    let lux = sun_w * crate::sky::LM_PER_W * lit;
+    let env = Env {
+        pressure_pa: pressure as f32,
+        air_temp_c: (exo_k - 273.15) as f32,
+        ground_temp_c: below.env.ground_temp_c,
+        tau: 0.0,
+        uv_wm2: (110.0 / (au * au) * lit) as f32,
+        uv_bc_wm2: (24.4 / (au * au) * lit) as f32,
+        dose_usv_h: dose as f32,
+        lux: lux as f32,
+        lv: light_value(lux.max(1e-6)),
+        density: (pressure / (191.0 * exo_k)) as f32,
+        sep_event: sep,
+        ..Env::default()
+    };
+    let rtg_frac = rtg_fraction(unix - start_e);
+    Some(Reading {
+        t: unix,
+        pose: Pose { t: unix, lon: f.lon, lat: f.lat, alt: f.alt_m as f32, heading: f.heading_deg as f32, pitch: 0.0, roll: 0.0, speed: (f.speed_kms * 1000.0) as f32, link_up: link.up() },
+        env,
+        sky: crate::env::SkyState { moon_lux: 0.0, ..below.sky },
+        link,
+        earth_km: link.distance_km,
+        slope_deg: 0.0,
+        use_w: BASE_LOAD_W,
+        rtg_w: RTG_ELECTRIC_W * rtg_frac,
+        rtg_frac,
+        health: 100.0,
+        odometer: 0.0,
+    })
+}
+
+/// What Earth has of an orbiter: its sensor history, stamped with the Earth time each sample arrives, and its radio link.
+#[derive(Clone, Debug)]
+pub struct OrbiterLog {
+    pub node: Node,
+    pub history: Vec<Stamped<[f32; NCH]>>,
+    /// The first sample still kept on board (no way to Earth when it was taken).
+    pub unsent: usize,
+    /// The link as of the last time it was worked out (`link_t`); `link.delay_s` follows `lag_goal` slowly, as the rover's.
+    pub link: LinkState,
+    pub link_t: f64,
+    pub lag_goal: f64,
+    pub next_sample_t: f64,
+}
+
+impl OrbiterLog {
+    pub fn new(node: Node, link: LinkState, t: f64, next_sample_t: f64) -> OrbiterLog {
+        OrbiterLog { node, history: Vec::new(), unsent: 0, link, link_t: t, lag_goal: link.delay_s, next_sample_t }
+    }
+
+    /// Takes a new link (worked out at `t`); data kept on board go down as soon as there is a way. The delay of the relays
+    /// on the way builds up slowly (see `comms::lag_step`).
+    pub fn set_link(&mut self, ls: LinkState, t: f64) {
+        self.lag_goal = ls.delay_s;
+        self.link = LinkState { owlt_s: ls.owlt_s - ls.delay_s + self.link.delay_s, delay_s: self.link.delay_s, ..ls };
+        self.link_t = t;
+        self.flush(t);
+    }
+
+    /// Sends what was kept on board while there was no way to Earth, at `t`, if there is one now.
+    pub fn flush(&mut self, t: f64) {
+        if self.link.up() && self.unsent < self.history.len() {
+            let known = t + self.link.owlt_s;
+            for s in &mut self.history[self.unsent..] {
+                if !s.known.is_finite() {
+                    s.known = known;
+                }
+            }
+            self.unsent = self.history.len();
+        }
+    }
+
+    pub fn step_lag(&mut self, dt: f64) {
+        let lag = lag_step(self.link.delay_s, self.lag_goal, dt);
+        self.link.owlt_s += lag - self.link.delay_s;
+        self.link.delay_s = lag;
+    }
+
+    pub fn push(&mut self, t: f64, v: [f32; NCH]) {
+        let idx = self.history.len();
+        let known = if self.link.up() { t + self.link.owlt_s } else { NEVER };
+        self.history.push(Stamped { t, known, v });
+        if known.is_finite() && self.unsent == idx {
+            self.unsent = idx + 1;
+        }
+    }
+
+    /// The samples that have reached Earth by Earth time `earth`.
+    pub fn visible(&self, earth: f64) -> &[Stamped<[f32; NCH]>] {
+        let n = self.history.partition_point(|s| s.known <= earth);
+        &self.history[..n]
+    }
+}

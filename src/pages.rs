@@ -101,6 +101,8 @@ pub fn link_colour(kind: LinkKind) -> Color {
         LinkKind::Direct => pal::GREEN,
         LinkKind::Relay => pal::CYAN,
         LinkKind::Relay2 => pal::MAGENTA,
+        LinkKind::ViaRover => pal::AMBER,
+        LinkKind::Chain => pal::WHITE,
         LinkKind::None => pal::RED,
     }
 }
@@ -113,6 +115,7 @@ pub fn channel_text(prefs: &Prefs, i: usize, v: f64) -> String {
         ch::WIND_DIR => format!("{:03.0}\u{b0} {}", v, compass_point(v)),
         ch::CLOUDS | ch::HUMIDITY | ch::HEALTH | ch::LINK_Q => format!("{:.0} %", v),
         ch::LIGHT_TIME => fmt_duration(v),
+        ch::POWER_RTG => prefs.units.fmt_sig(crate::units::Quantity::Power, v, crate::telemetry::RTG_OUTPUT_SIG),
         _ => CHANNELS[i].format(&prefs.units, v),
     }
 }
@@ -160,20 +163,21 @@ pub fn frame(d: &mut Draw, g: &mut Game) {
     c.fill_rect(0, TAB_Y + 20, W as i32, CONTENT_Y - TAB_Y - 20, pal::BG);
     c.fill_rect(0, CONTENT_Y + CONTENT_H, W as i32, LOG_Y - CONTENT_Y - CONTENT_H, pal::BG);
     let earth = g.sim.earth_time();
-    let view = g.sim.view_time();
+    let view = g.view_time();
     txt(c, 6, 3, &format!("EARTH {}", utc(earth)), pal::TEXT);
-    txt(c, ROVER_CLOCK_X, 3, &format!("ROVER {}", utc(view)), pal::AMBER);
+    // the clock of the vehicle on show: a click on it (or O) turns to the next one
+    let clock = format!("{} {}", g.vehicle.short(), utc(view));
+    txt(c, ROVER_CLOCK_X, 3, &clock, if g.on_orbiter() { pal::GREEN } else { pal::AMBER });
+    d.ui.add(Rect::new(ROVER_CLOCK_X - 2, 0, SMALL.width_of(&clock, 1) as i32 + 4, TOP_H - 1), Act::Key(Key::Char('o'), Mods::NONE));
     if let Some(r) = &reading {
         let lc = link_colour(r.link.kind);
         let rq = g.radio_of(d.prefs, r.link.quality);
         let kind = match r.link.kind {
-            LinkKind::Direct => "DIRECT",
-            LinkKind::Relay => "VIA RELAY",
-            LinkKind::Relay2 => "VIA POLAR",
-            LinkKind::None => "NO LINK",
+            LinkKind::None => "NO LINK".to_string(),
+            _ => r.link.route.bar_text(),
         };
         txt(c, 324, 3, &format!("{} {:.0}%", kind, rq * 100.0), lc);
-        txt(c, 414, 3, &format!("LIGHT {}", fmt_duration(g.sim.owlt())), pal::CYAN);
+        txt(c, 414, 3, &format!("LIGHT {}", fmt_duration(g.owlt())), pal::CYAN);
         txt_r(c, W as i32 - 6, 3, &format!("RTG {:.7}%", r.rtg_frac * 100.0), pal::GREEN);
     }
     system_pad(c, d.ui, d.prefs, Some(g.paused));
@@ -342,20 +346,36 @@ fn camera_overlay(d: &mut Draw, g: &mut Game, reading: &Option<Reading>, pic: Re
     if rec && !g.paused {
         c.disc(pic.x + 12, pic.y + 30, 4, pal::RED);
     }
-    c.text_shadow(pic.x + 22, pic.y + 24, &format!("{}  {}", g.cam.mode.label(), utc(g.sim.view_time())), pal::WHITE, &SMALL);
-    let delay = g.sim.owlt();
-    c.text_shadow(pic.x + 22, pic.y + 37, &format!("LIVE - SHOWS {} AGO", fmt_duration(delay)), pal::AMBER, &SMALL);
+    c.text_shadow(pic.x + 22, pic.y + 24, &format!("{}  {}", g.cam.mode.label(), utc(g.view_time())), pal::WHITE, &SMALL);
+    let delay = g.owlt();
+    let (_, live) = g.view();
+    if live {
+        c.text_shadow(pic.x + 22, pic.y + 37, &format!("LIVE - SHOWS {} AGO", fmt_duration(delay)), pal::AMBER, &SMALL);
+    } else if g.orbiter_unheard() {
+        c.text_shadow(pic.x + 22, pic.y + 37, &format!("NO WAY TO EARTH: NOTHING FROM {} HAS COME YET", g.vehicle.short()), pal::RED, &SMALL);
+    } else {
+        let held = g.sim.earth_time() - delay - g.view_time();
+        c.text_shadow(pic.x + 22, pic.y + 37, &format!("NO WAY TO EARTH: DATA KEPT ON BOARD - LAST FRAME {} OLD", fmt_duration(held.max(0.0))), pal::RED, &SMALL);
+    }
     if let Some((q, held)) = signal {
         let text = format!("WEAK SIGNAL {:.0}%{}", q * 100.0, if held { "  FRAME HELD" } else { "" });
         c.text_shadow(pic.x + 22, pic.y + 50, &text, if q < 0.2 { pal::RED } else { pal::AMBER }, &SMALL);
     }
     let mut line = pic.y + 63;
-    if g.auto.on {
+    if g.auto.on && !g.on_orbiter() {
         c.text_shadow(pic.x + 22, line, &format!("AUTO CAMERA: {}", g.auto.status()), pal::CYAN, &SMALL);
         line += 13;
     }
     if let Some(name) = g.tracking() {
         c.text_shadow(pic.x + 22, line, &format!("TRACKING {}", name.to_uppercase()), pal::CYAN, &SMALL);
+    }
+    if g.on_orbiter() {
+        orbit_overlay(c, g, reading, pic, &d.prefs.units);
+        picture_key(c, g, pic);
+        if g.cam.labels && g.cam.mode.is_light() {
+            sky_labels(c, g, pic);
+        }
+        return;
     }
     if let Some(r) = reading {
         let sun = r.sky.sun_el.to_degrees();
@@ -385,6 +405,62 @@ fn camera_overlay(d: &mut Draw, g: &mut Game, reading: &Option<Reading>, pic: Re
     }
     if g.cam.labels && g.cam.mode.is_light() {
         sky_labels(c, g, pic);
+    }
+}
+
+/// What an orbiter's picture says besides the rover's: where it is and what lies below, where the camera looks, and the
+/// rover, the plan and the landers of the catalogue where they are in the picture.
+fn orbit_overlay(c: &mut Canvas, g: &Game, reading: &Option<Reading>, pic: Rect, u: &Units) {
+    // over bright ground the lines need their shadow
+    let right = |c: &mut Canvas, row: i32, text: &str, col: Color| c.text_shadow(pic.right() - 8 - SMALL.width_of(text, 1) as i32, pic.y + 24 + 13 * row, text, col, &SMALL);
+    if let Some(f) = g.orbiter_fix() {
+        right(c, 0, &format!("{} ALT {}  {:.2} KM/S  TRACK {:03.0}\u{b0}", g.vehicle.short(), u.fmt(Q::Length, f.alt_m), f.speed_kms, f.heading_deg), pal::WHITE);
+        let below = format!("BELOW {} {}", u.coord(f.lat, true), u.coord(f.lon, false));
+        let sun = reading.as_ref().map_or(String::new(), |r| format!("  SUN THERE {:+.0}\u{b0}  LTST {}", r.sky.sun_el.to_degrees(), hms(r.sky.ltst_h)));
+        right(c, 1, &format!("{}{}", below, sun), pal::AMBER);
+        if !f.sunlit {
+            right(c, 2, "IN THE SHADOW OF MARS", pal::CYAN);
+        }
+    }
+    if let Some((lon, lat, fp)) = g.orbit_aim() {
+        let text = format!("AIM {} {}  {} A PIXEL{}", u.coord(lat, true), u.coord(lon, false), u.fmt(Q::Length, fp), if g.reading_patch() { "  READING CLOSE MAPS..." } else { "" });
+        right(c, 3, &text, pal::TEXT);
+    }
+    let (w, h) = (pic.w as usize, pic.h as usize);
+    let height = |lon: f64, lat: f64| g.overview_map().map_or(0.0, |o| o.elevation(lon, lat) as f64);
+    let at = |lon: f64, lat: f64, h_m: f64| g.orbit_project(lon, lat, h_m, w, h).filter(|(_, y, _)| *y >= 40.0).map(|(x, y, d)| (pic.x + x as i32, pic.y + y as i32, d));
+    for (n, (lon, lat, col)) in waypoint_marks(g).iter().enumerate() {
+        if let Some((x, y, _)) = at(*lon, *lat, height(*lon, *lat)) {
+            c.disc(x, y, 3, *col);
+            c.text_aligned(x, y - 13, &format!("{}", n + 1), *col, &SMALL, 1, Align::Center);
+        }
+    }
+    let tv = g.view_time();
+    // a name is written where no other is: the rover's first, then the landers nearest the middle of the picture
+    let mut taken: Vec<Rect> = Vec::new();
+    let mut label = |c: &mut Canvas, x: i32, y: i32, text: &str, col: Color| {
+        let r = Rect::new(x - 1, y - 1, SMALL.width_of(text, 1) as i32 + 2, SMALL.h as i32 + 2);
+        if taken.iter().all(|t| r.x >= t.right() || t.x >= r.right() || r.y >= t.bottom() || t.y >= r.bottom()) {
+            c.text_shadow(x, y, text, col, &SMALL);
+            taken.push(r);
+        }
+    };
+    if g.sim.game_over().is_none() {
+        let p = g.sim.pose_at(tv);
+        if let Some((x, y, d)) = at(p.lon, p.lat, p.alt as f64) {
+            c.ring(x, y, 8, pal::GREEN);
+            label(c, x + 11, y - 6, &format!("ROVER {}", u.fmt(Q::Length, d * 1000.0)), pal::GREEN);
+        }
+    }
+    if let Some((lon, lat, fp)) = g.orbit_aim() {
+        let reach = (fp * w as f64).clamp(5_000.0, 4_000_000.0);
+        let mut seen: Vec<(i32, i32, usize)> = g.sim.catalog.near(tv, lon, lat, reach).iter().filter_map(|p| at(p.lon, p.lat, height(p.lon, p.lat)).map(|(x, y, _)| (x, y, p.idx))).collect();
+        let (cx, cy) = (pic.x + pic.w / 2, pic.y + pic.h / 2);
+        seen.sort_by_key(|(x, y, _)| (x - cx).pow(2) + (y - cy).pow(2));
+        for (x, y, idx) in seen {
+            c.frame(x - 5, y - 5, 10, 10, pal::CYAN);
+            label(c, x + 8, y - 6, &g.sim.catalog.items[idx].name, pal::CYAN);
+        }
     }
 }
 
@@ -543,6 +619,26 @@ fn pose_line(cam: &CameraView, p: &Pose, u: &Units) -> String {
     )
 }
 
+/// The first line under an orbiter's picture: where its camera points, and where it is and how it moves.
+fn orbit_line(cam: &CameraView, name: &str, f: &crate::orbiter::Fix, u: &Units) -> String {
+    let dec = cam.aim_decimals();
+    format!(
+        "AZ {:0w$.d$}\u{b0} {}  EL {:+.d$}\u{b0}  FOV {}   {} OVER {} {}  ALT {}  SPEED {:.3} KM/S  GROUND TRACK {:03.0}\u{b0}",
+        cam.az,
+        compass_point(cam.az),
+        cam.el,
+        cam.fov_text(),
+        name,
+        u.coord(f.lat, true),
+        u.coord(f.lon, false),
+        u.fmt(Q::Length, f.alt_m),
+        f.speed_kms,
+        f.heading_deg,
+        w = 4 + dec,
+        d = dec
+    )
+}
+
 /// The second line: the air, the ground, the light (as lux and as the photographer's light value, LV) and the radiation.
 fn air_line(e: &Env, u: &Units) -> String {
     format!(
@@ -576,18 +672,28 @@ fn camera_controls(d: &mut Draw, g: &mut Game, reading: &Option<Reading>) {
     txt(c, x + 6, y0 + 22, "arrows turn  +/- zoom  Shift coarse  Ctrl finest  click AZ/EL/FOV to type", pal::DIM);
     let p = g.sim.view_pose();
     d.ui.add(Rect::new(0, y0 + 38, W as i32, 14), Act::Key(Key::Char('e'), Mods::NONE));
-    txt(c, 6, y0 + 40, &pose_line(&g.cam, &p, &d.prefs.units), pal::TEXT);
+    let line = match g.orbiter_fix() {
+        Some(f) if g.on_orbiter() => orbit_line(&g.cam, g.vehicle.short(), f, &d.prefs.units),
+        _ => pose_line(&g.cam, &p, &d.prefs.units),
+    };
+    txt(c, 6, y0 + 40, &line, pal::TEXT);
     if let Some(r) = reading {
         txt(c, 6, y0 + 53, &ellipsize(&air_line(&r.env, &d.prefs.units), 132), pal::DIM);
     }
     let ahead = AHEAD_M[g.cam.ahead];
     let (w, wd) = (176, 116);
     let by = y0 + 67;
-    d.ui.button(c, Rect::new(2, by, w, 16), &format!("W add waypoint {:.0} m ahead", ahead), Act::Key(Key::Char('w'), Mods::NONE), false);
-    d.ui.button(c, Rect::new(2 + w + 4, by, wd, 16), &format!("D distance {:.0} m", ahead), Act::Key(Key::Char('d'), Mods::NONE), false);
-    d.ui.button(c, Rect::new(2 + w + wd + 8, by, 86, 16), "SEND  (ENTER)", Act::Key(Key::Enter, Mods::NONE), !g.plan.is_empty());
-    d.ui.button(c, Rect::new(2 + w + wd + 98, by, 62, 16), "STOP  (S)", Act::Key(Key::Char('s'), Mods::NONE), false);
-    txt(c, 2 + w + wd + 166, by + 3, &format!("plan {} / {}", g.plan.len(), crate::sim::MAX_WAYPOINTS), pal::DIM);
+    if g.on_orbiter() {
+        let text = format!("VIEWER ONLY: {} KEEPS TO ITS ORBIT, TAKES NO COMMANDS   SHIFT+O PREVIOUS", g.vehicle.short());
+        d.ui.button(c, Rect::new(2, by, 66, 16), "O NEXT", Act::Key(Key::Char('o'), Mods::NONE), false);
+        txt(c, 74, by + 3, &text, pal::GREEN);
+    } else {
+        d.ui.button(c, Rect::new(2, by, w, 16), &format!("W add waypoint {:.0} m ahead", ahead), Act::Key(Key::Char('w'), Mods::NONE), false);
+        d.ui.button(c, Rect::new(2 + w + 4, by, wd, 16), &format!("D distance {:.0} m", ahead), Act::Key(Key::Char('d'), Mods::NONE), false);
+        d.ui.button(c, Rect::new(2 + w + wd + 8, by, 86, 16), "SEND  (ENTER)", Act::Key(Key::Enter, Mods::NONE), !g.plan.is_empty());
+        d.ui.button(c, Rect::new(2 + w + wd + 98, by, 62, 16), "STOP  (S)", Act::Key(Key::Char('s'), Mods::NONE), false);
+        txt(c, 2 + w + wd + 166, by + 3, &format!("plan {} / {}", g.plan.len(), crate::sim::MAX_WAYPOINTS), pal::DIM);
+    }
     // the sky: the previous and the next body, names on the picture, straight up
     d.ui.button(c, Rect::new(548, by, 34, 16), "PREV", Act::Key(Key::Char('k'), Mods::SHIFT), false);
     d.ui.button(c, Rect::new(586, by, 74, 16), "K NEXT BODY", Act::Key(Key::Char('k'), Mods::NONE), false);
@@ -614,6 +720,12 @@ pub fn camera_key(g: &mut Game, k: Key, m: Mods) -> bool {
                 _ => CamMode::Elevation3d,
             }
         }
+        Key::Char('h') | Key::Home if g.on_orbiter() => {
+            // an orbiter looks straight down, north at the top
+            g.cam.az = 0.0;
+            g.cam.el = -90.0;
+            g.cam.fov = CameraView::ORBIT_FOV;
+        }
         Key::Char('h') | Key::Home => {
             g.cam.az = g.sim.view_pose().heading as f64;
             g.cam.el = 0.0;
@@ -629,7 +741,13 @@ pub fn camera_key(g: &mut Game, k: Key, m: Mods) -> bool {
             Some((name, el, mag)) => g.say(&format!("{}: elevation {:+.0}\u{b0}, magnitude {:+.1} (K next, Shift+K previous; the camera follows it until you turn it)", name, el, mag)),
             None => g.say("no sky yet"),
         },
-        Key::Char('b') => g.cam.az = wrap360(g.sim.view_pose().heading as f64 + 180.0),
+        Key::Char('b') => {
+            // behind: the rover's back, or where an orbiter has come from along its ground track
+            let heading = g.orbiter_fix().filter(|_| g.on_orbiter()).map_or(g.sim.view_pose().heading as f64, |f| f.heading_deg);
+            g.cam.az = wrap360(heading + 180.0);
+        }
+        Key::Char('a') if g.on_orbiter() => g.say(&format!("the auto camera is the rover's: {} is a viewer only (O turns to the next vehicle)", g.vehicle.short())),
+        Key::Char('w') | Key::Char('d') if g.on_orbiter() => g.say(&g.viewer_only_text()),
         Key::Char('a') => {
             let on = !g.auto.on;
             g.auto.set_on(on);
@@ -676,7 +794,7 @@ pub fn sensors(d: &mut Draw, g: &mut Game) {
     };
     let values = r.values();
     let left = Rect::new(4, CONTENT_Y + 6, 400, 508);
-    panel(c, left, "SENSOR READINGS (as received)");
+    panel(c, left, &format!("{} SENSOR READINGS (as received)", g.vehicle.short()));
     let row_h = 14;
     for i in 0..NCH {
         let y = left.y + 8 + i as i32 * row_h;
@@ -686,7 +804,13 @@ pub fn sensors(d: &mut Draw, g: &mut Game) {
         }
         d.ui.add(rect, Act::Row(LIST_SENS, i));
         txt(c, left.x + 8, y, CHANNELS[i].name, if i == g.sens_sel { pal::WHITE } else { pal::DIM });
-        let text = channel_text(d.prefs, i, values[i] as f64);
+        // the RTG readings are shown at full precision, as on the system page: the stored sample would round their decay away
+        let v = match i {
+            ch::POWER_RTG => r.rtg_w,
+            ch::RTG_PCT => r.rtg_frac * 100.0,
+            _ => values[i] as f64,
+        };
+        let text = channel_text(d.prefs, i, v);
         let colour = match i {
             ch::RADIATION if r.env.sep_event => pal::RED,
             ch::HEALTH if values[i] < 60.0 => pal::RED,
@@ -1088,7 +1212,9 @@ mod tests {
         let width = |s: &str| SMALL.width_of(s, 1) as i32;
         assert!(6 + width("EARTH 2021-03-10 20:42:00") < ROVER_CLOCK_X);
         assert!(ROVER_CLOCK_X + width("ROVER 2021-03-10 20:42:00") < 324);
-        assert!(324 + width("VIA RELAY 100%").max(width("VIA POLAR 100%")) < 414);
+        // the widest way to Earth: two relays, the rover's name the longest of the three
+        let widest = ["VIA LMO 100%", "VIA MPO 100%", "VIA ROVER 100%", "ROVER+MPO 100%", "ROVER+LMO 100%", "MPO+ROVER 100%", "LMO+ROVER 100%", "NO LINK 100%"].iter().map(|s| width(s)).max().unwrap();
+        assert!(324 + widest < 414, "{}", widest);
         assert!(414 + width("LIGHT 22m 59s") < PAD_X);
         let (first, last) = (ui.hits.iter().map(|h| h.rect.x).min().unwrap(), ui.hits.iter().map(|h| h.rect.right()).max().unwrap());
         assert_eq!(first, PAD_X);
@@ -1123,6 +1249,9 @@ mod tests {
         assert!(channel_text(&prefs, ch::WIND_DIR, 91.0).contains("E"));
         let metric = Prefs::default();
         assert!(channel_text(&metric, ch::RADIATION, 5e-8).contains("nSv"), "{}", channel_text(&metric, ch::RADIATION, 5e-8));
+        // the RTG output shows its decay as the system page does: a minute of it (52 kW when new)
+        assert_eq!(channel_text(&metric, ch::POWER_RTG, 51_999.999_218_6), "51.99999922 kW");
+        assert_eq!(channel_text(&metric, ch::POWER_USE, 21_600.0), "21.60 kW");
     }
 
     #[test]

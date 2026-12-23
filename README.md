@@ -43,7 +43,9 @@ OpenGL 1.x/2.1 compatibility; a plain software window is the fallback).
   Moon, our two relay orbiters and, at night, the stars and the Milky Way (329 570 stars of the AT-HYG catalogue). The cameras
   are 360 degree and look up to the zenith (U): by day there are no stars, at dusk the first ones and the planets come out,
   a sunrise or sunset is a matter of waiting for it. K points the camera at the next body (the Sun, Phobos, Deimos, Earth, Jupiter ...
-  whatever is above the horizon, Shift+K the previous one), **follows it as the sky turns** (see the next item) and L puts names and magnitudes on them. A relay orbiter is a
+  whatever is above the horizon, Shift+K the previous one; after the bodies of the solar system come the 145 named stars down to magnitude 3
+  and the galaxies, nebulae and clusters of the Messier and OpenNGC catalogues, so the sky around them can be looked at and zoomed into: a star stays a
+  point of its colour, a galaxy or a nebula is a soft patch of its size, shape and brightness), **follows it as the sky turns** (see the next item) and L puts names and magnitudes on them. A relay orbiter is a
   lit sphere: you see it as a moving star-like point only while it is above the horizon and the sky is dark enough. The
   equatorial one (400 km up) shows for at most about 19 minutes of every 129, and not at all beyond about 26 degrees of
   latitude; the polar one (see Two relay orbiters) is a slow point in the sky of the high latitudes for a good part of its 18.5 hour orbit. The night
@@ -51,8 +53,10 @@ OpenGL 1.x/2.1 compatibility; a plain software window is the fallback).
 * **The bodies of the sky up close.** At the highest zoom (the field of view goes down to 0.01 degree, 36 arcseconds) a body is no longer
   a point of light: **Earth** (about 200 pixels across at 0.01 degree, a gibbous disc with its clouds, oceans and continents),
   Venus, Mercury, the Moon, Phobos, Deimos, **Jupiter** (its belts and spots, 340 pixels across at 0.02 degree), **Saturn with its rings**
-  (the Cassini division, the shadow of the planet on the rings and of the rings on the planet), Uranus and Neptune, and the large moons
-  Io, Europa, Ganymede, Callisto and Titan are turned, lit globes with the face of their map, and so is **the Sun** (limb darkening, spots). A
+  (the Cassini division, the shadow of the planet on the rings and of the rings on the planet), Uranus and Neptune, the large moons
+  Io, Europa, Ganymede, Callisto and Titan, and the smaller bodies with a map (Ceres and Vesta; Mimas, Enceladus, Tethys, Dione, Rhea, Iapetus and
+  Phoebe; Ariel, Umbriel, Titania, Oberon and Miranda; Triton; Pluto and Charon) are turned, lit globes with the face of their map, and so is **the Sun** (limb darkening, spots);
+  Pallas, Juno and Hygiea have no map and are discs of their colour. A
   body is a disc from about two pixels across and a point of light below that, so nothing changes at the usual fields of view. Each camera has a
   map of its own: the visible and the low-light camera the colour map, the near-infrared camera a near-infrared one (the oceans of Earth are black in it), the
   ultraviolet camera an ultraviolet one (Earth is a violet haze with bright clouds, Venus has its cloud pattern), the multispectrum picture all
@@ -86,7 +90,8 @@ OpenGL 1.x/2.1 compatibility; a plain software window is the fallback).
   the driven path, planned and sent routes, slope profile along the plan, click to add a waypoint.
 * **A machine that can fail.** Maximum 25 km/h on a 52 kW RTG supply, speed limited by terrain, slope, loose
   sand and rock fields; it aborts steep climbs (recoverable), tries to avoid cliffs, and rarely falls (game over).
-  The RTG fades with the half-life of plutonium-238.
+  The RTG fades with the half-life of plutonium-238, and it is all the power the rover has: the electronics (3.6 kW) and the
+  drive (about 18 kW at top speed on firm ground, most of the rest in loose sand or up a slope) take what the decay has left.
 * **The poles.** Latitude goes all the way to 90 degrees: `--lat 90` and `--lat -90` are the poles themselves, and you can drive
   across them (the way on leads along the opposite meridian). The terrain around a pole is conditioned: the elevation there is a
   function of longitude only, so it is tapered to a smooth plain within ten kilometres, and the colour and the infrared maps (which
@@ -141,20 +146,48 @@ OpenGL 1.x/2.1 compatibility; a plain software window is the fallback).
   no ledge, using the reductor when it has to. It decides the speed (0.3 to 3 m/s, at most 1.2 m/s in the low range) and drives
   that one waypoint. When the ground around it is too steep in every direction it says `NO WAY OUT` and waits. The way it chose
   is on the map and in the camera once Earth has heard that the rover took it.
-* **Blackouts.** When neither Earth nor either of the two relay orbiters is visible,
+* **Blackouts.** When no way reaches Earth (see the next item: neither Earth nor a chain of up to two relays is in view),
   or the Sun is in the way, the screen says BLACKOUT for up to a minute and time skips to the moment the link
   returns. Camera pictures of that time are lost; sensor readings and the path are sent when the link is back. No rewind.
+  Looking through an orbiter (O) ends a blackout of the rover: an orbiter has no gap of the rover's to black out, and time then runs on second
+  for second; turning back to the rover begins the blackout again if its data are still missing.
+* **Every way to Earth, up to three vehicles long.** The rover, LMO and MPO each carry data for the others. The data of a vehicle go
+  straight to Earth when it sees Earth; otherwise through one of the others that it can reach and that sees Earth; otherwise through both,
+  a chain of three (the rover sees one orbiter, that one sees the other, which sees Earth). The rover's ways are tried in the order of the
+  time before the chains (direct, LMO, MPO, then the chains), an orbiter's the same way (direct, the other orbiter, the rover, then the chains).
+  Each hop adds its light time, a relay adds its own delay (MPO 3 s, the rover 2 s, LMO none) and loses signal (6 dB for the first relay, 3 more for the
+  second, the loss of each crosslink, the weaker MPO), so the quality and the data rate of a chain are lower; a link between the two orbiters must pass
+  120 km clear of the ground. The top bar says which way the data of the vehicle on show take (`DIRECT`, `VIA LMO`, `MPO+ROVER` ...), and the
+  SYSTEM page the whole route.
 * **Two relay orbiters.** The first circles Mars 400 km over the equator and never serves the polar regions, where Earth is often
   below the horizon as well. The second flies a long Molniya-type ellipse: a period of three quarters of a sol (18.5 hours, four
   orbits in three sols), eccentricity 0.6, 3356 km above the ground at the closest point and 23591 km at the farthest,
   inclination 63.4 degrees (the critical one, so that the orbit does not turn) and its major axis in the plane of the equator: it
   climbs to 63 degrees of latitude in both hemispheres in every orbit, its four far points over the equator are 90 degrees of
   longitude apart, and no place is left without it. It gives the high latitudes a link when neither Earth nor the first
-  relay is in view (the direct link is used first, then the first relay, then this one). It has less powerful equipment: its link is
-  weaker (it shows magenta `VIA POLAR` in the top bar) and it adds 3 seconds of delay for switching between the satellites and
+  relay is in view (the direct link is used first, then the first relay, then this one, then the chains of the item above). It has less powerful equipment: its link is
+  weaker (it shows magenta `VIA MPO` in the top bar) and it adds 3 seconds of delay for switching between the satellites and
   processing the data, which builds up slowly when the link changes to it, so that the view of the rover only runs slower for a moment and never jumps.
   Radio level 0 is an ideal link: the quality is 100 % whenever there is a link at all, by this relay too (the delay is still there), and a
   blackout is still a blackout.
+* **Look through the relay orbiters (O).** LMO (the equatorial orbiter) and MPO (the polar one) carry the rover's cameras and sensors:
+  O (or a click on the clock of the vehicle in the top bar) turns the console to the next of the rover, LMO and MPO, Shift+O to the previous one.
+  An orbiter is a rover in orbit that only looks: every camera mode of the rover (visible, low light, near infrared, ultraviolet, thermal, radar,
+  lidar, the composites and the elevation and slope views), the turn and the zoom down to 0.01 degree, K and L, the SENSORS page (its place, height and speed, the thin exosphere, the
+  unfiltered sunlight, ultraviolet and cosmic rays, the radiometer reading the ground below), the CHARTS of its own history and the SYSTEM page
+  (its power, its way to Earth, which of the others it reaches) are all there. It takes no commands and never moves off its fixed orbit:
+  sending the plan, the speed limit, the stop, the cancel, the reductor and the panic key R answer `... is a viewer only` there; a plan can be
+  made while looking from orbit (on the map) and is sent once the console is back on the rover. **The view from orbit is 3D**: Mars is the
+  reference ellipsoid with the relief of the elevation model, ray-marched for every pixel as from a high mountain (a volcano or a canyon wall stands up
+  against the limb, slopes are shaded by the Sun), the curve of the planet, the air as a glowing layer over the limb (dust and a thin high haze of ice)
+  that veils slanting views, dust storms and ice clouds (the aphelion belt, the polar hoods, the clouds of the volcanoes) from the same weather as the rover's,
+  frost of CO2 where the ground is at the frost point, a soft terminator and the night side (dark in the visible, warm or cold in the thermal camera), and the stars, the planets and the Sun beyond the
+  limb, with K turning only to the bodies that Mars does not hide. The global maps give the whole planet at once; where a pixel of the picture
+  is smaller than 2.5 km, the 200 m elevation and the 232 m colour of that part are read in the background and replace it (the 5 m imagery is the rover's: it is not used from orbit).
+  The overlay says what the middle of the picture looks at (`AIM`), the place below (`BELOW`), the height (`ALT`), and marks the rover, the landers
+  and the waypoints on the ground. Each orbiter has a clock of its own: what you see is what its own way to Earth (up to three vehicles long) has brought,
+  one light time of that way ago. When it has no way, the last picture is held and its samples wait on board; if nothing of it has ever arrived,
+  the picture says `NOTHING FROM LMO HAS COME YET`. The rover drives on and Earth time runs on while you look from above.
 * **Human machines.** Landers, rovers, wrecks and entry hardware appear from their landing date (Viking 1976, Pathfinder
   and Sojourner, Spirit, Opportunity, Phoenix, Curiosity, InSight, Zhurong, Perseverance, Ingenuity ...), the rovers
   drive along their real traverses. Find them on the OBJECTS page, on the map and in the camera.
@@ -206,8 +239,8 @@ OpenGL 1.x/2.1 compatibility; a plain software window is the fallback).
   (see Data below), so `djxl` reads the elevation model, the maps and the 5 m imagery back and `cjxl` makes them when the data is
   downloaded, converted or fetched while you drive. Without `djxl` the game has nothing but the original files that were not converted yet
   (`marsrover check-data` says so), and without `cjxl` a new 5 m tile cannot be made: the 232 m colour map is used instead.
-* `python3` (3.7 or newer) and `curl` to download the data, and room for it: about 67 GB to download (63 GB the core set, 4 GB the pictures of the
-  planets and moons and the kernels of their moons), of which about 26 GB stay once
+* `python3` (3.7 or newer) and `curl` to download the data, and room for it: about 69 GB to download (63 GB the core set, 6 GB the pictures of the
+  planets, moons and small bodies, the kernels of their orbits and the catalogue of galaxies), of which about 28 GB stay once
   everything is stored as JPEG XL (each original is deleted as soon as its replacement is proven), plus about 300 MB for every 5 m tile you play on (see Data below).
 
 From a bare machine to a first start:
@@ -228,7 +261,7 @@ elevation model; `make check-data` says what each file that is still missing wou
 ## Build and run
 
 ```bash
-make data       # first time only: download the planetary data (about 67 GB) into ./data, see Data below
+make data       # first time only: download the planetary data (about 69 GB) into ./data, see Data below
 make release    # only compile the final optimized binary: target/release/marsrover (make build is the same); then ./target/release/marsrover play
 make            # tests, then the release build
 make run        # build if needed, then play: target/release/marsrover play
@@ -265,9 +298,11 @@ where a tile is missing), `MARS_SHOTS` (where F12 saves pictures), `MARS_TRACE=1
 
 Without a window, `marsrover screenshot --out F.png --page 3 --map-zoom 3 --lon 137.4417 --lat=-4.5895 --advance 70`
 renders one console page (`--screen menu|setup|help`, `--overlay pause|help|saves`, `--mode 1..11`, `--az --el --fov` with `--el 90`
-the zenith and `--fov` from 0.01 to 180 degrees, `--labels` to name the sky bodies, `--map-layer`, `--map-zoom 0..11` or `--map-km 0.03..4000`,
+the zenith and `--fov` from 0.01 to 180 degrees, `--labels` to name the sky bodies, `--vehicle lmo|mpo` to look through a relay orbiter (straight down
+at first, `--el` down to -90; it waits for the close maps of the place it looks at), `--map-layer`, `--map-zoom 0..11` or `--map-km 0.03..4000`,
 `--chart`, `--chart-window 1..7`, `--radio-level`, `--allow-params-edit`); `marsrover selftest` walks through the menus, the eight console pages, every camera mode and map
-layer, the auto camera, the telescope (K at each body that is up, at the highest zoom, five seconds of play, the camera must still follow it), the pause and save screens, a polar cap, the pole and a blackout.
+layer, the auto camera, the telescope (K at each body that is up, at the highest zoom, five seconds of play, the camera must still follow it), the pause and save screens, a polar cap, the pole, a blackout
+and the orbiters (O to LMO, its view from orbit and a close look, O to MPO and its sensors, O back to the rover).
 
 ## A first mission
 
@@ -893,12 +928,15 @@ A raster too big to be converted in memory is cut into 2 x 2 parts (north-west, 
 again, in a regular grid, until every part fits: the estimated memory of encoding and decoding it, with the other workers running at
 the same time, stays within 32 GB (`--budget-gb`), and a decoded part is at most 32 MiB because the game decodes whole parts
 (the elevation model is 32 x 32 parts, the infrared mosaics 64 x 64). The parts cover the raster completely and exactly, and
-`index.json`, written last, says `complete` and records the source it was made from (its name and size: the SHA-256 of the download is in `data/MANIFEST.tsv`, which has a line for every set too), the kind and quality, the georeferencing,
-the no-data value and the proof. **A set that is not complete is never read, and the original is deleted only after the proof:** every part is decoded and compared with
+`index.json`, written last, says `complete` and records the source it was made from (its name, size and the time of its last change: the SHA-256 of the download is in `data/MANIFEST.tsv`, which has a line for every set too), the kind and quality, the georeferencing,
+the no-data value and the proof. An original that is there next to its set and differs from what the set recorded (another size, or another time of its last change; a set made
+before that time was recorded must be younger than the original) is a new raster: the game and `check-data` read the original and `convert-data` makes its set again. **A set that is not complete is never read, and the original is deleted only after the proof:** every part is decoded and compared with
 its source; a lossless set is then read back through the reader of the game and compared sample for sample with the original (a lossy one is
 judged by its error); a JPEG is restored byte for byte and a FITS file rebuilt byte for byte, from the header that the set keeps. What cannot be stored exactly keeps its original, and
 `convert-data` says why (`kept`, which is no failure and no exit code). That is the case for a palette, transparency-keyed or less than 8 bit PNG that is a data raster (reading it as pictures
-would replace its values with colours), and for a GeoTIFF that is placed by a model transformation (a set would not know where it lies); a GeoTIFF is stored with its scale and tie point,
+would replace its values with colours), for an animated PNG and a TIFF of more than one image (a set holds one picture), for a TIFF whose samples index a colour map, whose
+photometric interpretation is not grey with black at zero or RGB, or whose orientation is not rows from the top and columns from the left (a set would hold other values or a
+mirrored picture), and for a GeoTIFF that is placed by a model transformation (a set would not know where it lies); a GeoTIFF is stored with its scale and tie point,
 which is what the game uses, not with its projection keys, and `convert-data` is meant for the equirectangular rasters of the table. A set is never made over a complete set that was made from another file, and an original that changed while its set was being proven is not deleted (both are reported as `failed` and the original stays).
 
 The colour mosaic and the 5 m imagery are pictures, and stored lossy although the game derives the albedo, the surface class and, through them, an estimate of the thermal inertia from their
@@ -938,7 +976,10 @@ What a tile goes through, and what the game sees of it:
    tile that arrives while you drive counts for nothing within 50 m of where the rover was when it was taken in, and fully from 150 m on, so the ground under
    and around the rover stays what it was (no jump, no new slope, no collision, no lost rover) and what lies farther on is the finer one.
    A tile is only taken in when it is within 30 km of the rover; a farther one waits until you come near. If the rover has driven
-   away from the place the ground was built for, the ground is built again for where it is now (at most three times).
+   away from the place the ground was built for, that ground is never put in use: it is built again for where the rover is going to be
+   (at once for three tries in a row, then a little later each time, from 2 s up to 20 s), and the old ground stays under the wheels
+   meanwhile. A saved game keeps the tiles its ground was built with and where each arrival counts from, so a game loaded later stands on
+   the same ground; a tile that became ready since arrives at the rover as if it came while driving.
 
 Crossing a border again and again asks for the tile once (one job serves every crossing); a failed download is asked for again 10
 minutes later (the page says when); several tiles can be queued, the one under the rover jumps the queue, and the others
@@ -1004,8 +1045,10 @@ current already), `marsrover prepare-overview --rebuild` makes it again even the
   a map); `globe::paint` casts a ray at each pixel against the triaxial ellipsoid of the body, turned as the IAU 2009 elements say, lit by the Sun (Lommel-Seeliger for a body without
   air, Minnaert for one with it) and covered with the map of the band of the camera (Saturn's rings with their shadows, the Sun with limb darkening); the thermal camera gets
   temperatures from `globe::paint_thermal` instead. `bodies::Library` reads `bodies.json` and the maps in a thread, so a map that is not loaded yet shows the body in its mean colour.
-  The exposure follows the body at the middle of the picture (a spot meter, blended in by the size of the body in pixels), because a planet is a thousand times brighter than the night around it;
-  a body that the ground hides (a Sun behind a ridge, a moon below the horizon of the terrain) sets neither the exposure nor the range of the thermal camera.
+  The exposure follows the body that shows most of itself in the middle half of the picture (a spot meter, `globe::subject`: what the disc shows there is sampled, a sample counts
+  when no ground, no object and no nearer body is in front of it; the weight is that share times one for the size of the body in pixels), because a planet is a thousand times brighter
+  than the night around it. A disc bigger than the picture is metered wherever its centre is, and one that leaves the middle or goes behind something fades out smoothly; a body
+  that the ground or an object hides (a Sun behind a ridge or a lander, a moon below the horizon of the terrain) sets neither the exposure nor the range of the thermal camera.
   The sky turns 0.004 degree a second, so at a field of 0.01 degree the model of the sky is placed again for the moment of the picture (`Game::retime_sky`, at most `fov / 5` seconds old,
   5 s at the widest views) and `Game::follow_body` aims the camera at the tracked body at every update, until a hand turns the camera or the body sets (a moon of Mars in the shadow of Mars is followed through it: `SkyModel::moon_in_shadow`). None of this touches the simulation,
   the clocks, the commands or the delays. Tests: `src/bodies.rs`, `src/globe.rs`, `src/sky.rs` and `src/game/sky_flow.rs` (a body followed for five minutes, a body that sets, Phobos followed through an eclipse, Earth at 0.01 degree in four bands,
@@ -1013,17 +1056,23 @@ current already), `marsrover prepare-overview --rebuild` makes it again even the
 * Environment: pressure from altitude and season, a 1-D soil heat model for ground and air temperature, dust opacity with
   seasonal storms, wind, cosmic radiation and rare solar particle events, composition, light level, clouds.
 * RTG: plutonium-238 has a half-life of 87.7 years (the commonly quoted "about 82" is a rounder figure from the
-  older literature); the level starts at 100 % and is shown with seven decimals.
+  older literature); the level starts at 100 % and is shown with seven decimals, and the electric output (52 kW when new) with
+  ten significant digits on the system and sensor pages, so that both go down visibly within a minute (about 13 microwatts a
+  second). A chart's "latest" value has at least the decimals of its grid labels, so a day of the RTG output reads 51.9979 kW, not 52.0.
 * Saves are folders `saves/slotN/` (`meta.txt` is readable, `state.bin` is checksummed, `save.lock` keeps two running programs from writing one slot at the same time); `saves/prefs.txt` keeps units, picture settings, chart scales and the randomness, radio level and climb ability that the New game form starts with.
-* 5 m imagery that arrives while you drive: the game owns a *view* of the tiles (`ctx::TileSet`): a ground is built from the tiles the running game
-  has taken in, not from whatever is in the folder, so a tile that another thread or program finishes never changes a ground that is already
-  built. `take_in` adds the tiles that are ready and within 30 km, and remembers where the rover was; the terrain blends such a tile in by distance
-  from that place (nothing within 50 m, all of it from 150 m), because the imagery sets the surface class, the albedo, the thermal inertia, the
-  rocks and the dunes. `Game::manage_rebase` builds the new ground in the background and puts it in use only when the rover is still near the place it was
-  built for. The store's jobs (`ensure`, `ensure_first`, `prioritize`) are shared by every caller, one download and conversion at a time process-wide, with the
+* 5 m imagery that arrives while you drive: every game owns its tiles (`ctx::GameTiles`, made by `begin` for a new game or `resume` for a
+  saved one), and a ground is built from a *view* of them (`ctx::TileSet`: the tiles and where each arrival counts from), not from whatever is in
+  the folder, so a tile that another thread or program finishes never changes a ground that is already built, and a game being prepared (or left
+  half-prepared) never touches the tiles of the game that runs. `take_in` adds the tiles that are ready and within 30 km, and remembers where the
+  rover was; the terrain blends such a tile in by distance from that place (nothing within 50 m, all of it from 150 m), because the imagery sets the
+  surface class, the albedo, the thermal inertia, the rocks and the dunes. `Game::manage_rebase` builds the new ground in the background and never
+  puts in use one with a tile the ground under the rover lacks unless that tile counts from where the rover is (`reanchor` moves it there); the
+  ground the simulation builds by itself (after a blackout) does the same through `GameTiles::view_at`. A save (version 7) records the tiles of the
+  ground under the rover and their places. The store's jobs (`ensure`, `ensure_first`, `prioritize`) are shared by every caller, one download and conversion at a time process-wide, with the
   tile under the rover first. Tests: `src/game/ctx_flow.rs` plays the real game loop against a download fixture (cached tile, arrival while driving, a standing
   rover, failure and retry, slow conversion, offline, back and forth, a four-tile junction, the antimeridian, pause, leaving / saving / loading, quitting in
-  each stage, the guard that rebuilds the ground, a rebuild that fails and is asked for again) and against the real data of this computer where it is there (`real_tiles_...`; the tile of Meridiani Planum is read through the store in `src/ctx.rs`).
+  each stage, the guard that rebuilds the ground, stale grounds while the rover turns and brakes, saves made before and after an arrival, preparing
+  and leaving another game at every step, a rebuild that fails and is asked for again) and against the real data of this computer where it is there (`real_tiles_...`; the tile of Meridiani Planum is read through the store in `src/ctx.rs`).
 * The data sets: a raster stored as JPEG XL is a folder of parts (`NAME.jxlset/`, see Data); `geo::GeoRaster` reads either the GeoTIFF or the set
   (a complete set is preferred), `mosaic::Mosaic` decodes the parts a window needs with a cache that holds at least one row of parts (so a window that wraps round
   the planet at a pole decodes each part once), and `convert` makes and proves the sets.

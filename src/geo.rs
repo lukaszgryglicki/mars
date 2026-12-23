@@ -202,11 +202,22 @@ impl GeoRaster {
     }
 
     fn value(&self, bytes: &[u8], idx: usize, plane: usize) -> f32 {
+        let v = self.stored(bytes, idx, plane);
+        match self.nodata {
+            // a pixel of several bands (the colour mosaic) has no data only where all of them hold the no-data value: one
+            // black band of a pixel is part of its colour (and lossy coding makes a few near-black ones exactly black)
+            Some(nd) if v == nd && (0..self.planes).all(|p| p == plane || self.stored(bytes, idx, p) == nd) => f32::NAN,
+            _ => v,
+        }
+    }
+
+    /// The sample of a band of a pixel as it is stored.
+    fn stored(&self, bytes: &[u8], idx: usize, plane: usize) -> f32 {
         let bps = self.bits as usize / 8;
         let o = (idx * self.planes + plane) * bps;
         // the samples are in the byte order of the file
         let le = self.little;
-        let v = match (self.bits, self.sample_format) {
+        match (self.bits, self.sample_format) {
             (8, _) => bytes[o] as f32,
             (16, 2) => {
                 let b = [bytes[o], bytes[o + 1]];
@@ -221,10 +232,6 @@ impl GeoRaster {
                 if le { f32::from_le_bytes(b) } else { f32::from_be_bytes(b) }
             }
             _ => f32::NAN,
-        };
-        match self.nodata {
-            Some(nd) if v == nd => f32::NAN,
-            _ => v,
         }
     }
 
@@ -612,6 +619,37 @@ pub(crate) mod tests {
             assert_eq!(raster.unwrap().sample(0.0, 0.0).unwrap()[0], 200.0);
             std::fs::remove_file(path).ok();
         }
+    }
+
+    #[test]
+    fn a_colour_pixel_lacks_data_only_where_all_its_bands_are_the_no_data_value() {
+        // the colour mosaic (no data = 0) as 64 by 32 pixels of one colour, with a few whose blue is black and one that is
+        // black in every band
+        let (w, h) = (64usize, 32usize);
+        let mut data = [100u8, 60, 40].repeat(w * h);
+        for k in [5 * w + 3, 20 * w + 40, 20 * w + 41] {
+            data[3 * k + 2] = 0;
+        }
+        let hole = 10 * w + 50;
+        data[3 * hole..3 * hole + 3].copy_from_slice(&[0, 0, 0]);
+        let path = std::env::temp_dir().join(format!("marsrover_geo_{}_{}_bands.tif", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        write_global_raster(&path, (w, h), 8, 3, &data);
+        let mut r = GeoRaster::open(&path, 0.0).unwrap();
+        r.nodata = Some(0.0);
+        // the overview's cells of 16 by 16 pixels: each holds the mean of its pixels in every band, the black blues counted
+        // and the pixel without data left out
+        let g = r.resample(-180.0, 90.0, -90.0, 90.0, 4, 2).unwrap();
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        assert!(g[0].iter().all(|&v| near(v, 100.0)) && g[1].iter().all(|&v| near(v, 60.0)), "{:?}", g);
+        // cell 4 is the north-west one (rows from the south), cell 2 the third from the west in the south
+        let blue: Vec<f32> = (0..8).map(|k| if k == 4 { 40.0 * 255.0 / 256.0 } else if k == 2 { 40.0 * 254.0 / 256.0 } else { 40.0 }).collect();
+        assert!((0..8).all(|k| near(g[2][k], blue[k])), "blue {:?}, not {:?}", g[2], blue);
+        // a pixel's own sample: a black blue is a value, a pixel black in every band has none
+        let one = r.resample_px(3.0, 1.0, 5.0, 1.0, 1, 1).unwrap();
+        assert_eq!((one[0][0], one[1][0], one[2][0]), (100.0, 60.0, 0.0));
+        let none = r.resample_px(50.0, 1.0, 10.0, 1.0, 1, 1).unwrap();
+        assert!(none.iter().all(|p| p[0].is_nan()), "{:?}", none);
+        std::fs::remove_file(path).ok();
     }
 
     #[test]

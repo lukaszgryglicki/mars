@@ -11,7 +11,10 @@ use std::time::UNIX_EPOCH;
 pub const NX: usize = 2880;
 pub const NY: usize = 1440;
 const D: f64 = 360.0 / NX as f64;
-const MAGIC: &[u8; 8] = b"MARSOVW2";
+const MAGIC: &[u8; 8] = b"MARSOVW3";
+/// The second version: the same as the third, but its colour was read with every black band taken for no data, which
+/// left the cells with one near-black pixel without their blue (black blotches); a map of it with colour is made again.
+const MAGIC_V2: &[u8; 8] = b"MARSOVW2";
 /// The first version of the file: the same without the record of the rasters.
 const MAGIC_V1: &[u8; 8] = b"MARSOVW1";
 const LAYERS: [&str; 4] = ["elevation", "colour", "infrared day", "infrared night"];
@@ -83,6 +86,8 @@ pub struct Overview {
     pub night: Option<Vec<u8>>,
     /// The rasters it was made from; `None` for a cache of the first version, which did not record them.
     pub sources: Option<Sources>,
+    /// Its colour layer was read by the first two versions, which lost the blue of cells (see `MAGIC_V2`).
+    pub old_colour: bool,
 }
 
 pub fn path(data: &Path) -> PathBuf {
@@ -104,7 +109,7 @@ fn join_thread<T>(h: std::thread::ScopedJoinHandle<'_, io::Result<T>>) -> io::Re
 impl Overview {
     pub fn from_parts(dem: Vec<i16>, rgb: Option<Vec<u8>>, day: Option<Vec<u8>>, night: Option<Vec<u8>>) -> Overview {
         assert_eq!(dem.len(), NX * NY);
-        Overview { dem, rgb, day, night, sources: None }
+        Overview { dem, rgb, day, night, sources: None, old_colour: false }
     }
 
     /// Reads the rasters (a few minutes the first time, they are read through once each, in parallel).
@@ -152,7 +157,7 @@ impl Overview {
             out
         });
         let gray = |p: Option<Vec<Vec<f32>>>| p.map(|p| p[0].iter().map(|v| clamp_u8(*v)).collect::<Vec<u8>>());
-        Ok(Overview { dem, rgb, day: gray(day?), night: gray(night?), sources: Some(sources) })
+        Ok(Overview { dem, rgb, day: gray(day?), night: gray(night?), sources: Some(sources), old_colour: false })
     }
 
     /// Written whole to a file of its own and renamed over the cache, so the cache is either the old map or the new one
@@ -189,7 +194,8 @@ impl Overview {
     pub fn load(file: &Path) -> io::Result<Overview> {
         let b = std::fs::read(file)?;
         let bad = || io::Error::new(io::ErrorKind::InvalidData, "overview file is damaged");
-        let v2 = b.len() >= 8 && &b[..8] == MAGIC;
+        let v3 = b.len() >= 8 && &b[..8] == MAGIC;
+        let v2 = v3 || (b.len() >= 8 && &b[..8] == MAGIC_V2);
         if b.len() < 21 || !(v2 || &b[..8] == MAGIC_V1) || u32::from_le_bytes(b[8..12].try_into().unwrap()) as usize != NX || u32::from_le_bytes(b[12..16].try_into().unwrap()) as usize != NY {
             return Err(bad());
         }
@@ -223,12 +229,12 @@ impl Overview {
         let rgb = take(has_rgb, 3 * n);
         let day = take(has_day, n);
         let night = take(has_night, n);
-        Ok(Overview { dem, rgb, day, night, sources })
+        Ok(Overview { dem, rgb, day, night, sources, old_colour: has_rgb && !v3 })
     }
 
     /// Why this map, read from `file`, is not made from the rasters `now` (`None` when it is).
     fn out_of_date(&self, now: &Sources, file: &Path) -> Option<String> {
-        let changed = match &self.sources {
+        let mut changed = match &self.sources {
             Some(was) => now.changed_from(was),
             None => {
                 // a first-version file did not record its rasters: it passes while it has the layers there are rasters for
@@ -238,6 +244,9 @@ impl Overview {
                 (0..4).filter(|&k| has[k] != now.0[k].is_some() || matches!((now.0[k], made), (Some((_, s, n)), Some(m)) if (s, n) > m)).map(|k| LAYERS[k]).collect()
             }
         };
+        if self.old_colour && !changed.contains(&LAYERS[1]) {
+            changed.push(LAYERS[1]);
+        }
         (!changed.is_empty()).then(|| format!("changed since it was made: {}", changed.join(", ")))
     }
 
@@ -401,7 +410,7 @@ mod tests {
         let back = Overview::load(&file).unwrap();
         assert_eq!((back.sources, &back.dem, &back.day), (Some(record), &o.dem, &o.day));
         let good = std::fs::read(&file).unwrap();
-        assert_eq!(&good[..8], b"MARSOVW2");
+        assert_eq!(&good[..8], b"MARSOVW3");
         // the record of the colour raster at byte 19 + 21: claiming a raster that the file has no layer of, or not a flag
         // at all, the elevation raster missing, the record cut short: none of that is a cache that can be used
         for (at, value) in [(19 + 21, 1u8), (19 + 21, 2), (19, 0), (19 + 2 * 21, 0)] {
@@ -620,6 +629,31 @@ mod tests {
     }
 
     #[test]
+    fn a_cache_whose_colour_an_older_version_read_is_made_again_and_one_without_colour_is_kept() {
+        let as_v2 = |f: &Folder| {
+            let mut bytes = std::fs::read(f.cache()).unwrap();
+            assert_eq!(&bytes[..8], b"MARSOVW3");
+            bytes[..8].copy_from_slice(b"MARSOVW2");
+            std::fs::write(f.cache(), bytes).unwrap();
+        };
+        let f = Folder::new("v2_colour");
+        f.elevation(100).colour([10, 20, 30]).day(77);
+        f.start(false);
+        as_v2(&f);
+        let (o, origin) = f.start(false);
+        let why = rebuilt(origin);
+        assert!(why.contains("colour") && !why.contains("infrared") && !why.contains("elevation"), "{}", why);
+        assert_eq!(o.rgb.as_deref(), Some(&[10u8, 20, 30].repeat(NX * NY)[..]));
+        assert_eq!(f.start(false).1, Origin::Cached, "the map made again is the third version");
+
+        let g = Folder::new("v2_plain");
+        g.elevation(100).day(77);
+        g.start(false);
+        as_v2(&g);
+        assert_eq!(g.start(false).1, Origin::Cached, "no colour, nothing read wrong");
+    }
+
+    #[test]
     fn a_rebuild_can_be_asked_for_when_the_cache_is_current() {
         let f = Folder::new("asked_for");
         f.elevation(100).day(77);
@@ -652,7 +686,7 @@ mod tests {
         let (o, origin) = f.start(false);
         assert!(rebuilt(origin).contains("infrared day"));
         assert!(o.day.unwrap().iter().all(|&v| v == 77));
-        assert_eq!(&std::fs::read(f.cache()).unwrap()[..8], b"MARSOVW2", "and the new cache records its rasters");
+        assert_eq!(&std::fs::read(f.cache()).unwrap()[..8], b"MARSOVW3", "and the new cache records its rasters");
 
         // a first-version cache that lacks a layer there is a raster for (older than the cache, so only the layers differ):
         // the case of the audit, with a file of the first version

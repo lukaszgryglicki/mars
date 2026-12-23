@@ -83,6 +83,15 @@ impl YAxis {
         self.zero_line
     }
 
+    /// Decimals of the grid labels of a linear axis (none for a log axis): a reading shown beside it needs at least these.
+    pub fn label_decimals(&self) -> usize {
+        if self.log {
+            0
+        } else {
+            (-self.step.log10().floor()).clamp(0.0, 8.0) as usize
+        }
+    }
+
     /// Where a reading is on the axis: 0 at the bottom, 1 at the top. A reading that is not positive is at the bottom of a log axis.
     pub fn frac(&self, v: f64) -> f64 {
         if !self.log {
@@ -211,6 +220,11 @@ fn latest_text(axis: Option<&AxisUnit>, v: f64, decimals: usize, unit: &str) -> 
     format!("{} {}", fmt_tick(v, 10f64.powi(-(decimals as i32))), unit)
 }
 
+/// Decimals of the "latest" readout: the channel's own, or more when the grid labels beside it have more.
+fn latest_decimals(decimals: usize, yax: &YAxis) -> usize {
+    decimals.max(yax.label_decimals())
+}
+
 pub fn fmt_tick(v: f64, step: f64) -> String {
     let dec = (-step.log10().floor()).clamp(0.0, 8.0) as usize;
     let v = if v.abs() < step * 1e-6 { 0.0 } else { v };
@@ -219,7 +233,7 @@ pub fn fmt_tick(v: f64, step: f64) -> String {
 
 /// The time span shown: (start, end) in seconds, and the span of all samples.
 pub fn visible_span(g: &Game) -> Option<(f64, f64, f64, f64)> {
-    let h = g.sim.history_visible();
+    let h = g.history();
     let (first, last) = (h.first()?.t, h.last()?.t);
     let w = g.chart.window_s(last - first);
     let back = g.chart.back_s.clamp(0.0, (last - first - w).max(0.0));
@@ -229,7 +243,7 @@ pub fn visible_span(g: &Game) -> Option<(f64, f64, f64, f64)> {
 
 /// The length of the whole history of the readings Earth has, seconds (0 before the first reading).
 pub fn history_s(g: &Game) -> f64 {
-    let h = g.sim.history_visible();
+    let h = g.history();
     match (h.first(), h.last()) {
         (Some(a), Some(b)) => b.t - a.t,
         _ => 0.0,
@@ -238,7 +252,7 @@ pub fn history_s(g: &Game) -> f64 {
 
 /// (time, SI value) pairs of a channel inside a time span.
 pub fn samples(g: &Game, ch: usize, t0: f64, t1: f64) -> Vec<(f64, f64)> {
-    let h = g.sim.history_visible();
+    let h = g.history();
     let a = h.partition_point(|s| s.t < t0);
     let b = h.partition_point(|s| s.t <= t1);
     h[a..b].iter().map(|s| (s.t, s.v[ch] as f64)).collect()
@@ -247,7 +261,7 @@ pub fn samples(g: &Game, ch: usize, t0: f64, t1: f64) -> Vec<(f64, f64)> {
 pub fn charts(d: &mut Draw, g: &mut Game) {
     let c = &mut *d.c;
     c.fill_rect(0, CONTENT_Y, W as i32, CONTENT_H, pal::BG);
-    panel(c, LIST, "CHANNELS");
+    panel(c, LIST, &format!("{} CHANNELS", g.vehicle.short()));
     for (i, channel) in CHANNELS.iter().enumerate().take(NCH) {
         let y = LIST.y + 8 + i as i32 * 14;
         let r = Rect::new(LIST.x + 2, y - 1, LIST.w - 4, 14);
@@ -259,7 +273,7 @@ pub fn charts(d: &mut Draw, g: &mut Game) {
     }
     let sel = g.chart.sel.min(NCH - 1);
     let def = &CHANNELS[sel];
-    if let Some(newest) = g.sim.history_visible().last().map(|s| s.t) {
+    if let Some(newest) = g.history().last().map(|s| s.t) {
         // a scrolled-back window stays on the same moments while new samples arrive
         if g.chart.back_s > 0.0 && g.chart.last_seen > 0.0 && newest > g.chart.last_seen {
             g.chart.back_s += newest - g.chart.last_seen;
@@ -283,8 +297,6 @@ pub fn charts(d: &mut Draw, g: &mut Game) {
     let vals: Vec<(f64, f64)> = pts.iter().map(|p| (p.0, conv(p.1))).filter(|p| p.1.is_finite()).collect();
 
     big(c, LIST.right() + 14, CONTENT_Y + 6, def.name, pal::AMBER, 1, Align::Left);
-    let now_text = vals.last().map_or("-".to_string(), |p| latest_text(axis.as_ref(), p.1, def.decimals, &unit));
-    txt_r(c, W as i32 - 8, CONTENT_Y + 10, &format!("latest {}", now_text), pal::TEXT);
 
     let (mut lo, mut hi) = vals.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.1), b.max(p.1)));
     if vals.is_empty() {
@@ -294,6 +306,9 @@ pub fn charts(d: &mut Draw, g: &mut Game) {
     // a log scale that was asked for and has nothing positive to show is a linear one, and says so
     let log_axis = if want_log { YAxis::log(&vals.iter().map(|p| p.1).collect::<Vec<_>>()) } else { None };
     let yax = log_axis.unwrap_or_else(|| YAxis::linear(lo, hi));
+    // the latest reading is never rounder than the grid labels beside it (a reading that changes slowly, like the RTG's)
+    let now_text = vals.last().map_or("-".to_string(), |p| latest_text(axis.as_ref(), p.1, latest_decimals(def.decimals, &yax), &unit));
+    txt_r(c, W as i32 - 8, CONTENT_Y + 10, &format!("latest {}", now_text), pal::TEXT);
     if want_log {
         let (note, colour) = if yax.is_log() { (if yax.has_zero_line() { "LOG SCALE, 0 on the bottom line" } else { "LOG SCALE" }, pal::CYAN) } else { ("LOG SCALE: no positive reading here", pal::AMBER) };
         txt(c, LIST.right() + 14 + def.name.chars().count() as i32 * 10 + 14, CONTENT_Y + 10, note, colour);
@@ -498,6 +513,24 @@ mod tests {
         assert_eq!(latest_text(Some(&ax), ax.apply(0.0), 1, ""), "flat");
         assert_eq!(latest_text(Some(&ax), ax.apply(10.0), 1, ""), "5.7 ");
         assert_eq!(latest_text(None, 2.5, 1, "m"), "2.5 m");
+    }
+
+    #[test]
+    fn the_latest_reading_is_never_rounder_than_the_grid_labels_beside_it() {
+        use crate::telemetry::{ch, CHANNELS};
+        use crate::units::{Quantity, Units};
+        // a day of the RTG output: it falls by about a watt, which the grid shows in the fourth decimal of a kilowatt
+        let m = Units::new();
+        let ax = m.axis(Quantity::Power, 51_999.08);
+        let (lo, hi) = (ax.apply(51_997.91), ax.apply(51_999.08));
+        let yax = YAxis::linear(lo, hi);
+        assert_eq!(yax.label_decimals(), 4);
+        let dec = latest_decimals(CHANNELS[ch::POWER_RTG].decimals, &yax);
+        assert_eq!(latest_text(Some(&ax), lo, dec, &ax.symbol), "51.9979 kW", "not 52.0 kW");
+        assert_ne!(latest_text(Some(&ax), lo, dec, &ax.symbol), latest_text(Some(&ax), hi, dec, &ax.symbol));
+        // a reading that spans much more keeps its own decimals, and a log axis adds none
+        assert_eq!(latest_decimals(CHANNELS[ch::PRESSURE].decimals, &YAxis::linear(600.0, 700.0)), CHANNELS[ch::PRESSURE].decimals);
+        assert_eq!(latest_decimals(1, &YAxis::log(&[1e-3, 1.0]).unwrap()), 1);
     }
 
     #[test]

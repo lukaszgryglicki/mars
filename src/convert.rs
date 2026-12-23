@@ -129,6 +129,21 @@ impl TiffSource {
         if t.model_transform {
             return Err(unsupported("a GeoTIFF placed by a model transformation (a set keeps a pixel scale and a tie point, nothing else)"));
         }
+        // a set holds one picture of plain samples: what the file says beyond that would be lost
+        if t.more_images {
+            return Err(unsupported("a TIFF of more than one image (further pages or sub-images): a set holds the first one only"));
+        }
+        if t.palette || t.photometric == Some(3) {
+            return Err(unsupported("a TIFF whose samples are indexes into a colour map (a set would hold the indexes as grey levels)"));
+        }
+        match t.photometric {
+            None | Some(1) => {}
+            Some(2) if t.samples >= 3 => {}
+            Some(p) => return Err(unsupported(format!("a TIFF of photometric interpretation {} (a set holds grey levels with black at zero, or RGB)", p))),
+        }
+        if t.orientation != 1 {
+            return Err(unsupported(format!("a TIFF of orientation {} (a set holds rows from the top, columns from the left)", t.orientation)));
+        }
         let ok = matches!((t.bits, t.sample_format, t.samples), (8, 1, 1..=4) | (16, 1 | 2, 1));
         if !ok {
             return Err(unsupported(format!("{} bit samples of format {} with {} per pixel cannot be stored exactly", t.bits, t.sample_format, t.samples)));
@@ -179,6 +194,9 @@ impl PngSource {
         let mut decoder = png::Decoder::new(BufReader::new(fs::File::open(path)?));
         decoder.set_transformations(png::Transformations::EXPAND);
         let mut reader = decoder.read_info().map_err(|e| unsupported(format!("not read as a PNG: {}", e)))?;
+        if reader.info().animation_control.is_some() {
+            return Err(unsupported("an animated PNG (APNG): a set holds one picture"));
+        }
         // a palette, a transparent colour and samples of fewer than 8 bits are expanded by the decoder
         let expanded = reader.info().color_type == png::ColorType::Indexed || (reader.info().bit_depth as u8) < 8 || reader.info().trns.is_some();
         if reader.output_buffer_size() as u64 > budget / 2 {
@@ -450,6 +468,8 @@ struct Made {
 /// `make` is given the path its tile is to be written to, a folder for scratch files and the number of threads, and
 /// returns what it proved of the tile; the folder gets its name only after that, as for any set.
 fn one_tile_set(path: &Path, opts: &Options, make: impl FnOnce(&Path, &Path, u8) -> io::Result<Made>) -> io::Result<Summary> {
+    // the file as it is before it is read: a change while the set is made makes the set out of date
+    let original = fs::metadata(path)?;
     let set = mosaic::set_path(path);
     let out = partial_dir(&set);
     let _ = fs::remove_dir_all(&out);
@@ -465,7 +485,8 @@ fn one_tile_set(path: &Path, opts: &Options, make: impl FnOnce(&Path, &Path, u8)
         }
         let index = Index {
             source: path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
-            source_bytes: fs::metadata(path)?.len(),
+            source_bytes: original.len(),
+            source_mtime_ns: mosaic::mtime_ns(&original),
             kind: made.kind,
             distance: shown(made.distance),
             effort: made.effort,
@@ -728,6 +749,7 @@ fn convert_one(path: &Path, policy: Policy, opts: &Options, log: &dyn Fn(&str)) 
         "fits" | "fit" | "fts" => return convert_fits(path, opts, log),
         _ => {}
     }
+    let original = fs::metadata(path)?;
     let source = open_source(path, opts.budget)?;
     if policy.kind == Kind::Lossless && source.expanded() {
         return Err(unsupported("the values of this PNG (a palette, a transparent colour or samples of fewer than 8 bits) would be replaced by the colours and the 8 bit samples that reading it gives"));
@@ -813,7 +835,8 @@ fn convert_one(path: &Path, policy: Policy, opts: &Options, log: &dyn Fn(&str)) 
         let tiles: Vec<Tile> = tiles.into_inner().unwrap_or_else(|e| e.into_inner()).into_iter().collect::<Option<_>>().ok_or_else(|| bad("a tile is missing"))?;
         let mut index = Index {
             source: path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
-            source_bytes: fs::metadata(path)?.len(),
+            source_bytes: original.len(),
+            source_mtime_ns: mosaic::mtime_ns(&original),
             kind: policy.kind,
             distance: shown(policy.distance),
             effort,
@@ -938,21 +961,40 @@ pub fn run(data: &Path, only: &[String], opts: &Options, log: &dyn Fn(&str)) -> 
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let earlier = mosaic::whole_set(&path).filter(|(_, i)| i.verified.as_ref().is_some_and(|v| v.exact || i.kind == Kind::Lossy) && i.source == name && i.source_bytes == size);
         log(&format!("{} ({:.1} MB)", rel, size as f64 / 1e6));
-        let mut status = if let Some((set, index)) = earlier {
-            log("  already converted and proven");
-            if opts.keep_source {
-                Status::Already
-            } else {
+        let known = match earlier {
+            Some(_) if opts.keep_source => {
+                log("  already converted and proven");
+                Some(Status::Already)
+            }
+            Some((set, index)) => {
+                log("  already converted and proven");
                 // the original is about to go: the set is read back against it once more
                 log("  reading the set back against the original before it is deleted");
                 match reverify(&path, &set, &index, opts) {
-                    Ok(_) => Status::Already,
+                    Ok(_) => Some(Status::Already),
                     Err(e) => {
-                        log(&format!("  FAILED: the set of an earlier run does not read back as the original: {} (the original is kept)", e));
-                        Status::Failed(format!("the set of an earlier run does not read back as the original: {}", e))
+                        // the original is the raster: a set that does not give it back must not stand for it any longer
+                        log(&format!("  the set of an earlier run does not read back as the original ({}): it is made again from the original", e));
+                        match fs::remove_dir_all(&set) {
+                            Ok(()) => None,
+                            Err(r) => Some(Status::Failed(format!("the set of an earlier run does not read back as the original ({}), and it could not be removed: {}", e, r))),
+                        }
                     }
                 }
             }
+            None => {
+                // a set of this name that does not stand for the file now there was made from an earlier file: the file is
+                // the raster, and the old set must not come back once the file is gone
+                let set = mosaic::set_path(&path);
+                if Index::read(&set).is_ok_and(|i| i.source == name) {
+                    log("  its set was made from an earlier file of this name: it is made again");
+                    let _ = fs::remove_dir_all(&set);
+                }
+                None
+            }
+        };
+        let mut status = if let Some(known) = known {
+            known
         } else if let Some(owner) = other_owner(&path) {
             log(&format!("  FAILED: its set is the set of {}, whose original may be gone (the original is kept)", owner));
             Status::Failed(format!("its set is the set of {}, which is not replaced", owner))
@@ -1516,18 +1558,25 @@ mod tests {
         let out = run(&dir, &[], &keep, &quiet);
         assert!(matches!(out[0].status, Status::Already) && !out[0].deleted);
         assert_eq!(fs::metadata(mosaic::set_path(&path).join(mosaic::INDEX)).unwrap().modified().unwrap(), stamp);
-        // the original has changed by one sample (the same size): the set does not read back as it, and it is not deleted
+        // the original has changed by one sample, with its size and the time of its last change as they were (a copy that
+        // kept its time): only reading the set back finds it, and the set is made again from the file, which goes only then
         let mut other = data.clone();
         other[w * 20 + 7] ^= 0x55;
+        let made = fs::metadata(&path).unwrap().modified().unwrap();
         fs::write(&path, make_tiff(w, h, 8, 1, &other)).unwrap();
-        let out = run(&dir, &[], &options(500), &quiet);
-        assert!(matches!(&out[0].status, Status::Failed(why) if why.contains("does not read back")) && !out[0].deleted && path.exists(), "{:?}", out[0].status);
-        // as it was, it is read back once more and then deleted
-        fs::write(&path, &tif).unwrap();
+        fs::File::options().write(true).open(&path).unwrap().set_modified(made).unwrap();
+        assert!(mosaic::whole_set(&path).is_some(), "the size and the time tell nothing");
         let lines = Mutex::new(Vec::new());
         let out = run(&dir, &[], &options(500), &|m| lines.lock().unwrap().push(m.to_string()));
-        assert!(matches!(out[0].status, Status::Already) && out[0].deleted && !path.exists());
-        assert!(lines.lock().unwrap().iter().any(|l| l.contains("reading the set back against the original")));
+        assert!(matches!(out[0].status, Status::Converted(_)) && out[0].deleted && !path.exists(), "{:?}", out[0]);
+        assert!(lines.lock().unwrap().iter().any(|l| l.contains("does not read back as the original") && l.contains("made again")));
+        let mut row = vec![0u8; w];
+        Mosaic::open(&mosaic::set_path(&path)).unwrap().read_row(20, 0, w, &mut row).unwrap();
+        assert_eq!(row, other[w * 20..w * 21], "the set gives the changed file");
+        // the same file put back (a new time) is taken for a new download: made again, then deleted
+        put(&dir, "unknown/a.tif", &make_tiff(w, h, 8, 1, &other));
+        let out = run(&dir, &[], &options(500), &quiet);
+        assert!(matches!(out[0].status, Status::Converted(_)) && out[0].deleted && !path.exists(), "a file put back is another file: {:?}", out[0]);
         // nothing is left to convert, and the set is the raster
         assert!(discover(&dir).is_empty() && run(&dir, &[], &options(500), &quiet).is_empty() && mosaic::present(&path));
         // a new download of the same name (another size) is converted again and replaces the set
@@ -1710,7 +1759,8 @@ mod tests {
         assert_eq!((w, h), (61, 47));
         assert!(rows.chunks_exact(4).zip(&samples).all(|(s, want)| u32::from_le_bytes([s[0], s[1], s[2], s[3]]) == *want), "a sample came back changed");
         assert!(Mosaic::open(&set).is_err(), "the game's raster reader does not take floating point samples");
-        // a set that no longer reads back as its original is not trusted: that original stays, the others go
+        // a set that no longer reads back as its original is not trusted: it is made again from that original, which goes
+        // only once the new set is proven
         let tile = dir.join("bodies/venus/uv.jxlset/q.jxl");
         let mut bytes = fs::read(&tile).unwrap();
         let at = bytes.len() * 2 / 3;
@@ -1722,15 +1772,14 @@ mod tests {
         bytes[at..at + 16].iter_mut().for_each(|b| *b ^= 0x55);
         fs::write(&tile, &bytes).unwrap();
         let out = run(&dir, &[], &options(u64::MAX), &quiet);
-        let state: Vec<(String, bool, bool)> = out.iter().map(|o| (o.rel.clone(), matches!(o.status, Status::Failed(_)), o.deleted)).collect();
-        assert_eq!(state, [("bodies/jupiter/opal_x.fits".to_string(), true, false), ("bodies/venus/grey.JPEG".to_string(), false, true), ("bodies/venus/uv.jpg".to_string(), true, false)], "{:?}", out);
-        assert!(dir.join("bodies/jupiter/opal_x.fits").exists() && dir.join("bodies/venus/uv.jpg").exists() && !dir.join("bodies/venus/grey.JPEG").exists());
-        // and the damaged ones are made again from their originals
-        fs::remove_dir_all(dir.join("bodies/venus/uv.jxlset")).unwrap();
-        fs::remove_dir_all(dir.join("bodies/jupiter/opal_x.jxlset")).unwrap();
-        let out = run(&dir, &[], &options(u64::MAX), &quiet);
-        assert!(out.len() == 2 && out.iter().all(|o| o.deleted && summary(o).verified.exact), "{:?}", out);
+        let state: Vec<(String, bool, bool)> = out.iter().map(|o| (o.rel.clone(), matches!(o.status, Status::Converted(_)), o.deleted)).collect();
+        assert_eq!(state, [("bodies/jupiter/opal_x.fits".to_string(), true, true), ("bodies/venus/grey.JPEG".to_string(), false, true), ("bodies/venus/uv.jpg".to_string(), true, true)], "{:?}", out);
+        assert!(out.iter().all(|o| !matches!(&o.status, Status::Converted(s) if !s.verified.exact)), "{:?}", out);
         assert!(discover(&dir).is_empty() && sets(&dir).len() == 3);
+        let (set, _) = mosaic::whole_set(&dir.join("bodies/venus/uv.jpg")).unwrap();
+        let back = dir.join("_work/again.jpg");
+        jxl::decode_to_file(&set.join("q.jxl"), &back, 1).unwrap();
+        assert!(fs::read(&back).unwrap() == rgb, "the set made again gives the picture back");
         fs::remove_dir_all(dir).ok();
     }
 
@@ -1811,19 +1860,30 @@ mod tests {
         assert!(out.len() == 1 && summary(&out[0]).verified.exact && !out[0].deleted, "{:?}", out);
         let header = dir.join("bodies/x/f.jxlset").join(FITS_HEADER);
         assert_eq!(fs::read(&header).unwrap(), fits[..2880]);
-        // a set without its header, or with another one, does not give the file back: the original stays
-        fs::remove_file(&header).unwrap();
-        let out = run(&dir, &[], &options(u64::MAX), &quiet);
-        assert!(out.len() == 1 && matches!(out[0].status, Status::Failed(_)) && !out[0].deleted && path.exists(), "{:?}", out);
-        let mut other = fits[..2880].to_vec();
-        other[5 * 80 + 12] = b'Z';
-        fs::write(&header, &other).unwrap();
-        let out = run(&dir, &[], &options(u64::MAX), &quiet);
-        assert!(out.len() == 1 && matches!(out[0].status, Status::Failed(_)) && !out[0].deleted && path.exists(), "{:?}", out);
-        // with its own header the set is proven, and the file goes
-        fs::write(&header, &fits[..2880]).unwrap();
-        let out = run(&dir, &[], &options(u64::MAX), &quiet);
-        assert!(out.len() == 1 && matches!(out[0].status, Status::Already) && out[0].deleted && !path.exists(), "{:?}", out);
+        // a set without its header, or with another one, does not give the file back: it is made again from the original,
+        // with the header of the file, and the file goes only then
+        for damage in 0..2 {
+            if damage == 0 {
+                fs::remove_file(&header).unwrap();
+            } else {
+                let mut other = fits[..2880].to_vec();
+                other[5 * 80 + 12] = b'Z';
+                fs::write(&header, &other).unwrap();
+            }
+            let lines = Mutex::new(Vec::new());
+            let out = run(&dir, &[], &options(u64::MAX), &|m| lines.lock().unwrap().push(m.to_string()));
+            assert!(out.len() == 1 && summary(&out[0]).verified.exact && out[0].deleted && !path.exists(), "{:?}", out);
+            assert!(lines.lock().unwrap().iter().any(|l| l.contains("does not read back as the original")), "the damaged set was found");
+            assert_eq!(fs::read(&header).unwrap(), fits[..2880]);
+            if damage == 0 {
+                // the original back, with the time of the one the set was made from: the set stands for it again
+                let index = Index::read(&mosaic::set_path(&path)).unwrap();
+                put(&dir, "bodies/x/f.fits", &fits);
+                let t = std::time::UNIX_EPOCH + std::time::Duration::from_nanos(index.source_mtime_ns.unwrap());
+                fs::File::options().write(true).open(&path).unwrap().set_modified(t).unwrap();
+                assert!(mosaic::whole_set(&path).is_some());
+            }
+        }
         fs::remove_dir_all(dir).ok();
     }
 
@@ -1875,6 +1935,188 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert!(matches!(&out[0].status, Status::Kept(why) if why.contains("model transformation")) && !out[0].deleted && dir.join("unknown/placed.tif").exists(), "{:?}", out[0]);
         assert!(summary(&out[1]).verified.exact && out[1].deleted, "{:?}", out[1]);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    /// Adds a second page of 8 bit samples `fill` to a little-endian `make_tiff` file of `rows` rows of `row` bytes (a strip a
+    /// row): a copy of its directory that reads its own strips, chained behind the first.
+    fn with_second_page(mut t: Vec<u8>, rows: usize, row: usize, fill: u8) -> Vec<u8> {
+        let ifd = u32::from_le_bytes(t[4..8].try_into().unwrap()) as usize;
+        let n = u16::from_le_bytes(t[ifd..ifd + 2].try_into().unwrap()) as usize;
+        let mut entries = t[ifd + 2..ifd + 2 + n * 12].to_vec();
+        let data = t.len();
+        t.extend(std::iter::repeat_n(fill, rows * row));
+        let offsets = t.len() as u32;
+        for y in 0..rows {
+            t.extend_from_slice(&((data + y * row) as u32).to_le_bytes());
+        }
+        for e in entries.chunks_exact_mut(12) {
+            if u16::from_le_bytes([e[0], e[1]]) == 273 {
+                e[8..12].copy_from_slice(&offsets.to_le_bytes());
+            }
+        }
+        let second = t.len() as u32;
+        t.extend_from_slice(&(n as u16).to_le_bytes());
+        t.extend_from_slice(&entries);
+        t.extend_from_slice(&0u32.to_le_bytes());
+        let next = ifd + 2 + n * 12;
+        t[next..next + 4].copy_from_slice(&second.to_le_bytes());
+        t
+    }
+
+    #[test]
+    fn a_tiff_of_many_pages_and_an_animated_png_are_kept_whole_and_one_page_files_still_convert() {
+        if !tools() {
+            return;
+        }
+        let dir = folder("pages");
+        let plain = make_tiff(8, 8, 8, 1, &[17u8; 64]);
+        let pages = with_second_page(plain.clone(), 8, 8, 203);
+        // the reader sees the first page and that more follow
+        let t = Tiff::open(&put(&dir, "probe/pages.tif", &pages)).unwrap();
+        assert!(t.more_images && t.width == 8 && t.height == 8);
+        let mut row = [0u8; 8];
+        t.read_row(7, 0, 8, &mut row).unwrap();
+        assert_eq!(row, [17u8; 8], "the first page is what is read");
+        assert!(!Tiff::open(&put(&dir, "probe/plain.tif", &plain)).unwrap().more_images);
+        fs::remove_dir_all(dir.join("probe")).unwrap();
+        // sub-images hang off the first directory: a set would drop them as well
+        let first = u32::from_le_bytes(plain[4..8].try_into().unwrap());
+        let sub = with_tag(plain.clone(), 330, 4, 1, first.to_le_bytes().to_vec());
+        let animated = dir.join("bodies/maps/animated.png");
+        fs::create_dir_all(animated.parent().unwrap()).unwrap();
+        {
+            let mut enc = png::Encoder::new(io::BufWriter::new(fs::File::create(&animated).unwrap()), 8, 8);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_animated(2, 0).unwrap();
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[17u8; 64]).unwrap();
+            w.write_image_data(&[203u8; 64]).unwrap();
+        }
+        let kept: Vec<(&str, Vec<u8>)> = vec![
+            ("bodies/maps/pages.tif", pages.clone()),
+            ("unknown/pages.tif", pages),
+            ("unknown/subimages.tif", sub),
+            ("bodies/maps/animated.png", fs::read(&animated).unwrap()),
+        ];
+        for (rel, bytes) in &kept {
+            put(&dir, rel, bytes);
+        }
+        put(&dir, "bodies/maps/plain.tif", &plain);
+        write_png(&dir.join("bodies/maps/still.png"), (8, 8), png::ColorType::Grayscale, png::BitDepth::Eight, &[17u8; 64]);
+        let out = run(&dir, &[], &options(u64::MAX), &quiet);
+        assert_eq!(out.len(), 6, "{:?}", out);
+        for o in &out {
+            match kept.iter().find(|(rel, _)| *rel == o.rel) {
+                Some((_, bytes)) => {
+                    let why = if o.rel.ends_with(".png") { "animated" } else { "more than one image" };
+                    assert!(matches!(&o.status, Status::Kept(w) if w.contains(why)) && !o.deleted, "{}: {:?}", o.rel, o.status);
+                    assert_eq!(&fs::read(dir.join(&o.rel)).unwrap(), bytes, "{}: the original is untouched", o.rel);
+                    assert!(!mosaic::set_path(&dir.join(&o.rel)).exists(), "{}: no set", o.rel);
+                }
+                None => assert!(matches!(o.status, Status::Converted(_)) && o.deleted, "{}: {:?}", o.rel, o.status),
+            }
+        }
+        assert_eq!(sets(&dir), ["bodies/maps/plain.jxlset", "bodies/maps/still.jxlset"]);
+        // a later run keeps them the same way
+        let again = run(&dir, &[], &options(u64::MAX), &quiet);
+        assert!(again.iter().filter(|o| kept.iter().any(|(rel, _)| *rel == o.rel)).all(|o| matches!(o.status, Status::Kept(_)) && !o.deleted), "{:?}", again);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_tiff_of_palette_indexes_or_of_another_colour_meaning_is_kept_and_grey_and_rgb_ones_convert() {
+        if !tools() {
+            return;
+        }
+        let dir = folder("photometric");
+        let indexes: Vec<u8> = (0..64).map(|i| (i / 16) as u8).collect();
+        let short = |v: u16| v.to_le_bytes().to_vec();
+        // red, green, blue and yellow for the indexes 0 to 3, 16 bit levels in three planes of 256
+        let mut map = vec![0u16; 768];
+        for (i, (r, g, b)) in [(65535u16, 0u16, 0u16), (0, 65535, 0), (0, 0, 65535), (65535, 65535, 0)].into_iter().enumerate() {
+            (map[i], map[256 + i], map[512 + i]) = (r, g, b);
+        }
+        let colours: Vec<u8> = map.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let palette = with_tag(with_tag(make_tiff(8, 8, 8, 1, &indexes), 262, 3, 1, short(3)), 320, 3, 768, colours);
+        let white_is_zero = with_tag(make_tiff(8, 8, 8, 1, &indexes), 262, 3, 1, short(0));
+        let flipped = with_tag(make_tiff(8, 8, 8, 1, &indexes), 274, 3, 1, short(4));
+        let kept: Vec<(&str, Vec<u8>, &str)> = vec![
+            ("bodies/maps/palette.tif", palette.clone(), "colour map"),
+            ("unknown/classes.tif", palette, "colour map"),
+            ("bodies/maps/negative.tif", white_is_zero, "photometric interpretation 0"),
+            ("bodies/maps/flipped.tif", flipped, "orientation 4"),
+        ];
+        for (rel, bytes, _) in &kept {
+            put(&dir, rel, bytes);
+        }
+        let rgb: Vec<u8> = (0..64).flat_map(|i| [(i % 8 * 24) as u8, (i / 8 * 24) as u8, 120]).collect();
+        put(&dir, "bodies/maps/grey.tif", &with_tag(make_tiff(8, 8, 8, 1, &indexes), 262, 3, 1, short(1)));
+        put(&dir, "bodies/maps/rgb.tif", &with_tag(make_tiff(8, 8, 8, 3, &rgb), 262, 3, 1, short(2)));
+        let out = run(&dir, &[], &options(u64::MAX), &quiet);
+        assert_eq!(out.len(), 6, "{:?}", out);
+        for o in &out {
+            match kept.iter().find(|(rel, _, _)| *rel == o.rel) {
+                Some((_, bytes, why)) => {
+                    assert!(matches!(&o.status, Status::Kept(w) if w.contains(why)) && !o.deleted, "{}: {:?}", o.rel, o.status);
+                    assert_eq!(&fs::read(dir.join(&o.rel)).unwrap(), bytes, "{}: the original is untouched", o.rel);
+                }
+                None => assert!(matches!(o.status, Status::Converted(_)) && o.deleted, "{}: {:?}", o.rel, o.status),
+            }
+        }
+        assert_eq!(sets(&dir), ["bodies/maps/grey.jxlset", "bodies/maps/rgb.jxlset"]);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn an_original_replaced_by_one_of_the_same_length_is_the_raster_and_its_set_is_made_again() {
+        if !tools() {
+            return;
+        }
+        let dir = folder("samelength");
+        let path = dir.join(DEM_FILE);
+        let write = |v: i16, secs: u64| {
+            let heights: Vec<u8> = (0..72 * 36).flat_map(|_| v.to_le_bytes()).collect();
+            write_global_raster(&path, (72, 36), 16, 1, &heights);
+            fs::File::options().write(true).open(&path).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)).unwrap();
+        };
+        let height = || GeoRaster::open(&path, 0.0).unwrap().sample(0.0, 0.0).unwrap()[0];
+        let stamp = || crate::overview::Sources::of(&crate::geo::Geo::open(&dir));
+        let index_time = || fs::metadata(mosaic::set_path(&path).join(mosaic::INDEX)).unwrap().modified().unwrap();
+        let keep = Options { keep_source: true, ..options(u64::MAX) };
+        write(100, 1_600_000_000);
+        let out = run(&dir, &[], &keep, &quiet);
+        assert!(summary(&out[0]).verified.exact && !out[0].deleted, "{:?}", out);
+        assert_eq!(height(), 100.0);
+        let first = stamp();
+        // replaced by a file of the same length, a second later: the file is the raster, and the map of the planet sees it
+        let length = fs::metadata(&path).unwrap().len();
+        write(200, 1_600_000_001);
+        assert_eq!(fs::metadata(&path).unwrap().len(), length);
+        assert!(mosaic::whole_set(&path).is_none(), "the set is of the file before");
+        assert_eq!(height(), 200.0, "the game reads the new file");
+        assert_ne!(stamp(), first);
+        // a run that keeps the originals makes the set again, and a run with nothing changed uses it as it is
+        let out = run(&dir, &[], &keep, &quiet);
+        assert!(matches!(out[0].status, Status::Converted(_)) && !out[0].deleted, "{:?}", out[0]);
+        assert!(mosaic::whole_set(&path).is_some());
+        assert_eq!(height(), 200.0);
+        let (made, stamped) = (index_time(), stamp());
+        let out = run(&dir, &[], &keep, &quiet);
+        assert!(matches!(out[0].status, Status::Already) && !out[0].deleted, "{:?}", out[0]);
+        assert_eq!((index_time(), stamp()), (made, stamped));
+        // the original goes; a file of the same length put back later is the raster again, until its own set is made
+        let out = run(&dir, &[], &options(u64::MAX), &quiet);
+        assert!(matches!(out[0].status, Status::Already) && out[0].deleted && !path.exists(), "{:?}", out[0]);
+        assert_eq!(height(), 200.0, "the set stands for the deleted file");
+        let gone = stamp();
+        write(300, 1_600_000_002);
+        assert_eq!(height(), 300.0);
+        assert_ne!(stamp(), gone);
+        let out = run(&dir, &[], &options(u64::MAX), &quiet);
+        assert!(matches!(out[0].status, Status::Converted(_)) && out[0].deleted && !path.exists(), "{:?}", out[0]);
+        assert_eq!(height(), 300.0);
         fs::remove_dir_all(dir).ok();
     }
 }

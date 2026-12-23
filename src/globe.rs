@@ -264,6 +264,51 @@ pub fn paint(g: &Globe, buf: &mut [Rgb], proj: &Projector, look: &Look) {
     });
 }
 
+/// Marks the pixels of `near` (one for each pixel of the picture) that the disc of a body covers, its ellipsoid as the
+/// active views draw it (more than half of the pixel in `paint`; its rings are left out), with its distance (m), where
+/// nothing nearer is marked.
+pub fn mark_disc(g: &Globe, near: &mut [f32], proj: &Projector) {
+    let Some((cx, cy)) = proj.project(g.dir) else { return };
+    let Some((x0, x1, y0, y1)) = clip(proj, cx, cy, g.px_radius(proj) + 2.0) else { return };
+    let axes = g.body.axes_km();
+    let m = g.to_body;
+    let scaled = |v: V3| V3::new(v.x / axes[0], v.y / axes[1], v.z / axes[2]);
+    let vs = scaled(m.mulv(-g.dir));
+    let aa = vs.dot(vs);
+    let dist = (g.dist_km * 1000.0) as f32;
+    for j in y0..y1 {
+        for i in x0..x1 {
+            let p = proj.dir(i as f64 + 0.5, j as f64 + 0.5);
+            let qs = scaled(m.mulv((p - g.dir * p.dot(g.dir)) * g.dist_km));
+            let (bb, cc) = (qs.dot(vs), qs.dot(qs) - 1.0);
+            let k = j * proj.w + i;
+            if bb * bb - aa * cc > 0.0 && dist < near[k] {
+                near[k] = dist;
+            }
+        }
+    }
+}
+
+/// The bodies whose discs a 3D elevation picture shows in the colours of their heights, with the heights (m) those colours
+/// are spread over (the ends of the map of each, `paint_active`): a disc counts where a pixel of it is of the sky in `depth`
+/// (no ground and no object in front of it) and no nearer disc covers it. The Sun and a body without a map of its relief
+/// have one plain colour and no scale.
+pub fn elevation_scales(globes: &[&Globe], proj: &Projector, lib: &Library, depth: &[f32]) -> Vec<(&'static str, (f32, f32))> {
+    let mut near = vec![f32::INFINITY; depth.len()];
+    for g in globes {
+        mark_disc(g, &mut near, proj);
+    }
+    globes
+        .iter()
+        .filter(|g| g.body != Body::Sun)
+        .filter_map(|g| {
+            let m = lib.meta(g.body, Band::Elev)?;
+            let d = (g.dist_km * 1000.0) as f32;
+            near.iter().zip(depth).any(|(&n, &z)| n == d && z.is_infinite()).then_some((g.name, (m.kmin, m.kmax)))
+        })
+        .collect()
+}
+
 /// The Sun with its picture: the disc of the Sun in the band of the camera (the same limb darkening as the plain disc
 /// of the sky model), turned so that the solar north is up as it is in the picture. `l0` is the mean radiance of the
 /// disc, `colour` the colour of its light.

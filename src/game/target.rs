@@ -236,7 +236,7 @@ impl Game {
                 let (cx, cy) = world.to_xy(p.lon, p.lat);
                 let (px, py) = world.to_xy(lon, lat);
                 let h = if self.terrain.levels.iter().any(|l| l.covers(px, py)) { self.terrain.height(px, py) as f64 } else { h_m };
-                let rel = V3::new(px - cx, py - cy, h - (self.terrain.height(cx, cy) as f64 + EYE_M));
+                let rel = V3::new(px - cx, py - cy, h - (self.terrain.height(cx, cy) as f64 + self.eye_m()));
                 // the camera stands on the target: it keeps looking where it looks
                 if rel.norm() < 0.5 {
                     return Ok((self.cam.frame().0, false));

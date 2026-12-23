@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Height of the camera mast above the ground, metres.
+/// Height of the cameras above the ground with the camera mast down, metres (the mast lifts them higher: `Game::eye_m`).
 pub const EYE_M: f64 = 2.0;
 /// How far a camera-direction waypoint goes (cycled with a key).
 pub const AHEAD_M: [f64; 6] = [30.0, 100.0, 300.0, 1000.0, 3000.0, 10_000.0];
@@ -116,6 +116,9 @@ pub struct CameraView {
     pub body: &'static str,
     /// How far down the camera turns, degrees: the rover's mast camera 45 below the horizon, an orbiter's straight down.
     pub el_min: f64,
+    /// Two exposures in one picture (`render::Settings::two_exposures`): on at first for the orbiters, whose sky goes black
+    /// as soon as some of lit Mars is in the picture, off for the rover; X switches it.
+    pub two_exposures: bool,
     /// How far the picture is turned about the line of sight, degrees (`Projector::rolled`): always 0 on the rover, whose
     /// camera turns about the vertical and tilts; an orbiter's camera turns freely (`look`), and what it does to the
     /// picture is kept here.
@@ -123,9 +126,11 @@ pub struct CameraView {
 }
 
 impl CameraView {
-    /// A hundredth of a degree is a telescope: Earth, Jupiter and Deimos show as discs (the ground is only magnified: the
-    /// terrain has nothing finer than its 12 cm cells); 180 degrees is a fish-eye that shows the whole sky down to the horizon.
-    pub const FOV_MIN: f64 = 0.01;
+    /// One second of arc is the telescope at its longest: from Mars the planets (Neptune 2.2" at the least) and the large moons
+    /// (Ganymede 1.1 to 2.1", Titan 0.6 to 1.0") fill the picture, while Pluto, the moons of Uranus and the asteroids stay
+    /// smaller than the view even at 1" (where the maps run out of detail the picture is only magnified: the terrain has
+    /// nothing finer than its 12 cm cells); 180 degrees is a fish-eye that shows the whole sky down to the horizon.
+    pub const FOV_MIN: f64 = 1.0 / 3600.0;
     pub const FOV_MAX: f64 = 180.0;
     pub const EL_MAX: f64 = 90.0;
     pub const EL_MIN: f64 = -45.0;
@@ -133,28 +138,21 @@ impl CameraView {
     pub const ORBIT_FOV: f64 = 40.0;
 
     pub fn new(heading: f64) -> CameraView {
-        CameraView { az: heading, el: 0.0, fov: 70.0, mode: CamMode::Visible, ahead: 1, labels: false, body: "", el_min: Self::EL_MIN, roll: 0.0 }
+        CameraView { az: heading, el: 0.0, fov: 70.0, mode: CamMode::Visible, ahead: 1, labels: false, body: "", el_min: Self::EL_MIN, roll: 0.0, two_exposures: false }
     }
 
     /// The camera of a relay orbiter: it looks straight down at first, north at the top of the picture, and turns all the way
     /// round.
     pub fn orbiter() -> CameraView {
-        CameraView { az: 0.0, el: -90.0, fov: Self::ORBIT_FOV, el_min: -90.0, ..CameraView::new(0.0) }
+        CameraView { az: 0.0, el: -90.0, fov: Self::ORBIT_FOV, el_min: -90.0, two_exposures: true, ..CameraView::new(0.0) }
     }
 
-    /// The field of view for a readout, with as many decimals as a narrow view needs to be told from the next one.
-    pub fn fov_text(&self) -> String {
-        match self.fov {
-            f if f < 0.1 => format!("{:.3}\u{b0}", f),
-            f if f < 1.0 => format!("{:.2}\u{b0}", f),
-            f if f < 10.0 => format!("{:.1}\u{b0}", f),
-            f => format!("{:.0}\u{b0}", f),
-        }
-    }
-
-    /// Decimals of the degrees of the aim in a readout: a view of a few degrees is aimed in steps of a few thousandths.
+    /// Decimals of the degrees of the aim in a readout: a view of a few degrees is aimed in steps of a few thousandths, one of
+    /// a second of arc (a pixel is 0.0000004 degree) in ten-millionths.
     pub fn aim_decimals(&self) -> usize {
         match self.fov {
+            f if f < 0.001 => 7,
+            f if f < 0.01 => 6,
             f if f < 0.1 => 5,
             f if f < 1.0 => 3,
             f if f < 10.0 => 2,
@@ -359,6 +357,8 @@ pub struct Game {
     dark: bool,
     pub plan: Vec<(f64, f64)>,
     pub speed_kmh: f64,
+    /// The height the next command of the camera mast sends it to, metres.
+    pub mast_m: f64,
     pub cmd_sel: usize,
     pub sens_sel: usize,
     pub chart: ChartState,
@@ -392,6 +392,10 @@ pub struct Game {
     rebase_retry_at: f64,
     prefetch: HashMap<TileId, f64>,
     prefetch_at: f64,
+    /// When the chunks of the 5 m imagery that failed to decode are tried again (`CtxStore::retry_failed`), and how many
+    /// were readable after all when the ground was last asked to be built for them.
+    ctx_retry_at: f64,
+    ctx_recoveries: u64,
     refresh_terrain: bool,
     /// How long the last ground took to build (s): the rover drives on while it is being built.
     build_secs: f64,
@@ -416,8 +420,10 @@ pub struct Game {
 impl Game {
     pub fn new(assets: Arc<Assets>, loaded: Loaded) -> Game {
         let Loaded { sim, terrain, tiles } = loaded;
+        let mast_m = sim.truth_mast().1;
         let heading = sim.view_pose().heading as f64;
         let seed = sim.chaos.seed ^ 0xA070_CA3D;
+        let ctx_recoveries = assets.geo.ctx.recoveries();
         Game {
             assets,
             sim,
@@ -432,6 +438,7 @@ impl Game {
             dark: false,
             plan: Vec::new(),
             speed_kmh: 12.0,
+            mast_m,
             cmd_sel: 0,
             sens_sel: 0,
             chart: ChartState::default(),
@@ -458,6 +465,8 @@ impl Game {
             rebase_retry_at: 0.0,
             prefetch: HashMap::new(),
             prefetch_at: -100.0,
+            ctx_retry_at: crate::ctx::RETRY_DECODE.as_secs_f64(),
+            ctx_recoveries,
             refresh_terrain: false,
             build_secs: BUILD_SECS_GUESS,
             guard_tries: 0,
@@ -562,7 +571,7 @@ impl Game {
         let pose = self.sim.view_pose();
         let world = self.terrain.gen.world;
         let (cx, cy) = world.to_xy(pose.lon, pose.lat);
-        let eye = self.terrain.height(cx, cy) as f64 + EYE_M;
+        let eye = self.terrain.height(cx, cy) as f64 + self.eye_m();
         let horizon = self.sim.mask.clone();
         let mut interests = self.sky_interests();
         let mut machines: Vec<(f64, Interest)> = self
@@ -595,7 +604,7 @@ impl Game {
             }
         }
         interests.extend(near);
-        let (ridge_az, ridge_el) = horizon.el_deg.iter().enumerate().fold((0.0, 0.0), |best, (i, e)| if *e as f64 > best.1 { (i as f64 * 10.0, *e as f64) } else { best });
+        let (ridge_az, ridge_el) = horizon.el_deg.iter().enumerate().fold((0.0, 0.0), |best, (i, e)| if *e as f64 > best.1 { (i as f64 * crate::ground::MASK_STEP_DEG, *e as f64) } else { best });
         if ridge_el > 3.0 {
             interests.push(Interest { name: "the highest ridge".to_string(), az: ridge_az, el: ridge_el, fov: 45.0, weight: 1.5 + (ridge_el / 10.0).min(1.5), sky: false });
         }
@@ -627,7 +636,7 @@ impl Game {
                         // the ground would change under it: it is built again around the place the rover is going to be at.
                         let p = self.sim.truth_pose();
                         let have = self.sim.ground().generator().map(|g| g.tiles.clone());
-                        let arrived: Vec<TileId> = match (ground.generator(), have) {
+                        let arrived: Vec<TileId> = match (ground.generator(), &have) {
                             (Some(new), Some(have)) => new
                                 .tiles
                                 .sorted()
@@ -636,13 +645,24 @@ impl Game {
                                 .collect(),
                             _ => Vec::new(),
                         };
-                        if !arrived.is_empty() {
+                        // a tile both grounds have that counts otherwise where the rover is (the game forgot its arrival
+                        // while the rover was far, and the rover came back): it counts as on the rover's ground again
+                        let changed: Vec<TileId> = match (ground.generator(), &have) {
+                            (Some(new), Some(have)) => new.tiles.blended_otherwise(have, p.lon, p.lat),
+                            _ => Vec::new(),
+                        };
+                        if let (false, Some(have)) = (changed.is_empty(), &have) {
+                            self.tiles.keep_as(have, &changed);
+                        }
+                        if !arrived.is_empty() || !changed.is_empty() {
                             // such a ground is never put in use, however often it comes out so: the rover's ground stays as
                             // it is, and the tile waits for a ground built around where the rover is going to be next (after
                             // a few tries in a row, a little later: the rover turns or stops in ways the guess cannot know)
                             self.guard_tries += 1;
                             let (lon, lat) = destination(p.lon, p.lat, p.heading as f64, p.speed as f64 * self.build_secs);
-                            self.tiles.reanchor(&arrived, lon, lat);
+                            if !arrived.is_empty() {
+                                self.tiles.reanchor(&arrived, lon, lat);
+                            }
                             self.refresh_terrain = true;
                             if self.guard_tries >= GUARD_TRIES_AT_ONCE {
                                 self.rebase_retry_at = self.real_t + (GUARD_WAIT_S * (self.guard_tries + 1 - GUARD_TRIES_AT_ONCE) as f64).min(GUARD_WAIT_MAX_S);
@@ -761,9 +781,27 @@ impl Game {
         let p = self.sim.truth_pose();
         let ctx = self.assets.geo.ctx.clone();
         ctx.notice_arrivals();
+        // chunks that could not be decoded are tried again now and then, but not near the rover: the ground under it stays
+        // as it is. One that is readable now is in every ground at once, and the ground is built again, so that what is
+        // drawn is what the rover drives on
+        if self.real_t >= self.ctx_retry_at {
+            self.ctx_retry_at = self.real_t + crate::ctx::RETRY_DECODE.as_secs_f64();
+            ctx.retry_failed(p.lon, p.lat, crate::ctx::FRESH_FULL_M);
+        }
+        let recovered = ctx.recoveries();
+        if recovered != self.ctx_recoveries {
+            self.ctx_recoveries = recovered;
+            self.refresh_terrain = true;
+        }
         // the place the ground is going to be put in use at: the rover drives on while it is built
         let (alon, alat) = destination(p.lon, p.lat, p.heading as f64, p.speed as f64 * self.build_secs);
+        let before = self.tiles.view();
         let arrived = self.tiles.take_in(alon, alat);
+        // an arrival forgotten far behind the rover is forgotten by its ground too, while the rover is away: the tile
+        // counts in full there when the rover comes back
+        if !Arc::ptr_eq(&before, &self.tiles.view()) {
+            self.refresh_terrain = true;
+        }
         if !arrived.is_empty() {
             self.refresh_terrain = true;
             let names: Vec<String> = arrived.iter().map(|t| t.name()).collect();
@@ -954,7 +992,7 @@ impl Game {
     /// The age of the sky that a picture of this field of view (degrees) may be drawn from, seconds: the bodies move less than
     /// a pixel of the picture in it, and never more than the sky is kept anyway.
     fn sky_age_for(fov: f64) -> f64 {
-        (fov * 0.2).clamp(0.001, 5.0)
+        (fov * 0.2).clamp(1e-4, 5.0)
     }
 
     /// The picture size to render at under the quality preference.
@@ -963,6 +1001,11 @@ impl Game {
             0 => RESOLUTIONS[self.auto_res.min(RESOLUTIONS.len() - 1)],
             q => RESOLUTIONS[(q as usize - 1).min(RESOLUTIONS.len() - 1)],
         }
+    }
+
+    /// How high the cameras of the rover are above the ground in the pictures the operator sees now (m): on the mast.
+    pub fn eye_m(&self) -> f64 {
+        EYE_M + self.sim.view_mast()
     }
 
     /// Whether a new camera picture should be drawn now.
@@ -1003,9 +1046,9 @@ impl Game {
         let relay = relay_in_sky(&self.assets.astro, &cc.cond, tv, &pose);
         let bodies = cc.cond.model.bodies(&relay);
         let scene = Scene { terrain: &self.terrain, sky: &cc.cond.model, stars: sky.map(|s| &s.catalog), milky: sky.and_then(|s| s.milkyway.as_ref()), objects: &insts, env: &cc.cond.env, thermal: &cc.lut, cloud_shift: self.cloud_shift, relay, bodies: Some(&*self.assets.bodies) };
-        let cam = Camera { x, y, z: self.terrain.height(x, y) as f64 + EYE_M, yaw: self.cam.az * DEG, pitch: self.cam.el * DEG, fov: self.cam.fov * DEG };
+        let cam = Camera { x, y, z: self.terrain.height(x, y) as f64 + self.eye_m(), yaw: self.cam.az * DEG, pitch: self.cam.el * DEG, fov: self.cam.fov * DEG };
         self.frame = self.frame.wrapping_add(1);
-        let set = Settings { w, h, mode: self.cam.mode, gain: auto_gain(&cc.cond.model, self.cam.mode), frame: self.frame, max_range: CAMERA_RANGE_M };
+        let set = Settings { w, h, mode: self.cam.mode, gain: auto_gain(&cc.cond.model, self.cam.mode), frame: self.frame, max_range: CAMERA_RANGE_M, two_exposures: self.cam.two_exposures };
         let t0 = std::time::Instant::now();
         let img = render(&scene, &cam, &set);
         let ms = t0.elapsed().as_secs_f32() * 1000.0;
@@ -1202,6 +1245,23 @@ impl Game {
         self.sim.send_speed(self.speed_kmh / 3.6)
     }
 
+    pub fn send_mast(&mut self) -> Result<u32, String> {
+        self.sim.send_mast(self.mast_m)
+    }
+
+    /// One step of the height for the next mast command up (`dir` +1) or down (-1): a metre, ten at the coarse step (Shift),
+    /// a tenth at the finest (Ctrl).
+    pub fn adjust_mast(&mut self, pace: Pace, dir: f64) {
+        self.set_mast(self.mast_m + dir * pace.pick(0.1, 1.0, 10.0));
+    }
+
+    /// Sets the height the next mast command sends the cameras to, metres, to a hundredth and within the mast.
+    pub fn set_mast(&mut self, m: f64) {
+        if m.is_finite() {
+            self.mast_m = ((m * 100.0).round() / 100.0).clamp(0.0, crate::sim::MAST_MAX_M);
+        }
+    }
+
     pub fn cancel_selected(&mut self) -> Result<u32, String> {
         let n = self.sim.cmds.len();
         let Some(c) = n.checked_sub(1 + self.cmd_sel).and_then(|i| self.sim.cmds.get(i)) else { return Err("select a command first".to_string()) };
@@ -1368,7 +1428,7 @@ mod tests {
             return None;
         }
         assets.geo.ctx.set_offline(true);
-        let spec = crate::sim::StartSpec { lon, lat, unix, heading_deg: 0.0, max_slope_deg: crate::rover::SLOPE_DEFAULT_DEG };
+        let spec = crate::sim::StartSpec { lon, lat, unix, heading_deg: 0.0, max_slope_deg: crate::rover::SLOPE_DEFAULT_DEG, mast_m: 0.0 };
         let loaded = session::load_blocking(assets.clone(), session::Request::New { spec, chaos: Chaos::deterministic() }).ok()?;
         Some(Game::new(assets, loaded))
     }
@@ -1463,6 +1523,30 @@ mod tests {
         assert!(g.render_camera(&prefs));
         let now = g.sky_shot.as_ref().unwrap();
         assert_eq!((now.az, now.el, now.fov), (g.cam.az, g.cam.el, g.cam.fov));
+    }
+
+    /// All cameras of the rover ride the mast: once the pictures show it up (a light time after it moved), they look from
+    /// its top. Looking 30 degrees down, the ground in the middle is 4 m away from the rover and 304 m from 150 m up.
+    #[test]
+    fn the_cameras_look_from_the_top_of_the_mast_as_the_pictures_show_it() {
+        let Some(mut g) = gale_game(crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0)) else { return };
+        let prefs = Prefs::default();
+        (g.cam.el, g.cam.fov) = (-30.0, 10.0);
+        let mid = |g: &mut Game| {
+            assert!(g.render_camera(&prefs));
+            let img = g.picture.as_ref().unwrap();
+            img.depth[(img.h / 2) * img.w + img.w / 2] as f64
+        };
+        let low = mid(&mut g);
+        assert_eq!(g.eye_m(), EYE_M);
+        assert!((low - 4.0).abs() < 1.5, "{}", low);
+        // the mast went up long enough ago for the pictures to show it, though not yet for the rover as it is now
+        for p in g.sim.ring.iter_mut() {
+            p.mast = 150.0;
+        }
+        assert_eq!((g.eye_m(), g.sim.truth_mast().0), (EYE_M + 150.0, 0.0));
+        let high = mid(&mut g);
+        assert!((high - 304.0).abs() < 40.0, "{}", high);
     }
 
     #[test]

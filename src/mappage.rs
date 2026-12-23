@@ -221,8 +221,7 @@ pub fn map(d: &mut Draw, g: &mut Game) {
     match &orbiter {
         None => {
             let bearing = g.cam.az + g.grid_deg(pose.lon, pose.lat);
-            let pts: Vec<(f64, f64)> = cone(&view, pose.lon, pose.lat, bearing, g.cam.fov, reach).iter().map(|p| (p.0 + MAP.x as f64, p.1 + MAP.y as f64)).collect();
-            draw_cone(c, &pts);
+            draw_view_cone(c, &view, pose.lon, pose.lat, bearing, g.cam.fov, reach);
         }
         Some(o) => {
             let mut prev: Option<(f64, f64)> = None;
@@ -233,24 +232,11 @@ pub fn map(d: &mut Draw, g: &mut Game) {
                 }
                 prev = Some(s);
             }
-            let under = to_screen(o.fix.lon, o.fix.lat);
             if o.outline.iter().any(|p| p.2) {
-                let pts: Vec<(f64, f64)> = o.outline.iter().map(|p| to_screen(p.0, p.1)).collect();
-                fill_poly(c, &pts, pal::WHITE, CONE_ALPHA, MAP);
-                for k in 0..pts.len() {
-                    let (a, b) = (k, (k + 1) % pts.len());
-                    draw_seg(c, pts[a], pts[b], if o.outline[a].2 && o.outline[b].2 { pal::WHITE } else { pal::DIM }, MAP, half_world);
-                }
-                // the edges of the view, from the orbiter to the corners of its picture
-                if pts.len() == 4 * FOOTPRINT_PER_SIDE {
-                    for k in 0..4 {
-                        draw_seg(c, under, pts[k * FOOTPRINT_PER_SIDE], pal::WHITE, MAP, half_world);
-                    }
-                }
+                draw_footprint(c, &view, &o.outline, (o.fix.lon, o.fix.lat));
             } else {
                 // only the sky in its picture: which way it looks, from the place under it
-                let pts: Vec<(f64, f64)> = cone(&view, o.fix.lon, o.fix.lat, g.cam.az, g.cam.fov, reach).iter().map(|p| (p.0 + MAP.x as f64, p.1 + MAP.y as f64)).collect();
-                draw_cone(c, &pts);
+                draw_view_cone(c, &view, o.fix.lon, o.fix.lat, g.cam.az, g.cam.fov, reach);
             }
         }
     }
@@ -550,6 +536,69 @@ pub fn cone(view: &Geom, lon: f64, lat: f64, bearing: f64, fov: f64, reach_m: f6
             view.to_px(lo, la)
         }))
         .collect()
+}
+
+/// A polygon of the map (pixels of the map) as it is drawn on a map of all the longitudes, whose edge it may cross: its corners
+/// made continuous (a step of more than half the world across the edge is the same step the other way round), closed along
+/// the top or the bottom of the map when it goes round a pole, and copies of it a whole world to either side, so that each
+/// part of it is drawn where it lies (what is beyond the map is cut off). A map round a pole has no edge.
+pub fn across_edge(view: &Geom, pts: &[(f64, f64)]) -> Vec<Vec<(f64, f64)>> {
+    if view.pole != 0.0 || pts.len() < 2 {
+        return vec![pts.to_vec()];
+    }
+    let world = 360.0 * view.cos_c * view.ppd;
+    let mut one: Vec<(f64, f64)> = Vec::with_capacity(pts.len() + 2);
+    for &(x, y) in pts {
+        let x = match one.last() {
+            Some(&(px, _)) => x + ((px - x) / world).round() * world,
+            None => x,
+        };
+        one.push((x, y));
+    }
+    let (first, last) = (one[0], one[one.len() - 1]);
+    let turns = ((last.0 - first.0) / world).round();
+    if turns != 0.0 {
+        // round a pole (the one on the side of the polygon): on to the first corner a world on, along the pole, and back
+        let north = one.iter().map(|p| p.1).sum::<f64>() / (one.len() as f64) < view.to_px(view.lon_c, 0.0).1;
+        let pole_y = view.to_px(view.lon_c, if north { 90.0 } else { -90.0 }).1;
+        let round = first.0 + turns * world;
+        one.extend([(round, first.1), (round, pole_y), (first.0, pole_y)]);
+    }
+    [-world, 0.0, world].iter().map(|s| one.iter().map(|&(x, y)| (x + s, y)).collect()).collect()
+}
+
+/// The cone of a camera's view (`cone`) on the map, across the edge of the map where it crosses it.
+pub fn draw_view_cone(c: &mut Canvas, view: &Geom, lon: f64, lat: f64, bearing: f64, fov: f64, reach_m: f64) {
+    for copy in across_edge(view, &cone(view, lon, lat, bearing, fov, reach_m)) {
+        let pts: Vec<(f64, f64)> = copy.iter().map(|p| (p.0 + MAP.x as f64, p.1 + MAP.y as f64)).collect();
+        draw_cone(c, &pts);
+    }
+}
+
+/// The ground in the picture of an orbiter on the map (`orbview::footprint`; `under` is the place below the orbiter): filled
+/// faintly, its outline white where it is ground and dim where it is the limb, and the edges of the view from the place below
+/// to the corners of the picture; across the edge of the map where it crosses it.
+pub fn draw_footprint(c: &mut Canvas, view: &Geom, outline: &[(f64, f64, bool)], under: (f64, f64)) {
+    let pts: Vec<(f64, f64)> = outline.iter().map(|p| view.to_px(p.0, p.1)).collect();
+    let below = view.to_px(under.0, under.1);
+    let world = 360.0 * view.cos_c * view.ppd;
+    let screen = |p: (f64, f64)| (p.0 + MAP.x as f64, p.1 + MAP.y as f64);
+    for copy in across_edge(view, &pts) {
+        let shown: Vec<(f64, f64)> = copy.iter().map(|&p| screen(p)).collect();
+        fill_poly(c, &shown, pal::WHITE, CONE_ALPHA, MAP);
+        for k in 0..outline.len() {
+            let (a, b) = (k, (k + 1) % outline.len());
+            draw_line(c, shown[a], shown[b], if outline[a].2 && outline[b].2 { pal::WHITE } else { pal::DIM }, MAP);
+        }
+        // the edges of the view, from the orbiter to the corners of its picture
+        if outline.len() == 4 * FOOTPRINT_PER_SIDE {
+            for k in 0..4 {
+                let corner = copy[k * FOOTPRINT_PER_SIDE];
+                let from = if view.pole != 0.0 { below } else { (below.0 + ((corner.0 - below.0) / world).round() * world, below.1) };
+                draw_line(c, screen(from), screen(corner), pal::WHITE, MAP);
+            }
+        }
+    }
 }
 
 /// How far the cone of the rover's view reaches on a map (m): as far as the camera draws the ground, or across the whole map
@@ -1185,5 +1234,56 @@ mod tests {
         fill_poly(&mut c, &[(20.0, 20.0), (80.0, 20.0)], pal::RED, 1.0, clip);
         fill_poly(&mut c, &[(20.0, 20.0), (f64::NAN, 20.0), (20.0, 80.0)], pal::RED, 1.0, clip);
         assert_eq!(count(&c, pal::RED, 0..W as i32, 0..H as i32), 0);
+    }
+
+    /// A black map with what `draw` draws over it.
+    fn on_black(draw: impl FnOnce(&mut Canvas)) -> Canvas {
+        let mut c = Canvas::new(W, H);
+        c.fill_rect(MAP.x, MAP.y, MAP.w, MAP.h, pal::BLACK);
+        draw(&mut c);
+        c
+    }
+
+    fn drawn(c: &Canvas) -> usize {
+        (MAP.y..MAP.bottom()).flat_map(|y| (MAP.x..MAP.right()).map(move |x| (x, y))).filter(|&(x, y)| c.get(x, y) != pal::BLACK).count()
+    }
+
+    fn shaded_at(c: &Canvas, view: &Geom, lon: f64, lat: f64) -> bool {
+        let (x, y) = view.to_px(lon, lat);
+        c.get(x as i32 + MAP.x, y as i32 + MAP.y) != pal::BLACK
+    }
+
+    #[test]
+    fn the_cone_of_a_camera_is_drawn_where_it_lies_across_the_edge_of_the_map_either_way() {
+        // a map of the whole planet: east from 0, east from 179 E and west from 179 W cover as much of it; the two across the
+        // edge shade the ground ahead, on the other side of the map, and not the middle of the map
+        let planet = Geom::global(MAP.w, MAP.h);
+        let reach = cone_reach(&planet);
+        let shot = |view: &Geom, lon: f64, bearing: f64| on_black(|c| draw_view_cone(c, view, lon, 0.0, bearing, 70.0, reach));
+        let base = drawn(&shot(&planet, 0.0, 90.0));
+        for (lon, bearing) in [(179.0, 90.0), (-179.0, 270.0)] {
+            let c = shot(&planet, lon, bearing);
+            let ahead = destination(lon, 0.0, bearing, reach / 2.0);
+            assert!(ahead.0.signum() != lon.signum(), "the ground ahead is across the edge");
+            assert!(shaded_at(&c, &planet, ahead.0, ahead.1) && shaded_at(&c, &planet, lon, 0.0), "{} {}: the camera and the ground ahead", lon, bearing);
+            assert!(!shaded_at(&c, &planet, 0.0, 0.0) && !shaded_at(&c, &planet, wrap180(lon + 90.0), 0.0), "{} {}: nothing far away", lon, bearing);
+            let n = drawn(&c);
+            assert!((n as f64 / base as f64 - 1.0).abs() < 0.1, "{} {}: {} pixels for {}", lon, bearing, n, base);
+        }
+        // a map round a place on the edge: the cone across it is the cone round the prime meridian
+        let (edge, zero) = (Geom::local(180.0, 0.0, 400.0, MAP.w, MAP.h), Geom::local(0.0, 0.0, 400.0, MAP.w, MAP.h));
+        let reach = cone_reach(&edge);
+        let a = on_black(|c| draw_view_cone(c, &edge, 179.9, 0.0, 90.0, 70.0, reach));
+        let b = on_black(|c| draw_view_cone(c, &zero, -0.1, 0.0, 90.0, 70.0, reach));
+        let ahead = destination(179.9, 0.0, 90.0, reach / 2.0);
+        assert!(ahead.0 < 0.0 && shaded_at(&a, &edge, ahead.0, ahead.1));
+        assert!((drawn(&a) as f64 / drawn(&b) as f64 - 1.0).abs() < 0.02, "{} and {}", drawn(&a), drawn(&b));
+        // a polygon that goes round a pole is closed along the top of the map
+        let ring: Vec<(f64, f64)> = (0..36).map(|k| planet.to_px(-180.0 + 10.0 * k as f64 + 5.0, 70.0)).collect();
+        let c = on_black(|c| for copy in across_edge(&planet, &ring) { fill_poly(c, &copy.iter().map(|p| (p.0 + MAP.x as f64, p.1 + MAP.y as f64)).collect::<Vec<_>>(), pal::WHITE, 1.0, MAP) });
+        assert!([-170.0, -60.0, 0.0, 90.0, 175.0].iter().all(|&lon| shaded_at(&c, &planet, lon, 80.0) && !shaded_at(&c, &planet, lon, 60.0)), "the cap round the north pole");
+        // a map round a pole has no edge
+        let polar = Geom::polar(0.0, 0.0, 88.0, 600.0, MAP.w, MAP.h);
+        assert_eq!(across_edge(&polar, &ring), vec![ring.clone()]);
     }
 }

@@ -30,7 +30,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -361,7 +361,13 @@ pub struct SkyMaps {
     downloaded: AtomicUsize,
     /// The address the surveys are fetched from instead of theirs (for the tests).
     server: Mutex<Option<String>>,
+    /// The program is closing: `FINISHING`, no download starts any more (those running finish); `STOPPING`, those running
+    /// are stopped too (`finish_transfers`, `shutdown`).
+    closing: AtomicU8,
 }
+
+const FINISHING: u8 = 1;
+const STOPPING: u8 = 2;
 
 /// The numbers of the two Milky Way sets in `SkyMaps::sets`.
 const SET_QUARTER: u8 = 0;
@@ -390,6 +396,7 @@ impl SkyMaps {
             luts: SURVEYS.iter().map(|s| s.cal.lut()).collect(),
             downloaded: AtomicUsize::new(0),
             server: Mutex::new(None),
+            closing: AtomicU8::new(0),
         });
         for _ in 0..WORKERS {
             let weak = Arc::downgrade(&maps);
@@ -415,6 +422,27 @@ impl SkyMaps {
     pub fn settled(&self) -> bool {
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         q.busy.is_empty() && self.next(&mut q).is_none()
+    }
+
+    /// The downloads of tiles of the surveys running now.
+    pub fn transfers(&self) -> usize {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).downloading.len()
+    }
+
+    /// The program is about to close: the downloads that wait for their turn never start, those running are finished.
+    pub fn finish_transfers(&self) {
+        self.closing.fetch_max(FINISHING, Ordering::Relaxed);
+    }
+
+    /// The program is closing: no download starts, those running are stopped (curl is killed, and what it had written is
+    /// removed: a tile is fetched again when a view needs it), and this waits for them for `wait` at most.
+    pub fn shutdown(&self, wait: Duration) {
+        self.closing.store(STOPPING, Ordering::Relaxed);
+        self.wake.notify_all();
+        let t0 = Instant::now();
+        while t0.elapsed() < wait && self.transfers() > 0 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Fetches the surveys from `url` (`<url>/<survey key>/Norder...`) instead of their servers (for the tests).
@@ -638,11 +666,12 @@ impl SkyMaps {
                 if path.with_extension("none").exists() {
                     return Loaded::Absent;
                 }
-                if !w.fetch || self.offline.load(Ordering::Relaxed) {
+                if !w.fetch || self.offline.load(Ordering::Relaxed) || self.closing.load(Ordering::Relaxed) != 0 {
                     return Loaded::NotHere;
                 }
                 let base = self.server.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|u| format!("{}/{}", u, SURVEYS[survey as usize].key));
-                match download(&SURVEYS[survey as usize], base.as_deref(), order as u32, npix, &path) {
+                let stop = || self.closing.load(Ordering::Relaxed) == STOPPING;
+                match download(&SURVEYS[survey as usize], base.as_deref(), order as u32, npix, &path, &stop) {
                     Ok(true) => {
                         self.downloaded.fetch_add(1, Ordering::Relaxed);
                         match decode_hips(&path, &SURVEYS[survey as usize]) {
@@ -713,7 +742,7 @@ fn worker(maps: Weak<SkyMaps>) {
             match m.next(&mut q) {
                 Some(w) => {
                     q.busy.insert(w.key);
-                    if w.fetch && m.wants_download(w.key) && !m.offline.load(Ordering::Relaxed) {
+                    if w.fetch && m.wants_download(w.key) && !m.offline.load(Ordering::Relaxed) && m.closing.load(Ordering::Relaxed) == 0 {
                         q.downloading.push(w.key);
                     }
                     Some(w)
@@ -777,7 +806,7 @@ fn fetch_kept(data: &Path, base: Option<&str>, tiles: &[(usize, u32, u64)], jobs
                 let Some(&(k, order, npix)) = tiles.get(i) else { return };
                 let path = kept_path(data, k, order, npix);
                 let base = base.map(|b| format!("{}/{}", b, SURVEYS[k].key));
-                match download(&SURVEYS[k], base.as_deref(), order, npix, &path) {
+                match download(&SURVEYS[k], base.as_deref(), order, npix, &path, &|| false) {
                     Ok(true) => got.fetch_add(1, Ordering::Relaxed),
                     Ok(false) => missing.fetch_add(1, Ordering::Relaxed),
                     Err(_) => failed.fetch_add(1, Ordering::Relaxed),
@@ -868,28 +897,46 @@ fn decode_hips(path: &Path, s: &Survey) -> io::Result<Tile> {
 }
 
 /// Downloads a tile and keeps it as JPEG XL at `path`. Ok(false) when the survey does not have it (it is remembered
-/// as missing); an error when it could not be fetched now.
-fn download(s: &Survey, base: Option<&str>, order: u32, npix: u64, path: &Path) -> io::Result<bool> {
+/// as missing); an error when it could not be fetched now, or was stopped (`stop`: curl is killed and its file removed).
+fn download(s: &Survey, base: Option<&str>, order: u32, npix: u64, path: &Path, stop: &dyn Fn() -> bool) -> io::Result<bool> {
     let rel = hips_rel(s, order, npix);
     let url = format!("{}/{}", base.unwrap_or(s.url), rel.iter().skip(1).map(|p| p.to_string_lossy()).collect::<Vec<_>>().join("/"));
     let dir = path.parent().ok_or_else(|| io::Error::other("a tile without a folder"))?;
     fs::create_dir_all(dir)?;
     let part = path.with_extension(format!("{}.part", s.ext));
-    let out = Command::new("curl")
+    let mut child = Command::new("curl")
         .args(["-s", "-L", "--max-time", "60", "-o"])
         .arg(&part)
         .args(["-w", "%{http_code}"])
         .arg(&url)
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()?;
-    let code = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        .spawn()?;
+    // curl writes its few bytes of status only when it ends
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if stop() {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_file(&part);
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped: the program is closing"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let mut stdout = Vec::new();
+    if let Some(mut o) = child.stdout.take() {
+        let _ = io::Read::read_to_end(&mut o, &mut stdout);
+    }
+    let code = String::from_utf8_lossy(&stdout).trim().to_string();
     if code == "404" {
         let _ = fs::remove_file(&part);
         fs::write(path.with_extension("none"), b"")?;
         return Ok(false);
     }
-    if !out.status.success() || code != "200" {
+    if !status.success() || code != "200" {
         let _ = fs::remove_file(&part);
         return Err(io::Error::other(format!("{} gave {}", url, code)));
     }

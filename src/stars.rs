@@ -476,15 +476,46 @@ pub fn build_milkyway(exr_path: &Path, out_png: &Path) -> io::Result<()> {
     let acc = image.layer_data.channel_data.pixels;
     let norm = 1.0 / (acc.f * acc.f) as f32;
     let (w, h) = (acc.w, acc.sum.len() / 3 / acc.w);
+    store_milkyway(&acc.sum, norm, w, h, out_png)
+}
+
+/// Box-reduces the star map from its set of tiles of 8 bit colour (`convert::convert_exr_tiled`, on the scale of its
+/// `convert::Tone`), read a row at a time, the way `build_milkyway` reduces the map itself.
+pub fn build_milkyway_from_set(set: &Path, out_png: &Path) -> io::Result<()> {
+    let tone = crate::convert::Tone::read(set)?;
+    let lin = tone.linear();
+    let m = crate::mosaic::Mosaic::open(set)?;
+    let l = crate::mosaic::Index::read(set)?.layout;
+    if l.channels != 3 || l.bits != 8 {
+        return Err(bad("the set of the star map is not one of 8 bit colour"));
+    }
+    let f = (l.width / 4096).max(1);
+    let (w, h) = (l.width / f, l.height / f);
+    let mut sum = vec![0.0f32; w * h * 3];
+    let mut row = vec![0u8; l.width * 3];
+    for y in 0..h * f {
+        m.read_row(y, 0, l.width, &mut row)?;
+        let line = &mut sum[(y / f) * w * 3..(y / f + 1) * w * 3];
+        for x in 0..w * f {
+            for c in 0..3 {
+                line[(x / f) * 3 + c] += lin[row[x * 3 + c] as usize];
+            }
+        }
+    }
+    store_milkyway(&sum, 1.0 / (f * f) as f32, w, h, out_png)
+}
+
+/// Stores the sums of the boxes of a reduced star map (`norm` makes them means) as the gamma encoded picture of the game.
+fn store_milkyway(sum: &[f32], norm: f32, w: usize, h: usize, out_png: &Path) -> io::Result<()> {
     if h == 0 {
         return Err(bad("the star map has fewer rows than a box of the reduction"));
     }
-    let mut lum: Vec<f32> = acc.sum.chunks(3).map(|p| (p[0] + p[1] + p[2]) * norm / 3.0).collect();
+    let mut lum: Vec<f32> = sum.chunks(3).map(|p| (p[0] + p[1] + p[2]) * norm / 3.0).collect();
     lum.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     // reference white: the 99.9th percentile, so that the galactic core is bright but not clipped away
     let reference = lum[(lum.len() as f64 * 0.999) as usize].max(1e-9);
     let mut data = Vec::with_capacity(w * h * 3);
-    for v in &acc.sum {
+    for v in sum {
         let x = (v * norm / reference).clamp(0.0, 1.0);
         data.push((x.powf(1.0 / MW_GAMMA) * 255.0 + 0.5) as u8);
     }
@@ -522,6 +553,12 @@ impl Sky {
                 // the picture is optional: a damaged EXR must not take the stars with it
                 if let Err(e) = build_milkyway(&exr, &png) {
                     eprintln!("the Milky Way map {} cannot be reduced ({}): the sky goes without it", exr.display(), e);
+                }
+            } else if let Some((set, _)) = crate::mosaic::whole_set(&exr).filter(|(set, i)| i.layout.bits == 8 && set.join(crate::convert::TONE_FILE).is_file()) {
+                // a map too big for the memory of `convert-data` was cut into tiles of 8 bit colour: read a row at a time
+                eprintln!("reducing the Milky Way map (from its tiles) ...");
+                if let Err(e) = build_milkyway_from_set(&set, &png) {
+                    eprintln!("the Milky Way map {} cannot be reduced ({}): the sky goes without it", set.display(), e);
                 }
             } else if let Some((set, _)) = crate::mosaic::whole_set(&exr) {
                 // `convert-data` stored the map as JPEG XL: it is decoded to a file of the kind the reduction reads

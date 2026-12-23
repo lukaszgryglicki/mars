@@ -23,10 +23,12 @@ OpenGL 1.x/2.1 compatibility; a plain software window is the fallback).
   blue = the night-time infrared mosaic of the orbiter THEMIS); **3D elevation** and **3D slope** paint the ground in the colours
   of the elevation and slope maps (lit from the north-west like them), so that the relief can be read in the camera view itself.
   Pick one with Tab or the keys 1 to 9 and 0 (0 goes from the 3D elevation to the 3D slope), turn the camera (azimuth, elevation)
-  and zoom in real time, from a 0.01 degree telescope (a 5 m CTX pixel is many screen pixels at 20 km) to a 180 degree fish-eye that
+  and zoom in real time, from a telescope of one arc second (a 5 m CTX pixel is many screen pixels at 20 km; where the data hold less
+  detail than that, their pixels are simply drawn bigger) to a 180 degree fish-eye that
   shows the sky from horizon to horizon: up to 110 degrees the picture is rectilinear like any camera, beyond that a lens bends the
   outer part so that the edge is stretched no more than it is at 110 degrees (the compass tape on top follows the lens). Under
-  the picture the readout gives the direction and field of view, the rover's heading, pitch, roll, speed and altitude, and the light in lux and as LV (the
+  the picture the readout gives the direction and field of view (in degrees, minutes and seconds, `0°00'36.0"`, the default, or in decimal degrees: the
+  Field of view row of the settings page, F8, switches, and a typed aim or `--fov` takes either), the rover's heading, pitch, roll, speed and altitude, and the light in lux and as LV (the
   photographer's light value at ISO 100: 15 is full sun on Earth, a Martian noon is about 13 to 14).
   **The auto camera (key A, or the A AUTO CAM button)** looks around by itself, slowly and at random, so that you can watch the
   planet like a feed: most of the time it turns along the skyline (the horizon stays in the picture) at changing fields of view
@@ -71,7 +73,7 @@ OpenGL 1.x/2.1 compatibility; a plain software window is the fallback).
 * **The deep sky, in every band.** Zoomed in, the sky behind the stars is drawn from the most detailed map there is for the size
   of a pixel, from the rover and from the orbiters: the 4k picture of the Milky Way for the wide views, then the NASA SVS Milky Way
   at 79" and 19.8" a pixel (the 64k map), then the photographic plates of DSS2 (12.9" to 0.8") and Pan-STARRS (0.4" and 0.2", north
-  of -30 degrees) down to 0.01 degree of field. The near infrared camera sees 2MASS and the ultraviolet one GALEX (both to 0.8"); from
+  of -30 degrees) down to the narrowest field of one arc second (finer than the finest survey: its pixels are drawn bigger). The near infrared camera sees 2MASS and the ultraviolet one GALEX (both to 0.8"); from
   an orbiter the thermal camera sees the warm dust of the Milky Way at 12 micrometres (AllWISE W3, to 1.6"; from the ground the air
   outshines it), and every radar hears the radio sky where no echo comes back: the 408 MHz sky of Haslam with the radio sources of
   NVSS and SUMSS, faint green, brightest towards the centre of the Milky Way. Round a bright star that the game draws itself the
@@ -81,7 +83,14 @@ OpenGL 1.x/2.1 compatibility; a plain software window is the fallback).
   meanwhile and F6 has a SKY line; offline (`MARS_OFFLINE=1`) the most detailed map that is here is used. The surveys are shown
   as they were taken: DSS2 changes colour from plate to plate, and the empty sky of a thermal view, spread over a kelvin or so,
   shows the 1.5 degree squares and the scan stripes of the WISE atlas.
-* **The bodies of the sky up close.** At the highest zoom (the field of view goes down to 0.01 degree, 36 arcseconds) a body is no longer
+  **Two exposures (X).** A sunlit planet is many thousand times brighter than the night sky, so one exposure that shows the planet
+  shows a black sky. With two exposures the sky is drawn as if the planet were not in the picture (its stars, the Milky Way and the
+  surveys, metered on the sky alone) and the planet in an exposure of its own on top of it, a picture no real camera takes. It is on for the
+  orbiters and off for the rover (whose views are those of a camera in the air); X or the button under the picture switches it for the vehicle on show, and off the picture is exactly the
+  one exposure it always was.
+* **The bodies of the sky up close.** At the highest zoom (the field of view goes down to one arc second, the floor: the planets and the big
+  moons then fill the picture, and the smallest bodies with a map, Charon at about 0.05" and Triton at about 0.13" seen from Mars, are discs some
+  30 and 80 pixels across) a body is no longer
   a point of light: **Earth** (about 200 pixels across at 0.01 degree, a gibbous disc with its clouds, oceans and continents),
   Venus, Mercury, the Moon, Phobos, Deimos, **Jupiter** (its belts and spots, 340 pixels across at 0.02 degree), **Saturn with its rings**
   (the Cassini division, the shadow of the planet on the rings and of the rings on the planet), Uranus and Neptune, the large moons
@@ -101,7 +110,7 @@ OpenGL 1.x/2.1 compatibility; a plain software window is the fallback).
   Charon, Enceladus and Phobos; ten times exaggerated in the shading and the lidar depth, true in the slope colours). The
   exposure follows the body that fills the picture, as the automatic exposure of a real camera does, so Jupiter is a grey disc with its belts and not
   a white blot (the Sun is photographed through the equivalent of a solar filter: a grey disc, a black sky). **K points the camera at a body and follows it**: the sky turns
-  about 0.004 degree a second, which carries a body out of a view of 0.01 degree in a couple of seconds, so the camera is aimed again at the body at each step (the
+  about 0.004 degree a second, which carries a body out of a view of one arc second in less than a tenth of a second, so the camera is aimed again at the body at each step (the
   overlay says `FOLLOWING EARTH`) until you move the camera with a key, a drag or a typed aim (zooming does not end it), press F, switch the auto camera on, or the body sets.
   Phobos and Deimos are followed through the shadow of Mars as well (they go dark there, and a message says so; they have not set).
   The places of the bodies and the turn of the sky are those of the very moment of the picture, not of the last few seconds. Where the
@@ -218,7 +227,7 @@ OpenGL 1.x/2.1 compatibility; a plain software window is the fallback).
   they go along from vehicle to vehicle, a change made on one is there on the others, and Ctrl+O again gives each vehicle back what it had
   before the sharing. The choice is remembered (`sharevehicles` in the preferences).
   An orbiter is a rover in orbit that only looks: every camera mode of the rover (visible, low light, near infrared, ultraviolet, thermal, radar,
-  lidar, the composites and the elevation and slope views), the turn and the zoom down to 0.01 degree, K and L, the SENSORS page (its place, height and speed, the thin exosphere, the
+  lidar, the composites and the elevation and slope views), the turn and the zoom down to one arc second, K and L, the SENSORS page (its place, height and speed, the thin exosphere, the
   unfiltered sunlight, ultraviolet and cosmic rays, the radiometer reading the ground below), the CHARTS of its own history and the SYSTEM page
   (its power, its way to Earth, which of the others it reaches) are all there. It takes no commands and never moves off its fixed orbit:
   its chemical engines put it there and now fire only to keep it there (station keeping, not the operator's). Its power is an RTG of its own, smaller
@@ -991,7 +1000,11 @@ judged by its error); a JPEG is restored byte for byte and a FITS file rebuilt b
 would replace its values with colours), for an animated PNG and a TIFF of more than one image (a set holds one picture), for a TIFF whose samples index a colour map, whose
 photometric interpretation is not grey with black at zero or RGB, or whose orientation is not rows from the top and columns from the left (a set would hold other values or a
 mirrored picture), and for a GeoTIFF that is placed by a model transformation (a set would not know where it lies); a GeoTIFF is stored with its scale and tie point,
-which is what the game uses, not with its projection keys, and `convert-data` is meant for the equirectangular rasters of the table. A set is never made over a complete set that was made from another file, and an original that changed while its set was being proven is not deleted (both are reported as `failed` and the original stays).
+which is what the game uses, not with its projection keys, and `convert-data` is meant for the equirectangular rasters of the table. An OpenEXR of floating-point
+numbers that is to be stored lossless (a raster the converter does not know) is kept too: its sets hold 8-bit pictures, which would lose the numbers, and a set an
+earlier version made of such a file is not trusted. A set is never made over a complete set that was made from another file, and an original that changed while its set was being proven is not deleted (both are reported as `failed` and the original stays).
+The quarter-size copy of the 64k Milky Way (`*_quarter.jxlset`) records the set it was made from (`quarter_of.json`) and is never made over
+a set of another file; when memory makes the converter cut the 16k Milky Way into tiles, the game's 4k picture is made from those tiles.
 
 The colour mosaic and the 5 m imagery are pictures, and stored lossy although the game derives the albedo, the surface class and, through them, an estimate of the thermal inertia from their
 brightness (the THEMIS infrared maps that the thermal model also reads are lossless): the error is far below what those estimates tell apart (a mean error of 0.96 on a scale of 255
@@ -1039,10 +1052,10 @@ Crossing a border again and again asks for the tile once (one job serves every c
 minutes later (the page says when); several tiles can be queued, the one under the rover jumps the queue, and the others
 are fetched one at a time in no fixed order. A game that is paused takes nothing in, and the clocks stand still. Leaving a game, saving or
 loading it does not touch a download (the job belongs to the store, not to the game: loading a game that starts on a tile that
-is being fetched waits for the same job). **Quitting while a tile is being made** (Q, the window's close button, or Save and quit) asks
-first: ENTER (the default) finishes the tile that is being downloaded, unpacked or converted, drops the tiles that wait for their turn
-without starting them (they are fetched again when needed) and quits once the tile is made (a progress bar shows it; S still stops it); S stops
-now and notes the tile in `saves/interrupted.txt`; ESC stays. Closing the window again while it asks or finishes is S. The next start
+is being fetched waits for the same job). **Quitting while a tile is being made**, or while tiles of the sky surveys are being downloaded (Q, the window's close button, or Save and quit), asks
+first: ENTER (the default) finishes the tile that is being downloaded, unpacked or converted and the sky tiles on their way, drops the tiles that wait for their turn
+without starting them (they are fetched again when needed) and quits once they are done (a progress bar shows the 5 m tile; S still stops it); S stops
+now and notes the 5 m tile in `saves/interrupted.txt` (a sky tile stopped half way is removed, curl killed, and downloaded again when a view needs it); ESC stays. Closing the window again while it asks or finishes is S. The next start
 finishes a noted tile first (its partial download is resumed, not begun again; a cyan panel on the main menu shows it), and no game
 begins until it is made: CONTINUE and LOAD are greyed out and a new game is refused with a word. A noted tile that cannot be made
 (offline, refused by the server) offers T (try again) and D (discard what was made of it, the partial download included). A tile is put
@@ -1105,12 +1118,16 @@ current already), `marsrover prepare-overview --rebuild` makes it again even the
   a map); `globe::paint` casts a ray at each pixel against the triaxial ellipsoid of the body, turned as the IAU 2009 elements say, lit by the Sun (Lommel-Seeliger for a body without
   air, Minnaert for one with it) and covered with the map of the band of the camera (Saturn's rings with their shadows, the Sun with limb darkening); the thermal camera gets
   temperatures from `globe::paint_thermal` instead. `bodies::Library` reads `bodies.json` and the maps in a thread, so a map that is not loaded yet shows the body in its mean colour.
+  The picture of an orbiter is put together by distance (`orbview::render`, `globe::mark_disc`): Phobos crossing Mars is in front of the ground in every
+  camera, and one behind Mars is hidden. In the elevation views the key under the picture gives the heights of the ground in the view and, in a box
+  of its own, those of each body shown (`globe::elevation_scales`): a body is coloured by its own map, never by the range of the Martian ground.
+  On the map page the cone of the camera and the ground in an orbiter's picture are drawn where they lie, across the 180 degree meridian and round a pole (`mappage::across_edge`).
   The exposure follows the body that shows most of itself in the middle half of the picture (a spot meter, `globe::subject`: what the disc shows there is sampled, a sample counts
   when no ground, no object and no nearer body is in front of it; the weight is that share times one for the size of the body in pixels), because a planet is a thousand times brighter
   than the night around it. A disc bigger than the picture is metered wherever its centre is, and one that leaves the middle or goes behind something fades out smoothly; a body
   that the ground or an object hides (a Sun behind a ridge or a lander, a moon below the horizon of the terrain) sets neither the exposure nor the range of the thermal camera.
-  The sky turns 0.004 degree a second, so at a field of 0.01 degree the model of the sky is placed again for the moment of the picture (`Game::retime_sky`, at most `fov / 5` seconds old,
-  5 s at the widest views) and `Game::follow_body` aims the camera at the tracked body at every update, until a hand turns the camera or the body sets (a moon of Mars in the shadow of Mars is followed through it: `SkyModel::moon_in_shadow`). None of this touches the simulation,
+  The sky turns 0.004 degree a second, so at the narrow fields (down to one arc second) the model of the sky is placed again for the moment of the picture (`Game::retime_sky`, at most `fov / 5` seconds old,
+  0.1 ms at the narrowest, 5 s at the widest views) and `Game::follow_body` aims the camera at the tracked body at every update, until a hand turns the camera or the body sets (a moon of Mars in the shadow of Mars is followed through it: `SkyModel::moon_in_shadow`). None of this touches the simulation,
   the clocks, the commands or the delays. Tests: `src/bodies.rs`, `src/globe.rs`, `src/sky.rs` and `src/game/sky_flow.rs` (a body followed for five minutes, a body that sets, Phobos followed through an eclipse, Earth at 0.01 degree in four bands,
   Jupiter, Saturn's rings), `src/render.rs` (a hidden body does not set the exposure), and the `selftest` step that points at every body above the horizon.
 * Environment: pressure from altitude and season, a 1-D soil heat model for ground and air temperature, dust opacity with
@@ -1127,8 +1144,12 @@ current already), `marsrover prepare-overview --rebuild` makes it again even the
   rover was; the terrain blends such a tile in by distance from that place (nothing within 50 m, all of it from 150 m), because the imagery sets the
   surface class, the albedo, the thermal inertia, the rocks and the dunes. `Game::manage_rebase` builds the new ground in the background and never
   puts in use one with a tile the ground under the rover lacks unless that tile counts from where the rover is (`reanchor` moves it there); the
-  ground the simulation builds by itself (after a blackout) does the same through `GameTiles::view_at`. A save (version 7) records the tiles of the
-  ground under the rover and their places. The store's jobs (`ensure`, `ensure_first`, `prioritize`) are shared by every caller, one download and conversion at a time process-wide, with the
+  ground the simulation builds by itself (after a blackout) does the same through `GameTiles::view_at`. An arrival more than 2 km behind the rover is
+  forgotten, and the ground is built again then, while the rover is away (`TileSet::blended_otherwise`, `GameTiles::keep_as`: a ground that counts
+  a tile otherwise where the rover is than the ground it drives on is not put in use either). A save (version 7) records the tiles of the
+  ground under the rover and their places. A chunk of a tile that cannot be decoded stays unreadable for every reader (the ground the rover drives on
+  and the picture agree), and `CtxStore::retry_failed` tries it again every minute unless it lies within 150 m of the rover; one that reads now
+  comes into every ground at once and the ground is built again, so the picture shows what the rover drives on. The store's jobs (`ensure`, `ensure_first`, `prioritize`) are shared by every caller, one download and conversion at a time process-wide, with the
   tile under the rover first. Tests: `src/game/ctx_flow.rs` plays the real game loop against a download fixture (cached tile, arrival while driving, a standing
   rover, failure and retry, slow conversion, offline, back and forth, a four-tile junction, the antimeridian, pause, leaving / saving / loading, quitting in
   each stage, the guard that rebuilds the ground, stale grounds while the rover turns and brakes, saves made before and after an arrival, preparing
@@ -1139,10 +1160,9 @@ current already), `marsrover prepare-overview --rebuild` makes it again even the
 * Known limits, written down so that nobody takes them for bugs (none of them touches the pace of the game, the light-time delays or the simulation):
   * The real CTX tiles were registered one by one: a few pixels of seam at a border are in the data, and the sampler's bilinear taps stop at the edge of a tile (a sub-pixel effect). Where a tile begins, the texture changes with it.
   * The time a ground takes to build is estimated for a rover that drives at the speed of the clock. A blackout (which skips the clock) or a very long build can take the rover farther than that:
-    the ground is then built again for where it is, three times at most, and the next one is put in use whatever it is.
-  * A saved game does not keep where the rover stood when a tile arrived (the save format has no field for it): a game loaded after a tile arrived is built with that tile and counts it fully.
+    the ground is then built again for where it is, at once three times in a row and then a little later each time; a ground that would change what is under the rover is never put in use.
   * A tile is ready when its overview is there; its folder only ever appears whole (by a rename), so an interruption cannot leave one without. A chunk that someone deletes by hand is not repaired by the game
-    (a chunk that cannot be decoded is tried again after 60 s, and fails again): delete the folder of the tile, and it is fetched again.
+    (a chunk that cannot be decoded is tried again every 60 s while the rover is more than 150 m from it, and fails again): delete the folder of the tile, and it is fetched again.
   * The read-back that proves a lossless set runs on all the cores whatever `--jobs` says; the memory it holds is at most one part of 32 MiB per core.
   * Bodies: the maps are single snapshots, only the Earth's thermal map is measured, the librations of the moons and the periodic terms of the IAU rotation models are left out, the moons of Jupiter and Saturn
     are lit by the Sun without the eclipses of their planet or of each other, the Milky Way is not hidden behind a disc, a planet is not seen in a bright daytime sky, small bodies are not included, and a relay orbiter

@@ -50,7 +50,7 @@ impl Target {
             Target::Slope => "MAX SLOPE",
             Target::Volume => "SOUND VOLUME",
             Target::Aim => "CAMERA AIM",
-            Target::Speed => "SPEED LIMIT",
+            Target::Speed => "SPEED LIMIT AND CAMERA MAST",
             Target::Map => "MAP SCALE AND CENTRE",
             Target::Window => "CHART WINDOW",
         }
@@ -63,7 +63,7 @@ impl Target {
             Target::Slope => "The steepest climb on loose sand: 4 hard, 14 default, 60 extreme.",
             Target::Volume => "Percent of the full volume.",
             Target::Aim => "Where the camera looks and how wide: a narrow view is a telescope.",
-            Target::Speed => "The limit of the next drive command.",
+            Target::Speed => "The limit of the next drive command (V sends it), the height of the next mast command (M).",
             Target::Map => "Kilometres across the height of the map, and the place at its centre.",
             Target::Window => "How much time the chart shows.",
         }
@@ -121,12 +121,24 @@ pub struct Field {
     zero_ok: bool,
     /// The first key that is typed replaces the text, as if it were selected.
     pub fresh: bool,
+    /// An angle: degrees, minutes and seconds with their marks may be typed besides a number (`units::parse_angle`).
+    angle: bool,
 }
 
 impl Field {
     fn with_text(label: &'static str, unit: &'static str, start: String, base: f64, lo: f64, hi: f64) -> Field {
         let range = format!("from {} to {}", trim_num(lo, 4), trim_num(hi, 4));
-        Field { label, unit, range, text: TextField::new(&start, FIELD_CHARS), start, base, lo, hi, zero_ok: false, fresh: false }
+        Field { label, unit, range, text: TextField::new(&start, FIELD_CHARS), start, base, lo, hi, zero_ok: false, fresh: false, angle: false }
+    }
+
+    /// An angle in degrees, written in the style of the field of view (`Units::fov`); it takes a number of degrees or
+    /// degrees, minutes and seconds ("36\"", "0 0 36", "1'30\"").
+    fn angle(label: &'static str, base: f64, lo: f64, hi: f64, u: &crate::units::Units) -> Field {
+        let unit = if u.fov_style() == crate::units::FovStyle::Dms { "deg min sec, or degrees" } else { "degrees, or deg min sec" };
+        let mut f = Field::with_text(label, unit, u.fov(base), base, lo, hi);
+        f.range = format!("from {} to {}", u.fov(lo), u.fov(hi));
+        f.angle = true;
+        f
     }
 
     /// A number that is shown with up to `decimals` decimals.
@@ -161,7 +173,8 @@ impl Field {
         if !self.changed() {
             return Ok(self.base);
         }
-        parse_number(&self.text.text)
+        let typed = if self.angle { crate::units::parse_angle(&self.text.text) } else { parse_number(&self.text.text) };
+        typed
             .filter(|v| (self.lo..=self.hi).contains(v) || (self.zero_ok && *v == 0.0))
             .ok_or_else(|| format!("{}: type a number {}", self.label, self.range))
     }
@@ -201,9 +214,12 @@ impl Entry {
         }
     }
 
-    /// Typed characters: only those of a number are taken (a comma is a decimal point).
+    /// Typed characters: only those of a number are taken (a comma is a decimal point), and in an angle the marks of
+    /// degrees, minutes and seconds and the spaces between them.
     pub fn text(&mut self, s: &str) {
-        let clean: String = s.chars().filter(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | '+' | 'e' | 'E')).collect();
+        let angle = self.fields.get(self.focus).is_some_and(|f| f.angle);
+        let mark = |c: char| angle && matches!(c, ' ' | ':' | '\u{b0}' | '\'' | '"' | '\u{2032}' | '\u{2033}' | 'd' | 'D' | 'm' | 'M' | 's' | 'S');
+        let clean: String = s.chars().filter(|&c| c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | '+' | 'e' | 'E') || mark(c)).collect();
         let Some(f) = self.fields.get_mut(self.focus).filter(|_| !clean.is_empty()) else { return };
         if f.fresh {
             f.text.set("");
@@ -257,12 +273,19 @@ pub fn open(target: Target, g: &Game, prefs: &Prefs) -> Result<Entry, String> {
         Target::Radio => vec![Field::level("RADIO LEVEL", prefs.radio)],
         Target::Slope => vec![Field::number("MAX SLOPE", "degrees", g.sim.max_slope(), 4, SLOPE_MIN_DEG, SLOPE_MAX_DEG)],
         Target::Volume => vec![Field::number("SOUND VOLUME", "%", prefs.volume as f64 * 100.0, 1, 0.0, 100.0)],
-        Target::Aim => vec![
-            Field::number("AZIMUTH", "degrees", g.cam.az, 5, -3600.0, 3600.0).said("from 0 to 360, north is 0, east 90"),
-            Field::number("ELEVATION", "degrees", g.cam.el, 5, g.cam.el_min, CameraView::EL_MAX),
-            Field::number("FIELD OF VIEW", "degrees", g.cam.fov, 5, CameraView::FOV_MIN, CameraView::FOV_MAX),
+        Target::Aim => {
+            // as many decimals as the view needs: a pixel of the one second view is 0.0000004 degree
+            let dec = g.cam.aim_decimals().max(5);
+            vec![
+                Field::number("AZIMUTH", "degrees", g.cam.az, dec, -3600.0, 3600.0).said("from 0 to 360, north is 0, east 90"),
+                Field::number("ELEVATION", "degrees", g.cam.el, dec, g.cam.el_min, CameraView::EL_MAX),
+                Field::angle("FIELD OF VIEW", g.cam.fov, CameraView::FOV_MIN, CameraView::FOV_MAX, &prefs.units),
+            ]
+        }
+        Target::Speed => vec![
+            Field::number("SPEED LIMIT", "km/h", g.speed_kmh, 2, MIN_SPEED_KMH, MAX_SPEED_KMH),
+            Field::number("CAMERA MAST", "metres", g.mast_m, 2, 0.0, crate::sim::MAST_MAX_M),
         ],
-        Target::Speed => vec![Field::number("SPEED LIMIT", "km/h", g.speed_kmh, 2, MIN_SPEED_KMH, MAX_SPEED_KMH)],
         Target::Map => {
             let (lon, lat) = g.map.centre.unwrap_or_else(|| {
                 let p = g.sim.view_pose();
@@ -318,11 +341,16 @@ pub fn apply(e: &Entry, g: &mut Game, prefs: &mut Prefs) -> Result<String, Strin
             g.cam.fov = v[2].clamp(CameraView::FOV_MIN, CameraView::FOV_MAX);
             g.dirty = true;
             let dec = g.cam.aim_decimals();
-            format!("camera AZ {}\u{b0} EL {}\u{b0} FOV {}", trim_num(g.cam.az, dec), trim_num(g.cam.el, dec), g.cam.fov_text())
+            format!("camera AZ {}\u{b0} EL {}\u{b0} FOV {}", trim_num(g.cam.az, dec), trim_num(g.cam.el, dec), prefs.units.fov(g.cam.fov))
         }
         Target::Speed => {
             g.set_speed(v[0]);
-            format!("speed limit {} km/h: V sends it to the rover", trim_num(g.speed_kmh, 2))
+            if e.fields[1].changed() {
+                g.set_mast(v[1]);
+                format!("camera mast {} m: M sends it to the rover", trim_num(g.mast_m, 2))
+            } else {
+                format!("speed limit {} km/h: V sends it to the rover", trim_num(g.speed_kmh, 2))
+            }
         }
         Target::Map => {
             g.map.set_extent(v[0]);
@@ -502,6 +530,45 @@ mod tests {
         // the focus never leaves the fields
         e.set_focus(99);
         assert_eq!(e.focus, 2);
+    }
+
+    #[test]
+    fn the_field_of_view_is_typed_in_degrees_minutes_and_seconds_or_in_degrees_down_to_one_second() {
+        let mut u = crate::units::Units::new();
+        let aim = |u: &crate::units::Units| Entry::new(Target::Aim, vec![Field::number("AZIMUTH", "degrees", 10.0, 5, -3600.0, 3600.0), Field::angle("FIELD OF VIEW", 0.01, CameraView::FOV_MIN, CameraView::FOV_MAX, u)]);
+        let e = aim(&u);
+        assert_eq!(e.fields[1].text.text, "0\u{b0}00'36.0\"", "the field of view is written as the readouts write it");
+        assert_eq!(e.fields[1].range, "from 0\u{b0}00'01.0\" to 180\u{b0}00'00.0\"");
+        assert_eq!(e.values(), Ok(vec![10.0, 0.01]), "untouched, it keeps its exact value");
+        for (text, want) in [("2\"", 2.0 / 3600.0), ("0 0 1.5", 1.5 / 3600.0), ("1'30\"", 1.5 / 60.0), ("1d 30m", 1.5), ("0.5", 0.5), ("1s", 1.0 / 3600.0), ("180", 180.0)] {
+            let mut e = aim(&u);
+            e.set_focus(1);
+            typed(&mut e, text);
+            assert_eq!(e.fields[1].text.text, text, "the marks and the spaces are taken in an angle");
+            assert_eq!(e.key(Key::Enter, Mods::NONE), Outcome::Apply, "{:?}", text);
+            assert!((e.values().unwrap()[1] - want).abs() < 1e-12, "{:?}", text);
+        }
+        // narrower than a second, wider than the whole sky, or the units out of order: refused, with the range
+        for bad in ["0.9\"", "0.0002", "181", "30\" 1'", "s", "1'2'"] {
+            let mut e = aim(&u);
+            e.set_focus(1);
+            typed(&mut e, bad);
+            assert_eq!(e.key(Key::Enter, Mods::NONE), Outcome::Open, "{:?}", bad);
+            assert!(e.error.as_deref().is_some_and(|m| m.contains("FIELD OF VIEW") && m.contains("0\u{b0}00'01.0\"")), "{:?}: {:?}", bad, e.error);
+        }
+        // the marks are not taken in a plain number
+        let mut e = aim(&u);
+        typed(&mut e, "12\" 5'");
+        assert_eq!(e.fields[0].text.text, "125");
+        // in decimal degrees the field shows decimals and still takes the marks
+        u.cycle_fov_style();
+        let mut e = aim(&u);
+        assert_eq!(e.fields[1].text.text, "0.01000\u{b0}");
+        assert_eq!(e.fields[1].range, "from 0.0002778\u{b0} to 180.00000\u{b0}");
+        e.set_focus(1);
+        typed(&mut e, "3\"");
+        assert_eq!(e.key(Key::Enter, Mods::NONE), Outcome::Apply);
+        assert!((e.values().unwrap()[1] - 3.0 / 3600.0).abs() < 1e-12);
     }
 
     #[test]

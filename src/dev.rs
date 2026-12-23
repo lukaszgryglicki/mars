@@ -129,7 +129,7 @@ pub fn render_test(args: &[String], data: &Path) {
     let cam = Camera { x: 0.0, y: 0.0, z: ground.h as f64 + 2.0, yaw, pitch, fov };
     let modes: Vec<CamMode> = if which == "all" { CamMode::ALL.to_vec() } else { CamMode::ALL.iter().copied().filter(|m| m.label().to_lowercase().replace(' ', "").starts_with(&which.to_lowercase().replace(' ', ""))).collect() };
     for mode in modes {
-        let set = Settings { w, h, mode, gain: auto_gain(&cond.model, mode), frame: 1, max_range: 80_000.0 };
+        let set = Settings { w, h, mode, gain: auto_gain(&cond.model, mode), frame: 1, max_range: 80_000.0, two_exposures: false };
         let t0 = std::time::Instant::now();
         let img = render(&scene, &cam, &set);
         let dt = t0.elapsed().as_secs_f64();
@@ -138,7 +138,7 @@ pub fn render_test(args: &[String], data: &Path) {
         println!("{} {:.0} ms gain {:.3e}", path.display(), dt * 1000.0, set.gain);
     }
     // a second timing pass: the first one includes thread-pool start-up
-    let set = Settings { w, h, mode: CamMode::Visible, gain: auto_gain(&cond.model, CamMode::Visible), frame: 2, max_range: 80_000.0 };
+    let set = Settings { w, h, mode: CamMode::Visible, gain: auto_gain(&cond.model, CamMode::Visible), frame: 2, max_range: 80_000.0, two_exposures: false };
     let t0 = std::time::Instant::now();
     let _ = render(&scene, &cam, &set);
     println!("visible again: {:.0} ms", t0.elapsed().as_secs_f64() * 1000.0);

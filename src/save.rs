@@ -6,7 +6,7 @@
 use crate::chaos::Chaos;
 use crate::comms::{LinkKind, Node};
 use crate::ctx::{Fresh, TileId, TileSet};
-use crate::ground::{Ground, HorizonMask};
+use crate::ground::{Ground, HorizonMask, MASK_N};
 use crate::objects::Catalog;
 use crate::orbiter::{OrbiterLog, ORBITERS};
 use crate::recover::RecoverPlan;
@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"MARSSAVE";
-const VERSION: u32 = 8;
+const VERSION: u32 = 9;
 /// Slot 0 is the autosave; the manual slots are 1..=MAX_SLOT.
 pub const MAX_SLOT: u32 = 20;
 const REASONS: [&str; 5] = ["SOLAR CONJUNCTION", "EARTH BELOW HORIZON, NO RELAY IN VIEW", "TERRAIN MASKS EARTH, NO RELAY IN VIEW", "NO SIGNAL", "EARTH TOO LOW, NO RELAY IN VIEW"];
@@ -64,8 +64,9 @@ pub struct SimState {
     pub silent: bool,
     /// Longitude and latitude of the origin of the local frame (where the procedural detail is anchored).
     pub anchor: (f64, f64),
-    /// The horizon mask in use: longitude and latitude of its centre and the elevation per 10 degrees of azimuth.
-    pub mask: Option<(f64, f64, [f32; 36])>,
+    /// The horizon mask in use: longitude and latitude of its centre, the height of the camera mast it was made for and
+    /// the elevation per 2 degrees of azimuth. Saves before version 9 have it per 10 degrees (interpolated) and no mast.
+    pub mask: Option<(f64, f64, f32, [f32; MASK_N])>,
     /// Real time that was given to the simulation and not yet stepped (less than one step).
     pub step_acc: f64,
     /// The climb ability of the rover, degrees (`rover::Limits`). Saves before version 4 have the default.
@@ -89,6 +90,9 @@ pub struct SimState {
     /// What Earth has of the two relay orbiters (`orbiter::OrbiterLog`). None in saves before version 8: the game starts
     /// their records two hours before the moment of the save, as a new game does.
     pub orbiters: Option<Vec<OrbiterState>>,
+    /// The camera mast: its height, the height it is moving to (m), and the command moving it. None in saves before
+    /// version 9: the mast is down, as it was on every rover then (and the poses have it down: `RingPt::mast` is 0).
+    pub mast: Option<(f64, f64, Option<usize>)>,
 }
 
 /// The record of a relay orbiter in a save: its sensor history, its sampling clock, when its link was last worked out and
@@ -158,7 +162,7 @@ impl Sim {
             anchor: self.ground.origin(),
             mask: {
                 let (lon, lat) = self.ground.to_lonlat(self.mask.x, self.mask.y);
-                Some((lon, lat, self.mask.el_deg))
+                Some((lon, lat, self.mask.mast, self.mask.el_deg))
             },
             step_acc: self.step_acc,
             max_slope: self.rover.max_slope,
@@ -168,6 +172,7 @@ impl Sim {
             held: Some(Held { frost: self.rover.frost, thaw: self.rover.thaw, crust_cell: self.rover.crust_cell, jet_id: self.jet_id }),
             tiles: self.ground.generator().map(|g| (*g.tiles).clone()),
             orbiters: Some(self.orbiters.iter().map(|o| OrbiterState { node: o.node, history: o.history.clone(), next_sample_t: o.next_sample_t, link_t: o.link_t, lag: (o.link.delay_s, o.lag_goal) }).collect()),
+            mast: Some((self.mast, self.mast_goal, self.mast_cmd)),
         }
     }
 
@@ -206,12 +211,13 @@ impl Sim {
                 return Err("damaged save: the running command is not a route".to_string());
             }
         }
+        let (mast, mast_goal, mast_cmd) = st.mast.unwrap_or((0.0, 0.0, None));
         let mask = match st.mask {
-            Some((lon, lat, el_deg)) => {
+            Some((lon, lat, mast, el_deg)) => {
                 let (mx, my) = ground.to_xy(lon, lat);
-                HorizonMask { x: mx, y: my, el_deg }
+                HorizonMask { x: mx, y: my, mast, el_deg }
             }
-            None => HorizonMask::build(&*ground, x, y),
+            None => HorizonMask::build_at(&*ground, x, y, mast),
         };
         let mask_ground = ground.id();
         let grid_deg = ground.convergence(x, y) / DEG;
@@ -247,6 +253,9 @@ impl Sim {
             exec: st.exec.map(|(cmd, wp)| Exec { cmd, wp }),
             speed_limit: st.speed_limit,
             gear_low: st.gear_low,
+            mast,
+            mast_goal,
+            mast_cmd,
             history: st.history,
             hist_unsent,
             next_sample_t: st.next_sample_t,
@@ -348,6 +357,13 @@ fn validate(st: &SimState) -> Result<(), String> {
     if st.held.is_some_and(|h| !(0.0..=1.0).contains(&h.frost) || !(0.0..=1.0).contains(&h.thaw)) {
         return bad("the ice under the rover is out of range");
     }
+    let mast_ok = |h: f64| (0.0..=MAST_MAX_M).contains(&h);
+    if st.mast.is_some_and(|(h, goal, cmd)| !mast_ok(h) || !mast_ok(goal) || cmd.is_some_and(|c| !st.cmds.get(c).is_some_and(|c| matches!(c.kind, CmdKind::Mast(_)))))
+        || st.ring.iter().any(|p| !mast_ok(p.mast as f64))
+        || st.mask.as_ref().is_some_and(|m| !mast_ok(m.2 as f64) || m.3.iter().any(|e| !e.is_finite()))
+    {
+        return bad("the camera mast is out of range");
+    }
     if st.tiles.as_ref().is_some_and(|s| s.fresh().iter().any(|f| !f.lon.is_finite() || !f.lat.is_finite() || f.lat.abs() > 90.0 || !s.contains(f.tile))) {
         return bad("an arrival of 5 m imagery is not a place of a tile of the ground");
     }
@@ -378,6 +394,7 @@ fn validate(st: &SimState) -> Result<(), String> {
         let kind_ok = match &c.kind {
             CmdKind::Drive { wps, speed } => speed.is_finite() && wps.iter().all(|w| w.0.is_finite() && w.1.is_finite() && w.1.abs() <= 90.0),
             CmdKind::Speed(v) => v.is_finite(),
+            CmdKind::Mast(h) => (0.0..=MAST_MAX_M).contains(h),
             CmdKind::Stop | CmdKind::Cancel(_) | CmdKind::Gear { .. } | CmdKind::Recover { plan: None } => true,
             CmdKind::Recover { plan: Some(p) } => p.lon.is_finite() && p.lat.is_finite() && p.lat.abs() <= 90.0 && p.speed.is_finite() && p.speed > 0.0,
         };
@@ -567,7 +584,7 @@ fn get_pose(r: &mut R) -> Res<RingPt> {
     let (t, lon, lat) = (r.f64()?, r.f64()?, r.f64()?);
     let (alt, heading, pitch, roll, speed, use_w, health) = (r.f32()?, r.f32()?, r.f32()?, r.f32()?, r.f32()?, r.f32()?, r.f32()?);
     let link_up = r.bool()?;
-    Ok(RingPt { pose: Pose { t, lon, lat, alt, heading, pitch, roll, speed, link_up }, use_w, health })
+    Ok(RingPt { pose: Pose { t, lon, lat, alt, heading, pitch, roll, speed, link_up }, use_w, health, mast: 0.0 })
 }
 
 pub fn encode(s: &SimState) -> Vec<u8> {
@@ -611,6 +628,10 @@ pub fn encode(s: &SimState) -> Vec<u8> {
             CmdKind::Gear { low } => {
                 w.u8(4);
                 w.bool(*low);
+            }
+            CmdKind::Mast(h) => {
+                w.u8(6);
+                w.f64(*h);
             }
             CmdKind::Recover { plan } => {
                 w.u8(5);
@@ -704,13 +725,14 @@ pub fn encode(s: &SimState) -> Vec<u8> {
     }
     w.f64(s.anchor.0);
     w.f64(s.anchor.1);
+    // the mask per 10 degrees, as the versions before 9 had it; the full one is at the end
     match &s.mask {
-        Some((lon, lat, el)) => {
+        Some((lon, lat, _, el)) => {
             w.bool(true);
             w.f64(*lon);
             w.f64(*lat);
-            for &v in el {
-                w.f32(v);
+            for v in el.iter().step_by(MASK_N / 36) {
+                w.f32(*v);
             }
         }
         None => w.bool(false),
@@ -761,9 +783,34 @@ pub fn encode(s: &SimState) -> Vec<u8> {
         None => w.bool(false),
     }
     put_orbiters(&mut w, &s.orbiters);
+    put_mast(&mut w, s);
     let sum = fnv64(&w.0);
     w.u64(sum);
     w.0
+}
+
+/// The camera mast (version 9): its height, its goal and its command, the height in every pose, and the horizon mask per 2
+/// degrees with the height it was made for.
+fn put_mast(w: &mut W, s: &SimState) {
+    let (h, goal, cmd) = s.mast.unwrap_or((0.0, 0.0, None));
+    w.f64(h);
+    w.f64(goal);
+    w.bool(cmd.is_some());
+    w.u64(cmd.unwrap_or(0) as u64);
+    w.len(s.ring.len());
+    for p in &s.ring {
+        w.f32(p.mast);
+    }
+    match &s.mask {
+        Some((_, _, mast, el)) => {
+            w.bool(true);
+            w.f32(*mast);
+            for &v in el {
+                w.f32(v);
+            }
+        }
+        None => w.bool(false),
+    }
 }
 
 /// The records of the orbiters (version 8): whether there are any, then of each its node, its clocks, its delays and its
@@ -890,6 +937,7 @@ pub fn decode(bytes: &[u8]) -> Res<SimState> {
             2 => CmdKind::Speed(r.f64()?),
             3 => CmdKind::Cancel(r.u32()?),
             4 if version >= 4 => CmdKind::Gear { low: r.bool()? },
+            6 if version >= 9 => CmdKind::Mast(r.f64()?),
             5 if version >= 4 => {
                 let plan = if r.bool()? {
                     let (lon, lat, speed) = (r.f64()?, r.f64()?, r.f64()?);
@@ -977,7 +1025,7 @@ pub fn decode(bytes: &[u8]) -> Res<SimState> {
             for v in el.iter_mut() {
                 *v = r.f32()?;
             }
-            Some((lon, lat, el))
+            Some((lon, lat, 0.0, HorizonMask::from_samples(0.0, 0.0, 0.0, &el).el_deg))
         } else {
             None
         };
@@ -1026,6 +1074,32 @@ pub fn decode(bytes: &[u8]) -> Res<SimState> {
     };
     // saves before version 8 have no records of the orbiters
     let orbiters = if version >= 8 { get_orbiters(&mut r)? } else { None };
+    // saves before version 9 have no camera mast: it is down, and their horizon mask is the one of the camera of the rover
+    let mut mask = mask;
+    let mast = if version >= 9 {
+        let (h, goal) = (r.f64()?, r.f64()?);
+        let has_cmd = r.bool()?;
+        let cmd = r.u64()?;
+        let cmd = if has_cmd { Some(usize::try_from(cmd).map_err(|_| "damaged save: the command of the mast".to_string())?) } else { None };
+        if r.len(4)? != ring.len() {
+            return Err("damaged save: the heights of the mast".to_string());
+        }
+        for p in ring.iter_mut() {
+            p.mast = r.f32()?;
+        }
+        if r.bool()? {
+            let m = r.f32()?;
+            let mut el = [0.0f32; MASK_N];
+            for v in el.iter_mut() {
+                *v = r.f32()?;
+            }
+            let Some((lon, lat, ..)) = mask else { return Err("damaged save: a horizon mask without its place".to_string()) };
+            mask = Some((lon, lat, m, el));
+        }
+        Some((h, goal, cmd))
+    } else {
+        None
+    };
     Ok(SimState {
         level,
         seed,
@@ -1072,6 +1146,7 @@ pub fn decode(bytes: &[u8]) -> Res<SimState> {
         held,
         tiles,
         orbiters,
+        mast,
     })
 }
 
@@ -1845,12 +1920,21 @@ mod tests {
         let mut sim = busy_sim(&a);
         sim.set_max_slope(40.0);
         sim.gear_low = true;
+        (sim.mast, sim.mast_goal) = (40.0, 60.0);
+        sim.ring.back_mut().unwrap().mast = 40.0;
         let mut st = sim.state();
         assert_eq!((st.max_slope, st.gear_low, st.radio), (40.0, true, None), "the simulation does not know the radio level");
         st.radio = Some(1.75);
         let now = encode(&st);
+        // what version 9 appends to version 8: the camera mast, its height in every pose and the horizon per 2 degrees
+        let v9 = {
+            let mut w = W(Vec::new());
+            put_mast(&mut w, &st);
+            w.0.len()
+        };
+        assert_eq!(v9, 16 + 1 + 8 + 4 + 4 * st.ring.len() + 1 + 4 + 4 * MASK_N);
         // what version 8 appends to version 7: the records of the two orbiters
-        let v8 = {
+        let v8 = v9 + {
             let mut w = W(Vec::new());
             put_orbiters(&mut w, &st.orbiters);
             w.0.len()
@@ -1865,6 +1949,15 @@ mod tests {
         // the current version keeps all three
         let same = decode(&now).unwrap();
         assert_eq!((same.max_slope, same.gear_low, same.radio, same.lag, same.held), (40.0, true, Some(1.75), st.lag, st.held));
+        assert_eq!((same.mast, same.ring.last().unwrap().mast, same.mask.as_ref().map(|m| m.3)), (Some((40.0, 60.0, None)), 40.0, st.mask.as_ref().map(|m| m.3)));
+        // version 8 is the current one without the mast: it is down, in every pose too, and the horizon is the one per 10
+        // degrees of the older versions
+        let back = decode(&as_version(&now, 8, v9)).unwrap();
+        assert!(back.mast.is_none() && back.ring.iter().all(|p| p.mast == 0.0) && back.orbiters.is_some());
+        let (el, old) = (back.mask.as_ref().unwrap().3, st.mask.as_ref().unwrap().3);
+        assert!((0..36).all(|i| el[i * 5] == old[i * 5]), "the samples of the older versions are kept and the ones between them interpolated");
+        let sim8 = restore_state(&a, back).unwrap();
+        assert_eq!((sim8.truth_mast(), sim8.view_mast()), ((0.0, 0.0), 0.0));
         // version 7 is the current one without the orbiters: their records start two hours before the save
         let back = decode(&as_version(&now, 7, v8)).unwrap();
         assert_eq!((back.lag, back.held, back.orbiters.is_none()), (st.lag, st.held, true));
@@ -1899,7 +1992,8 @@ mod tests {
         assert!(decode(&as_version(&now, 5, lag + 4)).is_err());
         assert!(decode(&as_version(&now, 6, v7 + 9)).is_err());
         assert!(decode(&as_version(&now, 7, v8 + 9)).is_err());
-        assert!(decode(&as_version(&now, 8, 9)).is_err());
+        assert!(decode(&as_version(&now, 8, v9 + 9)).is_err());
+        assert!(decode(&as_version(&now, 9, 9)).is_err());
     }
 
     #[test]
@@ -1944,7 +2038,7 @@ mod tests {
             let g = FnGround::new(lon, lat, move |_, y| (y * slope) as f32).with_sand(|_, _| true);
             let start = linked_start_on(&a, &g, lon, lat, spring, 100);
             let g: Arc<dyn Ground> = Arc::new(g);
-            let spec = StartSpec { lon, lat, unix: start, heading_deg: 0.0, max_slope_deg: 14.0 };
+            let spec = StartSpec { lon, lat, unix: start, heading_deg: 0.0, max_slope_deg: 14.0, mast_m: 0.0 };
             let mut live = Sim::new(a.clone(), cat.clone(), g.clone(), Chaos::deterministic(), &spec).unwrap();
             live.send_drive(vec![destination(lon, lat, 0.0, 2000.0)], 4.0).unwrap();
             let begun = live.cmds[0].arrive + 2.0;
@@ -2200,7 +2294,7 @@ mod tests {
         assert!(decode(b"hello").is_err());
         assert!(decode(&[]).is_err());
         let mut wrong = bytes.clone();
-        wrong[8] = 9;
+        wrong[8] = VERSION as u8 + 1;
         assert!(decode(&wrong).is_err());
     }
 
@@ -2210,10 +2304,10 @@ mod tests {
         let (lon, lat) = (77.0, 0.0);
         let mut sim = flat_sim(&a, lon, lat, unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0), Chaos::default());
         // a ridge to the east so that the mask is not flat
-        sim.mask.el_deg = std::array::from_fn(|i| if (6..12).contains(&i) { 12.5 } else { 0.5 });
+        sim.mask.el_deg = std::array::from_fn(|i| if (30..60).contains(&i) { 12.5 } else { 0.5 });
         let st = decode(&encode(&sim.state())).unwrap();
         assert_eq!(st.anchor, sim.ground().origin());
-        let (mlon, mlat, el) = st.mask.expect("the mask is saved");
+        let (mlon, mlat, _, el) = st.mask.expect("the mask is saved");
         assert_eq!(el, sim.mask.el_deg);
         // restored on a ground whose frame is somewhere else: the same ridge in the same place
         let other: Arc<dyn Ground> = Arc::new(FnGround::flat(lon + 0.002, lat - 0.001, 0.0));

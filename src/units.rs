@@ -155,6 +155,100 @@ impl CoordStyle {
     }
 }
 
+/// How a field of view is written: degrees, minutes and seconds (the default, 0°00'36.0") or decimal degrees (0.01000°).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FovStyle {
+    Dms,
+    Decimal,
+}
+
+impl FovStyle {
+    pub fn name(self) -> &'static str {
+        match self {
+            FovStyle::Dms => "deg min sec",
+            FovStyle::Decimal => "decimal degrees",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            FovStyle::Dms => "dms",
+            FovStyle::Decimal => "decimal",
+        }
+    }
+
+    fn parse(s: &str) -> Option<FovStyle> {
+        match s {
+            "dms" => Some(FovStyle::Dms),
+            "decimal" => Some(FovStyle::Decimal),
+            _ => None,
+        }
+    }
+}
+
+/// A field of view in degrees, minutes and seconds to a tenth of a second: 0°00'36.0" for 0.01 degree, 70°00'00.0".
+pub fn fov_dms(deg: f64) -> String {
+    let tenths = (deg.abs() * 36_000.0).round() as u64;
+    let (d, m, s) = (tenths / 36_000, tenths / 600 % 60, tenths % 600);
+    format!("{}\u{b0}{:02}'{:02}.{}\"", d, m, s / 10, s % 10)
+}
+
+/// A field of view in decimal degrees: five decimals, seven under a thousandth of a degree so that the narrowest view
+/// (one second, 0.0002778°) keeps its digits.
+pub fn fov_decimal(deg: f64) -> String {
+    format!("{:.*}\u{b0}", if deg.abs() < 0.001 { 7 } else { 5 }, deg)
+}
+
+/// Parses an angle in degrees: a plain number ("0.01", "1e-3") or degrees, minutes and seconds with their marks ("0 0 36",
+/// "36\"", "36s", "1'30\"", "0°00'36.0\"", "1d 30m"). A number without a mark is the unit after the one before it
+/// (degrees first); the units must come in that order, and the minutes and seconds after a bigger unit stay under 60.
+pub fn parse_angle(text: &str) -> Option<f64> {
+    let t = text.trim();
+    if let Some(v) = crate::entry::parse_number(t) {
+        return Some(v);
+    }
+    let mut parts: Vec<(f64, Option<usize>)> = Vec::new();
+    let mut cur = String::new();
+    let mut sign = 1.0;
+    let flush = |cur: &mut String, parts: &mut Vec<(f64, Option<usize>)>, unit: Option<usize>| -> Option<()> {
+        if cur.is_empty() {
+            // a mark needs a number before it
+            return if unit.is_some() { None } else { Some(()) };
+        }
+        let v = cur.replace(',', ".").parse::<f64>().ok().filter(|v| v.is_finite())?;
+        cur.clear();
+        parts.push((v, unit));
+        Some(())
+    };
+    for (i, ch) in t.chars().enumerate() {
+        match ch {
+            '0'..='9' | '.' | ',' => cur.push(ch),
+            '-' if i == 0 => sign = -1.0,
+            '+' if i == 0 => {}
+            '\u{b0}' | 'd' | 'D' => flush(&mut cur, &mut parts, Some(0))?,
+            '\'' | '\u{2032}' | 'm' | 'M' => flush(&mut cur, &mut parts, Some(1))?,
+            '"' | '\u{2033}' | 's' | 'S' => flush(&mut cur, &mut parts, Some(2))?,
+            ' ' | '\t' | ':' => flush(&mut cur, &mut parts, None)?,
+            _ => return None,
+        }
+    }
+    flush(&mut cur, &mut parts, None)?;
+    if parts.is_empty() || parts.len() > 3 {
+        return None;
+    }
+    let mut next = 0;
+    let mut deg = 0.0;
+    for (v, unit) in parts {
+        let u = unit.unwrap_or(next);
+        if u < next || u > 2 || (u > 0 && next > 0 && v >= 60.0) {
+            return None;
+        }
+        deg += v / [1.0, 60.0, 3600.0][u];
+        next = u + 1;
+    }
+    Some(sign * deg)
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Conv {
     /// value = si * scale + offset
@@ -385,11 +479,12 @@ pub struct Units {
     system: System,
     over: [Option<u8>; NQ],
     coord: CoordStyle,
+    fov: FovStyle,
 }
 
 impl Default for Units {
     fn default() -> Self {
-        Units { system: System::Metric, over: [None; NQ], coord: CoordStyle::Dms }
+        Units { system: System::Metric, over: [None; NQ], coord: CoordStyle::Dms, fov: FovStyle::Dms }
     }
 }
 
@@ -419,6 +514,22 @@ impl Units {
 
     pub fn cycle_coord_style(&mut self) {
         self.coord = self.coord.next();
+    }
+
+    pub fn fov_style(&self) -> FovStyle {
+        self.fov
+    }
+
+    pub fn cycle_fov_style(&mut self) {
+        self.fov = if self.fov == FovStyle::Dms { FovStyle::Decimal } else { FovStyle::Dms };
+    }
+
+    /// A field of view (degrees) in the chosen style.
+    pub fn fov(&self, deg: f64) -> String {
+        match self.fov {
+            FovStyle::Dms => fov_dms(deg),
+            FovStyle::Decimal => fov_decimal(deg),
+        }
     }
 
     fn index(&self, q: Quantity) -> usize {
@@ -525,7 +636,7 @@ impl Units {
 
     /// Settings text (one `key=value` per line).
     pub fn to_text(&self) -> String {
-        let mut s = format!("system={}\ncoord={}\n", self.system.key(), self.coord.key());
+        let mut s = format!("system={}\ncoord={}\nfov={}\n", self.system.key(), self.coord.key(), self.fov.key());
         for q in Quantity::ALL {
             if let Some(i) = self.over[q as usize] {
                 s.push_str(&format!("unit.{:?}={}\n", q, i));
@@ -545,6 +656,10 @@ impl Units {
             } else if k == "coord" {
                 if let Some(c) = CoordStyle::parse(v) {
                     self.coord = c;
+                }
+            } else if k == "fov" {
+                if let Some(f) = FovStyle::parse(v) {
+                    self.fov = f;
                 }
             } else if let Some(name) = k.strip_prefix("unit.") {
                 if let (Some(q), Ok(i)) = (Quantity::ALL.iter().find(|q| format!("{:?}", q) == name), v.parse::<u8>()) {
@@ -738,6 +853,56 @@ mod tests {
         assert_eq!(fmt_duration(190_000.0), "2d 04h");
         assert_eq!(fmt_duration(9.0), "9s");
         assert_eq!(si_fit(0.00005e-3, "Sv/h", 3), "50.0 nSv/h");
+    }
+
+    #[test]
+    fn a_field_of_view_is_written_in_degrees_minutes_and_seconds_or_in_decimal_degrees_and_reads_back() {
+        let mut u = Units::new();
+        assert_eq!(u.fov_style(), FovStyle::Dms, "degrees, minutes and seconds are the default");
+        for (deg, dms, dec) in [
+            (0.01, "0\u{b0}00'36.0\"", "0.01000\u{b0}"),
+            (1.0 / 3600.0, "0\u{b0}00'01.0\"", "0.0002778\u{b0}"),
+            (70.0, "70\u{b0}00'00.0\"", "70.00000\u{b0}"),
+            (180.0, "180\u{b0}00'00.0\"", "180.00000\u{b0}"),
+            (1.5, "1\u{b0}30'00.0\"", "1.50000\u{b0}"),
+            // 59.99 seconds round up into the next minute, never to 60.0
+            (0.999_997, "1\u{b0}00'00.0\"", "1.00000\u{b0}"),
+        ] {
+            assert_eq!(u.fov(deg), dms, "{}", deg);
+            assert!((parse_angle(dms).expect(dms) - deg).abs() < 0.05 / 3600.0, "{} reads back", dms);
+            u.cycle_fov_style();
+            assert_eq!(u.fov(deg), dec, "{}", deg);
+            u.cycle_fov_style();
+        }
+        // the style is kept with the other units
+        u.cycle_fov_style();
+        let mut back = Units::new();
+        back.apply_text(&u.to_text());
+        assert_eq!(back.fov_style(), FovStyle::Decimal);
+        back.apply_text("fov=dms\n");
+        assert_eq!(back.fov_style(), FovStyle::Dms);
+    }
+
+    #[test]
+    fn an_angle_is_typed_as_a_number_or_with_the_marks_of_its_units() {
+        let near = |t: &str, want: f64| assert!(parse_angle(t).is_some_and(|v| (v - want).abs() < 1e-12), "{:?} -> {:?}, not {}", t, parse_angle(t), want);
+        near("0.01", 0.01);
+        near("1e-3", 0.001);
+        near("36\"", 0.01);
+        near("36s", 0.01);
+        near("36\u{2033}", 0.01);
+        near("0 0 36", 0.01);
+        near("0:00:36", 0.01);
+        near("1'30\"", 1.5 / 60.0);
+        near("1' 30", 1.5 / 60.0);
+        near("2\u{b0}30'", 2.5);
+        near("2d 30m 36s", 2.51);
+        near("0\u{b0}00'01.0\"", 1.0 / 3600.0);
+        near("90'", 1.5);
+        near(" 70 ", 70.0);
+        for bad in ["", "abc", "36\" 1'", "1 2 3 4", "1\u{b0}60'", "1'75\"", "''", "1..2", "--1", "1 2 3s 4", "\"36"] {
+            assert_eq!(parse_angle(bad), None, "{:?}", bad);
+        }
     }
 
     #[test]

@@ -156,12 +156,13 @@ const FIELD_HINTS: [&str; FIELDS] = [
     "0 = deterministic, 1 = default, 2 = most random; any value, e.g. 0.755",
     "0 = ideal link, no quality loss, 1 = default, 2 = rescue mode; e.g. 0.5",
     "loose-sand climb, degrees: 4 (hard) .. 14 (default) .. 60 (extreme)",
+    "camera mast, metres: 0 (cameras on the rover) .. 150; a command moves it later",
     "a whole number repeats a game; empty = a new random game",
 ];
-const FIELD_NAMES: [&str; FIELDS] = ["Longitude", "Latitude", "Date and time", "Randomness", "Radio level", "Max slope", "Random seed"];
+const FIELD_NAMES: [&str; FIELDS] = ["Longitude", "Latitude", "Date and time", "Randomness", "Radio level", "Max slope", "Camera mast", "Random seed"];
 
 pub fn field_rect(i: usize) -> Rect {
-    Rect::new(170, 72 + i as i32 * 36, 300, 22)
+    Rect::new(170, 70 + i as i32 * 33, 300, 22)
 }
 
 /// Where the word for a level starts (after the - and + buttons); the longest word ends before the places panel at 616.
@@ -241,6 +242,10 @@ pub fn setup(c: &mut Canvas, ui: &mut Ui, s: &Setup, preview: Option<&Preview>, 
     ui.button(c, Rect::new(480, field_rect(F_SLOPE).y, 22, 22), "-", fkey(9), false);
     ui.button(c, Rect::new(506, field_rect(F_SLOPE).y, 22, 22), "+", fkey(10), false);
     txt(c, LEVEL_WORD_X, field_rect(F_SLOPE).y + 5, slope_name(s.slope_value().unwrap_or(SLOPE_DEFAULT_DEG)), pal::DIM);
+    if let Ok(m) = s.mast_value() {
+        let word = if m == 0.0 { "down".to_string() } else { format!("up {}", fmt_duration(m / crate::sim::MAST_SPEED_MS)) };
+        txt(c, 480, field_rect(F_MAST).y + 5, &word, pal::DIM);
+    }
 
     // the places and the dates: two lists that scroll
     list_panel(c, ui, places_rect(), &format!("PLACES {}/{}  F7/F8", s.preset + 1, PRESETS.len()), LIST_PRESET, (s.place_top, PLACE_ROWS, PRESETS.len()), Some(s.preset), &|i| PRESETS[i].name);
@@ -248,7 +253,7 @@ pub fn setup(c: &mut Canvas, ui: &mut Ui, s: &Setup, preview: Option<&Preview>, 
     list_panel(c, ui, when_rect(), &format!("WHEN {}/{}  Shift F7/F8", when_mark, WHENS.len()), LIST_WHEN, (s.when_top, WHEN_ROWS, WHENS.len()), s.when_selected(), &|i| WHENS[i].name);
 
     // what the choice means
-    let pv = Rect::new(20, 336, 760, 136);
+    let pv = Rect::new(20, 340, 760, 132);
     panel(c, pv, "THIS START");
     let mut y = pv.y + 12;
     match preview {
@@ -407,14 +412,14 @@ pub fn saves(c: &mut Canvas, ui: &mut Ui, mode: SaveMode, slots: &[SlotInfo], se
 
 const HELP: [(&str, &str); 10] = [
     ("PAGES", "F1 camera, F2 sensors, F3 map, F4 charts, F5 commands, F6 system, F7 objects, F8 settings (units, levels, save and load, window, sound). Esc opens the pause menu, P pauses, F9 quick save, F10 this help, F11 full screen, F12 screenshot. , and . change the volume, / mutes. Every key or click that changes a number takes a big step with Shift and a tiny one with Ctrl; E (or the TYPE button) types the number itself. The buttons do it all with the mouse. Quitting during a 5 m download asks first."),
-    ("CAMERA F1", "Arrows or a drag turn the 360\u{b0} camera, + and - or the wheel zoom from 0.01\u{b0} to 180\u{b0}. Tab, 1-9 and 0 pick one of 11 pictures: visible, night, near IR, thermal, UV, radar, lidar, multispectrum (R IR, G visible, B UV), thermal triple (R thermal, G IR day, B IR night), 3D elevation and 3D slope (0 toggles). H home, N north, B back, W waypoint ahead, D how far. U looks up, Shift+U down. K next body, star or galaxy (Shift+K back), L names them. C locks what is under the cross (ground, a body, the stars): the camera follows it as the vehicle moves and the sky turns, on every vehicle; F stops and starts it; a hand ends it, a zoom does not. A: the auto camera (rover and orbiters) looks round by itself; a key, a drag or the wheel holds it 20 s."),
+    ("CAMERA F1", "Arrows or a drag turn the 360\u{b0} camera, + and - or the wheel zoom from one arc second to 180\u{b0} (F8: deg min sec or decimal degrees). Tab, 1-9 and 0 pick one of 11 pictures: visible, night, near IR, thermal, UV, radar, lidar, multispectrum (R IR, G visible, B UV), thermal triple (R thermal, G IR day, B IR night), 3D elevation and 3D slope (0 toggles). H home, N north, B back, W waypoint ahead, D how far. U up, Shift+U down. K next body, star or galaxy (Shift+K back), L names them. C locks what is under the cross (ground, a body, the stars) and the camera follows it on every vehicle; F stops and starts it; a hand ends it, a zoom does not. A: the auto camera looks round by itself (a key, a drag or the wheel holds it 20 s). X: two exposures, the sky as if the planet were not in the picture (orbiters on, rover off)."),
     ("ORBITERS O", "O looks through the next vehicle: the rover, LMO (a low relay orbiter), MPO (a high polar one); Shift+O back, or click the clock. An orbiter is a viewer only on its fixed orbit: the rover's cameras, sensors and charts, no commands. Each vehicle keeps its own camera, target, map, charts and units; Ctrl+O shares them. It sees Mars in 3D (relief, limb, air, clouds, frost, night side), the rover and its own sky. Its data reach Earth straight or via the other orbiter or the rover (3 vehicles at most, each hop with its light time and losses), else they wait on board."),
     ("MAP F3", "Click the map to add a waypoint (up to 10 per command), drag or arrow keys pan (W: a waypoint at the cross in the middle), wheel or + and - zoom from the whole planet down to 30 m, right click removes one. 1-5 or L change the layer (colour, IR day, IR night, elevation, slope). G global view, C back to the rover, Backspace undoes, Delete clears the plan."),
     ("COMMANDS F5", "Enter sends the plan. Commands travel at light speed, wait for a link and run in order; AT ROVER and BACK TO OP count down to the rover and back to you. V sets the speed limit ([ and ] change it), S stops the rover and clears its queue, X cancels the selected one. T switches the reductor on or off: 10 degrees more climb, 5 km/h at most, one waypoint up to 1 km. R is the panic key, also a red button after a stop on a slope: it drops all commands and drives one way out, 1 km at most."),
     ("SENSORS F2, CHARTS F4", "Up and Down pick a reading, U changes its unit. Sensors: S metric / imperial / SI, C coordinate style. Charts: 1-7 choose the window, + and - stretch it, Left and Right scroll back (Home: the start, End: live), L a log scale for readings that are never negative (the light level, say). The first two hours were recorded before you started."),
-    ("TIME AND BLACKOUT", "One game second per real second; Earth time is that of the real solar system. You see what the rover did one light time ago. No path to Earth (behind the planet and out of reach of both relay orbiters, or the Sun in the way): BLACKOUT for up to a minute, then time skips to the link's return. Pictures of that time are lost; sensors and the track are sent later. No rewind."),
+    ("TIME AND BLACKOUT", "One game second per real second; Earth time is the real one. You see what the rover did one light time ago. No path to Earth (behind the planet and out of reach of both relay orbiters, or the Sun in the way): BLACKOUT for up to a minute, then time skips to the link's return. Pictures of that time are lost; sensors and the track are sent later. No rewind."),
     ("DANGER", "Steep slopes, loose sand, cliffs and rock fields can stop or hurt the rover. A command can abort with a reason and the rover waits for orders. A fall from a cliff can end the mission. Rocks behind a ridge can surprise it."),
-    ("OBJECTS F7", "Landers and rovers that reached Mars before the game date are listed with their landing dates. G sends the rover next to one, M shows it on the map, C looks at it with the camera. Clouds, dust devils and frost are real weather: look at the sky."),
+    ("OBJECTS F7", "Landers and rovers that reached Mars before the game date are listed with their landing dates. G sends the rover next to one, M shows it on the map, C looks at it with the camera. Clouds, dust devils and frost are real weather."),
     ("RANDOM LEVEL, RADIO LEVEL, MAX SLOPE", "Random level 0 is the same game every time, 1 the default, 2 the most random. Radio level 0 is an ideal link with no loss of quality, 1 the default, 2 a rescue mode. Max slope, 4 to 60 degrees (14 by default), is the steepest climb on loose sand. The new game form sets all three, a saved game keeps them, F8 changes them in the game only with --allow-params-edit."),
 ];
 
@@ -486,27 +491,41 @@ pub fn pause_menu(c: &mut Canvas, ui: &mut Ui, sel: usize, msg: &str) {
 
 /// The dialog of a quit while a tile of the 5 m imagery is being made (`App::request_quit`): the tile, how far it is, how
 /// many wait for their turn, and the choices (ENTER finish it, S stop now, ESC stay); while it is finished, only S.
-pub fn quit_dialog(c: &mut Canvas, ui: &mut Ui, q: crate::app::Quitting, tile: &str, label: &str, fraction: f32, waiting: usize) {
+/// The quit dialog: the tile of the 5 m imagery being made (`tile`, empty for none) and how far it is, the tiles of the
+/// imagery `waiting` for their turn, and the tiles of the sky surveys being downloaded (`sky`).
+#[allow(clippy::too_many_arguments)]
+pub fn quit_dialog(c: &mut Canvas, ui: &mut Ui, q: crate::app::Quitting, tile: &str, label: &str, fraction: f32, waiting: usize, sky: usize) {
     let finishing = matches!(q, crate::app::Quitting::Finishing(_));
     c.fill_rect_alpha(0, 0, W as i32, H as i32, pal::BLACK, 0.6);
     let p = Rect::new(110, 150, 580, 290);
     c.fill_rect(p.x, p.y, p.w, p.h, pal::PANEL);
     c.frame(p.x, p.y, p.w, p.h, pal::AMBER);
     big(c, 400, p.y + 14, if finishing { "FINISHING, THEN QUITTING" } else { "QUIT NOW?" }, pal::AMBER, 2, Align::Center);
-    let head = format!("THE 5 M IMAGERY {} IS BEING MADE: {}", tile, label);
+    let sky_head = format!("{} {} OF THE SKY SURVEYS {} BEING DOWNLOADED", sky, if sky == 1 { "TILE" } else { "TILES" }, if sky == 1 { "IS" } else { "ARE" });
+    let sky_note = "the sky tiles waiting for their turn are dropped; one stopped half way is fetched again when a view needs it";
+    let imagery = !tile.is_empty();
+    let head = if imagery { format!("THE 5 M IMAGERY {} IS BEING MADE: {}", tile, label) } else { sky_head.clone() };
     c.text_aligned(400, p.y + 52, &ellipsize(&head, 94), pal::TEXT, &SMALL, 1, Align::Center);
-    bar(c, Rect::new(p.x + 20, p.y + 70, p.w - 40, 14), fraction, pal::AMBER);
-    let rest = match (finishing, waiting) {
-        (true, _) => "the tiles that waited for their turn were dropped: they are fetched again when they are needed".to_string(),
-        (false, 0) => "no other tile waits for its turn".to_string(),
-        (false, n) => format!("{} more {} for {} turn: dropped without starting, fetched again when needed", n, if n == 1 { "tile waits" } else { "tiles wait" }, if n == 1 { "its" } else { "their" }),
+    if imagery {
+        bar(c, Rect::new(p.x + 20, p.y + 70, p.w - 40, 14), fraction, pal::AMBER);
+    }
+    let rest = match (imagery, finishing, waiting) {
+        (false, _, _) => sky_note.to_string(),
+        (true, true, _) => "the tiles that waited for their turn were dropped: they are fetched again when they are needed".to_string(),
+        (true, false, 0) => "no other tile waits for its turn".to_string(),
+        (true, false, n) => format!("{} more {} for {} turn: dropped without starting, fetched again when needed", n, if n == 1 { "tile waits" } else { "tiles wait" }, if n == 1 { "its" } else { "their" }),
     };
     c.text_aligned(400, p.y + 92, &rest, pal::DIM, &SMALL, 1, Align::Center);
+    if imagery && sky > 0 {
+        c.text_aligned(400, p.y + 104, &format!("and {}", sky_head.to_lowercase()), pal::DIM, &SMALL, 1, Align::Center);
+    }
     let (bx, bw) = (p.x + 40, p.w - 80);
     if !finishing {
-        ui.button(c, Rect::new(bx, p.y + 116, bw, 30), "ENTER  FINISH THIS TILE, THEN QUIT", Act::Key(Key::Enter, Mods::NONE), true);
+        let finish = if imagery { "ENTER  FINISH THIS TILE, THEN QUIT" } else { "ENTER  FINISH THE DOWNLOADS, THEN QUIT" };
+        ui.button(c, Rect::new(bx, p.y + 116, bw, 30), finish, Act::Key(Key::Enter, Mods::NONE), true);
     }
-    ui.button(c, Rect::new(bx, p.y + 156, bw, 30), "S  STOP NOW: FINISH IT AT THE NEXT START", key('s'), false);
+    let stop = if imagery { "S  STOP NOW: FINISH IT AT THE NEXT START" } else { "S  STOP NOW: FETCH THEM AGAIN WHEN NEEDED" };
+    ui.button(c, Rect::new(bx, p.y + 156, bw, 30), stop, key('s'), false);
     if !finishing {
         ui.button(c, Rect::new(bx, p.y + 196, bw, 30), "ESC  BACK, DO NOT QUIT", Act::Key(Key::Escape, Mods::NONE), false);
     }
@@ -665,7 +684,7 @@ mod tests {
         }
         assert_eq!(lines.iter().filter(|l| !l.1.is_empty()).count(), HELP.len(), "every heading starts a line");
         let all = HELP.iter().map(|(h, b)| format!("{} {}", h, b)).collect::<Vec<_>>().join("\n");
-        for word in ["reductor", "panic", "red button", "log scale", "Max slope", "--allow-params-edit", "Radio level", "multispectrum", "thermal triple", "3D slope", "BACK TO OP", "Ctrl", "0.01", "auto camera", "Shift+O", "viewer only", "3 vehicles at most", "galaxy", "Ctrl+O", "Quitting during a 5 m download"] {
+        for word in ["reductor", "panic", "red button", "log scale", "Max slope", "--allow-params-edit", "Radio level", "multispectrum", "thermal triple", "3D slope", "BACK TO OP", "Ctrl", "one arc second", "deg min sec", "auto camera", "Shift+O", "viewer only", "3 vehicles at most", "galaxy", "Ctrl+O", "Quitting during a 5 m download"] {
             assert!(all.contains(word), "the help does not mention {:?}", word);
         }
     }

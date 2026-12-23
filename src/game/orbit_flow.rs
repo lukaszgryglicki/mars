@@ -69,6 +69,30 @@ fn the_operator_looks_through_the_rover_lmo_and_mpo_in_turn_and_each_keeps_its_c
 }
 
 #[test]
+fn two_exposures_are_on_for_the_orbiters_off_for_the_rover_and_x_switches_them_on_each_vehicle() {
+    let Some(mut g) = gale_game(morning()) else { return };
+    assert!(!g.cam.two_exposures, "the rover's camera sees from inside the air: one exposure");
+    g.look_through(Node::Lmo);
+    assert!(g.cam.two_exposures, "LMO shows its sky over a lit Mars");
+    g.toast = None;
+    assert!(camera_key(&mut g, Key::Char('x'), Mods::NONE));
+    assert!(!g.cam.two_exposures && g.toast_text().is_some_and(|t| t.contains("two exposures off")), "{:?}", g.toast_text());
+    g.look_through(Node::Mpo);
+    assert!(g.cam.two_exposures, "MPO keeps its own");
+    g.look_through(Node::Rover);
+    assert!(camera_key(&mut g, Key::Char('x'), Mods::NONE));
+    assert!(g.cam.two_exposures && g.toast_text().is_some_and(|t| t.contains("two exposures on")));
+    assert!(g.render_camera(&prefs()), "the rover draws with two exposures");
+    g.look_through(Node::Lmo);
+    assert!(!g.cam.two_exposures, "LMO's switch is where it was left");
+    assert!(g.render_camera(&prefs()));
+    // the shared views share no camera: the switch stays with each vehicle
+    g.shared_views = true;
+    g.look_through(Node::Rover);
+    assert!(g.cam.two_exposures);
+}
+
+#[test]
 fn an_orbiter_takes_no_commands_and_the_plan_is_sent_from_the_rover() {
     let Some(mut g) = gale_game(morning()) else { return };
     let p = g.sim.view_pose();

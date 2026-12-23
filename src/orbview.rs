@@ -890,7 +890,7 @@ pub fn render(scene: &OrbitScene, cam: &OrbitCam, set: &Settings) -> Image {
     let px_ang = (cam.fov / w as f64).max(1e-9);
     let sky = scene.sky;
     let modes: Vec<CamMode> = if set.mode == CamMode::Multispectrum { vec![CamMode::Nir, CamMode::Visible, CamMode::Uv] } else { vec![set.mode] };
-    let layers: Vec<Vec<Px>> = modes
+    let mut layers: Vec<Vec<Px>> = modes
         .iter()
         .map(|&m| {
             let look = Look::of(m);
@@ -898,7 +898,30 @@ pub fn render(scene: &OrbitScene, cam: &OrbitCam, set: &Settings) -> Image {
             (0..w * h).into_par_iter().map_init(|| None, |sm, k| scene.pixel(&proj, k % w, k / w, px_ang, &look, sm)).collect()
         })
         .collect();
-    let main = &layers[if set.mode == CamMode::Multispectrum { 1 } else { 0 }];
+    let at = if set.mode == CamMode::Multispectrum { 1 } else { 0 };
+    // the bodies that the camera magnifies into discs with a face
+    let lib = scene.bodies;
+    let resolved = lib.map(|l| sky.resolved(&proj, l)).unwrap_or_default();
+    // a disc nearer than the ground of Mars behind it (Phobos crossing the planet) is what the picture shows there: those
+    // pixels are of the sky, where the bodies are drawn, for the exposure, the ranges of the displays, the picture and its
+    // depth alike (the depth is that of the ground; a body is of the sky, as it is against space)
+    let farthest = layers[at].iter().filter(|p| p.ground).map(|p| p.depth).fold(0.0f32, f32::max);
+    let before: Vec<&&crate::globe::Globe> = resolved.iter().filter(|g| ((g.dist_km * 1000.0) as f32) < farthest).collect();
+    if !before.is_empty() {
+        let mut near = vec![f32::INFINITY; w * h];
+        for g in before {
+            crate::globe::mark_disc(g, &mut near, &proj);
+        }
+        let open = Px { v: [0.0; 3], ground: false, trans: 1.0, depth: f32::INFINITY, seen: 0.0, h: 0.0, n: [0.0, 0.0, 1.0], lit: false };
+        for layer in layers.iter_mut() {
+            for (p, &d) in layer.iter_mut().zip(&near) {
+                if p.ground && d < p.depth {
+                    *p = open;
+                }
+            }
+        }
+    }
+    let main = &layers[at];
 
     // the exposure: the lit ground of Mars when there is some, else the dark of space, where the stars show
     let light = set.mode.is_light();
@@ -922,9 +945,7 @@ pub fn render(scene: &OrbitScene, cam: &OrbitCam, set: &Settings) -> Image {
         g
     };
 
-    // the bodies that the camera magnifies into discs with a face, and the one it is pointed at (spot metering)
-    let lib = scene.bodies;
-    let resolved = lib.map(|l| sky.resolved(&proj, l)).unwrap_or_default();
+    // the body the camera is pointed at (spot metering)
     let sees = |dir: V3, x: f64, y: f64| {
         let (i, j) = (x.floor() as i64, y.floor() as i64);
         if i < 0 || j < 0 || i >= w as i64 || j >= h as i64 {
@@ -933,13 +954,37 @@ pub fn render(scene: &OrbitScene, cam: &OrbitCam, set: &Settings) -> Image {
         !main[j as usize * w + i as usize].ground
     };
     let subject = lib.and_then(|l| globe::subject(&resolved, &proj, l, &sees));
-    if light {
+    if light && !set.two_exposures {
         if let Some((spot, weight)) = lib.zip(subject).and_then(|(l, s)| sky.spot(s, l, band_of(set.mode))) {
             gain = (gain.max(1e-30).ln() * (1.0 - weight) + spot.ln() * weight).exp();
         }
     }
+    // two exposures (`Settings::two_exposures`): the sky as if Mars were not in the picture, in the exposure of the dark of
+    // space and of the body the camera is pointed at, and the planet (its ground and the air over its limb) in the exposure of
+    // its own lit ground, even of a sliver of it, else of its twilight
+    let ll = if set.mode == CamMode::LowLight { 4.0 } else { 1.0 };
+    let ground_gain = if set.two_exposures {
+        let mut dim: Vec<f32> = main.iter().filter(|p| p.ground && p.seen > 0.0).map(|p| p.seen).collect();
+        if seen.len() * 2000 >= w * h {
+            (0.3 / quantile(&mut seen, 0.7).max(1e-6)) * ll
+        } else if dim.len() * 2000 >= w * h {
+            space_gain.min((0.3 / quantile(&mut dim, 0.7).max(1e-9)) * ll)
+        } else {
+            gain
+        }
+    } else {
+        gain
+    };
+    let mut sky_gain = if set.two_exposures { space_gain } else { gain };
+    if set.two_exposures && light {
+        if let Some((spot, weight)) = lib.zip(subject).and_then(|(l, s)| sky.spot(s, l, band_of(set.mode))) {
+            sky_gain = (sky_gain.max(1e-30).ln() * (1.0 - weight) + spot.ln() * weight).exp();
+        }
+    }
     // low enough for the Sun, which spot metering brings to mid-grey at about 1e-10
-    let gain = gain.clamp(1e-12, 6e5);
+    let (gain, ground_gain) = (sky_gain.clamp(1e-12, 6e5), ground_gain.clamp(1e-12, 6e5));
+    // what the planet's light is multiplied by to be shown at the exposure of the sky (1 with one exposure)
+    let planet_k = ground_gain / gain;
 
     // stars, planets, moons and the Sun, and the discs in the maps of each band
     let mut bodies = vec![[0.0f32; 3]; w * h];
@@ -1017,6 +1062,14 @@ pub fn render(scene: &OrbitScene, cam: &OrbitCam, set: &Settings) -> Image {
     let elev = if set.mode == CamMode::Elevation3d { spread(ground_vals(&|p| p.h), 1.0) } else { (0.0, 1.0) };
     let r_range = if set.mode == CamMode::Lidar { spread(ground_vals(&|p| p.v[0]), 0.001) } else { (0.0, 1.0) };
     let level = |t: f32| ((t - t_range.0) / (t_range.1 - t_range.0)).clamp(0.0, 1.0);
+    // with two exposures the sky (and the bodies in it) has a range of its own, the ground keeps its own: a temperature of the
+    // sky is moved from the range of the sky to the place it has in that of the picture
+    let sky_range = match subject {
+        _ if !(set.two_exposures && thermal) => t_range,
+        Some((g, weight)) if weight > 0.5 => globe::thermal_range(g),
+        _ => spread(sky_t.iter().copied().filter(|t| t.is_finite()).collect(), 0.5),
+    };
+    let sky_kelvin = |t: f32| if set.two_exposures { t_range.0 + (t - sky_range.0) / (sky_range.1 - sky_range.0) * (t_range.1 - t_range.0) } else { t };
 
     let compose = |layer: &[Px], m: CamMode, k: usize| -> [f32; 3] {
         let p = &layer[k];
@@ -1026,14 +1079,15 @@ pub fn render(scene: &OrbitScene, cam: &OrbitCam, set: &Settings) -> Image {
                 if p.ground {
                     p.v
                 } else {
-                    tbodies.get(k).filter(|b| b[0] > 0.0).map_or([sky_t[k], 0.0, 0.0], |b| [b[0], 0.0, 0.0])
+                    tbodies.get(k).filter(|b| b[0] > 0.0).map_or([sky_kelvin(sky_t[k]), 0.0, 0.0], |b| [sky_kelvin(b[0]), 0.0, 0.0])
                 }
             }
             CamMode::ThermalTriple => {
                 if p.ground {
                     [level(p.v[0]), p.v[1], p.v[2]]
                 } else {
-                    tbodies.get(k).filter(|b| b[0] > 0.0).map_or([level(sky_t[k]), 0.0, 0.0], |b| [level(b[0]), level(b[1]), level(b[2])])
+                    let l = |t: f32| level(sky_kelvin(t));
+                    tbodies.get(k).filter(|b| b[0] > 0.0).map_or([l(sky_t[k]), 0.0, 0.0], |b| [l(b[0]), l(b[1]), l(b[2])])
                 }
             }
             CamMode::Elevation3d | CamMode::Slope3d => {
@@ -1061,6 +1115,17 @@ pub fn render(scene: &OrbitScene, cam: &OrbitCam, set: &Settings) -> Image {
                     p.v
                 } else {
                     active_body(k).unwrap_or(p.v)
+                }
+            }
+            _ if set.two_exposures => {
+                // the planet's light at its own exposure, what is beyond it at that of the sky
+                if p.ground {
+                    p.v.map(|v| v * planet_k)
+                } else {
+                    let buf = by_band.iter().find(|(b, _)| *b == band_of(m)).map_or(&bodies, |(_, v)| v);
+                    let b = buf[k];
+                    let mw = scene.milky.map_or([0.0; 3], |mw| sky.milky_way_in(mw, view_of(m), dl));
+                    [0, 1, 2].map(|c| p.v[c] * planet_k + (b[c] + mw[c]) * p.trans)
                 }
             }
             _ => {
@@ -1095,7 +1160,12 @@ pub fn render(scene: &OrbitScene, cam: &OrbitCam, set: &Settings) -> Image {
             }
         }
     });
-    Image { w, h, rgb, depth, mode: set.mode, range: (set.mode == CamMode::Elevation3d).then_some(elev) }
+    let elevation = set.mode == CamMode::Elevation3d;
+    let body_ranges = match lib {
+        Some(l) if elevation => globe::elevation_scales(&resolved, &proj, l, &depth),
+        _ => Vec::new(),
+    };
+    Image { w, h, rgb, depth, mode: set.mode, range: (elevation && main.iter().filter(|p| p.ground).nth(1).is_some()).then_some(elev), body_ranges }
 }
 
 /// The colour of a value of a mode (`render::Frame::finish` for the orbiter's ranges).
@@ -1306,6 +1376,10 @@ mod tests {
     }
 
     fn shoot(r: &Real, node: Node, unix: f64, cam: OrbitCam, mode: CamMode, name: &str) -> (Image, Fix) {
+        shoot_with(r, node, unix, cam, mode, name, false)
+    }
+
+    fn shoot_with(r: &Real, node: Node, unix: f64, cam: OrbitCam, mode: CamMode, name: &str, two_exposures: bool) -> (Image, Fix) {
         let a = &r.assets;
         let f = crate::orbiter::fix(&a.astro, unix, node).unwrap();
         let e = enu(f.lon, f.lat);
@@ -1329,7 +1403,7 @@ mod tests {
             thermal: &th,
             seed: 7,
         };
-        let img = render(&scene, &cam, &Settings { w: 640, h: 336, mode, gain: 1.0, frame: 1, max_range: 0.0 });
+        let img = render(&scene, &cam, &Settings { w: 640, h: 336, mode, gain: 1.0, frame: 1, max_range: 0.0, two_exposures });
         let t3 = std::time::Instant::now();
         eprintln!(
             "{} {} at {:.1} {:.1} {:.0} km: weather {:.0} ms, temperatures {:.0} ms, picture {:.0} ms; Ls {:.0}, below {:?}",
@@ -1432,6 +1506,52 @@ mod tests {
     }
 
     #[test]
+    fn two_exposures_show_the_stars_over_the_lit_limb_and_leave_the_ground_as_it_was() {
+        let Some(r) = real() else { return };
+        if r.assets.sky.is_none() {
+            eprintln!("skipped: no star catalogue");
+            return;
+        }
+        let start = crate::clock::unix_from_ymdhms(2026, 12, 23, 0, 0, 0.0);
+        let day = over(&r.assets, Node::Mpo, start, true);
+        let f = crate::orbiter::fix(&r.assets.astro, day, Node::Mpo).unwrap();
+        let dip = (MARS_A / 1000.0 / f.pos.norm()).acos() / DEG;
+        let cam = OrbitCam { yaw: 0.0, pitch: -dip * DEG, fov: 30.0 * DEG, roll: 0.0 };
+        let (one, _) = shoot_with(&r, Node::Mpo, day, cam, CamMode::Visible, "mpo_day_limb_one", false);
+        let (two, _) = shoot_with(&r, Node::Mpo, day, cam, CamMode::Visible, "mpo_day_limb_two", true);
+        let n = one.w * one.h;
+        let space = |img: &Image| (0..n).filter(|&k| img.depth[k].is_infinite()).collect::<Vec<_>>();
+        assert_eq!(space(&one), space(&two), "the same picture");
+        let lit = |img: &Image, k: usize| img.rgb[3 * k..3 * k + 3].iter().any(|&v| v > 60);
+        // in the open space over the limb the sky of the day side is black with one exposure (only the glow of the limb beside
+        // the disc shows), with two the stars are out
+        let high: Vec<usize> = space(&one).into_iter().filter(|&k| (k / one.w + 8..(k / one.w + 40).min(one.h)).all(|j| one.depth[j * one.w + k % one.w].is_infinite())).collect();
+        assert!(high.len() > n / 10, "{} pixels of open space", high.len());
+        let (stars_one, stars_two) = (high.iter().filter(|&&k| lit(&one, k)).count(), high.iter().filter(|&&k| lit(&two, k)).count());
+        assert!(stars_two > 5 * stars_one + 200, "stars in open space: {} with one exposure, {} with two", stars_one, stars_two);
+        let top = (0..one.w * 40).filter(|&k| lit(&one, k)).count();
+        assert_eq!(top, 0, "the top of the picture, far from Mars, is black with one exposure");
+        // the ground keeps its exposure, to the last level of rounding
+        let mut worst = 0i32;
+        for k in (0..n).filter(|&k| one.depth[k].is_finite()) {
+            for c in 0..3 {
+                worst = worst.max((one.rgb[3 * k + c] as i32 - two.rgb[3 * k + c] as i32).abs());
+            }
+        }
+        assert!(worst <= 1, "the ground changed by {} levels", worst);
+        // the thermal camera spreads the cold sky over a range of its own, the ground keeps its own
+        let (t_one, _) = shoot_with(&r, Node::Mpo, day, cam, CamMode::Thermal, "mpo_thermal_one", false);
+        let (t_two, _) = shoot_with(&r, Node::Mpo, day, cam, CamMode::Thermal, "mpo_thermal_two", true);
+        let spread = |img: &Image| {
+            let v: Vec<i32> = high.iter().map(|&k| img.rgb[3 * k..3 * k + 3].iter().map(|&x| x as i32).sum()).collect();
+            v.iter().max().unwrap() - v.iter().min().unwrap()
+        };
+        assert!(spread(&t_two) > spread(&t_one) + 30, "the sky's own range shows it: {} against {}", spread(&t_two), spread(&t_one));
+        let ground_diff = (0..n).filter(|&k| t_one.depth[k].is_finite()).filter(|&k| t_one.rgb[3 * k..3 * k + 3] != t_two.rgb[3 * k..3 * k + 3]).count();
+        assert_eq!(ground_diff, 0, "the thermal ground is as it was");
+    }
+
+    #[test]
     fn the_limb_of_a_dusty_planet_glows_and_the_other_cameras_draw() {
         let Some(r) = real() else { return };
         let start = crate::clock::unix_from_ymdhms(2026, 12, 23, 0, 0, 0.0);
@@ -1447,5 +1567,129 @@ mod tests {
             let m = mean(&img, img.h / 2..img.h);
             assert!(m > 8.0 && m < 245.0, "{:?}: mean {}", mode, m);
         }
+    }
+
+    /// The sky of the orbiter `node` at `unix`, with Phobos alone in it, and the direction of Phobos in the body-fixed frame.
+    fn phobos_sky(a: &Assets, node: Node, unix: f64) -> (Fix, Enu, SkyModel, globe::Globe, V3) {
+        let f = crate::orbiter::fix(&a.astro, unix, node).unwrap();
+        let e = enu(f.lon, f.lat);
+        let snap = a.astro.snapshot(et_from_unix(unix)).unwrap();
+        let mut sky = SkyModel::space(&Site { lon: f.lon, lat: f.lat, alt_m: f.alt_m }, &snap, &e, f.sunlit, 7);
+        sky.globes.retain(|g| g.body == crate::bodies::Body::Phobos);
+        let g = sky.globes[0].clone();
+        let bf = (e.e * g.dir.x + e.n * g.dir.y + e.u * g.dir.z).unit();
+        (f, e, sky, g, bf)
+    }
+
+    /// The picture of the camera of MPO pointed at Phobos (0.2 degrees), with the maps of the bodies and without them, and the
+    /// pixels that the disc of Phobos covers.
+    fn at_phobos(r: &Real, unix: f64, mode: CamMode) -> (Image, Image, Vec<bool>, globe::Globe) {
+        at_phobos_in(r, unix, mode, 0.2)
+    }
+
+    fn at_phobos_in(r: &Real, unix: f64, mode: CamMode, fov_deg: f64) -> (Image, Image, Vec<bool>, globe::Globe) {
+        let a = &r.assets;
+        let (f, e, sky, g, _) = phobos_sky(a, Node::Mpo, unix);
+        let w = Weather::new(&a.astro, &Chaos::deterministic(), unix, Some(&r.overview)).unwrap();
+        let th = ThermalTable::new(w.ls_deg, w.sun_au, w.mean_tau);
+        let cam = OrbitCam { yaw: g.dir.x.atan2(g.dir.y), pitch: g.dir.z.asin(), fov: fov_deg * DEG, roll: 0.0 };
+        let set = Settings { w: 320, h: 168, mode, gain: 1.0, frame: 1, max_range: 0.0, two_exposures: false };
+        let shot = |bodies| {
+            let scene = OrbitScene { fix: &f, enu: e, sky: &sky, stars: None, milky: None, bodies, relay: Vec::new(), ground: Ground { overview: Some(&r.overview), regions: Vec::new(), terrain: None, gens: Vec::new() }, weather: &w, thermal: &th, seed: 7 };
+            render(&scene, &cam, &set)
+        };
+        let proj = Projector::new(cam.yaw, cam.pitch, cam.fov, set.w, set.h);
+        let mut disc = vec![[f32::NAN; 3]; set.w * set.h];
+        globe::paint_active(&g, &mut disc, &proj, &a.bodies, globe::Active::Radar);
+        (shot(Some(&a.bodies)), shot(None), disc.iter().map(|d| d[0].is_finite()).collect(), g)
+    }
+
+    #[test]
+    fn phobos_in_front_of_mars_is_drawn_in_front_of_it_in_every_camera_and_one_behind_it_is_not() {
+        let Some(r) = real() else { return };
+        let a = &r.assets;
+        if a.bodies.map_now(crate::bodies::Body::Phobos, crate::bodies::Band::Vis).is_err() {
+            eprintln!("SKIP: no map of Phobos");
+            return;
+        }
+        // in front of Mars, lit, as MPO sees it at this moment (25 806 km to the ground behind it, 17 969 km to Phobos)
+        let transit = crate::clock::unix_from_ymdhms(2026, 12, 24, 13, 9, 0.0);
+        let (f, _, _, g, bf) = phobos_sky(a, Node::Mpo, transit);
+        assert!(g.lit && !hidden_from(f.pos, bf, g.dist_km) && hidden_from(f.pos, bf, f64::INFINITY), "a transit");
+        for mode in [CamMode::Visible, CamMode::Thermal, CamMode::Radar, CamMode::Lidar, CamMode::Elevation3d, CamMode::Multispectrum] {
+            let (with, without, disc, _) = at_phobos(&r, transit, mode);
+            let n = disc.iter().filter(|&&d| d).count();
+            assert!(n > 2000, "{:?}: a disc of {} pixels", mode, n);
+            assert!(without.depth.iter().all(|d| d.is_finite()), "{:?}: all of the picture is Mars behind it", mode);
+            // the disc is the body, of the sky; the ground around it is as it was
+            let changed = (0..disc.len()).filter(|&k| disc[k] && with.rgb[3 * k..3 * k + 3] != without.rgb[3 * k..3 * k + 3]).count();
+            assert!(changed * 10 >= n * 9, "{:?}: {} of the {} pixels of the disc show it", mode, changed, n);
+            assert!((0..disc.len()).all(|k| with.depth[k].is_infinite() == disc[k]), "{:?}: the depth is that of the ground around the disc only", mode);
+            if mode == CamMode::Visible {
+                // the exposure is that of Phobos, the body the camera is pointed at: neither black nor blown out
+                let l = (0..disc.len()).filter(|&k| disc[k]).map(|k| with.rgb[3 * k..3 * k + 3].iter().map(|&v| v as f64).sum::<f64>() / 3.0).sum::<f64>() / n as f64;
+                assert!((40.0..215.0).contains(&l), "Phobos at a mean of {:.0}", l);
+            }
+        }
+        // the limb: Phobos half over the ground and half over space, a little before; the bodies are found by halving the time
+        // between a moment with Mars behind the middle of Phobos and one without
+        let (mut over, mut off) = (transit, transit);
+        while { let (f, _, _, _, bf) = phobos_sky(a, Node::Mpo, off); hidden_from(f.pos, bf, f64::INFINITY) } {
+            off -= 20.0;
+            assert!(off > transit - 3600.0);
+        }
+        for _ in 0..20 {
+            let mid = 0.5 * (over + off);
+            let (f, _, _, _, bf) = phobos_sky(a, Node::Mpo, mid);
+            if hidden_from(f.pos, bf, f64::INFINITY) { over = mid } else { off = mid }
+        }
+        for mode in [CamMode::Visible, CamMode::Radar, CamMode::Elevation3d] {
+            let (with, without, disc, g) = at_phobos(&r, over, mode);
+            assert!(g.lit, "lit at the limb");
+            let on_ground = (0..disc.len()).filter(|&k| disc[k] && without.depth[k].is_finite()).count();
+            let on_space = (0..disc.len()).filter(|&k| disc[k] && without.depth[k].is_infinite()).count();
+            assert!(on_ground > 300 && on_space > 300, "{:?}: across the limb ({} over the ground, {} over space)", mode, on_ground, on_space);
+            assert!((0..disc.len()).all(|k| if disc[k] { with.depth[k].is_infinite() } else { with.depth[k].to_bits() == without.depth[k].to_bits() }), "{:?}", mode);
+            let shown = (0..disc.len()).filter(|&k| disc[k] && without.depth[k].is_finite() && with.rgb[3 * k..3 * k + 3] != without.rgb[3 * k..3 * k + 3]).count();
+            assert!(shown * 10 >= on_ground * 9, "{:?}: {} of {}", mode, shown, on_ground);
+        }
+        // behind Mars, lit: the planet hides it, and the picture is the planet's alone
+        let mut t = transit;
+        let behind = loop {
+            t += 60.0;
+            assert!(t < transit + 3.0 * 86_400.0, "Phobos goes behind Mars");
+            let (f, _, _, g, bf) = phobos_sky(a, Node::Mpo, t);
+            // the middle of Phobos well inside the disc of Mars
+            let tc = -f.pos.dot(bf);
+            if g.lit && tc > 0.0 && (f.pos + bf * tc).norm() < 3000.0 && hidden_from(f.pos, bf, g.dist_km) {
+                break t;
+            }
+        };
+        for mode in [CamMode::Visible, CamMode::Thermal, CamMode::Radar, CamMode::Lidar, CamMode::Elevation3d] {
+            let (with, without, disc, _) = at_phobos(&r, behind, mode);
+            assert!(disc.iter().filter(|&&d| d).count() > 100);
+            assert!(with.rgb == without.rgb && with.depth.iter().zip(&without.depth).all(|(a, b)| a.to_bits() == b.to_bits()), "{:?}: Phobos behind Mars is not seen", mode);
+        }
+    }
+
+    #[test]
+    fn the_elevation_key_of_an_orbiter_gives_the_heights_of_the_ground_and_of_a_body_each_from_its_own_map() {
+        let Some(r) = real() else { return };
+        let Some(phobos) = r.assets.bodies.meta(crate::bodies::Body::Phobos, crate::bodies::Band::Elev).map(|m| (m.kmin, m.kmax)) else {
+            eprintln!("SKIP: no relief map of Phobos");
+            return;
+        };
+        let transit = crate::clock::unix_from_ymdhms(2026, 12, 24, 13, 9, 0.0);
+        // Phobos over Mars: a scale for each
+        let (with, _, _, _) = at_phobos_in(&r, transit, CamMode::Elevation3d, 0.2);
+        let (lo, hi) = with.range.expect("the heights of the ground in the view");
+        assert!(hi - lo >= 2.0 && (lo, hi) != (0.0, 2.0) && with.body_ranges == vec![("Phobos", phobos)], "{:?} {:?}", with.range, with.body_ranges);
+        // Phobos filling the picture: its own scale alone
+        let (with, _, disc, _) = at_phobos_in(&r, transit, CamMode::Elevation3d, 0.03);
+        assert!(disc.iter().all(|&d| d) && with.depth.iter().all(|d| d.is_infinite()));
+        assert_eq!((with.range, with.body_ranges), (None, vec![("Phobos", phobos)]));
+        // the maps of the bodies left out: the ground alone, as before
+        let (_, without, _, _) = at_phobos_in(&r, transit, CamMode::Elevation3d, 0.2);
+        assert!(without.range.is_some() && without.body_ranges.is_empty());
     }
 }

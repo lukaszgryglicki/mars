@@ -265,7 +265,7 @@ fn the_earth_at_the_highest_magnification_has_a_face_in_each_camera() {
     if !maps_of(&g, Body::Earth, &[Band::Vis, Band::Nir, Band::Uv, Band::TDay, Band::TNight]) {
         return;
     }
-    g.cam.fov = CameraView::FOV_MIN;
+    g.cam.fov = 0.01;
     assert!(g.render_camera(&prefs()));
     assert!(point_at(&mut g, "Earth"));
     let radius = {
@@ -472,8 +472,8 @@ fn every_body_at_the_highest_magnification_shows_a_face_in_every_camera_from_the
             bad.push(format!("the Sun without its granulation: {}", what));
         }
         // a disc of 20 pixels and more that the picture holds much of (not a few kilometres of a moon of Mars, as even in
-        // temperature as its ground is)
-        if matches!(mode, CamMode::Thermal | CamMode::ThermalTriple) && f.shown > 0.5 && f.radius >= 20.0 && (f.radius < 600.0 || *name == "Sun") && f.spread < 4.0 {
+        // temperature as its ground is, and not Triton, whose ices of nitrogen hold all of it at their frost point, 38 K)
+        if matches!(mode, CamMode::Thermal | CamMode::ThermalTriple) && f.shown > 0.5 && f.radius >= 20.0 && (f.radius < 600.0 || *name == "Sun") && *name != "Triton" && f.spread < 4.0 {
             bad.push(format!("a plain disc to the thermal camera: {}", what));
         }
         if matches!(mode, CamMode::Radar | CamMode::Elevation3d | CamMode::Slope3d) && !giant && *name != "Sun" && f.shown < 0.9 {
@@ -677,4 +677,54 @@ fn the_thermal_camera_of_an_orbiter_sees_the_warm_dust_of_the_milky_way_and_ever
             assert!(dust > 2.0 * flat + 0.5, "the thermal sky at {}: {:.2} with the maps, {:.2} without", plane.2, dust, flat);
         }
     }
+}
+
+#[test]
+fn the_rover_with_two_exposures_keeps_its_ground_and_meters_its_sky_on_its_own() {
+    // a morning at Gale: the camera on the horizon, half ground, half sky
+    let Some(mut g) = gale_game(crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0)) else { return };
+    (g.cam.el, g.cam.fov) = (0.0, 70.0);
+    assert!(!g.cam.two_exposures);
+    assert!(g.render_camera(&prefs()));
+    let one = g.picture.take().unwrap();
+    g.cam.two_exposures = true;
+    assert!(g.render_camera(&prefs()));
+    let two = g.picture.take().unwrap();
+    let n = one.w * one.h;
+    assert_eq!(one.depth.iter().map(|d| d.is_finite()).collect::<Vec<_>>(), two.depth.iter().map(|d| d.is_finite()).collect::<Vec<_>>(), "the same view");
+    // the ground, but for the pixels at the skyline, which are part sky (and that part is in the sky's exposure)
+    let (w, h) = (one.w, one.h);
+    let solid = |k: usize| ((k / w).saturating_sub(3)..((k / w) + 4).min(h)).all(|r| one.depth[r * w + k % w].is_finite());
+    let ground: Vec<usize> = (0..n).filter(|&k| solid(k)).collect();
+    let sky: Vec<usize> = (0..n).filter(|&k| one.depth[k].is_infinite()).collect();
+    assert!(ground.len() > n / 5 && sky.len() > n / 5);
+    let (a, b) = (&one.rgb, &two.rgb);
+    let worst = ground.iter().flat_map(|&k| (0..3).map(move |c| (a[3 * k + c] as i32 - b[3 * k + c] as i32).abs())).max().unwrap();
+    assert!(worst <= 1, "the ground keeps its exposure: {} levels", worst);
+    let mean = |img: &crate::render::Image| sky.iter().map(|&k| img.rgb[3 * k..3 * k + 3].iter().map(|&v| v as f64).sum::<f64>()).sum::<f64>() / sky.len() as f64;
+    assert!(mean(&two) >= mean(&one) - 0.5, "the sky is exposed for itself, never darker than with the ground's meter: {:.1} against {:.1}", mean(&two), mean(&one));
+}
+
+#[test]
+fn the_elevation_key_of_the_rover_gives_the_heights_of_the_ground_and_of_a_body_each_from_its_own_map() {
+    let Some(mut g) = gale_game(earth_before_dawn()) else { return };
+    if !maps_of(&g, Body::Earth, &[Band::Elev]) {
+        return;
+    }
+    let earth = g.assets.bodies.meta(Body::Earth, Band::Elev).map(|m| (m.kmin, m.kmax)).unwrap();
+    g.cam.mode = CamMode::Elevation3d;
+    // the ground alone: its own range, which no body shares
+    (g.cam.el, g.cam.fov) = (-15.0, 70.0);
+    assert!(g.render_camera(&prefs()));
+    let img = g.picture.as_ref().unwrap();
+    let (lo, hi) = img.range.expect("the heights of the ground in the view");
+    assert!(img.body_ranges.is_empty() && hi - lo >= 2.0 && (lo, hi) != (0.0, 2.0), "{:?} {:?}", img.range, img.body_ranges);
+    // the Earth filling the picture: no ground, and the heights its colours stand for are those of its map, thousands of metres
+    g.cam.fov = CameraView::FOV_MIN;
+    assert!(point_at(&mut g, "Earth"));
+    assert!(g.render_camera(&prefs()));
+    let img = g.picture.as_ref().unwrap();
+    assert!(img.depth.iter().all(|d| d.is_infinite()), "only the Earth");
+    assert_eq!((img.range, img.body_ranges.clone()), (None, vec![("Earth", earth)]));
+    assert!(earth.1 - earth.0 > 10_000.0);
 }

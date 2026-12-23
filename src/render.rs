@@ -130,6 +130,16 @@ pub fn auto_gain(sky: &SkyModel, mode: CamMode) -> f32 {
     }
 }
 
+/// The exposure of the sky alone, as if no ground were in the picture (two exposures): the sky half way up at its display
+/// level, and never more than the dark night allows (the airglow stays dark, the stars stand out).
+pub fn sky_only_gain(sky: &SkyModel, mode: CamMode) -> f32 {
+    let cap = 0.012 / NIGHT_SKY_RADIANCE;
+    match mode {
+        CamMode::LowLight => (cap * 5.0).min(0.6 / sky.peak_radiance().max(1e-9)).clamp(1e-6, 6e5),
+        _ => cap.min(sky.sky_exposure()).clamp(1e-6, 3e4),
+    }
+}
+
 /// Radiance (cd/m^2) of the airglow sky overhead on a moonless night.
 pub(crate) const NIGHT_SKY_RADIANCE: f32 = 3.2e-5;
 
@@ -250,6 +260,10 @@ pub struct Settings {
     /// Changes every frame: seeds the sensor noise of the radar speckle.
     pub frame: u32,
     pub max_range: f64,
+    /// Two exposures in one picture (X on the camera page; on at first for the orbiters, off for the rover): the sky is
+    /// exposed as if the planet were not in the picture (its own meter and the body the camera is pointed at) and the
+    /// planet in its own exposure, as it is with one. Off, the picture is what it always was.
+    pub two_exposures: bool,
 }
 
 pub struct Image {
@@ -261,8 +275,11 @@ pub struct Image {
     pub depth: Vec<f32>,
     /// The mode the picture was made in.
     pub mode: CamMode,
-    /// The elevations (m) that the colours of a 3D elevation picture are spread over.
+    /// The elevations (m) that the colours of the ground in a 3D elevation picture are spread over (None when it shows none).
     pub range: Option<(f32, f32)>,
+    /// The bodies whose discs a 3D elevation picture shows, each in the colours of its own heights, and those heights (m)
+    /// (`globe::elevation_scales`).
+    pub body_ranges: Vec<(&'static str, (f32, f32))>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -611,6 +628,9 @@ struct Frame<'a> {
     deep: Option<&'a crate::skymaps::View<'a>>,
     /// The elevations that the colours of the 3D elevation view are spread over.
     elev: (f32, f32),
+    /// What the light of the ground and the objects is multiplied by to be shown at the exposure of the sky: their own
+    /// exposure over that of the sky with two exposures, else 1.
+    ground_k: f32,
 }
 
 #[inline]
@@ -1160,6 +1180,7 @@ impl Frame<'_> {
             Some(h) => {
                 depth = h.depth;
                 let gv = self.ground_value(&h, dir);
+                let gv = if self.ground_k != 1.0 { gv.map(|x| x * self.ground_k) } else { gv };
                 if cover >= 0.995 {
                     gv
                 } else {
@@ -1176,7 +1197,7 @@ impl Frame<'_> {
         };
         if !self.vis.is_empty() {
             if let Some((t, ov)) = self.object_pixel(dir, i as i64, j as i64, depth) {
-                v = ov;
+                v = if self.ground_k != 1.0 { ov.map(|x| x * self.ground_k) } else { ov };
                 depth = t;
             }
         }
@@ -1238,6 +1259,7 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
         march.column(az, col);
     });
     let elev = if set.mode == CamMode::Elevation3d { elevation_range(&g) } else { (0.0, 1.0) };
+    let ground_seen = g.iter().step_by(5).filter(|p| p.depth >= 0.0).nth(1).is_some();
 
     // the bodies that the camera magnifies into discs with a face (see `globe.rs`); the others stay points of light
     let lib = scene.bodies;
@@ -1270,15 +1292,15 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
     };
     let subject = lib.and_then(|l| globe::subject(&resolved, &proj, l, &sees));
     // spot metering: the exposure follows that body, which is a thousand times brighter than the night around it and has to
-    // be photographed as it is
-    let metered;
-    let set = match lib.filter(|_| set.mode.is_light()).zip(subject).and_then(|(l, s)| sky.spot(s, l, band_of(set.mode))) {
-        Some((spot, weight)) => {
-            metered = Settings { gain: (set.gain.max(1e-30).ln() * (1.0 - weight) + spot.ln() * weight).exp(), ..*set };
-            &metered
-        }
-        None => set,
-    };
+    // be photographed as it is; with two exposures it moves only that of the sky, which starts from the sky's own meter, and
+    // the ground keeps the exposure it is given
+    let ground_gain = set.gain;
+    let mut metered = if set.two_exposures && set.mode.is_light() { Settings { gain: sky_only_gain(sky, set.mode), ..*set } } else { *set };
+    if let Some((spot, weight)) = lib.filter(|_| set.mode.is_light()).zip(subject).and_then(|(l, s)| sky.spot(s, l, band_of(set.mode))) {
+        metered.gain = (metered.gain.max(1e-30).ln() * (1.0 - weight) + spot.ln() * weight).exp();
+    }
+    let set = &metered;
+    let ground_k = if set.two_exposures && set.mode.is_light() { ground_gain / set.gain.max(1e-30) } else { 1.0 };
 
     // stars, planets, moons and the Sun
     let mut bodies = vec![[0.0f32; 3]; if set.mode.is_light() { w * h } else { 0 }];
@@ -1346,6 +1368,7 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
             stars_on: night && scene.stars.is_some() && s.mode.is_light(),
             deep: crate::skymaps::band_of_mode(s.mode).and_then(|b| views.iter().find(|(v, _)| *v == b)).map(|(_, v)| v),
             elev,
+            ground_k,
         })
         .collect();
 
@@ -1368,7 +1391,12 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
             }
         }
     });
-    Image { w, h, rgb, depth, mode: set.mode, range: (set.mode == CamMode::Elevation3d).then_some(elev) }
+    let elevation = set.mode == CamMode::Elevation3d;
+    let body_ranges = match lib {
+        Some(l) if elevation => globe::elevation_scales(&resolved, &proj, l, &depth),
+        _ => Vec::new(),
+    };
+    Image { w, h, rgb, depth, mode: set.mode, range: (elevation && ground_seen).then_some(elev), body_ranges }
 }
 
 /// Whether a sphere seen under the half-angle `asin(sin_a)` around the unit direction `u` lies wholly outside the view
@@ -1532,7 +1560,7 @@ pub(crate) mod tests {
             let objects: Vec<ObjInst> = things.iter().map(|&(parts, y)| ObjInst { parts, x: 0.0, y, z: self.terrain.height(0.0, y) as f64, heading: 0.0, dust: 0.0, warm: false }).collect();
             let scene = Scene { terrain: &self.terrain, sky: &self.sky, stars: None, milky: None, objects: &objects, env: &self.env, thermal: &self.thermal, cloud_shift: (0.0, 0.0), relay: vec![], bodies: None };
             let cam = Camera { x: 0.0, y: 0.0, z: self.terrain.height(0.0, 0.0) as f64 + eye, yaw: 0.0, pitch: pitch * DEG, fov: fov * DEG };
-            render(&scene, &cam, &Settings { w: 640, h: 336, mode: CamMode::Elevation3d, gain: 1.0, frame: 1, max_range: 80_000.0 })
+            render(&scene, &cam, &Settings { w: 640, h: 336, mode: CamMode::Elevation3d, gain: 1.0, frame: 1, max_range: 80_000.0, two_exposures: false })
         }
 
         /// A picture (640 by 336) in `mode` from 2 m above the ground at the origin, the camera `yaw` and `pitch` degrees
@@ -1545,7 +1573,7 @@ pub(crate) mod tests {
         fn photograph_among(&self, lib: Option<&Library>, mode: CamMode, (yaw, pitch, fov): (f64, f64, f64), objects: &[ObjInst]) -> Image {
             let scene = Scene { terrain: &self.terrain, sky: &self.sky, stars: None, milky: None, objects, env: &self.env, thermal: &self.thermal, cloud_shift: (0.0, 0.0), relay: vec![], bodies: lib };
             let cam = Camera { x: 0.0, y: 0.0, z: self.terrain.height(0.0, 0.0) as f64 + 2.0, yaw: yaw * DEG, pitch: pitch * DEG, fov: fov * DEG };
-            render(&scene, &cam, &Settings { w: 640, h: 336, mode, gain: 1.0, frame: 1, max_range: 80_000.0 })
+            render(&scene, &cam, &Settings { w: 640, h: 336, mode, gain: 1.0, frame: 1, max_range: 80_000.0, two_exposures: false })
         }
     }
 

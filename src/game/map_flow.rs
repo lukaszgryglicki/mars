@@ -169,3 +169,57 @@ fn play_seconds(g: &mut Game, seconds: f64) {
         left -= d;
     }
 }
+
+/// The ground in the picture of an orbiter looking straight down, `fov` degrees wide, its width `yaw` degrees clockwise from
+/// east, on the map of the whole planet, at `unix`.
+fn nadir_footprint(g: &Game, node: Node, unix: f64, fov: f64, yaw: f64) -> (crate::orbiter::Fix, Canvas, crate::mapview::Geom) {
+    let fix = crate::orbiter::fix(&g.assets.astro, unix, node).unwrap();
+    let e = crate::astro::enu(fix.lon, fix.lat);
+    let cam = crate::orbview::OrbitCam { yaw: yaw * DEG, pitch: -90.0 * DEG, fov: fov * DEG, roll: 0.0 };
+    let outline = crate::orbview::footprint(&fix, &e, &cam, 640, 336, crate::orbview::FOOTPRINT_PER_SIDE, None);
+    assert!(outline.iter().all(|p| p.2), "all of the picture is ground");
+    let view = crate::mapview::Geom::global(MAP.w, MAP.h);
+    let mut c = Canvas::new(W, H);
+    c.fill_rect(MAP.x, MAP.y, MAP.w, MAP.h, crate::gfx::pal::BLACK);
+    crate::mappage::draw_footprint(&mut c, &view, &outline, (fix.lon, fix.lat));
+    (fix, c, view)
+}
+
+#[test]
+fn the_ground_in_the_picture_of_an_orbiter_is_drawn_where_it_lies_across_the_edge_of_the_map_and_round_a_pole() {
+    let Some(g) = gale_game(morning()) else { return };
+    let lit = |c: &Canvas, view: &crate::mapview::Geom, lon: f64, lat: f64| {
+        let (x, y) = view.to_px(lon, lat);
+        c.get(x as i32 + MAP.x, y as i32 + MAP.y) != crate::gfx::pal::BLACK
+    };
+    let size = |c: &Canvas| (MAP.y..MAP.bottom()).flat_map(|y| (MAP.x..MAP.right()).map(move |x| (x, y))).filter(|&(x, y)| c.get(x, y) != crate::gfx::pal::BLACK).count();
+    // LMO over 179 E: the place under it is shaded, and the middle of the map is not
+    let (fix, c, view) = nadir_footprint(&g, Node::Lmo, crate::clock::unix_from_ymdhms(2026, 12, 23, 1, 34, 40.0), 70.0, 0.0);
+    assert!(fix.lon > 178.0 && fix.lat.abs() < 5.0, "LMO at {} {}", fix.lon, fix.lat);
+    assert!(lit(&c, &view, fix.lon, fix.lat) && !lit(&c, &view, 0.0, 0.0) && !lit(&c, &view, 0.0, fix.lat), "the place under LMO, not the middle of the map");
+    // as much of the map as over the middle of it, some minutes later
+    let mut t = crate::clock::unix_from_ymdhms(2026, 12, 23, 1, 34, 40.0);
+    let middle = loop {
+        t += 20.0;
+        let f = crate::orbiter::fix(&g.assets.astro, t, Node::Lmo).unwrap();
+        if f.lon.abs() < 20.0 && f.lat.abs() < 30.0 {
+            break nadir_footprint(&g, Node::Lmo, t, 70.0, 0.0);
+        }
+        assert!(t < crate::clock::unix_from_ymdhms(2026, 12, 24, 1, 0, 0.0));
+    };
+    assert!(lit(&middle.1, &middle.2, middle.0.lon, middle.0.lat));
+    let (n, m) = (size(&c), size(&middle.1));
+    assert!(n as f64 > 0.5 * m as f64 && (n as f64) < 2.0 * m as f64, "{} pixels across the edge, {} in the middle", n, m);
+    // MPO at the highest latitude of its orbit (63 degrees), 7400 km up, 32 degrees wide from north to south (all of it ground):
+    // the ground round the pole, all along the top (or the bottom) of the map
+    let start = crate::clock::unix_from_ymdhms(2026, 12, 23, 0, 0, 0.0);
+    let highest = (0..4320).map(|k| start + 20.0 * k as f64).max_by(|&a, &b| {
+        let lat = |t: f64| crate::orbiter::fix(&g.assets.astro, t, Node::Mpo).unwrap().lat.abs();
+        lat(a).total_cmp(&lat(b))
+    });
+    let (fix, c, view) = nadir_footprint(&g, Node::Mpo, highest.unwrap(), 32.0, 90.0);
+    assert!(fix.lat.abs() > 60.0, "MPO at {} {}", fix.lon, fix.lat);
+    let pole = 89.5 * fix.lat.signum();
+    assert!([-179.0, -90.0, 0.0, 90.0, 179.0].iter().all(|&lon| lit(&c, &view, lon, pole)), "round the pole at {} {}", fix.lon, fix.lat);
+    assert!(!lit(&c, &view, 0.0, 0.0) && !lit(&c, &view, 0.0, -pole), "not the rest of the planet");
+}

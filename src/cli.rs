@@ -52,6 +52,10 @@ PLAY OPTIONS
                      default 1 (any value, e.g. 0.5); the new game form starts with it and a saved game keeps its own
   --max-slope DEG    the steepest slope the rover climbs on loose sand, 4 (a hard game) to 60 degrees, default 14; other
                      ground is better or worse in step with it; chosen once for a game (a saved game keeps it)
+  --camera-elevation M
+                     how high the camera mast lifts the rover's cameras at the start of a new game, 0 (on the rover,
+                     default) to 150 metres; in the game the Commands page (M) sends the mast up or down like any other
+                     command, at 0.15 m/s
   --allow-params-edit
                      let the settings (F8) change the random level of the game, the radio level and the max slope while
                      playing; off by default (all three are locked) and fixed for the run: nothing in the game turns it on
@@ -77,7 +81,8 @@ SCREENSHOT OPTIONS (besides the place options above)
   --page 1..8        console page (F1..F8)              --advance SECONDS   let the game run first (0..604800)
   --mode 1..11       camera: visible night near-IR thermal UV radar lidar multispectrum thermal-triple 3D-elevation 3D-slope
   --vehicle rover|lmo|mpo         look through the rover (default) or a relay orbiter (straight down at first)
-  --az DEG --el DEG --fov DEG      camera direction (el up to 90 = the zenith, down to -45, -90 from orbit), field of view 0.01..180
+  --az DEG --el DEG --fov DEG      camera direction (el up to 90 = the zenith, down to -45, -90 from orbit), field of view 1 second
+                                   (0.0002778) .. 180 degrees: a number of degrees, or deg min sec as in 36s, 0:0:36 or 1m30s
   --labels           name the Sun, moons, planets and the relay orbiters in the picture
   --map-layer 1..5   colour, IR day, IR night, elevation, slope        --map-zoom 0..11   --map-km KM (0.03 .. 4000, 0 = planet)
   --chart N          selected reading on the charts page               --chart-window 1..7
@@ -153,6 +158,13 @@ impl Flags {
         }
     }
 
+    fn camera_elevation(&self) -> Result<Option<f64>, String> {
+        match self.num::<f64>("camera-elevation")? {
+            Some(m) if !(0.0..=crate::sim::MAST_MAX_M).contains(&m) => Err(format!("--camera-elevation must be between 0 and {} metres", crate::sim::MAST_MAX_M)),
+            other => Ok(other),
+        }
+    }
+
     fn max_slope(&self) -> Result<Option<f64>, String> {
         match self.num::<f64>("max-slope")? {
             Some(s) if !(SLOPE_MIN_DEG..=SLOPE_MAX_DEG).contains(&s) => Err(format!("--max-slope must be between {} and {} degrees", SLOPE_MIN_DEG, SLOPE_MAX_DEG)),
@@ -161,7 +173,7 @@ impl Flags {
     }
 }
 
-const COMMON: [&str; 9] = ["data", "saves", "random-level", "radio-level", "max-slope", "seed", "lon", "lat", "date"];
+const COMMON: [&str; 10] = ["data", "saves", "random-level", "radio-level", "max-slope", "camera-elevation", "seed", "lon", "lat", "date"];
 
 fn dirs(f: &Flags) -> (PathBuf, PathBuf) {
     let data = f.get("data").map(String::from).or_else(|| std::env::var("MARS_DATA").ok()).unwrap_or_else(|| "data".to_string());
@@ -206,6 +218,7 @@ fn play_options(args: &[String]) -> Result<Options, String> {
         saves,
         level: f.level()?,
         max_slope: f.max_slope()?,
+        mast: f.camera_elevation()?,
         radio: f.radio_level()?,
         allow_params_edit: f.has("allow-params-edit"),
         seed: f.get("seed").map(String::from),
@@ -260,12 +273,16 @@ fn prepared_app(f: &Flags, assets: Arc<Assets>, saves: PathBuf) -> Result<App, S
     if let Some(r) = f.radio_level()? {
         app.prefs.radio = r;
     }
+    if let Some(m) = f.camera_elevation()? {
+        app.prefs.mast = m;
+    }
     app.prefs.params_edit = f.has("allow-params-edit");
-    let (level, slope, radio) = (app.prefs.level, app.prefs.slope, app.prefs.radio);
+    let (level, slope, radio, mast) = (app.prefs.level, app.prefs.slope, app.prefs.radio, app.prefs.mast);
     let form = app.setup_form();
     form.level.set(&crate::prefs::level_text(level));
     form.radio.set(&crate::prefs::level_text(radio));
     form.slope.set(&crate::setup::slope_text(slope));
+    form.mast.set(&crate::setup::mast_text(mast));
     for (name, field) in [("lon", &mut form.lon), ("lat", &mut form.lat), ("date", &mut form.date), ("seed", &mut form.seed)] {
         if let Some(v) = f.get(name) {
             field.set(v);
@@ -347,7 +364,8 @@ fn screenshot(args: &[String]) -> Result<(), String> {
                 g.cam.el = v.clamp(g.cam.el_min, crate::game::CameraView::EL_MAX);
             }
             g.cam.labels = f.has("labels");
-            if let Some(v) = f.num::<f64>("fov")? {
+            if let Some(t) = f.get("fov") {
+                let v = crate::units::parse_angle(t).ok_or_else(|| format!("--fov: {:?} is not an angle (degrees, or deg min sec as in 36s or 0:0:36)", t))?;
                 g.cam.fov = v.clamp(crate::game::CameraView::FOV_MIN, crate::game::CameraView::FOV_MAX);
             }
             if let Some(n) = f.num::<usize>("map-layer")? {
@@ -832,6 +850,19 @@ mod tests {
         assert!(play_options(&args(&["--max-slope", "steep"])).is_err() && play_options(&args(&["--max-slope"])).is_err());
         // the help tells about it and about its being editable only in the editing mode
         assert!(USAGE.contains("--max-slope DEG") && USAGE.contains("the max slope"));
+    }
+
+    #[test]
+    fn the_camera_elevation_is_chosen_on_the_command_line_between_0_and_150_metres() {
+        assert_eq!(play_options(&args(&[])).unwrap().mast, None, "nothing given: the remembered one, 0 at first");
+        for (text, m) in [("0", 0.0), ("150", 150.0), ("37.5", 37.5)] {
+            assert_eq!(play_options(&args(&["--camera-elevation", text])).unwrap().mast, Some(m), "{}", text);
+        }
+        for bad in ["-0.1", "150.1", "NaN", "inf"] {
+            let e = play_options(&args(&["--camera-elevation", bad])).err().unwrap_or_default();
+            assert!(e.contains("--camera-elevation must be between 0 and 150 metres"), "{}: {}", bad, e);
+        }
+        assert!(play_options(&args(&["--camera-elevation", "high"])).is_err() && USAGE.contains("--camera-elevation M"));
     }
 
     #[test]

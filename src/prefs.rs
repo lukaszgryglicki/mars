@@ -33,6 +33,8 @@ pub struct Prefs {
     pub level: f32,
     /// The climb ability of the rover in new games: the steepest slope on loose sand, degrees (`rover::Limits`).
     pub slope: f64,
+    /// How high the camera mast of the rover is raised at the start of new games, metres (0 .. `sim::MAST_MAX_M`).
+    pub mast: f64,
     /// The charts drawn on a logarithmic scale: bit n is channel n of `telemetry::CHANNELS` (see `charts::log_scale_ok`).
     pub chart_log: u64,
     /// The radio level of the game that runs, 0 (an ideal link: no loss of quality) .. 2 (a rescue mode); 1 is the game as it
@@ -77,6 +79,7 @@ impl Default for Prefs {
             fullscreen: false,
             level: crate::chaos::DEFAULT_LEVEL,
             slope: crate::rover::SLOPE_DEFAULT_DEG,
+            mast: 0.0,
             chart_log: 0,
             radio: crate::radio::DEFAULT_LEVEL,
             params_edit: false,
@@ -88,7 +91,7 @@ impl Default for Prefs {
 impl Prefs {
     pub fn to_text(&self) -> String {
         format!(
-            "{}tv={}\nscanlines={}\nquality={}\nvolume={:.3}\nmuted={}\nsize={}\nlevel={}\nslope={}\nradio={}\nchartlog={:x}\nsharevehicles={}\n",
+            "{}tv={}\nscanlines={}\nquality={}\nvolume={:.3}\nmuted={}\nsize={}\nlevel={}\nslope={}\nmast={}\nradio={}\nchartlog={:x}\nsharevehicles={}\n",
             self.units.to_text(),
             self.tv,
             self.scanlines,
@@ -98,6 +101,7 @@ impl Prefs {
             self.size,
             level_text(self.level),
             crate::setup::slope_text(self.slope),
+            crate::setup::mast_text(self.mast),
             level_text(self.radio),
             self.chart_log,
             self.share_vehicles
@@ -119,6 +123,7 @@ impl Prefs {
                 "size" => p.size = v.parse::<u8>().map_or(p.size, |n| n.min(WINDOW_SIZES.len() as u8 - 1)),
                 "level" => p.level = v.parse::<f32>().map_or(p.level, |n| if n.is_finite() { n.clamp(0.0, crate::chaos::MAX_LEVEL) } else { p.level }),
                 "slope" => p.slope = v.parse::<f64>().map_or(p.slope, |n| if n.is_finite() { n.clamp(crate::rover::SLOPE_MIN_DEG, crate::rover::SLOPE_MAX_DEG) } else { p.slope }),
+                "mast" => p.mast = v.parse::<f64>().map_or(p.mast, |n| if n.is_finite() { n.clamp(0.0, crate::sim::MAST_MAX_M) } else { p.mast }),
                 "radio" => p.radio = v.parse::<f32>().map_or(p.radio, |n| if n.is_finite() { crate::radio::clamp_level(n) } else { p.radio }),
                 "chartlog" => p.chart_log = u64::from_str_radix(v, 16).map_or(0, |n| n & ((1u64 << crate::telemetry::NCH) - 1)),
                 "sharevehicles" => p.share_vehicles = v.parse().unwrap_or(p.share_vehicles),
@@ -208,6 +213,10 @@ mod tests {
         assert_eq!(q.radio, 0.4, "the radio level of the last game is the one the next form starts with");
         assert!(p.to_text().contains("radio=0.400") && !p.to_text().contains("params"));
         assert_eq!(Prefs::default().slope, 14.0);
+        for (text, want) in [("mast=200\n", 150.0), ("mast=-3\n", 0.0), ("mast=NaN\n", 0.0), ("mast=37.5\n", 37.5), ("", 0.0)] {
+            assert_eq!(Prefs::from_text(text).mast, want, "{:?}", text);
+        }
+        assert_eq!(Prefs::from_text(&Prefs { mast: 12.25, ..Prefs::default() }.to_text()).mast, 12.25);
         for (text, want) in [("slope=99\n", 60.0), ("slope=-3\n", 4.0), ("slope=abc\n", 14.0), ("slope=NaN\n", 14.0), ("slope=inf\n", 14.0), ("slope=12.5\n", 12.5), ("", 14.0)] {
             assert_eq!(Prefs::from_text(text).slope, want, "{:?}", text);
         }

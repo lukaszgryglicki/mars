@@ -4,7 +4,10 @@
 //! * level 0   - fully reproducible: every generator uses its fixed built-in seed and sensors are noise free;
 //! * level 1   - default: the game's world seed (taken from the system entropy for a new game, then stored in
 //!   the save file) is mixed into every generator, so each game has its own terrain details, weather and events;
-//! * level 2   - maximum: same as 1 but random effects are stronger and more frequent.
+//! * level 2   - maximum: same as 1 but random effects are stronger and more frequent; from 1.95 to 2 the extreme mode
+//!   comes in (`extreme`): sudden swings of the pressure, the wind and the radiation, solar particle storms ten times as
+//!   often and stronger, dust storms that history never saw, wild clouds, gas jets and a sky of another tint. Up to 1.95
+//!   the world is as it always was.
 //!
 //! Any value in between is allowed (for example 0.755): below 1 only that fraction of the procedural
 //! features is re-rolled per game while the rest keeps its fixed pattern; above 1 the spread grows.
@@ -71,8 +74,10 @@ impl Chaos {
             "default"
         } else if level < 1.95 {
             "more random"
-        } else {
+        } else if level < MAX_LEVEL {
             "most random"
+        } else {
+            "extreme"
         }
     }
 
@@ -84,6 +89,24 @@ impl Chaos {
     /// Multiplier (1..2) for the spread and frequency of random effects.
     pub fn boost(&self) -> f32 {
         self.level.max(1.0)
+    }
+
+    /// How much of the extreme mode is on (0..1): nothing up to 1.95, all of it at 2.
+    pub fn extreme(&self) -> f32 {
+        smoothstep(1.95, MAX_LEVEL, self.level)
+    }
+
+    /// How much more often random solar particle events come than in the default game: as the other random effects, and ten
+    /// times that in the extreme mode.
+    pub fn sep_rate(&self) -> f64 {
+        self.boost() as f64 * (1.0 + 9.0 * self.extreme() as f64)
+    }
+
+    /// The peak of a random solar particle event (multiples of the cosmic rays at the surface) for a uniform draw `u`: mostly
+    /// weak, now and then some ten times the cosmic rays; in the extreme mode the strongest are like the X12 flare of 2024 and
+    /// beyond.
+    pub fn sep_peak(&self, u: f64) -> f64 {
+        0.3 + 9.0 * u.powi(3) + 50.0 * self.extreme() as f64 * u.powi(4)
     }
 
     fn seed32(&self) -> u32 {
@@ -180,8 +203,11 @@ mod tests {
 
     #[test]
     fn the_level_has_a_name() {
-        assert_eq!([0.0f32, 0.5, 1.0, 1.5, 2.0].map(Chaos::level_name), ["deterministic", "partly random", "default", "more random", "most random"]);
-        assert_eq!([0.755f32, 0.95, 1.05, 1.06, 1.94, 1.95, 9.0, f32::NAN].map(Chaos::level_name), ["partly random", "default", "default", "more random", "more random", "most random", "most random", "default"]);
+        assert_eq!([0.0f32, 0.5, 1.0, 1.5, 2.0].map(Chaos::level_name), ["deterministic", "partly random", "default", "more random", "extreme"]);
+        assert_eq!([0.755f32, 0.95, 1.05, 1.06, 1.94, 1.95, 1.999, 9.0, f32::NAN].map(Chaos::level_name), ["partly random", "default", "default", "more random", "more random", "most random", "most random", "extreme", "default"]);
+        // the extreme mode: none of it up to 1.95, all of it at 2
+        assert_eq!([1.0f32, 1.95, 2.0, 9.0].map(|l| Chaos::new(l, 1).extreme()), [0.0, 0.0, 1.0, 1.0]);
+        assert!((Chaos::new(1.975, 1).extreme() - 0.5).abs() < 1e-6);
     }
 
     #[test]

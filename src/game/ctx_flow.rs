@@ -139,7 +139,7 @@ impl Fx {
     }
 
     fn game(&self, lon: f64, lat: f64, heading: f64) -> Game {
-        let spec = StartSpec { lon, lat, unix: self.start, heading_deg: heading, max_slope_deg: 45.0 };
+        let spec = StartSpec { lon, lat, unix: self.start, heading_deg: heading, max_slope_deg: 45.0, mast_m: 0.0 };
         let loaded = session::load_blocking(self.assets.clone(), Request::New { spec, chaos: Chaos::deterministic() }).expect("the game loads");
         Game::new(self.assets.clone(), loaded)
     }
@@ -1115,7 +1115,7 @@ fn preparing_another_game_and_leaving_it_at_any_stage_leaves_the_running_game_it
     fx.have(A, &checker(70, 190, 3));
     fx.ctx().set_offline(true);
     let (lon, lat) = destination(LON, -4.0, 180.0, 100.0);
-    let spec = StartSpec { lon, lat, unix: fx.start, heading_deg: 0.0, max_slope_deg: 45.0 };
+    let spec = StartSpec { lon, lat, unix: fx.start, heading_deg: 0.0, max_slope_deg: 45.0, mast_m: 0.0 };
     let loaded = session::load_blocking(fx.assets.clone(), Request::New { spec, chaos: Chaos::deterministic() }).unwrap();
     let mut app = App::with_assets(fx.assets.clone(), fx.dir.join("app-saves"));
     app.set_autosave(false);
@@ -1348,7 +1348,7 @@ fn a_quit_while_a_tile_is_on_its_way_asks_and_by_default_finishes_that_tile_drop
     app.handle(Ev::Quit);
     assert_eq!(app.quitting(), Some(Quitting::Ask));
     app.handle(Ev::Key(Key::Enter, Mods::NONE));
-    assert_eq!((app.quitting(), app.quit), (Some(Quitting::Finishing(A)), false));
+    assert_eq!((app.quitting(), app.quit), (Some(Quitting::Finishing(Some(A))), false));
     wait_for("the waiting tile is dropped", 30, &|| b.is_finished());
     assert!(b.label().contains("cancelled"), "{}", b.label());
     assert_eq!(fx.server.gets(B), 0, "the waiting tile never started");
@@ -1406,7 +1406,7 @@ fn a_tile_stopped_at_the_quit_is_finished_at_the_next_start_before_a_game_can_be
     next.draw();
     let acts: Vec<Act> = next.clickable().into_iter().map(|h| h.1).collect();
     assert!(!acts.contains(&Act::Key(Key::Char('c'), Mods::NONE)) && !acts.contains(&Act::Key(Key::Char('l'), Mods::NONE)), "no saved game can be continued or loaded yet");
-    let spec = StartSpec { lon, lat, unix: fx.start, heading_deg: 0.0, max_slope_deg: 45.0 };
+    let spec = StartSpec { lon, lat, unix: fx.start, heading_deg: 0.0, max_slope_deg: 45.0, mast_m: 0.0 };
     next.begin_loading(Request::New { spec, chaos: Chaos::deterministic() }, Screen::Menu);
     assert!(next.loading_job().is_none() && next.screen == Screen::Menu, "no new game begins either");
     let t0 = Instant::now();
@@ -1489,4 +1489,231 @@ fn an_orbiter_that_looks_closely_at_a_place_without_its_5_m_imagery_downloads_it
     let gets = fx.server.gets(t);
     assert!(g.render_camera(&prefs));
     assert_eq!(fx.server.gets(t), gets);
+}
+
+#[test]
+fn an_arrival_forgotten_while_the_rover_was_away_never_lets_a_later_tile_change_the_ground_under_it_when_it_is_back() {
+    let Some(fx) = Fx::new("flow_forgotten") else { return };
+    fx.ctx().set_offline(true);
+    let start = destination(LON, -4.0, 0.0, 180.0);
+    let mut g = fx.game(start.0, start.1, 0.0);
+    assert!(!g.terrain.gen.tiles.contains(A) && !g.terrain.gen.tiles.contains(B));
+    fx.have(B, &checker(190, 70, 3));
+    assert!(play_until(&mut g, 0.02, 120, |g| g.terrain.gen.tiles.contains(B)));
+    assert_eq!(g.terrain.gen.tiles.fresh().len(), 1, "B arrived at the rover");
+    let origin = g.sim.truth_pose();
+    let world = |g: &Game| {
+        let p = g.sim.truth_pose();
+        crate::game::build_world(&fx.assets, g.tiles.view(), g.sim.chaos, (g.terrain.gen.world.lon0, g.terrain.gen.world.lat0), p.lon, p.lat).expect("the ground is built")
+    };
+
+    // the game forgets the arrival (as when the rover is over 2 km away) while the rover still stands at it: a ground built
+    // then would have B in full under the rover; it is not put in use, and B counts as on the rover's ground again
+    let (ground0, before) = (g.sim.ground().clone(), ground_around(&g, NEAR));
+    let far = destination(origin.lon, origin.lat, 0.0, 2500.0);
+    assert!(g.tiles.take_in(far.0, far.1).is_empty() && g.tiles.view().fresh().is_empty());
+    let built = world(&g);
+    g.inject_finished_rebase(built, g.sim.ground_gen());
+    g.update(0.1);
+    assert!(Arc::ptr_eq(g.sim.ground(), &ground0) && g.refresh_terrain, "the ground that forgot the arrival is not put in use");
+    assert_eq!(g.tiles.view().fresh(), g.terrain.gen.tiles.fresh(), "the arrival counts where it did");
+    assert_eq!(ground_around(&g, NEAR), before, "nothing changed under the wheels");
+    // the ground the simulation moves by itself keeps it the same way
+    assert!(g.tiles.take_in(far.0, far.1).is_empty() && g.tiles.view().fresh().is_empty());
+    let have = g.terrain.gen.tiles.clone();
+    assert_eq!(g.tiles.view_at(Some(&have), origin.lon, origin.lat).fresh(), have.fresh());
+    assert!(play_until(&mut g, 0.02, 60, |g| !g.refresh_terrain && g.rebase.is_none()));
+    assert_eq!(ground_around(&g, NEAR), before, "nothing changed under the wheels");
+
+    // the real trip: 2.2 km out and back. While the rover is away its ground forgets the arrival too (B counts in full where
+    // it arrived: the detail comes), so when it is back a later tile changes nothing under it
+    let ground1 = g.sim.ground().clone();
+    let drive = |g: &mut Game, to: (f64, f64)| {
+        let id = g.sim.send_drive(vec![to], 4.0).unwrap();
+        let done = |g: &Game| g.sim.cmds.iter().find(|c| c.id == id).is_some_and(|c| matches!(c.truth_state(), crate::sim::CmdState::Completed));
+        assert!(play_until(g, 5.0, 240, |g| done(g) && g.rebase.is_none() && !g.refresh_terrain), "the drive ends: {:?}", g.sim.cmds.iter().map(|c| c.truth_state().clone()).collect::<Vec<_>>());
+    };
+    drive(&mut g, destination(origin.lon, origin.lat, 0.0, 2200.0));
+    assert!(g.terrain.gen.tiles.fresh().is_empty() && g.tiles.view().fresh().is_empty(), "its ground forgot the arrival while it was away");
+    drive(&mut g, (origin.lon, origin.lat));
+    let p = g.sim.truth_pose();
+    assert!(dist_bearing(p.lon, p.lat, origin.lon, origin.lat).0 < 5.0, "the rover is back");
+    assert!(g.terrain.gen.tiles.fresh().is_empty() && g.tiles.view().fresh().is_empty());
+    let adopted = compare(&ground1, g.sim.ground(), (origin.lon, origin.lat), &[0.0, 7.0, 15.0, 25.0]);
+    assert!(adopted.iter().any(|c| c.2), "B counts in full where it arrived");
+    let (ground2, before) = (g.sim.ground().clone(), ground_around(&g, NEAR));
+    fx.have(A, &checker(70, 190, 3));
+    assert!(play_until(&mut g, 0.02, 120, |g| g.terrain.gen.tiles.contains(A) && g.rebase.is_none()), "the new tile is taken in");
+    assert!(!Arc::ptr_eq(g.sim.ground(), &ground2), "the ground was built again");
+    assert_eq!(ground_around(&g, NEAR), before, "the later arrival changed nothing under the rover: height, material, albedo, thermal inertia, pose");
+    assert!(g.sim.game_over().is_none());
+}
+
+#[test]
+fn a_quit_while_a_tile_of_the_imagery_and_a_tile_of_the_sky_are_on_their_way_finishes_both_and_then_quits() {
+    use crate::app::{interrupted_tiles, App, Quitting};
+    use crate::ui::{Act, Ev, Key, Mods};
+    if std::process::Command::new("curl").arg("--version").output().is_err() {
+        return;
+    }
+    let stars = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data").join(crate::stars::STARS_FILE);
+    if !stars.is_file() {
+        eprintln!("skipped: the star catalogue is not here");
+        return;
+    }
+    let Some(fx) = Fx::new("flow_quit_both") else { return };
+    // the program opens the folder with the stars and a Milky Way picture in it: it has maps of the sky that download
+    // (into the folder)
+    let picture = fx.dir.join(crate::stars::MILKYWAY_FILE);
+    std::fs::create_dir_all(picture.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&stars, fx.dir.join(crate::stars::STARS_FILE)).unwrap();
+    crate::util::write_png(&picture, 64, 32, 3, &vec![20u8; 64 * 32 * 3]).unwrap();
+    let assets = Arc::new(Assets::open(&fx.dir).expect("the world opens"));
+    let _stop = crate::ctx::ShutdownOnDrop(assets.geo.ctx.clone());
+    assets.geo.ctx.set_offline(false);
+    assets.geo.ctx.set_base_url(&fx.server.base);
+    let maps = assets.sky.as_ref().and_then(|s| s.milkyway.as_ref()).and_then(|m| m.maps.clone()).expect("the maps of the sky");
+    let sky = crate::skymaps::tests::Server::start();
+    sky.open.store(false, Ordering::Relaxed);
+    maps.serve_from(&sky.base);
+    maps.set_offline(false);
+    let saves = fx.dir.join("saves");
+    let mut app = App::with_assets(assets.clone(), saves.clone());
+    // a tile of the imagery half way through its download, and a tile of the sky on its way
+    let n = fx.serve(A, &checker(70, 190, 3));
+    fx.server.set(A, Mode::Gate { after: n / 2 });
+    let a = assets.geo.ctx.ensure(A);
+    wait_for("the tile of the imagery is on its way", 60, &|| a.done.load(Ordering::Relaxed) > 0 || a.is_finished());
+    let d = crate::util::V3::new(0.1, 0.6, -0.79).unit();
+    wait_for("a tile of the sky is on its way", 10, &|| {
+        drop(maps.view(crate::skymaps::SkyBand::Visible, 13.0 / 206_265.0, &[d], &[]));
+        maps.transfers() == 1
+    });
+    // asked; ENTER finishes both
+    app.handle(Ev::Key(Key::Char('q'), Mods::NONE));
+    assert_eq!((app.quitting(), app.quit), (Some(Quitting::Ask), false));
+    app.draw();
+    let acts: Vec<Act> = app.clickable().into_iter().map(|h| h.1).collect();
+    assert!(acts.contains(&Act::Key(Key::Enter, Mods::NONE)) && acts.contains(&Act::Key(Key::Char('s'), Mods::NONE)), "{:?}", acts);
+    app.handle(Ev::Key(Key::Enter, Mods::NONE));
+    assert_eq!((app.quitting(), app.quit), (Some(Quitting::Finishing(Some(A))), false));
+    // the tile of the imagery is made first: the program still waits for the tile of the sky
+    fx.server.open(A);
+    let t0 = Instant::now();
+    while !assets.geo.ctx.is_ready(A) && t0.elapsed() < Duration::from_secs(120) {
+        app.update(0.1);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(assets.geo.ctx.is_ready(A), "{}", a.label());
+    for _ in 0..10 {
+        app.update(0.1);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!app.quit && maps.transfers() == 1, "it waits for the tile of the sky too");
+    // that one ends too (the survey has no such tile): then it quits, and nothing is left for the next start
+    sky.open.store(true, Ordering::Relaxed);
+    let t0 = Instant::now();
+    while !app.quit && t0.elapsed() < Duration::from_secs(30) {
+        app.update(0.1);
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(app.quit && maps.transfers() == 0 && sky.hits().len() == 1, "{:?}", sky.hits());
+    assert!(interrupted_tiles(&saves).is_empty());
+    app.shutdown();
+}
+
+/// The cell the picture has drawn at (`lon`, `lat`) on its finest level that covers the place, and the cell the generator
+/// of the ground the rover drives on gives there now.
+fn drawn_and_now(g: &Game, lon: f64, lat: f64) -> (crate::terrain::Cell, crate::terrain::Cell) {
+    let gen = g.sim.ground().generator().expect("a ground with imagery");
+    let (x, y) = gen.world.to_xy(lon, lat);
+    let lv = g.terrain.levels.iter().find(|lv| lv.covers(x, y)).expect("the picture covers the place");
+    let (ix, iy) = ((x / lv.cell).floor() as i64, (y / lv.cell).floor() as i64);
+    let n = crate::terrain::N as i64;
+    let drawn = lv.cells[(iy.rem_euclid(n) * n + ix.rem_euclid(n)) as usize];
+    (drawn, gen.cell((ix as f64 + 0.5) * lv.cell, (iy as f64 + 0.5) * lv.cell, lv.cell, &mut gen.sampler()))
+}
+
+#[test]
+fn a_chunk_that_could_not_be_read_comes_into_the_ground_once_it_can_away_from_the_rover_and_what_is_drawn_is_what_it_drives_on() {
+    let Some(fx) = Fx::new("flow_recovered") else { return };
+    fx.have(A, &checker(70, 190, 3));
+    fx.have(B, &checker(190, 70, 3));
+    fx.ctx().set_offline(true);
+    // the only chunk of B cannot be read when the game begins on B, 300 m north of A
+    let chunk = fx.ctx().tile_dir(B).join("c_0_0.jxl");
+    let good = std::fs::read(&chunk).unwrap();
+    std::fs::write(&chunk, b"a chunk that cannot be read for a while").unwrap();
+    let start = destination(LON, -4.0, 0.0, 300.0);
+    let mut g = fx.game(start.0, start.1, 0.0);
+    assert!(g.terrain.gen.tiles.contains(B));
+    // the ground the game keeps and one made now from the same generator (with new samplers) agree everywhere
+    let agree = |g: &Game, at: (f64, f64)| {
+        let fresh: Arc<dyn Ground> = Arc::new(crate::ground::PlanetGround::new(g.sim.ground().generator().unwrap()));
+        compare(g.sim.ground(), &fresh, at, &[0.0, 7.0, 25.0, 60.0, 150.0, 400.0]).iter().filter(|c| c.2).count()
+    };
+    // a minute has passed since the last try
+    let retry = |g: &mut Game| {
+        g.ctx_retry_at = g.real_t;
+        g.prefetch_at = -100.0;
+        g.update(0.1);
+        assert!(g.ctx_retry_at > g.real_t, "the game tried again");
+        wait_for("the retry ends", 30, &|| !fx.ctx().retrying());
+    };
+    let in_b = destination(LON, -4.0, 0.0, 400.0);
+    let readable = |at: (f64, f64)| fx.ctx().sampler().sample(at.0, at.1, 1.0).is_some();
+
+    // readable again while the rover stands on it: a minute later it stays as it was, for every reader, so nothing
+    // changes under the rover and the ground it keeps agrees with a new one
+    let p = g.sim.truth_pose();
+    let (before, recovered0) = (ground_around(&g, NEAR), fx.ctx().recoveries());
+    assert_eq!(agree(&g, (p.lon, p.lat)), 0);
+    std::fs::write(&chunk, &good).unwrap();
+    retry(&mut g);
+    assert_eq!(fx.ctx().recoveries(), recovered0, "near the rover a failure is not tried again");
+    assert!(!readable((p.lon, p.lat)) && !readable(in_b));
+    assert_eq!(ground_around(&g, NEAR), before, "nothing changed under the rover");
+    assert_eq!(agree(&g, (p.lon, p.lat)), 0);
+
+    // the rover drives 400 m south of B; the chunk is still damaged: tried once, still unreadable, no new ground, and no
+    // reader decodes it again for every pixel
+    std::fs::write(&chunk, b"still damaged").unwrap();
+    let to = destination(LON, -4.0, 180.0, 400.0);
+    let id = g.sim.send_drive(vec![to], 4.0).unwrap();
+    let done = |g: &Game| g.sim.cmds.iter().find(|c| c.id == id).is_some_and(|c| matches!(c.truth_state(), crate::sim::CmdState::Completed));
+    assert!(play_until(&mut g, 5.0, 240, |g| done(g) && g.rebase.is_none() && !g.refresh_terrain), "the drive ends");
+    let (ground1, before) = (g.sim.ground().clone(), ground_around(&g, NEAR));
+    retry(&mut g);
+    for _ in 0..20 {
+        g.update(0.1);
+    }
+    assert_eq!(fx.ctx().recoveries(), recovered0, "a chunk that is still damaged is not recovered");
+    assert!(Arc::ptr_eq(g.sim.ground(), &ground1) && !g.refresh_terrain, "and no ground is built for it");
+    let t0 = Instant::now();
+    for i in 0..2000 {
+        assert!(!readable(destination(in_b.0, in_b.1, (i % 360) as f64, (i % 31) as f64 * 10.0)));
+    }
+    assert!(t0.elapsed() < Duration::from_secs(1), "2000 readers took {:?}: a damaged chunk is not decoded again for each", t0.elapsed());
+    let (drawn, now) = drawn_and_now(&g, in_b.0, in_b.1);
+    assert_eq!(drawn, now);
+    // a reader kept for long (as a ground keeps its own) that last found the chunk unreadable
+    let mut kept = g.sim.ground().generator().unwrap().sampler_shared();
+    assert!(kept.sample(in_b.0, in_b.1, 1.0).is_none());
+
+    // repaired: the next try (a minute later) reads it, the ground the game keeps has it at once, the ground is built
+    // again so that what is drawn has it too, and nothing changed under the rover
+    std::fs::write(&chunk, &good).unwrap();
+    retry(&mut g);
+    assert_eq!(fx.ctx().recoveries(), recovered0 + 1);
+    assert!(readable(in_b), "a reader of the store has it");
+    assert!(kept.sample(in_b.0, in_b.1, 1.0).is_some(), "and so has the reader kept from before");
+    assert_eq!(agree(&g, in_b), 0, "the ground the game keeps has it too");
+    let (drawn, now) = drawn_and_now(&g, in_b.0, in_b.1);
+    assert_ne!(drawn, now, "the picture drawn before shows the place without it");
+    assert!(play_until(&mut g, 0.02, 60, |g| !Arc::ptr_eq(g.sim.ground(), &ground1) && g.rebase.is_none() && !g.refresh_terrain), "the ground is built again");
+    let (drawn, now) = drawn_and_now(&g, in_b.0, in_b.1);
+    assert_eq!(drawn, now, "what is drawn is what the rover drives on");
+    assert_eq!(agree(&g, in_b), 0);
+    assert_eq!(ground_around(&g, NEAR), before, "nothing changed under the rover");
+    assert!(g.sim.game_over().is_none());
 }

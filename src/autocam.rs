@@ -563,7 +563,7 @@ mod tests {
         }
         let item = |name: &str, az: f64, el: f64, fov: f64, weight: f64, sky: bool| Interest { name: name.to_string(), az, el, fov, weight, sky };
         Surroundings::rover(
-            HorizonMask { x: 0.0, y: 0.0, el_deg },
+            HorizonMask::from_samples(0.0, 0.0, 0.0, &el_deg),
             true,
             vec![
                 item("Phobos", 250.0, 35.0, 8.0, 1.6, true),

@@ -535,7 +535,13 @@ fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
 /// The Milky Way map (OpenEXR, 16 bit floating point, 16384 x 8192) is a picture too: `cjxl` makes a lossy JPEG XL of it
 /// straight from the EXR, kept as a set of one tile. Its samples are floating point, so `mosaic` does not read it; the
 /// game reduces it with `stars::build_milkyway` when its own picture is missing. The proof is that reduction (`exr_proof`).
+///
+/// Only pictures are converted so: a floating point file where every sample must be kept (outside the folder of the sky,
+/// `policy`) is numbers, which neither the lossy encoding nor the 8 bit colour of the tiles keeps, and it is kept as it is.
 fn convert_exr(path: &Path, policy: Policy, opts: &Options, log: &dyn Fn(&str)) -> io::Result<Summary> {
+    if policy.kind == Kind::Lossless {
+        return Err(unsupported(EXR_NUMBERS));
+    }
     let meta = exr::meta::MetaData::read_from_file(path, false).map_err(|e| unsupported(format!("not read as an OpenEXR picture: {}", e)))?;
     let head = meta.headers.first().ok_or_else(|| unsupported("an OpenEXR file without a picture"))?;
     let (w, h) = (head.layer_size.width(), head.layer_size.height());
@@ -558,6 +564,9 @@ fn convert_exr(path: &Path, policy: Policy, opts: &Options, log: &dyn Fn(&str)) 
         Ok(Made { kind: Kind::Lossy, distance: policy.distance, effort: policy.effort, layout, verified, companions: Vec::new() })
     })
 }
+
+/// Why a floating point file whose samples must all be kept is not converted (`convert_exr`).
+const EXR_NUMBERS: &str = "an OpenEXR file of numbers (every sample is to be kept, and a set keeps a floating point picture only as a lossy picture or as 8 bit colour): the original is the data";
 
 /// A floating point picture of more pixels than this is cut into tiles of 8 bit colour (`convert_exr_tiled`): the game
 /// samples such a picture while it runs, a window at a time, and could not decode it as a whole.
@@ -809,6 +818,43 @@ pub fn quarter_of(path: &Path) -> PathBuf {
     path.with_file_name(format!("{}_quarter.png", stem))
 }
 
+/// The file of the quarter-size copy of a floating point picture that names the picture (`{"of": "<its file name>"}`): a
+/// set of that name made from anything else is not the copy, and is never replaced by it.
+pub const QUARTER_FILE: &str = "quarter_of.json";
+
+/// The file whose quarter-size copy the set `set` is, if it is one: it says so (`QUARTER_FILE`), or it was made before the
+/// copies said it (a set of a floating point picture, which has its `Tone`, that stands for a `_quarter.png` file of no
+/// time, which is never written).
+fn quarter_parent(set: &Path) -> Option<String> {
+    if let Ok(bytes) = fs::read(set.join(QUARTER_FILE)) {
+        let v: Option<serde_json::Value> = serde_json::from_slice(&bytes).ok();
+        return Some(v.and_then(|v| v.get("of")?.as_str().map(str::to_string)).unwrap_or_default());
+    }
+    let index = Index::read(set).ok()?;
+    let stem = index.source.strip_suffix("_quarter.png")?;
+    (index.source_mtime_ns.is_none() && set.join(TONE_FILE).is_file()).then(|| format!("{}.exr", stem))
+}
+
+/// Why the quarter-size copy of `parent` may not be written as the set of `qpath`, if it may not: a file of the kinds that
+/// are converted would have its set there, or a set is there that is not an earlier copy of `parent`. Either is another
+/// raster's, perhaps the only thing left of it.
+fn quarter_conflict(qpath: &Path, parent: &str) -> Option<String> {
+    let qset = mosaic::set_path(qpath);
+    if let Some(dir) = qpath.parent() {
+        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_file() && EXTENSIONS.contains(&extension(&p).as_str()) && mosaic::set_path(&p) == qset {
+                return Some(format!("{} is there, whose set would have its name", e.file_name().to_string_lossy()));
+            }
+        }
+    }
+    if qset.exists() && quarter_parent(&qset).as_deref() != Some(parent) {
+        let owner = Index::read(&qset).map(|i| i.source).unwrap_or_else(|_| "another file".to_string());
+        return Some(format!("{} is the set of {}", qset.display(), owner));
+    }
+    None
+}
+
 /// A floating point picture too big for a set of one tile (the 64k Milky Way: 2.1 gigapixels, 12.9 GB of samples) is
 /// read a strip of rows at a time and stored the usual way, cut into tiles that the game reads while it runs, as 8 bit
 /// colour on a logarithmic scale (`Tone`; a picture: lossy). A first reading finds the white (only `EXR_CLIPPED` of the
@@ -839,9 +885,15 @@ fn convert_exr_tiled(path: &Path, policy: Policy, opts: &Options, log: &dyn Fn(&
         let data: Vec<u8> = q.iter().map(|&v| tone.sample(v)).collect();
         drop(q);
         let qpath = quarter_of(path);
-        let source = MemSource { layout: Layout { width: w / 4, height: h / 4, ..probe.layout.clone() }, data };
-        log(&format!("  the copy of a quarter of the size, {}:", mosaic::set_path(&qpath).display()));
-        make_set(&qpath, &source, (source.data.len() as u64, None), runtime, opts, log, &companions)?;
+        let parent = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        if let Some(why) = quarter_conflict(&qpath, &parent) {
+            log(&format!("  no copy of a quarter of the size: {} (it is left as it is)", why));
+        } else {
+            let source = MemSource { layout: Layout { width: w / 4, height: h / 4, ..probe.layout.clone() }, data };
+            log(&format!("  the copy of a quarter of the size, {}:", mosaic::set_path(&qpath).display()));
+            let marked = [companions[0].clone(), (QUARTER_FILE, serde_json::to_vec(&serde_json::json!({ "of": parent })).unwrap_or_default())];
+            make_set(&qpath, &source, (source.data.len() as u64, None), runtime, opts, log, &marked)?;
+        }
     }
     let source = ExrSource { lut: tone.lut(), ..probe };
     log("  the whole picture:");
@@ -1243,6 +1295,10 @@ fn stamp_of(path: &Path) -> Option<(u64, std::time::SystemTime)> {
 /// gone (it is deleted once its set is proven): the set of another file is not replaced.
 fn other_owner(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_string_lossy().to_string();
+    if let Some(parent) = quarter_parent(&mosaic::set_path(path)) {
+        // the quarter-size copy of a floating point picture, which a file of its name did not make
+        return Some(format!("{} (its copy of a quarter of the size)", parent));
+    }
     let index = Index::read(&mosaic::set_path(path)).ok()?;
     (index.complete && index.source != name).then_some(index.source)
 }
@@ -1264,7 +1320,10 @@ pub fn run(data: &Path, only: &[String], opts: &Options, log: &dyn Fn(&str)) -> 
         let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let stamp = stamp_of(&path);
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let earlier = mosaic::whole_set(&path).filter(|(_, i)| i.verified.as_ref().is_some_and(|v| v.exact || i.kind == Kind::Lossy) && i.source == name && i.source_bytes == size);
+        // a floating point file of numbers is kept as it is (`convert_exr`): a set that an earlier version made of it is
+        // not the file
+        let numbers = extension(&path) == "exr" && policy(&rel).kind == Kind::Lossless;
+        let earlier = mosaic::whole_set(&path).filter(|(set, i)| !numbers && quarter_parent(set).is_none() && i.verified.as_ref().is_some_and(|v| v.exact || i.kind == Kind::Lossy) && i.source == name && i.source_bytes == size);
         log(&format!("{} ({:.1} MB)", rel, size as f64 / 1e6));
         let known = match earlier {
             Some(_) if opts.keep_source => {
@@ -1291,8 +1350,8 @@ pub fn run(data: &Path, only: &[String], opts: &Options, log: &dyn Fn(&str)) -> 
                 // a set of this name that does not stand for the file now there was made from an earlier file: the file is
                 // the raster, and the old set must not come back once the file is gone
                 let set = mosaic::set_path(&path);
-                if Index::read(&set).is_ok_and(|i| i.source == name) {
-                    log("  its set was made from an earlier file of this name: it is made again");
+                if Index::read(&set).is_ok_and(|i| i.source == name) && quarter_parent(&set).is_none() {
+                    log(if numbers { "  its set keeps less than the file: it is removed" } else { "  its set was made from an earlier file of this name: it is made again" });
                     let _ = fs::remove_dir_all(&set);
                 }
                 None
@@ -2017,6 +2076,54 @@ mod tests {
         fs::remove_dir_all(dir).ok();
     }
 
+    #[test]
+    fn a_star_map_cut_into_tiles_for_little_memory_still_gives_a_fresh_game_its_milky_way_and_its_surveys() {
+        if !tools() {
+            return;
+        }
+        let dir = folder("sky_tiled_start");
+        fs::create_dir_all(dir.join("sky")).unwrap();
+        let mut gz = flate2::write::GzEncoder::new(fs::File::create(dir.join(stars::CATALOG_CSV)).unwrap(), flate2::Compression::fast());
+        io::Write::write_all(&mut gz, b"id,ra,dec,mag,ci,proper\n2,6.752,-16.716,-1.46,0.0,\"Sirius\"\n").unwrap();
+        gz.finish().unwrap();
+        // a map of 8192 x 4096: the reduction takes boxes of 2 x 2 pixels
+        let exr = dir.join(stars::MILKYWAY_EXR);
+        {
+            use exr::prelude::*;
+            // as the map is stored: 16 bit floating point
+            let channels = SpecificChannels::rgb(|p: Vec2<usize>| {
+                let (x, y) = (p.x(), p.y());
+                let band = (-((y as f32 - 2048.0) / 320.0).powi(2)).exp() * (1.0 + 0.4 * (x as f32 / 500.0).sin());
+                let star = if noise(x * 4096 + y) % 8000 == 0 { 3.0 } else { 0.0 };
+                (f16::from_f32(0.01 + band + star), f16::from_f32(0.01 + 0.8 * band + star), f16::from_f32(0.01 + 0.6 * band + star))
+            });
+            Image::from_encoded_channels((8192, 4096), Encoding::SMALL_LOSSLESS, channels).write().to_file(&exr).unwrap();
+        }
+        // the control: the game's picture from the original, which is then removed again (a fresh start)
+        let png = dir.join(stars::MILKYWAY_FILE);
+        let control = stars::Sky::open(&dir).unwrap().milkyway.expect("the game reduces the map");
+        fs::remove_file(&png).unwrap();
+        // too big for the memory of the conversion: cut into tiles of 8 bit colour, the original deleted
+        let out = run(&dir, &["milkyway_2020_16k".to_string()], &Options { budget: 1 << 30, ..options(u64::MAX) }, &quiet);
+        let s = summary(&out[0]);
+        assert!(out[0].deleted && !exr.exists() && s.depth >= 1, "{:?}", out[0]);
+        let (set, index) = mosaic::whole_set(&exr).unwrap();
+        assert!(index.layout.bits == 8 && !set.join(mosaic::tile_name(0, 0, 0)).exists(), "no tile of the whole map");
+        let mean = |a: &stars::MilkyWay, b: &stars::MilkyWay| a.rgb.iter().zip(&b.rgb).map(|(x, y)| (*x as f64 - *y as f64).abs()).sum::<f64>() / a.rgb.len() as f64;
+        // a fresh start: the picture of the game is made from the tiles, and the surveys are attached to it
+        let sky = stars::Sky::open(&dir).unwrap();
+        let first = sky.milkyway.expect("the game reduces the tiles");
+        assert!(first.maps.is_some(), "the surveys are attached");
+        assert_eq!((first.w, first.h), (control.w, control.h));
+        assert!(mean(&control, &first) < 1.5, "mean error {}", mean(&control, &first));
+        // only the picture of the game is removed: it is made again, the same
+        fs::remove_file(&png).unwrap();
+        let again = stars::Sky::open(&dir).unwrap().milkyway.expect("made again");
+        assert!(again.rgb == first.rgb && again.maps.is_some());
+        assert!(!dir.join("sky/_milkyway_decoded.exr").exists());
+        fs::remove_dir_all(dir).ok();
+    }
+
     /// The colour of pixel `x`, `y` of the floating point star maps of the tests below: a bright band with some structure,
     /// a dark sky, and a bright star now and then.
     fn sky_pixel(x: usize, y: usize) -> [f32; 3] {
@@ -2149,6 +2256,129 @@ mod tests {
         let out = run(&dir, &[], &options(20_000), &quiet);
         assert!(matches!(out[0].status, Status::Converted(_)) && out[0].deleted, "made again from the original: {:?}", out[0]);
         assert!(Tone::read(&set).unwrap().white >= 4.0);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    /// A floating point file of numbers: negative numbers, both zeros, distinct positive numbers, the largest one, the
+    /// infinities and NaN, which neither 8 bit colour nor a lossy picture keeps.
+    fn write_numbers_exr(path: &Path, w: usize, h: usize) {
+        use exr::prelude::*;
+        let special = [-2.0f32, 0.0, -0.0, 1.5, 3.25, 1e-3, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 65504.0, -7.75];
+        let channels = SpecificChannels::rgb(move |p: Vec2<usize>| {
+            let k = p.y() * w + p.x();
+            let v = |c: usize| if k * 3 + c < special.len() { special[k * 3 + c] } else { (noise(k * 3 + c) % 4000) as f32 / 10.0 - 200.0 };
+            (f16::from_f32(v(0)), f16::from_f32(v(1)), f16::from_f32(v(2)))
+        });
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        Image::from_encoded_channels((w, h), Encoding::SMALL_LOSSLESS, channels).write().to_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_floating_point_file_of_numbers_is_kept_with_its_original_by_both_the_one_tile_and_the_tiled_conversion() {
+        if !tools() {
+            return;
+        }
+        let dir = folder("exr_numbers");
+        // outside the folder of the sky every sample is to be kept: an unknown folder, and the elevation models
+        let (unknown, dem) = (dir.join("unknown/values.exr"), dir.join("dem/heights.exr"));
+        write_numbers_exr(&unknown, 512, 256);
+        write_numbers_exr(&dem, 512, 256);
+        let bytes = (fs::read(&unknown).unwrap(), fs::read(&dem).unwrap());
+        // one tile, and cut into tiles by the most pixels of a tile and by the memory
+        for opts in [options(u64::MAX), options(10_000), Options { budget: 1 << 20, ..options(u64::MAX) }] {
+            let out = run(&dir, &[], &opts, &quiet);
+            assert_eq!(out.len(), 2);
+            for o in &out {
+                assert!(matches!(&o.status, Status::Kept(why) if why.contains("numbers")) && !o.deleted, "{}: {:?}", o.rel, o);
+            }
+            assert!((fs::read(&unknown).unwrap(), fs::read(&dem).unwrap()) == bytes, "the originals are there as they were");
+            assert!(!mosaic::set_path(&unknown).exists() && !mosaic::set_path(&dem).exists() && !mosaic::present(&dir.join("unknown/values.jxlset")));
+        }
+        // a set that an earlier version made of such a file (8 bit colour that it took for every sample) does not let the
+        // original go, and no longer stands for it
+        let made = convert_exr_tiled(&unknown, DATA, &options(10_000), &quiet).unwrap();
+        assert!(made.verified.exact && made.depth >= 1, "what the earlier version did: {:?}", made);
+        let out = run(&dir, &["unknown".to_string()], &options(10_000), &quiet);
+        assert!(matches!(&out[0].status, Status::Kept(_)) && !out[0].deleted && fs::read(&unknown).unwrap() == bytes.0, "{:?}", out[0]);
+        assert!(!mosaic::set_path(&unknown).exists());
+        fs::remove_dir_all(dir).ok();
+    }
+
+    /// Every file below `dir` and its bytes.
+    fn snapshot(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let (mut out, mut todo) = (std::collections::BTreeMap::new(), vec![dir.to_path_buf()]);
+        while let Some(d) = todo.pop() {
+            for e in fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    todo.push(p);
+                } else {
+                    out.insert(p.strip_prefix(dir).unwrap().to_path_buf(), fs::read(&p).unwrap());
+                }
+            }
+        }
+        assert!(!out.is_empty(), "{} has files", dir.display());
+        out
+    }
+
+    #[test]
+    fn the_quarter_size_copy_of_a_star_map_never_takes_the_place_of_the_set_of_another_file() {
+        if !tools() {
+            return;
+        }
+        let dir = folder("quarter_owner");
+        let sky = dir.join("sky");
+        let grey = vec![173u8; 32 * 32];
+        // a TIFF and a PNG of their own, converted and their originals deleted: their sets are all that is left of them
+        put(&dir, "sky/a_quarter.tif", &make_tiff(32, 32, 8, 1, &grey));
+        write_png(&sky.join("b_quarter.png"), (32, 32), png::ColorType::Grayscale, png::BitDepth::Eight, &grey);
+        let out = run(&dir, &[], &options(u64::MAX), &quiet);
+        assert!(out.len() == 2 && out.iter().all(|o| matches!(o.status, Status::Converted(_)) && o.deleted), "{:?}", out);
+        let (qa, qb) = (sky.join("a_quarter.jxlset"), sky.join("b_quarter.jxlset"));
+        let before = (snapshot(&qa), snapshot(&qb));
+        assert!(quarter_parent(&qa).is_none() && quarter_parent(&qb).is_none(), "neither is a copy");
+        // the star maps whose quarter-size copies would have their names (cut into tiles, with the memory for a copy)
+        for s in ["a", "b"] {
+            write_sky_exr(&sky.join(format!("{}.exr", s)), 256, 128, exr::image::Encoding::SMALL_LOSSLESS);
+        }
+        let said = std::cell::RefCell::new(Vec::new());
+        let out = run(&dir, &[], &options(4096), &|l: &str| said.borrow_mut().push(l.to_string()));
+        assert!(out.len() == 2 && out.iter().all(|o| matches!(o.status, Status::Converted(_)) && o.deleted), "{:?}", out);
+        assert!(mosaic::present(&sky.join("a.exr")) && mosaic::present(&sky.join("b.exr")), "the star maps are converted");
+        assert!((snapshot(&qa), snapshot(&qb)) == before, "the sets of the TIFF and the PNG are as they were, byte for byte");
+        assert!(mosaic::present(&sky.join("a_quarter.tif")) && mosaic::present(&sky.join("b_quarter.png")));
+        assert_eq!(said.borrow().iter().filter(|l| l.contains("no copy of a quarter of the size")).count(), 2, "{:?}", said.borrow());
+        // an original of a copy's name that is still there, converted in the same run after the star map: its own set
+        write_sky_exr(&sky.join("c.exr"), 256, 128, exr::image::Encoding::SMALL_LOSSLESS);
+        write_png(&sky.join("c_quarter.png"), (32, 32), png::ColorType::Grayscale, png::BitDepth::Eight, &grey);
+        let keep = Options { keep_source: true, ..options(4096) };
+        let out = run(&dir, &["sky/c".to_string()], &keep, &quiet);
+        assert!(out.len() == 2 && out.iter().all(|o| matches!(o.status, Status::Converted(_))), "{:?}", out);
+        let (_, index) = mosaic::whole_set(&sky.join("c_quarter.png")).expect("the set of the PNG");
+        assert_eq!((index.source.as_str(), index.layout.width, index.layout.channels), ("c_quarter.png", 32, 1));
+        assert!(quarter_parent(&sky.join("c_quarter.jxlset")).is_none());
+        // the conversion of a star map fails after its copy is made (its set cannot take its place): the copy is its own,
+        // the original stays, and the next run makes both
+        let d = sky.join("d.exr");
+        write_sky_exr(&d, 256, 128, exr::image::Encoding::SMALL_LOSSLESS);
+        fs::write(sky.join("d.jxlset"), b"in the way").unwrap();
+        let out = run(&dir, &["sky/d".to_string()], &options(4096), &quiet);
+        assert!(matches!(out[0].status, Status::Failed(_)) && !out[0].deleted && d.exists(), "{:?}", out[0]);
+        let qd = sky.join("d_quarter.jxlset");
+        assert_eq!(quarter_parent(&qd).as_deref(), Some("d.exr"));
+        fs::remove_file(sky.join("d.jxlset")).unwrap();
+        let out = run(&dir, &["sky/d".to_string()], &options(4096), &quiet);
+        assert!(matches!(out[0].status, Status::Converted(_)) && out[0].deleted && mosaic::present(&d), "{:?}", out[0]);
+        assert_eq!(quarter_parent(&qd).as_deref(), Some("d.exr"), "made again over its own copy");
+        // a file of the copy's name that comes later does not take the place of the copy either, and stays
+        let copy = snapshot(&qd);
+        write_png(&sky.join("d_quarter.png"), (32, 32), png::ColorType::Grayscale, png::BitDepth::Eight, &grey);
+        let out = run(&dir, &["sky/d_quarter".to_string()], &options(4096), &quiet);
+        assert!(matches!(&out[0].status, Status::Failed(why) if why.contains("d.exr")) && !out[0].deleted && sky.join("d_quarter.png").exists(), "{:?}", out[0]);
+        assert!(snapshot(&qd) == copy);
+        // a copy made before the copies named their picture is still known for one
+        fs::remove_file(qd.join(QUARTER_FILE)).unwrap();
+        assert_eq!(quarter_parent(&qd).as_deref(), Some("d.exr"));
         fs::remove_dir_all(dir).ok();
     }
 

@@ -601,21 +601,106 @@ pub fn solar_activity(unix: f64) -> f64 {
     0.5 * (1.0 + (TAU * (year - 2024.9) / 11.0).cos())
 }
 
-/// Galactic cosmic ray dose-equivalent rate (uSv/h) with solar-particle events; returns (rate, sep_active).
-pub fn radiation_usv_h(site: &Site, pressure_pa: f64, unix: f64, ch: &Chaos) -> (f32, bool) {
+/// The dose-equivalent rate of the galactic cosmic rays at the surface of the datum (uSv/h, about 0.64 mSv a day as
+/// Curiosity's RAD measures it): the unit of the intensity of solar particles (`Storm::mag`).
+pub const GCR_USV_H: f64 = 26.5;
+/// A solar particle event at least this strong (multiples of `GCR_USV_H` at the surface) blinds the star trackers of the
+/// relay orbiters for the first hour, as the X12 flare of 20 May 2024 blinded Mars Odyssey's star camera: they cannot point
+/// their antennas at the rover or at Earth, and the rover has only its direct link.
+pub const BLIND_MAG: f64 = 12.0;
+const BLIND_S: f64 = 3600.0;
+
+/// A solar particle event of the history of Mars: its onset (UTC, seconds since 1970) and its shape at the surface of the
+/// datum: a rise, a plateau and an exponential decline, at most `peak` times the cosmic rays (`GCR_USV_H`). A shock that
+/// follows it sweeps the cosmic rays away for some days (a Forbush decrease, `forbush` of them at first).
+pub struct HistoricSep {
+    pub name: &'static str,
+    pub onset: f64,
+    rise_s: f64,
+    plateau_s: f64,
+    decay_s: f64,
+    pub peak: f64,
+    forbush: Option<(f64, f64)>,
+}
+
+const H: f64 = 3600.0;
+
+/// The strongest solar particle events known at Mars. 2017 and 2024 are those Curiosity's RAD measured on the surface (the
+/// dose rate 2 to 3 times the cosmic rays for half a day in September 2017, the shock on 13 September at 02:50; 8.1 mGy at
+/// the surface after the X12 flare of 20 May 2024, the most since the landing); 2003 is the Halloween storm that ended
+/// Mars Odyssey's MARIE on 28 October, which no instrument measured on the surface: its levels there are an estimate.
+pub const HISTORIC_SEPS: [HistoricSep; 5] = [
+    HistoricSep { name: "HALLOWEEN STORMS OF 2003", onset: 1_067_191_200.0, rise_s: 2.0 * H, plateau_s: 4.0 * H, decay_s: 12.0 * H, peak: 2.0, forbush: None },
+    HistoricSep { name: "HALLOWEEN STORMS OF 2003 (MARIE LOST)", onset: 1_067_342_400.0, rise_s: 1.0 * H, plateau_s: 8.0 * H, decay_s: 18.0 * H, peak: 14.0, forbush: Some((1_067_500_800.0, 0.25)) },
+    HistoricSep { name: "HALLOWEEN STORMS OF 2003", onset: 1_067_461_200.0, rise_s: 1.0 * H, plateau_s: 4.0 * H, decay_s: 15.0 * H, peak: 5.0, forbush: None },
+    HistoricSep { name: "SOLAR STORM OF SEPTEMBER 2017", onset: 1_505_073_000.0, rise_s: 8.0 * H, plateau_s: 11.0 * H, decay_s: 12.0 * H, peak: 1.6, forbush: Some((1_505_271_000.0, 0.15)) },
+    HistoricSep { name: "X12 FLARE OF 20 MAY 2024", onset: 1_716_183_900.0, rise_s: 1.5 * H, plateau_s: 3.0 * H, decay_s: 10.0 * H, peak: 30.0, forbush: None },
+];
+
+impl HistoricSep {
+    /// Its intensity at a time (multiples of the cosmic rays at the surface of the datum).
+    pub fn mag_at(&self, unix: f64) -> f64 {
+        let age = unix - self.onset;
+        if age < 0.0 {
+            0.0
+        } else if age < self.rise_s {
+            self.peak * age / self.rise_s
+        } else if age < self.rise_s + self.plateau_s {
+            self.peak
+        } else {
+            let m = self.peak * (-(age - self.rise_s - self.plateau_s) / self.decay_s).exp();
+            if m < 0.01 {
+                0.0
+            } else {
+                m
+            }
+        }
+    }
+
+    /// What is left of the cosmic rays after its shock: 1 - the depth, recovering over four days.
+    fn forbush_at(&self, unix: f64) -> f64 {
+        match self.forbush {
+            Some((at, depth)) if unix >= at => 1.0 - depth * (-(unix - at) / (4.0 * 86_400.0)).exp(),
+            _ => 1.0,
+        }
+    }
+}
+
+/// The solar particles at a time: how strong (multiples of the cosmic rays at the surface of the datum), whether they blind
+/// the relay orbiters, which event of the history it is, and what is left of the cosmic rays after a shock.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Storm {
+    pub mag: f64,
+    pub blind: bool,
+    pub name: Option<&'static str>,
+    pub gcr: f64,
+    /// An event is on (the rover reports it), however weak it has become.
+    pub active: bool,
+}
+
+impl Storm {
+    pub const QUIET: Storm = Storm { mag: 0.0, blind: false, name: None, gcr: 1.0, active: false };
+}
+
+/// The solar particle events at a time: those of the history at every level of randomness, and random ones as often as the
+/// activity of the Sun and the randomness of the game make them (`Chaos::sep_rate`).
+pub fn solar_storm(unix: f64, ch: &Chaos) -> Storm {
+    let mut st = Storm::QUIET;
+    for e in &HISTORIC_SEPS {
+        let m = e.mag_at(unix);
+        if m > 0.0 {
+            st.mag += m;
+            st.active = true;
+            st.name = st.name.or(Some(e.name));
+            st.blind |= e.peak >= BLIND_MAG && unix - e.onset < BLIND_S;
+        }
+        st.gcr *= e.forbush_at(unix);
+    }
     let act = solar_activity(unix);
-    let boost = ch.boost() as f64;
-    let gcr_min_max = 1.0 + 0.2 * (1.0 - act);
-    let column = pressure_pa / MARS_G_SURFACE / 10.0; // g/cm^2
-    let shield = (1.0 + 0.3 * (1.0 - column / 16.4)).clamp(0.85, 1.4);
-    let mut dose = 26.5 * gcr_min_max * shield;
-    // slow random modulation (Forbush decreases, local weather)
-    dose *= 1.0 + boost * (0.03 * ch.tnoise(61, unix, 43_200.0) as f64 + 0.01 * ch.tnoise(62, unix, 900.0) as f64);
-    let mut sep = false;
     let day = (unix / 86_400.0).floor() as i64;
     for back in 0..3 {
         let d = day - back;
-        let p = (0.006 + 0.02 * act) * boost;
+        let p = (0.006 + 0.02 * act) * ch.sep_rate();
         let fs = ch.feature_seed(d, 3131);
         if hash2f(d, 5, fs) as f64 > p {
             continue;
@@ -624,12 +709,35 @@ pub fn radiation_usv_h(site: &Site, pressure_pa: f64, unix: f64, ch: &Chaos) -> 
         let dur = 10.0 * 3600.0 + 30.0 * 3600.0 * hash2f(d, 7, fs) as f64;
         let age = unix - start;
         if (0.0..dur).contains(&age) {
-            let mag = 0.3 + 9.0 * (hash2f(d, 8, fs) as f64).powi(3);
-            dose += 26.5 * mag * (-age / (dur * 0.35)).exp() * (1.0 + 0.1 * site.alt_m.max(0.0) / 5000.0);
-            sep = true;
+            let mag = ch.sep_peak(hash2f(d, 8, fs) as f64);
+            st.mag += mag * (-age / (dur * 0.35)).exp();
+            st.active = true;
+            st.blind |= mag >= BLIND_MAG && age < BLIND_S;
         }
     }
-    (dose as f32, sep)
+    st
+}
+
+/// Galactic cosmic ray dose-equivalent rate (uSv/h) with solar-particle events; returns (rate, sep_active).
+pub fn radiation_usv_h(site: &Site, pressure_pa: f64, unix: f64, ch: &Chaos) -> (f32, bool) {
+    let (gcr, sep, active) = radiation_parts(site, pressure_pa, unix, ch);
+    ((gcr + sep) as f32, active)
+}
+
+/// The dose-equivalent rate (uSv/h) of the cosmic rays and that of the solar particles over them at a place, and whether a
+/// solar particle event is on.
+pub fn radiation_parts(site: &Site, pressure_pa: f64, unix: f64, ch: &Chaos) -> (f64, f64, bool) {
+    let act = solar_activity(unix);
+    let boost = ch.boost() as f64;
+    let gcr_min_max = 1.0 + 0.2 * (1.0 - act);
+    let column = pressure_pa / MARS_G_SURFACE / 10.0; // g/cm^2
+    let shield = (1.0 + 0.3 * (1.0 - column / 16.4)).clamp(0.85, 1.4);
+    let storm = solar_storm(unix, ch);
+    let mut dose = GCR_USV_H * gcr_min_max * shield * storm.gcr;
+    // slow random modulation (Forbush decreases, local weather)
+    dose *= 1.0 + boost * (0.03 * ch.tnoise(61, unix, 43_200.0) as f64 + 0.01 * ch.tnoise(62, unix, 900.0) as f64);
+    let sep = GCR_USV_H * storm.mag * (1.0 + 0.1 * site.alt_m.max(0.0) / 5000.0);
+    (dose, sep, storm.active)
 }
 
 const MARS_G_SURFACE: f64 = MARS_G;

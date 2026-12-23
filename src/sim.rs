@@ -44,6 +44,12 @@ const LINK_PERIOD_S: f64 = 2.0;
 /// What a command says that a fault dropped from the queue (the command that failed is the one before it).
 const DROPPED_AFTER_FAULT: &str = "DROPPED AFTER A FAULT";
 const POSE_PERIOD_S: f64 = 0.25;
+/// The camera mast: a rigid carbon-fibre pole that lifts all the cameras of the rover (the point of view, not the rover)
+/// up to 150 m above their place on it, at 0.15 m/s (1000 s from the bottom to the top).
+pub const MAST_MAX_M: f64 = 150.0;
+pub const MAST_SPEED_MS: f64 = 0.15;
+/// The horizon of the radio links is drawn again when the mast has moved this much since it was last drawn.
+const MASK_MAST_M: f64 = 1.0;
 const RING_KEEP_S: f64 = 3600.0;
 const REBASE_M: f64 = 25_000.0;
 const MASK_REBUILD_M: f64 = 150.0;
@@ -82,6 +88,9 @@ pub enum CmdKind {
     Gear { low: bool },
     /// Find a way out of a trap and drive it. The rover makes the plan when the command reaches it.
     Recover { plan: Option<RecoverPlan> },
+    /// Raise or lower the camera mast to this height (m): it starts moving as soon as the command arrives, whatever the
+    /// rover is doing, and a newer one takes over from it.
+    Mast(f64),
 }
 
 impl CmdKind {
@@ -94,6 +103,7 @@ impl CmdKind {
             CmdKind::Gear { low: true } => "REDUCTOR ON: CLIMBS MORE, AT MOST 5 KM/H, ONE WP UP TO 1 KM".to_string(),
             CmdKind::Gear { low: false } => "REDUCTOR OFF: NORMAL DRIVING".to_string(),
             CmdKind::Recover { .. } => "RECOVER: WAY OUT, ONE WP UP TO 1 KM".to_string(),
+            CmdKind::Mast(h) => format!("CAMERA MAST TO {:.1} M", h),
         }
     }
 
@@ -211,6 +221,8 @@ pub struct RingPt {
     pub pose: Pose,
     pub use_w: f32,
     pub health: f32,
+    /// The height of the camera mast (m).
+    pub mast: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -253,6 +265,8 @@ pub struct StartSpec {
     pub heading_deg: f64,
     /// The steepest slope the rover climbs on loose sand, degrees (`rover::Limits`).
     pub max_slope_deg: f64,
+    /// How high the camera mast is raised at the start, metres above the cameras' place on the rover (0..`MAST_MAX_M`).
+    pub mast_m: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -283,6 +297,10 @@ pub struct Sim {
     pub(crate) speed_limit: f64,
     /// The low range (the reductor) is engaged.
     pub(crate) gear_low: bool,
+    /// The camera mast: how high it is now (m), the height it is moving to, and the command that moves it (while it does).
+    pub(crate) mast: f64,
+    pub(crate) mast_goal: f64,
+    pub(crate) mast_cmd: Option<usize>,
     pub history: Vec<Stamped<[f32; NCH]>>,
     pub(crate) hist_unsent: usize,
     pub(crate) next_sample_t: f64,
@@ -338,7 +356,8 @@ impl Sim {
         let (x, y) = ground.to_xy(spec.lon, spec.lat);
         let mut rover = Rover::new(&*ground, x, y, spec.heading_deg);
         rover.max_slope = Limits::new(spec.max_slope_deg, false).max_slope;
-        let mask = HorizonMask::build(&*ground, x, y);
+        let mast = spec.mast_m.clamp(0.0, MAST_MAX_M);
+        let mask = HorizonMask::build_at(&*ground, x, y, mast);
         let (lon, lat) = ground.to_lonlat(x, y);
         let grid_deg = ground.convergence(x, y) / DEG;
         let link = link_state(&astro, et_from_unix(spec.unix), lon, lat, rover.z, 0.5, &|az| mask.at(az - grid_deg)).ok_or("the planetary ephemeris does not cover this date")?;
@@ -358,6 +377,9 @@ impl Sim {
             exec: None,
             speed_limit: MAX_SPEED_MS,
             gear_low: false,
+            mast,
+            mast_goal: mast,
+            mast_cmd: None,
             history: Vec::new(),
             hist_unsent: 0,
             next_sample_t: 0.0,
@@ -498,7 +520,7 @@ impl Sim {
         }
         let (a, b) = (&self.ring[i - 1], &self.ring[i]);
         let f = if b.pose.t > a.pose.t { ((t - a.pose.t) / (b.pose.t - a.pose.t)).clamp(0.0, 1.0) } else { 0.0 };
-        RingPt { pose: Pose::lerp(&a.pose, &b.pose, t), use_w: lerp(a.use_w, b.use_w, f as f32), health: lerp(a.health, b.health, f as f32) }
+        RingPt { pose: Pose::lerp(&a.pose, &b.pose, t), use_w: lerp(a.use_w, b.use_w, f as f32), health: lerp(a.health, b.health, f as f32), mast: lerp(a.mast, b.mast, f as f32) }
     }
 
     pub fn pose_at(&self, t: f64) -> Pose {
@@ -531,7 +553,18 @@ impl Sim {
             },
             use_w: self.rover.power_use_w as f32,
             health: self.rover.health as f32,
+            mast: self.mast as f32,
         }
+    }
+
+    /// How high the camera mast is in the pictures the operator sees now (m): it moves one light time before they show it.
+    pub fn view_mast(&self) -> f64 {
+        self.ring_at(self.view_time()).mast as f64
+    }
+
+    /// How high the camera mast really is now, and the height it is moving to (m).
+    pub fn truth_mast(&self) -> (f64, f64) {
+        (self.mast, self.mast_goal)
     }
 
     pub fn ground(&self) -> &Arc<dyn Ground> {
@@ -880,8 +913,10 @@ impl Sim {
 
     fn ensure_mask(&mut self) {
         let moved = (self.rover.x - self.mask.x).hypot(self.rover.y - self.mask.y);
-        if self.mask_ground != self.ground.id() || moved > MASK_REBUILD_M {
-            self.mask = HorizonMask::build(&*self.ground, self.rover.x, self.rover.y);
+        // the mast on its way: every metre; once it stops: from where it stopped
+        let mast_off = (self.mast - self.mask.mast as f64).abs();
+        if self.mask_ground != self.ground.id() || moved > MASK_REBUILD_M || mast_off > MASK_MAST_M || (self.mast == self.mast_goal && mast_off > 1e-3) {
+            self.mask = HorizonMask::build_at(&*self.ground, self.rover.x, self.rover.y, self.mast);
             self.mask_ground = self.ground.id();
         }
     }
@@ -1015,6 +1050,14 @@ impl Sim {
         self.send(CmdKind::Speed(speed_ms.clamp(0.2, MAX_SPEED_MS)))
     }
 
+    /// Sends the camera mast to a height (m, 0..`MAST_MAX_M`).
+    pub fn send_mast(&mut self, height_m: f64) -> Result<u32, String> {
+        if !height_m.is_finite() {
+            return Err("NO SUCH HEIGHT".to_string());
+        }
+        self.send(CmdKind::Mast(height_m.clamp(0.0, MAST_MAX_M)))
+    }
+
     /// Cancels a command that was sent earlier; the cancellation itself needs a light time to arrive.
     pub fn send_cancel(&mut self, id: u32) -> Result<u32, String> {
         if !self.cmds.iter().any(|c| c.id == id) {
@@ -1068,6 +1111,40 @@ impl Sim {
                 self.say(t, Level::Warn, format!("CMD #{} RECEIVED: RECOVER", id));
                 self.recover(i, t);
             }
+            CmdKind::Mast(h) => {
+                let h = h.clamp(0.0, MAST_MAX_M);
+                if let Some(old) = self.mast_cmd.take() {
+                    self.event(old, t, CmdEvent::State(CmdState::Cancelled));
+                    self.say(t, Level::Info, format!("CMD #{} CANCELLED: COMMAND #{} MOVES THE MAST NOW", self.cmds[old].id, id));
+                }
+                self.mast_goal = h;
+                if (h - self.mast).abs() < 1e-9 {
+                    self.say(t, Level::Info, format!("CMD #{} RECEIVED: THE CAMERA MAST IS AT {:.1} M ALREADY", id, h));
+                    self.event(i, t, CmdEvent::State(CmdState::Completed));
+                } else {
+                    self.say(t, Level::Info, format!("CMD #{} RECEIVED: CAMERA MAST {:.1} M -> {:.1} M, {:.0} S", id, self.mast, h, (h - self.mast).abs() / MAST_SPEED_MS));
+                    self.event(i, t, CmdEvent::State(CmdState::Executing));
+                    self.mast_cmd = Some(i);
+                }
+            }
+        }
+    }
+
+    /// The camera mast moves towards the height it was sent to, and says so when it gets there.
+    fn move_mast(&mut self, dt: f64, t: f64) {
+        let left = self.mast_goal - self.mast;
+        if left == 0.0 {
+            return;
+        }
+        let step = MAST_SPEED_MS * dt;
+        if left.abs() <= step {
+            self.mast = self.mast_goal;
+            if let Some(i) = self.mast_cmd.take() {
+                self.event(i, t, CmdEvent::State(CmdState::Completed));
+                self.say(t, Level::Info, format!("CMD #{} COMPLETED: CAMERA MAST AT {:.1} M", self.cmds[i].id, self.mast));
+            }
+        } else {
+            self.mast += step * left.signum();
         }
     }
 
@@ -1115,6 +1192,13 @@ impl Sim {
             return;
         };
         match self.cmds[j].truth_state().clone() {
+            CmdState::Executing if self.mast_cmd == Some(j) => {
+                self.mast_cmd = None;
+                self.mast_goal = self.mast;
+                self.event(j, t, CmdEvent::State(CmdState::Cancelled));
+                self.say(t, Level::Warn, format!("CMD #{} CANCELLED: CAMERA MAST STOPPED AT {:.1} M", target, self.mast));
+                self.event(i, t, CmdEvent::State(CmdState::Completed));
+            }
             CmdState::Executing => {
                 self.rover.halt();
                 self.exec = None;
@@ -1325,6 +1409,7 @@ impl Sim {
         self.deliver(t);
         if !self.silent {
             self.drive(dt, t);
+            self.move_mast(dt, t);
             self.record(t);
             if self.rover.dead.is_some() {
                 self.silent = true;
@@ -1449,7 +1534,7 @@ pub(crate) mod tests {
 
     pub fn flat_sim(a: &Arc<Astro>, lon: f64, lat: f64, unix: f64, chaos: Chaos) -> Sim {
         let ground: Arc<dyn Ground> = Arc::new(FnGround::flat(lon, lat, 0.0));
-        let spec = StartSpec { lon, lat, unix, heading_deg: 0.0, max_slope_deg: SLOPE_DEFAULT_DEG };
+        let spec = StartSpec { lon, lat, unix, heading_deg: 0.0, max_slope_deg: SLOPE_DEFAULT_DEG, mast_m: 0.0 };
         Sim::new(a.clone(), Arc::new(Catalog::builtin()), ground, chaos, &spec).expect("sim")
     }
 
@@ -1803,7 +1888,7 @@ pub(crate) mod tests {
         let mut lost = None;
         for seed in 0..60u64 {
             let ground: Arc<dyn Ground> = Arc::new(FnGround::new(lon, lat, |_, y| if y > 60.0 { -40.0 } else { 0.0 }));
-            let spec = StartSpec { lon, lat, unix: start, heading_deg: 0.0, max_slope_deg: SLOPE_DEFAULT_DEG };
+            let spec = StartSpec { lon, lat, unix: start, heading_deg: 0.0, max_slope_deg: SLOPE_DEFAULT_DEG, mast_m: 0.0 };
             let mut sim = Sim::new(a.clone(), Arc::new(Catalog::builtin()), ground, Chaos::new(2.0, seed), &spec).unwrap();
             let far = sim.ground().to_lonlat(0.0, 200.0);
             sim.send_drive(vec![far], 4.0).unwrap();
@@ -1865,7 +1950,7 @@ pub(crate) mod tests {
 
     /// A sim on a ground of the test's own, whose rover climbs `max_slope` degrees on loose sand.
     pub fn sim_on(a: &Arc<Astro>, ground: FnGround, lon: f64, lat: f64, unix: f64, max_slope: f64) -> Sim {
-        let spec = StartSpec { lon, lat, unix, heading_deg: 0.0, max_slope_deg: max_slope };
+        let spec = StartSpec { lon, lat, unix, heading_deg: 0.0, max_slope_deg: max_slope, mast_m: 0.0 };
         Sim::new(a.clone(), Arc::new(Catalog::builtin()), Arc::new(ground), Chaos::deterministic(), &spec).expect("sim")
     }
 
@@ -2425,5 +2510,102 @@ pub(crate) mod tests {
         let sim = flat_sim(&a, 77.0, 20.0, unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0), Chaos::default());
         eprintln!("sim init {:.0} ms, {} samples, {} poses", t0.elapsed().as_secs_f64() * 1e3, sim.history.len(), sim.ring.len());
         assert!(t0.elapsed().as_secs_f64() < 30.0);
+    }
+
+    fn mast_state(sim: &Sim, id: u32) -> CmdState {
+        sim.cmds.iter().find(|c| c.id == id).unwrap().truth_state().clone()
+    }
+
+    /// The camera mast is a command like any other: it reaches the rover a light time after it is sent, moves at 0.15 m/s
+    /// whatever the rover does, and the operator sees it move one more light time later. A newer mast command takes over
+    /// from an older one, a cancel stops it where it is, and a game saved while it moves goes on moving after it is loaded.
+    #[test]
+    fn the_camera_mast_moves_at_0_15_m_s_a_light_time_after_its_command_and_is_seen_a_light_time_after_that() {
+        let Some(a) = astro() else { return };
+        let (lon, lat) = (77.0, 0.0);
+        let start = linked_start(&a, lon, lat, unix_from_ymdhms(2021, 3, 10, 0, 0, 0.0), 150);
+        let mut sim = flat_sim(&a, lon, lat, start, Chaos::deterministic());
+        assert_eq!((sim.truth_mast(), sim.view_mast()), ((0.0, 0.0), 0.0));
+        let owl = sim.uplink_s();
+        assert!(owl > 300.0, "{}", owl);
+        // a drive on its way: the mast does not stop it
+        let (wlon, wlat) = (lon, lat + 0.05);
+        sim.send_drive(vec![(wlon, wlat)], 0.5).unwrap();
+        let id = sim.send_mast(150.0).unwrap();
+        let sent = sim.earth_time();
+        run_for(&mut sim, owl - 5.0);
+        assert_eq!((sim.truth_mast().0, mast_state(&sim, id)), (0.0, CmdState::InFlight), "on its way");
+        run_for(&mut sim, 205.0);
+        let up = sim.truth_mast().0;
+        assert!((up - 0.15 * (sim.earth_time() - sent - owl)).abs() < 0.2, "0.15 m/s from its arrival: {}", up);
+        assert_eq!(mast_state(&sim, id), CmdState::Executing);
+        assert!(sim.exec.is_some() && sim.rover().speed > 0.1, "the rover drives on");
+        assert_eq!(sim.view_mast(), 0.0, "Earth sees nothing of it yet");
+        // a game saved now goes on: the mast keeps rising to the top and the command completes
+        let st = crate::save::decode(&crate::save::encode(&sim.state())).unwrap();
+        let mut back = Sim::restore(a.clone(), Arc::new(Catalog::builtin()), Arc::new(FnGround::flat(st.lon, st.lat, 0.0)), st).unwrap();
+        assert_eq!((back.truth_mast(), back.view_mast(), mast_state(&back, id)), (sim.truth_mast(), 0.0, CmdState::Executing));
+        let left = sent + owl + 1000.0 + 2.0 - back.earth_time();
+        run_for(&mut back, left);
+        assert_eq!((back.truth_mast(), mast_state(&back, id)), ((MAST_MAX_M, MAST_MAX_M), CmdState::Completed), "the whole way takes 1000 s");
+        assert_eq!(back.mask.mast, MAST_MAX_M as f32, "the radio horizon is the one from the top of the mast");
+        // one light time after the arrival the pictures show it rising
+        let left = sent + 2.0 * owl + 100.0 - sim.earth_time();
+        run_for(&mut sim, left);
+        let seen = sim.view_mast();
+        assert!((seen - 15.0).abs() < 0.3, "seen at {}", seen);
+        assert!(sim.truth_mast().0 >= (seen + 0.15 * owl - 1.0).min(MAST_MAX_M));
+        let left = sent + owl + 1000.0 + 2.0 - sim.earth_time();
+        run_for(&mut sim, left.max(0.0));
+        assert_eq!(sim.truth_mast().0, MAST_MAX_M);
+        // a newer command takes over from one on its way: down to 0, and 300 s later back to 100 m
+        let down = sim.send_mast(0.0).unwrap();
+        run_for(&mut sim, 300.0);
+        let back_up = sim.send_mast(100.0).unwrap();
+        run_for(&mut sim, owl + 1.0);
+        assert_eq!((mast_state(&sim, down), mast_state(&sim, back_up)), (CmdState::Cancelled, CmdState::Executing));
+        assert!((sim.truth_mast().0 - (MAST_MAX_M - 0.15 * 301.0)).abs() < 0.3, "went down for 300 s and turns: {}", sim.truth_mast().0);
+        run_for(&mut sim, 60.0);
+        assert_eq!((sim.truth_mast(), mast_state(&sim, back_up)), ((100.0, 100.0), CmdState::Completed));
+        // a cancel stops it where it is when it arrives
+        let up = sim.send_mast(150.0).unwrap();
+        run_for(&mut sim, 300.0);
+        let cancel = sim.send_cancel(up).unwrap();
+        run_for(&mut sim, owl + 1.0);
+        let stopped = sim.truth_mast();
+        assert_eq!((mast_state(&sim, up), mast_state(&sim, cancel)), (CmdState::Cancelled, CmdState::Completed));
+        assert!(stopped.0 == stopped.1 && (stopped.0 - (100.0 + 0.15 * 300.0)).abs() < 0.3, "{:?}", stopped);
+        run_for(&mut sim, 60.0);
+        assert_eq!(sim.truth_mast(), stopped, "and there it stays");
+        // a game can start with the mast up: the pictures show it from the first moment, and so does the radio horizon
+        let spec = StartSpec { lon, lat, unix: start, heading_deg: 0.0, max_slope_deg: SLOPE_DEFAULT_DEG, mast_m: 75.0 };
+        let raised = Sim::new(a.clone(), Arc::new(Catalog::builtin()), Arc::new(FnGround::flat(lon, lat, 0.0)), Chaos::deterministic(), &spec).unwrap();
+        assert_eq!((raised.truth_mast(), raised.view_mast(), raised.mask.mast), ((75.0, 75.0), 75.0, 75.0));
+    }
+
+    /// The radio link needs a line of sight from where the cameras are: at the bottom of a crater whose wall stands higher
+    /// than a relay orbiter, the rover has no link, and with its mast up it sees over the wall to the orbiter.
+    #[test]
+    fn a_relay_hidden_by_the_wall_of_a_crater_is_in_sight_from_the_top_of_the_camera_mast() {
+        let Some(a) = astro() else { return };
+        let (lon, lat) = (137.4417, -4.5895);
+        // a wall 600 m high 2 km away all round: some 15 degrees high from the floor, 11 from 150 m up
+        let crater = || FnGround::new(lon, lat, |x, y| if x.hypot(y) > 2000.0 { 600.0 } else { 0.0 });
+        let g = crater();
+        let (low, high) = (HorizonMask::build(&g, 0.0, 0.0), HorizonMask::build_at(&g, 0.0, 0.0, MAST_MAX_M));
+        assert!(low.at(0.0) > 13.0 && high.at(0.0) < 12.0, "{} {}", low.at(0.0), high.at(0.0));
+        let link = |t: f64, m: &HorizonMask| link_state(&a, et_from_unix(t), lon, lat, 0.0, 0.5, &|az| m.at(az)).unwrap();
+        let mut t = unix_from_ymdhms(2021, 3, 10, 0, 0, 0.0);
+        while !(link(t, &high).up() && !link(t, &low).up()) {
+            t += 30.0;
+            assert!(t < unix_from_ymdhms(2021, 3, 14, 0, 0, 0.0), "no pass of a relay over the wall");
+        }
+        let start = |mast_m: f64| {
+            let spec = StartSpec { lon, lat, unix: t, heading_deg: 0.0, max_slope_deg: SLOPE_DEFAULT_DEG, mast_m };
+            Sim::new(a.clone(), Arc::new(Catalog::builtin()), Arc::new(crater()), Chaos::deterministic(), &spec).unwrap()
+        };
+        let (floor, mast) = (start(0.0), start(MAST_MAX_M));
+        assert!(!floor.link.up() && floor.link.reason.contains("RELAY"), "{:?}", floor.link.reason);
+        assert!(mast.link.up() && mast.link.kind != LinkKind::Direct, "{:?}", mast.link.route);
     }
 }

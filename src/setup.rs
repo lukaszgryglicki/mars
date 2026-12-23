@@ -5,7 +5,7 @@ use crate::chaos::{Chaos, MAX_LEVEL};
 use crate::clock;
 use crate::comms::{self, LinkKind};
 use crate::rover::{SLOPE_DEFAULT_DEG, SLOPE_MAX_DEG, SLOPE_MIN_DEG};
-use crate::sim::StartSpec;
+use crate::sim::{StartSpec, MAST_MAX_M};
 use crate::ui::{Pace, TextField};
 use crate::util::*;
 
@@ -21,6 +21,14 @@ const SEEDED_DATES_END: i32 = 2026;
 const LEVEL_CHARS: usize = 14;
 /// Characters of the slope field: three digits and a decimal point leave room for 60.5.
 const SLOPE_CHARS: usize = 6;
+
+/// Characters of the camera mast field: 150.25 and a little more.
+const MAST_CHARS: usize = 8;
+
+/// A height of the camera mast as the form shows it: whole metres without a point (30), others with up to two decimals.
+pub fn mast_text(m: f64) -> String {
+    trim_num(m, 2)
+}
 
 /// A climb ability as the form shows it: whole degrees without a point (14), others with up to two decimals (14.25).
 pub fn slope_text(deg: f64) -> String {
@@ -177,8 +185,9 @@ pub const F_DATE: usize = 2;
 pub const F_LEVEL: usize = 3;
 pub const F_RADIO: usize = 4;
 pub const F_SLOPE: usize = 5;
-pub const F_SEED: usize = 6;
-pub const FIELDS: usize = 7;
+pub const F_MAST: usize = 6;
+pub const F_SEED: usize = 7;
+pub const FIELDS: usize = 8;
 
 /// A game ready to be started.
 #[derive(Clone, Copy, Debug)]
@@ -196,6 +205,8 @@ pub struct Setup {
     pub level: TextField,
     pub radio: TextField,
     pub slope: TextField,
+    /// How high the camera mast is raised at the start, metres (the game can move it later: a command like any other).
+    pub mast: TextField,
     pub seed: TextField,
     pub focus: usize,
     pub preset: usize,
@@ -270,6 +281,7 @@ impl Setup {
             level: TextField::new(&crate::prefs::level_text(level), LEVEL_CHARS),
             radio: TextField::new(&crate::prefs::level_text(crate::radio::clamp_level(radio)), LEVEL_CHARS),
             slope: TextField::new(&slope_text(slope), SLOPE_CHARS),
+            mast: TextField::new("0", MAST_CHARS),
             seed: TextField::new("", 20),
             focus: F_LON,
             preset: 0,
@@ -293,6 +305,7 @@ impl Setup {
             F_LEVEL => &mut self.level,
             F_RADIO => &mut self.radio,
             F_SLOPE => &mut self.slope,
+            F_MAST => &mut self.mast,
             _ => &mut self.seed,
         }
     }
@@ -305,6 +318,7 @@ impl Setup {
             F_LEVEL => &self.level,
             F_RADIO => &self.radio,
             F_SLOPE => &self.slope,
+            F_MAST => &self.mast,
             _ => &self.seed,
         }
     }
@@ -450,6 +464,14 @@ impl Setup {
         }
     }
 
+    /// The height of the camera mast at the start as typed: metres, from 0 to `MAST_MAX_M`.
+    pub fn mast_value(&self) -> Result<f64, String> {
+        match self.mast.text.trim().parse::<f64>() {
+            Ok(v) if v.is_finite() && (0.0..=MAST_MAX_M).contains(&v) => Ok(v),
+            _ => Err(format!("the camera mast is a number of metres from 0 to {}", MAST_MAX_M)),
+        }
+    }
+
     pub fn adjust_slope(&mut self, delta: f64) {
         let v = self.slope_value().unwrap_or(SLOPE_DEFAULT_DEG);
         self.slope.set(&slope_text((((v + delta) * 100.0).round() / 100.0).clamp(SLOPE_MIN_DEG, SLOPE_MAX_DEG)));
@@ -463,6 +485,7 @@ impl Setup {
             F_LEVEL => self.level_value().is_ok(),
             F_RADIO => self.radio_value().is_ok(),
             F_SLOPE => self.slope_value().is_ok(),
+            F_MAST => self.mast_value().is_ok(),
             _ => self.seed.text.trim().is_empty() || is_word(&self.seed.text, &["random", "r"]) || {
                 let t = self.seed.text.trim();
                 t.parse::<u64>().is_ok() || t.strip_prefix("0x").is_some_and(|h| u64::from_str_radix(h, 16).is_ok())
@@ -506,12 +529,13 @@ impl Setup {
         let level = self.level_value()?;
         let radio = self.radio_value()?;
         let max_slope_deg = self.slope_value()?;
+        let mast_m = self.mast_value()?;
         let seed = explicit.unwrap_or_else(Chaos::entropy_seed);
         // the heading follows from the start itself: level 0 (and any typed seed) repeats the same game
         let hseed = if level <= 0.0 { 0 } else { seed };
         let mut h = Rng::new(hseed ^ lon.to_bits().rotate_left(13) ^ lat.to_bits().rotate_left(29) ^ unix.to_bits().rotate_left(47));
         let heading = h.range(0.0, 360.0).floor();
-        Ok(Choice { spec: StartSpec { lon, lat, unix, heading_deg: heading, max_slope_deg }, chaos: Chaos::new(level, seed), radio })
+        Ok(Choice { spec: StartSpec { lon, lat, unix, heading_deg: heading, max_slope_deg, mast_m }, chaos: Chaos::new(level, seed), radio })
     }
 }
 
@@ -1218,7 +1242,7 @@ mod tests {
         for i in 0..FIELDS {
             s.field(i).set(&format!("{}", i + 10));
         }
-        let texts = [&s.lon.text, &s.lat.text, &s.date.text, &s.level.text, &s.radio.text, &s.slope.text, &s.seed.text];
+        let texts = [&s.lon.text, &s.lat.text, &s.date.text, &s.level.text, &s.radio.text, &s.slope.text, &s.mast.text, &s.seed.text];
         assert_eq!(texts.len(), FIELDS);
         for (i, t) in texts.iter().enumerate() {
             assert_eq!(**t, format!("{}", i + 10), "field {}", i);

@@ -68,13 +68,15 @@ fn survey_tile(dir: &Path, s: &Survey, rgb: [u8; 3]) -> Vec<u8> {
 }
 
 /// An HTTP server on this computer that hands out files by their paths (404 for the others; `any` for every path of
-/// its prefix), holding the answers while its gate is closed, and counting what was asked for.
+/// its prefix), holding the answers while its gate is closed (with `half`, after the first half of a file it has), and
+/// counting what was asked for.
 pub(crate) struct Server {
     pub(crate) base: String,
     files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     any: Arc<Mutex<Option<(String, Vec<u8>)>>>,
     hits: Arc<Mutex<Vec<String>>>,
     pub(crate) open: Arc<AtomicBool>,
+    half: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 }
 
@@ -90,15 +92,15 @@ impl Server {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-        let s = Server { base, files: Arc::default(), any: Arc::default(), hits: Arc::default(), open: Arc::new(AtomicBool::new(true)), stop: Arc::new(AtomicBool::new(false)) };
-        let (files, any, hits, open, stop) = (s.files.clone(), s.any.clone(), s.hits.clone(), s.open.clone(), s.stop.clone());
+        let s = Server { base, files: Arc::default(), any: Arc::default(), hits: Arc::default(), open: Arc::new(AtomicBool::new(true)), half: Arc::default(), stop: Arc::new(AtomicBool::new(false)) };
+        let (files, any, hits, open, half, stop) = (s.files.clone(), s.any.clone(), s.hits.clone(), s.open.clone(), s.half.clone(), s.stop.clone());
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 let Ok((mut c, _)) = listener.accept() else {
                     std::thread::sleep(Duration::from_millis(5));
                     continue;
                 };
-                let (files, any, hits, open, stop) = (files.clone(), any.clone(), hits.clone(), open.clone(), stop.clone());
+                let (files, any, hits, open, half, stop) = (files.clone(), any.clone(), hits.clone(), open.clone(), half.clone(), stop.clone());
                 std::thread::spawn(move || {
                     let _ = c.set_nonblocking(false);
                     let mut r = io::BufReader::new(c.try_clone().unwrap());
@@ -110,16 +112,32 @@ impl Server {
                         h.clear();
                     }
                     hits.lock().unwrap().push(path.clone());
+                    let find = || files.lock().unwrap().get(&path).cloned().or_else(|| any.lock().unwrap().as_ref().filter(|(p, _)| path.starts_with(p.as_str())).map(|a| a.1.clone()));
+                    // the first half of a file it has, before the gate
+                    let mut sent = None;
+                    if half.load(Ordering::Relaxed) && !open.load(Ordering::Relaxed) {
+                        if let Some(b) = find() {
+                            let n = b.len() / 2;
+                            let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len()).and_then(|_| c.write_all(&b[..n])).and_then(|_| c.flush());
+                            sent = Some((b, n));
+                        }
+                    }
                     while !open.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
                         std::thread::sleep(Duration::from_millis(5));
                     }
                     if stop.load(Ordering::Relaxed) {
-                        // a server that stops answers nothing for good: no tile is marked as missing
-                        let _ = write!(c, "HTTP/1.1 503 Stopped\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        // a server that stops answers nothing for good: no tile is marked as missing (a file half sent is
+                        // cut short)
+                        if sent.is_none() {
+                            let _ = write!(c, "HTTP/1.1 503 Stopped\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        }
                         return;
                     }
-                    let body = files.lock().unwrap().get(&path).cloned().or_else(|| any.lock().unwrap().as_ref().filter(|(p, _)| path.starts_with(p.as_str())).map(|a| a.1.clone()));
-                    let _ = match body {
+                    if let Some((b, n)) = sent {
+                        let _ = c.write_all(&b[n..]);
+                        return;
+                    }
+                    let _ = match find() {
                         Some(b) => write!(c, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len()).and_then(|_| c.write_all(&b)),
                         None => write!(c, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
                     };
@@ -292,6 +310,62 @@ fn a_survey_tile_is_downloaded_once_kept_as_jpeg_xl_shown_by_the_badge_while_it_
     assert_eq!(server.hits().len(), 2);
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty);
+}
+
+/// The files of `dir` whose names end with `.part`.
+fn parts(dir: &Path) -> Vec<PathBuf> {
+    walk_files(dir).into_iter().filter(|p| p.to_string_lossy().ends_with(".part")).collect()
+}
+
+#[test]
+fn at_the_quit_the_downloads_of_the_sky_on_their_way_are_finished_none_starts_and_a_stop_kills_them_leaving_nothing_behind() {
+    if !jxl::tools_available() || Command::new("curl").arg("--version").output().is_err() {
+        return;
+    }
+    let dss2 = SURVEYS.iter().find(|s| s.key == "dss2").unwrap();
+    let foot = 13.0 * ARCSEC;
+    let (d, later) = (radec(83.8, -5.4), radec(250.0, 36.5));
+    // a tile half way through its download
+    let half_way = |dir: &Path| {
+        let (maps, server) = held(dir);
+        server.half.store(true, Ordering::Relaxed);
+        server.put(hips_key("dss2", 5, d), survey_tile(dir, dss2, [90, 140, 200]));
+        drop(view_until(&maps, SkyBand::Visible, foot, &[d], &[], 10.0, |_| maps.transfers() == 1 && !parts(&dir.join(HIPS_DIR)).is_empty()));
+        assert_eq!((maps.transfers(), server.hits().len()), (1, 1));
+        assert_eq!(parts(&dir.join(HIPS_DIR)).len(), 1, "curl has written a part of it");
+        (maps, server)
+    };
+    // finished: the tile on its way is made, and the one a view asks for now never starts
+    let dir = scratch("closing_finish");
+    let (maps, server) = half_way(&dir);
+    maps.finish_transfers();
+    drop(view_until(&maps, SkyBand::Visible, foot, &[d, later], &[], 0.6, |_| false));
+    assert_eq!((server.hits().len(), maps.transfers()), (1, 1), "nothing new starts: {:?}", server.hits());
+    server.open.store(true, Ordering::Relaxed);
+    let t0 = Instant::now();
+    while maps.transfers() > 0 && t0.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(maps.transfers(), 0);
+    assert!(maps.tile_path(hips_key("dss2", 5, d)).exists(), "the tile on its way was made");
+    let later_tile = maps.tile_path(hips_key("dss2", 5, later));
+    assert!(!later_tile.exists() && !later_tile.with_extension("none").exists() && server.hits().len() == 1, "the other was never asked for");
+    assert!(parts(&dir.join(HIPS_DIR)).is_empty());
+    // stopped: curl is killed at once though its server still holds the rest back, and what it wrote is removed
+    let dir2 = scratch("closing_stop");
+    let (maps2, server2) = half_way(&dir2);
+    let t0 = Instant::now();
+    maps2.shutdown(Duration::from_secs(10));
+    assert!(maps2.transfers() == 0 && t0.elapsed() < Duration::from_secs(3), "stopped in {:?}", t0.elapsed());
+    assert!(!server2.open.load(Ordering::Relaxed), "the server never let it finish");
+    let tile = maps2.tile_path(hips_key("dss2", 5, d));
+    assert!(!tile.exists() && !tile.with_extension("none").exists(), "nothing is kept of it: it is fetched again when needed");
+    assert!(parts(&dir2.join(HIPS_DIR)).is_empty(), "{:?}", parts(&dir2.join(HIPS_DIR)));
+    drop(view_until(&maps2, SkyBand::Visible, foot, &[d, later], &[], 0.6, |_| false));
+    assert_eq!((server2.hits().len(), maps2.transfers()), (1, 0), "and nothing starts after it");
+    drop((maps, maps2));
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir2);
 }
 
 #[test]

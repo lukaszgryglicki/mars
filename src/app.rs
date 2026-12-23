@@ -27,13 +27,16 @@ pub const AUTOSAVE_S: f64 = 300.0;
 /// start finishes them before a game begins (`App::resume`).
 pub const INTERRUPTED_FILE: &str = "interrupted.txt";
 
-/// The program was asked to close while a tile of the 5 m imagery was being made (`App::request_quit`).
+/// The program was asked to close while a tile of the 5 m imagery was being made, or tiles of the sky surveys were being
+/// downloaded (`App::request_quit`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Quitting {
-    /// The dialog asks: finish the tile that has its turn (those that wait for theirs are dropped), stop now, or stay.
+    /// The dialog asks: finish the tile that has its turn and the sky tiles on their way (those that wait for theirs are
+    /// dropped), stop now, or stay.
     Ask,
-    /// The tile that had its turn is being finished; the program closes once it is made (or has failed).
-    Finishing(crate::ctx::TileId),
+    /// The tile that had its turn (if one had) and the sky tiles on their way are being finished; the program closes once
+    /// they are (or have failed).
+    Finishing(Option<crate::ctx::TileId>),
 }
 
 /// The tiles noted in `INTERRUPTED_FILE` of the saves folder `root`.
@@ -152,7 +155,8 @@ impl App {
     pub fn with_assets(assets: Arc<Assets>, root: PathBuf) -> App {
         let prefs = Prefs::load(&root);
         let now = clock::now_unix();
-        let setup = Setup::with_params(prefs.level, prefs.radio, prefs.slope, now, Some(&*assets.astro));
+        let mut setup = Setup::with_params(prefs.level, prefs.radio, prefs.slope, now, Some(&*assets.astro));
+        setup.mast.set(&setup::mast_text(prefs.mast));
         assets.start_overview();
         let slots = save::list_slots(&root);
         let resume = interrupted_tiles(&root).into_iter().map(|t| (t, assets.geo.ctx.ensure(t))).collect();
@@ -215,12 +219,24 @@ impl App {
         self.resume.iter().map(|(t, p)| (*t, p.stage() == crate::ctx::Stage::Failed)).collect()
     }
 
-    /// Closes the program, or asks first while a tile of the 5 m imagery is being made (downloaded, unpacked or converted):
-    /// finish it (the default; the tiles waiting for their turn are dropped without starting), stop it now (the next start
-    /// finishes it before a game begins) or stay. Asked again while it asks or finishes (the window closed again), it stops.
+    /// The maps of the sky, which download the tiles of the surveys.
+    fn sky_maps(&self) -> Option<Arc<crate::skymaps::SkyMaps>> {
+        self.assets.sky.as_ref()?.milkyway.as_ref()?.maps.clone()
+    }
+
+    /// The tiles of the sky surveys being downloaded now.
+    fn sky_transfers(&self) -> usize {
+        self.sky_maps().map_or(0, |m| m.transfers())
+    }
+
+    /// Closes the program, or asks first while a tile of the 5 m imagery is being made (downloaded, unpacked or converted)
+    /// or tiles of the sky surveys are being downloaded: finish them (the default; the tiles waiting for their turn are
+    /// dropped without starting), stop now (the next start finishes the tile of the imagery before a game begins; a sky
+    /// tile is fetched again when a view needs it) or stay. Asked again while it asks or finishes (the window closed
+    /// again), it stops.
     pub fn request_quit(&mut self) {
         match self.quitting {
-            None if self.assets.geo.ctx.current().is_some() => {
+            None if self.assets.geo.ctx.current().is_some() || self.sky_transfers() > 0 => {
                 self.quitting = Some(Quitting::Ask);
                 self.drag = Drag::None;
             }
@@ -229,22 +245,27 @@ impl App {
         }
     }
 
-    /// ENTER in the quit dialog: the tile that has its turn is finished, the others are dropped, then the program closes.
+    /// ENTER in the quit dialog: the tile that has its turn and the sky tiles on their way are finished, the others are
+    /// dropped, then the program closes.
     fn finish_download_and_quit(&mut self) {
-        match self.assets.geo.ctx.finish_current() {
-            Some(t) => self.quitting = Some(Quitting::Finishing(t)),
-            None => {
-                self.quitting = None;
-                self.quit = true;
-            }
+        let tile = self.assets.geo.ctx.finish_current();
+        if let Some(m) = self.sky_maps() {
+            m.finish_transfers();
+        }
+        if tile.is_some() || self.sky_transfers() > 0 {
+            self.quitting = Some(Quitting::Finishing(tile));
+        } else {
+            self.quitting = None;
+            self.quit = true;
         }
     }
 
-    /// S in the quit dialog: the program closes now (`shutdown` stops the jobs); the tile that was being made is noted for
-    /// the next start, which finishes it before a game begins (its download is kept and resumed).
+    /// S in the quit dialog: the program closes now (`shutdown` stops the jobs and the downloads of the sky, whose tiles
+    /// are fetched again when a view needs them); the tile of the imagery that was being made is noted for the next start,
+    /// which finishes it before a game begins (its download is kept and resumed).
     fn stop_downloads_and_quit(&mut self) {
         let current = match self.quitting {
-            Some(Quitting::Finishing(t)) => Some(t),
+            Some(Quitting::Finishing(t)) => t,
             _ => self.assets.geo.ctx.current().map(|c| c.0),
         };
         if let Some(t) = current {
@@ -272,7 +293,7 @@ impl App {
     /// Follows the quit that waits for its tile, and the tiles stopped at the last quit.
     fn poll_downloads(&mut self) {
         if let Some(Quitting::Finishing(t)) = self.quitting {
-            if self.assets.geo.ctx.job(t).is_none_or(|p| p.is_finished()) {
+            if t.is_none_or(|t| self.assets.geo.ctx.job(t).is_none_or(|p| p.is_finished())) && self.sky_transfers() == 0 {
                 self.quitting = None;
                 self.quit = true;
             }
@@ -506,7 +527,14 @@ impl App {
             eprintln!("cannot save the preferences: {}", e);
         }
         // a download or an encoder that is still running would outlive the program
+        let sky = self.sky_maps();
+        if let Some(m) = &sky {
+            m.shutdown(std::time::Duration::ZERO);
+        }
         self.assets.geo.ctx.shutdown(crate::ctx::SHUTDOWN_WAIT);
+        if let Some(m) = &sky {
+            m.shutdown(crate::ctx::SHUTDOWN_WAIT);
+        }
     }
 
     /// Runs the main loop `body`, then shuts down whichever way it ended: a failure (a window that cannot be drawn
@@ -958,15 +986,17 @@ impl App {
             Ok(choice) => {
                 self.prefs.level = choice.chaos.level();
                 self.prefs.slope = choice.spec.max_slope_deg;
+                self.prefs.mast = choice.spec.mast_m;
                 let _ = self.prefs.save(&self.root);
                 let title = format!(
-                    "{} {}   {}\nrandomness {:.3}   radio level {:.3}   max slope {}°",
+                    "{} {}   {}\nrandomness {:.3}   radio level {:.3}   max slope {}°{}",
                     setup::lat_text(choice.spec.lat),
                     setup::lon_text(choice.spec.lon),
                     clock::format_utc(choice.spec.unix),
                     choice.chaos.level(),
                     choice.radio,
-                    setup::slope_text(choice.spec.max_slope_deg)
+                    setup::slope_text(choice.spec.max_slope_deg),
+                    if choice.spec.mast_m > 0.0 { format!("   camera mast {} m", setup::mast_text(choice.spec.mast_m)) } else { String::new() }
                 );
                 self.begin(Request::New { spec: choice.spec, chaos: choice.chaos }, title, Screen::Setup, None, Some(choice.radio));
             }
@@ -1289,7 +1319,7 @@ impl App {
             Page::Sensors => sensors_key(g, &mut self.prefs, k),
             Page::Map => map_key(g, k, m) || command_key(g, k, m),
             Page::Charts => charts_key(g, &mut self.prefs, k, m),
-            Page::Commands => commands_key(g, k) || command_key(g, k, m),
+            Page::Commands => commands_key(g, k, m) || command_key(g, k, m),
             Page::System => false,
             Page::Objects => objects_key(g, k),
             Page::Settings => match save_row(g.set_sel).filter(|_| matches!(k, Key::Enter | Key::Space)) {
@@ -1434,12 +1464,13 @@ impl App {
             self.ui.clear();
             let ctx = &self.assets.geo.ctx;
             let (tile, p) = match q {
-                Quitting::Finishing(t) => (Some(t), ctx.job(t)),
+                Quitting::Finishing(t) => (t, t.and_then(|t| ctx.job(t))),
                 Quitting::Ask => ctx.current().map_or((None, None), |(t, p)| (Some(t), Some(p))),
             };
             let waiting = ctx.running().iter().filter(|(t, _)| Some(*t) != tile).count();
             let (label, fraction) = p.map_or((String::new(), 0.0), |p| (p.label(), p.fraction()));
-            screens::quit_dialog(&mut self.canvas, &mut self.ui, q, &tile.map(|t| t.name()).unwrap_or_default(), &label, fraction, waiting);
+            let sky = self.sky_transfers();
+            screens::quit_dialog(&mut self.canvas, &mut self.ui, q, &tile.map(|t| t.name()).unwrap_or_default(), &label, fraction, waiting, sky);
         }
         &self.canvas
     }
@@ -1543,6 +1574,103 @@ mod tests {
 
     fn press(a: &mut App, k: Key) {
         a.handle(Ev::Key(k, Mods::NONE));
+    }
+
+    #[test]
+    fn a_quit_while_tiles_of_the_sky_download_asks_then_finishes_them_starting_no_other_or_stops_them_and_one_without_downloads_is_at_once() {
+        use crate::skymaps::{tests::Server, SkyBand};
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+        if std::process::Command::new("curl").arg("--version").output().is_err() {
+            return;
+        }
+        // the sky of the program asks a server that holds every answer back: nothing is ever written into the data
+        let held = |a: &App| {
+            let maps = a.sky_maps()?;
+            let server = Server::start();
+            server.open.store(false, Ordering::Relaxed);
+            maps.serve_from(&server.base);
+            maps.set_offline(false);
+            Some((maps, server))
+        };
+        let radec = |ra: f64, dec: f64| {
+            let (ra, dec) = (ra.to_radians(), dec.to_radians());
+            crate::util::V3::new(dec.cos() * ra.cos(), dec.cos() * ra.sin(), dec.sin())
+        };
+        // a close look (0.01 degree on 640 pixels) wants the finest tile of Pan-STARRS at each place
+        let foot = 0.01f64.to_radians() / 640.0;
+        let look = |maps: &crate::skymaps::SkyMaps, dirs: &[crate::util::V3], n: usize| {
+            let t0 = Instant::now();
+            while maps.transfers() < n && t0.elapsed() < Duration::from_secs(10) {
+                drop(maps.view(SkyBand::Visible, foot, dirs, &[]));
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(maps.transfers(), n, "the tiles are on their way");
+        };
+        // the requests reach the server a moment after curl starts
+        let asked = |server: &Server, n: usize| {
+            let t0 = Instant::now();
+            while server.hits().len() < n && t0.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(server.hits().len(), n);
+        };
+        let buttons = |a: &mut App| {
+            a.draw();
+            a.clickable().into_iter().map(|h| h.1).collect::<Vec<Act>>()
+        };
+        let Some((mut a, _dir)) = app() else { return };
+        a.assets.geo.ctx.set_offline(true);
+        let Some((maps, server)) = held(&a) else {
+            eprintln!("SKIP: no maps of the sky");
+            return;
+        };
+        // nothing on its way: Q quits at once
+        press(&mut a, Char('q'));
+        assert_eq!((a.quitting(), a.quit), (None, true));
+        a.quit = false;
+        look(&maps, &[radec(17.3, 33.3), radec(201.7, 21.9)], 2);
+        asked(&server, 2);
+        // Q asks, with a button for each choice
+        press(&mut a, Char('q'));
+        assert_eq!((a.quitting(), a.quit), (Some(Quitting::Ask), false));
+        let acts = buttons(&mut a);
+        assert!([Enter, Char('s'), Escape].iter().all(|k| acts.contains(&Act::Key(*k, Mods::NONE))), "{:?}", acts);
+        // ENTER (the default) finishes the tiles on their way; a tile a view asks for now never starts
+        press(&mut a, Enter);
+        assert_eq!((a.quitting(), a.quit), (Some(Quitting::Finishing(None)), false));
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_millis(600) {
+            drop(maps.view(SkyBand::Visible, foot, &[radec(300.2, 11.4)], &[]));
+            a.update(0.1);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!((server.hits().len(), maps.transfers()), (2, 2), "nothing new starts: {:?}", server.hits());
+        assert!(!a.quit, "the program waits for them");
+        assert_eq!(buttons(&mut a), vec![Act::Key(Char('s'), Mods::NONE)], "while they finish, only S (stop now)");
+        // they end (the server goes; nothing is written), then the program closes
+        drop(server);
+        let t0 = Instant::now();
+        while !a.quit && t0.elapsed() < Duration::from_secs(30) {
+            a.update(0.1);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(a.quit && maps.transfers() == 0, "it quit once they ended");
+        a.shutdown();
+        // S stops them now: curl is killed though its server still holds the answer
+        let Some((mut b, _dir2)) = app() else { return };
+        b.assets.geo.ctx.set_offline(true);
+        let (maps, server) = held(&b).expect("the maps of the sky");
+        look(&maps, &[radec(17.3, 33.3)], 1);
+        asked(&server, 1);
+        press(&mut b, Char('q'));
+        assert_eq!(b.quitting(), Some(Quitting::Ask));
+        press(&mut b, Char('s'));
+        assert_eq!((b.quitting(), b.quit), (None, true));
+        let t0 = Instant::now();
+        b.shutdown();
+        assert!(maps.transfers() == 0 && t0.elapsed() < Duration::from_secs(5), "stopped in {:?}", t0.elapsed());
+        assert!(!server.open.load(Ordering::Relaxed) && server.hits().len() == 1);
     }
 
     fn click_key(a: &mut App, k: Key) -> bool {
@@ -2911,6 +3039,49 @@ mod tests {
         press(&mut a, Char('e'));
         assert_eq!(a.modal, Modal::None);
         assert!(a.game().unwrap().toast_text().is_some_and(|t| t.contains("E types a value")), "{:?}", a.game().unwrap().toast_text());
+    }
+
+    /// The new game form raises the camera mast before the start (and remembers it for the next form); in the game the
+    /// commands page sets the height of the next mast command (E, ; and ') and M sends it like any other command.
+    #[test]
+    fn the_camera_mast_starts_where_the_form_says_and_the_commands_page_sends_it_up_or_down_with_m() {
+        let Some((mut a, _dir)) = app() else { return };
+        let tile = crate::ctx::TileId::containing(setup::PRESETS[0].lon, setup::PRESETS[0].lat).unwrap();
+        if !a.assets.geo.ctx.is_ready(tile) {
+            eprintln!("SKIP: the Gale CTX tile is not on this computer");
+            return;
+        }
+        a.assets.geo.ctx.set_offline(true);
+        a.open_setup(Screen::Menu);
+        a.setup.apply_preset(0);
+        a.setup.date.set("2021-03-10 20:42:00");
+        a.setup.level.set("0");
+        for (typed, ok) in [("150.01", false), ("-1", false), ("high", false), ("75", true)] {
+            a.setup.mast.set(typed);
+            assert_eq!(a.setup.valid(setup::F_MAST), ok, "{}", typed);
+        }
+        a.draw();
+        press(&mut a, Enter);
+        wait_for_game(&mut a, 240.0);
+        assert_eq!(a.screen, Screen::Game, "{:?}", a.job_error);
+        assert_eq!(a.prefs.mast, 75.0, "the next form starts with it");
+        let g = a.game().unwrap();
+        assert_eq!((g.sim.truth_mast(), g.sim.view_mast(), g.eye_m(), g.mast_m), ((75.0, 75.0), 75.0, crate::game::EYE_M + 75.0, 75.0));
+        open_page(&mut a, 5);
+        press(&mut a, Char('e'));
+        press(&mut a, Tab);
+        type_text(&mut a, "42.5");
+        press(&mut a, Enter);
+        let g = a.game().unwrap();
+        assert_eq!((g.mast_m, g.speed_kmh), (42.5, 12.0), "the dialog types the mast and leaves the speed limit");
+        press(&mut a, Char(';'));
+        a.handle(Ev::Key(Char('\''), Mods::SHIFT));
+        assert_eq!(a.game().unwrap().mast_m, 51.5, "a metre down, ten up");
+        let volume = a.prefs.volume;
+        assert!(click_key(&mut a, Char('m')), "the page has a button for it");
+        let g = a.game().unwrap();
+        assert_eq!(g.sim.cmds.last().map(|c| c.kind.clone()), Some(crate::sim::CmdKind::Mast(51.5)));
+        assert_eq!(a.prefs.volume, volume);
     }
 
     #[test]

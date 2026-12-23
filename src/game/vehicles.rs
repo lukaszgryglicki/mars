@@ -362,7 +362,7 @@ impl Game {
             seed: self.orbit_seed(),
         };
         let cam = OrbitCam { yaw: self.cam.az * DEG, pitch: self.cam.el * DEG, fov: self.cam.fov * DEG, roll: self.cam.roll * DEG };
-        let set = Settings { w, h, mode: self.cam.mode, gain: 1.0, frame: self.frame.wrapping_add(1), max_range: 0.0 };
+        let set = Settings { w, h, mode: self.cam.mode, gain: 1.0, frame: self.frame.wrapping_add(1), max_range: 0.0, two_exposures: self.cam.two_exposures };
         let t0 = std::time::Instant::now();
         let img = orbview::render(&scene, &cam, &set);
         let ms = t0.elapsed().as_secs_f32() * 1000.0;
@@ -499,7 +499,7 @@ impl Game {
         interests.extend(near.into_iter().take(6).map(|(_, i)| i));
         interests.push(Interest { name: "the ground below".to_string(), az: wrap360(fix.heading_deg), el: -90.0, fov: disc_fov, weight: 2.5, sky: false });
         interests.push(Interest { name: "the limb ahead".to_string(), az: wrap360(fix.heading_deg), el: limb + 4.0, fov: 50.0, weight: 2.0, sky: false });
-        let horizon = crate::ground::HorizonMask { x: 0.0, y: 0.0, el_deg: [limb as f32; 36] };
+        let horizon = crate::ground::HorizonMask { x: 0.0, y: 0.0, mast: 0.0, el_deg: [limb as f32; crate::ground::MASK_N] };
         Some(Surroundings { horizon, sun_up: fix.sunlit, interests, floor: -90.0, ground: (-90.0, (limb - 2.0).max(-89.0)), ground_fov: (floor_fov, disc_fov) })
     }
 

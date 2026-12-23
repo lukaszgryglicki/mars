@@ -23,6 +23,8 @@ pub struct Options {
     pub level: Option<f32>,
     /// The climb ability of the rover in new games, degrees (4 .. 60); 14 without it.
     pub max_slope: Option<f64>,
+    /// How high the camera mast is raised at the start of new games, metres (0 .. 150); 0 without it.
+    pub mast: Option<f64>,
     /// Radio level of new games, 0 .. 2 (1 without it): what the new game form starts with.
     pub radio: Option<f32>,
     /// The settings can change the random level of the game, the radio level and the max slope of the rover while it runs.
@@ -186,6 +188,11 @@ fn run(sdl: &sdl2::Sdl, video: &sdl2::VideoSubsystem, app: &mut App, opts: &Opti
         app.prefs.slope = s.clamp(crate::rover::SLOPE_MIN_DEG, crate::rover::SLOPE_MAX_DEG);
         let slope = app.prefs.slope;
         app.setup_form().slope.set(&crate::setup::slope_text(slope));
+    }
+    if let Some(m) = opts.mast {
+        app.prefs.mast = m.clamp(0.0, crate::sim::MAST_MAX_M);
+        let mast = app.prefs.mast;
+        app.setup_form().mast.set(&crate::setup::mast_text(mast));
     }
     {
         let f = app.setup_form();

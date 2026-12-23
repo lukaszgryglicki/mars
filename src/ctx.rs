@@ -981,6 +981,12 @@ impl TileSet {
             Some(f) => smoothstep(FRESH_KEEP_M as f32, FRESH_FULL_M as f32, dist_bearing(f.lon, f.lat, lon, lat).0 as f32),
         }
     }
+
+    /// The tiles both this set and `have` are made from that count otherwise at (`lon`, `lat`) in the two (an arrival
+    /// one of them has forgotten, see `GameTiles::take_in`), in order.
+    pub fn blended_otherwise(&self, have: &TileSet, lon: f64, lat: f64) -> Vec<TileId> {
+        self.sorted().into_iter().filter(|t| have.contains(*t) && (self.weight(*t, lon, lat) - have.weight(*t, lon, lat)).abs() > 1e-3).collect()
+    }
 }
 
 static DOWNLOAD_LOCK: Mutex<()> = Mutex::new(());
@@ -1060,12 +1066,27 @@ impl GameTiles {
         *v = Arc::new(set);
     }
 
+    /// The ground the rover drives on (`have`) counts the tiles `tiles` otherwise than a ground built now would (an arrival
+    /// the game forgot since, see `take_in`): they count as in `have` again, so that what is under the rover stays as it is.
+    pub fn keep_as(&self, have: &TileSet, tiles: &[TileId]) {
+        let mut v = self.view.lock().unwrap_or_else(|e| e.into_inner());
+        let mut set = (**v).clone();
+        set.fresh.retain(|f| !tiles.contains(&f.tile));
+        set.fresh.extend(have.fresh.iter().filter(|f| tiles.contains(&f.tile) && set.tiles.contains(&f.tile)).copied());
+        *v = Arc::new(set);
+    }
+
     /// The tiles a ground built now with the rover at (`lon`, `lat`) is made from, when the ground it drives on is made
-    /// from `have`: every tile `have` lacks counts from where the rover is (an arrival there), so the ground under it stays
-    /// as it is. For the ground the simulation moves by itself (through a blackout it skips), where the rover is not
-    /// guessed: it is there. The set of the game keeps those places.
+    /// from `have`: every tile `have` lacks counts from where the rover is (an arrival there), and one that `have` counts
+    /// otherwise there counts as in `have` (`keep_as`), so the ground under it stays as it is. For the ground the
+    /// simulation moves by itself (through a blackout it skips), where the rover is not guessed: it is there. The set of
+    /// the game keeps those places.
     pub fn view_at(&self, have: Option<&TileSet>, lon: f64, lat: f64) -> Arc<TileSet> {
         let Some(have) = have else { return self.view() };
+        let kept = self.view().blended_otherwise(have, lon, lat);
+        if !kept.is_empty() {
+            self.keep_as(have, &kept);
+        }
         let new: Vec<TileId> = {
             let v = self.view.lock().unwrap_or_else(|e| e.into_inner());
             v.tiles.iter().copied().filter(|t| !have.contains(*t) && !v.fresh.iter().any(|f| f.tile == *t && dist_bearing(f.lon, f.lat, lon, lat).0 < 1e-3)).collect()
@@ -1087,8 +1108,13 @@ pub struct CtxStore {
     retired: Mutex<Vec<Arc<Progress>>>,
     /// Held while a chunk is being decoded, so threads that need the same chunk wait for it instead of decoding it again.
     decoding: Mutex<()>,
-    /// Chunks that could not be decoded, and when: they are not tried again at once (every try starts a process).
+    /// Chunks that could not be decoded, and when: they stay so for every reader, until the tile is replaced (`forget`)
+    /// or `retry_failed` finds them readable (every try starts a process).
     failed: Mutex<HashMap<(TileId, u16, u16), Instant>>,
+    /// Counts the chunks that failed and were decoded after all (`retry_failed`), so that samplers look at them again.
+    recovered: AtomicU64,
+    /// A `retry_failed` is running.
+    retrying: AtomicBool,
     /// Counts the tiles that became available while the program runs, so that long-lived samplers notice them.
     epoch: AtomicU64,
     /// Tiles that were found missing and have not been seen to arrive since (see `notice_arrivals`).
@@ -1101,8 +1127,8 @@ pub struct CtxStore {
     base: Mutex<Option<String>>,
 }
 
-/// How long a chunk that failed to decode is left alone.
-const RETRY_DECODE: Duration = Duration::from_secs(60);
+/// How often the game tries the chunks that failed to decode again (`CtxStore::retry_failed`).
+pub const RETRY_DECODE: Duration = Duration::from_secs(60);
 
 /// How long a closing program waits for its downloads and encoders to stop.
 pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
@@ -1169,6 +1195,8 @@ impl CtxStore {
             retired: Mutex::new(Vec::new()),
             decoding: Mutex::new(()),
             failed: Mutex::new(HashMap::new()),
+            recovered: AtomicU64::new(0),
+            retrying: AtomicBool::new(false),
             epoch: AtomicU64::new(0),
             missing: Mutex::new(HashSet::new()),
             closing: AtomicBool::new(false),
@@ -1240,6 +1268,71 @@ impl CtxStore {
     /// Changes whenever a tile has been added to the store by this program.
     pub fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Relaxed)
+    }
+
+    /// How many chunks that had failed to decode were decoded after all (`retry_failed`).
+    pub fn recoveries(&self) -> u64 {
+        self.recovered.load(Ordering::Acquire)
+    }
+
+    /// Whether a `retry_failed` is still running.
+    pub fn retrying(&self) -> bool {
+        self.retrying.load(Ordering::Acquire)
+    }
+
+    /// The chunks that failed to decode are decoded again in the background, except those within `keep_m` of (`lon`,
+    /// `lat`) (the rover): the ground there stays as it is (see `TileSet`). One that is readable now counts as recovered
+    /// (`recoveries`) and every sampler, also one kept by a ground, looks at it again; one that is still damaged stays
+    /// failed until the next call (the game calls this every `RETRY_DECODE`), so it is never decoded for each pixel.
+    pub fn retry_failed(self: &Arc<Self>, lon: f64, lat: f64, keep_m: f64) {
+        let keys: Vec<(TileId, u16, u16)> = match self.failed.lock() {
+            Ok(f) => f.keys().copied().filter(|k| !self.chunk_near(*k, lon, lat, keep_m)).collect(),
+            Err(_) => return,
+        };
+        if keys.is_empty() || self.retrying.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let me = self.clone();
+        let run = move || {
+            for k in keys {
+                if me.closing.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Ok(mut f) = me.failed.lock() {
+                    f.remove(&k);
+                }
+                if me.load(k.0, k.1, k.2).is_some() {
+                    me.recovered.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+            me.retrying.store(false, Ordering::Release);
+        };
+        if std::thread::Builder::new().name("ctx-retry".into()).spawn(run).is_err() {
+            self.retrying.store(false, Ordering::Release);
+        }
+    }
+
+    /// Whether the part of its tile that chunk `key` covers (the whole tile for the overview, or while the size of the tile
+    /// is not known) lies within `m` metres of (`lon`, `lat`).
+    fn chunk_near(&self, (t, r, c): (TileId, u16, u16), lon: f64, lat: f64, m: f64) -> bool {
+        let meta = self.meta.lock().ok().and_then(|mm| mm.get(&t).copied().flatten());
+        let (fx0, fx1, fy0, fy1) = match meta {
+            Some(mt) if r != OV_KEY => {
+                let (x, y) = (c as usize * CHUNK, r as usize * CHUNK);
+                (x as f64 / mt.w as f64, ((x + CHUNK) as f64 / mt.w as f64).min(1.0), y as f64 / mt.h as f64, ((y + CHUNK) as f64 / mt.h as f64).min(1.0))
+            }
+            _ => (0.0, 1.0, 0.0, 1.0),
+        };
+        let (west, east) = (t.lon0 as f64 + 4.0 * fx0, t.lon0 as f64 + 4.0 * fx1);
+        let (north, south) = (t.lat0 as f64 + 4.0 - 4.0 * fy0, t.lat0 as f64 + 4.0 - 4.0 * fy1);
+        let clon = if (0.0..=east - west).contains(&wrap180(lon - west)) {
+            lon
+        } else if wrap180(lon - west).abs() <= wrap180(lon - east).abs() {
+            west
+        } else {
+            east
+        };
+        dist_bearing(lon, lat, clon, lat.clamp(south, north)).0 <= m
     }
 
     /// Drops what is remembered about a tile (a tile that was missing or damaged has just been replaced).
@@ -1621,7 +1714,7 @@ impl CtxStore {
         if let Some(ch) = self.cached(key) {
             return Some(ch);
         }
-        if self.failed.lock().ok()?.get(&key).is_some_and(|at| at.elapsed() < RETRY_DECODE) {
+        if self.failed.lock().ok()?.contains_key(&key) {
             return None;
         }
         let file = if r == OV_KEY {
@@ -1756,10 +1849,10 @@ pub struct Sampler<'a> {
     store: StoreRef<'a>,
     /// The tiles it may read (a generator's, see `TileSet`); `None`: every tile that is ready.
     set: Option<Arc<TileSet>>,
-    /// The tile looked at last: whether it is ready, its size, and the store's epoch when that was found out.
-    tile: Option<(TileId, bool, Option<TileMeta>, u64)>,
-    /// The chunk used last (None when it could not be decoded) and the store's epoch when it was loaded.
-    chunk: Option<((TileId, u16, u16), Option<Arc<Chunk>>, u64)>,
+    /// The tile looked at last: whether it is ready, its size, and the store's epoch and recoveries when that was found out.
+    tile: Option<(TileId, bool, Option<TileMeta>, (u64, u64))>,
+    /// The chunk used last (None when it could not be decoded) and the store's epoch and recoveries when it was loaded.
+    chunk: Option<((TileId, u16, u16), Option<Arc<Chunk>>, (u64, u64))>,
 }
 
 /// The store a sampler reads from: borrowed for short-lived (per-thread) use, shared for samplers kept in long-lived objects.
@@ -1800,14 +1893,19 @@ impl CtxStore {
 }
 
 impl Sampler<'_> {
+    /// What the store has gained (tiles, and chunks that were readable after all) up to now.
+    fn gained(&self) -> (u64, u64) {
+        (self.store.epoch(), self.store.recoveries())
+    }
+
     fn tile_state(&mut self, t: TileId) -> (bool, Option<TileMeta>) {
         if self.set.as_ref().is_some_and(|s| !s.contains(t)) {
             return (false, None);
         }
-        let epoch = self.store.epoch();
+        let epoch = self.gained();
         if let Some((id, ready, meta, at)) = self.tile {
             // a tile that was not there (or not readable, or has been replaced) is looked at again once the store has
-            // gained one
+            // gained one, or a chunk it could not read before
             if id == t && at == epoch {
                 return (ready, meta);
             }
@@ -1818,9 +1916,9 @@ impl Sampler<'_> {
         (ready, meta)
     }
 
-    /// A chunk of a tile, loaded again once the store has gained a tile (a chunk that failed may have been repaired).
+    /// A chunk of a tile, loaded again once the store has gained a tile or a chunk that failed (it may have been repaired).
     fn chunk_of(&mut self, t: TileId, r: u16, c: u16) -> Option<&Arc<Chunk>> {
-        let (k, epoch) = ((t, r, c), self.store.epoch());
+        let (k, epoch) = ((t, r, c), self.gained());
         if !matches!(&self.chunk, Some((ck, _, at)) if *ck == k && *at == epoch) {
             self.chunk = Some((k, self.store.load(t, r, c), epoch));
         }

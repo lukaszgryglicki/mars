@@ -125,23 +125,31 @@ pub fn commands(d: &mut Draw, g: &mut Game) {
         line(c, "Round trip at least", &fmt_duration(up + owl), pal::AMBER);
         let queue = g.sim.cmds.iter().filter(|cmd| matches!(cmd.state_at(earth), CmdState::InFlight | CmdState::Received | CmdState::Executing)).count();
         line(c, "Commands in flight or running", &format!("{}", queue), pal::TEXT);
-        y += 6;
+        y += 4;
         for t in [
             "Commands travel at the speed of light and wait for a radio",
-            "link: if the rover has none, they are held until it returns.",
-            "AT ROVER: when it gets there. BACK TO OP: when the first news",
-            "of it is back: you see its effect on the screens then.",
-            "STOP clears the rover's queue. SPEED sets its limit for later",
-            "drives. CANCEL is itself a command: if the target already",
-            "finished by the time it arrives, the cancel comes too late.",
+            "link. AT ROVER: when it gets there. BACK TO OP: when its first",
+            "news is back: you see its effect on the screens then.",
+            "STOP clears the rover's queue. SPEED: the limit of later drives.",
+            "CANCEL is a command too: it comes too late if the target ended.",
             "REDUCTOR (T): low range, 10 degrees more climb, at most 5",
             "km/h, one waypoint at a time, up to 1 km from the rover.",
-            "RECOVER (R): the panic button. The rover stops, finds a way",
-            "out within 1 km (a slope stopped it? see the red banner).",
+            "RECOVER (R): the panic button: stop, find a way out in 1 km.",
+            "MAST (M): lifts all cameras 0..150 m at 0.15 m/s, driving or not.",
         ] {
             txt(c, x, y, t, pal::DIM);
             y += 13;
         }
+        // the camera mast: how high the pictures show it, and the height of the next command
+        let seen = g.sim.view_mast();
+        let y = TIMES_BOX.bottom() - 40;
+        txt(c, x, y, &format!("Camera mast seen at {} m, command: {} m", trim_num(seen, 1), trim_num(g.mast_m, 2)), pal::TEXT);
+        bar(c, Rect::new(x, y + 18, 150, 10), (g.mast_m / crate::sim::MAST_MAX_M) as f32, pal::CYAN);
+        c.vline(x + (seen / crate::sim::MAST_MAX_M * 150.0).round() as i32, y + 15, 16, pal::AMBER);
+        d.ui.button(c, Rect::new(x + 156, y + 14, 24, 18), "-", Act::Key(Key::Char(';'), Mods::NONE), false);
+        d.ui.button(c, Rect::new(x + 184, y + 14, 24, 18), "+", Act::Key(Key::Char('\''), Mods::NONE), false);
+        d.ui.button(c, Rect::new(x + 212, y + 14, 50, 18), "E TYPE", Act::Key(Key::Char('e'), Mods::NONE), false);
+        d.ui.button(c, Rect::new(x + 266, y + 14, 114, 18), "SEND MAST  M", Act::Key(Key::Char('m'), Mods::NONE), false);
     }
     // the command table
     let c = &mut *d.c;
@@ -194,13 +202,15 @@ pub fn commands(d: &mut Draw, g: &mut Game) {
     }
 }
 
-pub fn commands_key(g: &mut Game, k: Key) -> bool {
+pub fn commands_key(g: &mut Game, k: Key, m: Mods) -> bool {
     let n = g.sim.cmds.len().max(1);
     match k {
         Key::Up => g.cmd_sel = g.cmd_sel.saturating_sub(1),
         Key::Down => g.cmd_sel = (g.cmd_sel + 1).min(n - 1),
         Key::PageUp => g.cmd_sel = g.cmd_sel.saturating_sub(CMD_ROWS),
         Key::PageDown => g.cmd_sel = (g.cmd_sel + CMD_ROWS).min(n - 1),
+        Key::Char(';') => g.adjust_mast(m.pace(), -1.0),
+        Key::Char('\'') => g.adjust_mast(m.pace(), 1.0),
         _ => return false,
     }
     true
@@ -209,7 +219,7 @@ pub fn commands_key(g: &mut Game, k: Key) -> bool {
 /// Keys that act on commands on any page where the plan matters (camera, map, commands).
 pub fn command_key(g: &mut Game, k: Key, m: Mods) -> bool {
     // an orbiter takes no commands: the plan can be made while looking through one, and is sent from the rover
-    if g.on_orbiter() && matches!(k, Key::Enter | Key::Char('s') | Key::Char('v') | Key::Char('x') | Key::Char('t')) {
+    if g.on_orbiter() && matches!(k, Key::Enter | Key::Char('s') | Key::Char('v') | Key::Char('x') | Key::Char('t') | Key::Char('m')) {
         g.say(&g.viewer_only_text());
         return true;
     }
@@ -219,6 +229,7 @@ pub fn command_key(g: &mut Game, k: Key, m: Mods) -> bool {
         Key::Char('v') => g.send_speed().map(|id| format!("speed limit command #{} sent ({} km/h)", id, trim_num(g.speed_kmh, 2))),
         Key::Char('x') => g.cancel_selected().map(|id| format!("cancel #{} sent: it arrives later than the command it cancels", id)),
         Key::Char('t') => g.toggle_reductor(),
+        Key::Char('m') => g.send_mast().map(|id| format!("camera mast command #{} sent ({} m): it reaches the rover in {}", id, trim_num(g.mast_m, 2), fmt_duration(g.sim.uplink_s()))),
         Key::Char('[') => {
             g.adjust_speed(m.pace(), -1.0);
             return true;
@@ -339,13 +350,13 @@ pub fn system(d: &mut Draw, g: &mut Game) {
         label_value(c, x2, rv.y + 66, "Speed is", "in orbit, heading of the ground track", pal::DIM, 150);
         label_value(c, x2, rv.y + 80, "Commands", "none: viewer only (O next vehicle)", pal::DIM, 150);
         label_value(c, x2, rv.y + 94, "Rover commands", &format!("{} in the pipeline", queue), pal::DIM, 150);
-        label_value(c, x2, rv.y + 108, "Camera", &format!("{}  fov {}", g.cam.mode.label(), g.cam.fov_text()), pal::DIM, 150);
+        label_value(c, x2, rv.y + 108, "Camera", &format!("{}  fov {}", g.cam.mode.label(), u.fov(g.cam.fov)), pal::DIM, 150);
         label_value(c, x2, rv.y + 122, "Picture", &format!("{} ms per frame", g.render_ms as i32), pal::DIM, 150);
     } else {
         label_value(c, x2, rv.y + 66, "Slope under it", &u.fmt(Q::Slope, r.slope_deg as f64), pal::TEXT, 150);
         label_value(c, x2, rv.y + 80, "Commands in the pipeline", &format!("{}", queue), pal::TEXT, 150);
         label_value(c, x2, rv.y + 94, "Speed limit set", &format!("{} km/h", trim_num(g.speed_kmh, 2)), pal::DIM, 150);
-        label_value(c, x2, rv.y + 108, "Camera", &format!("{}  fov {}", g.cam.mode.label(), g.cam.fov_text()), pal::DIM, 150);
+        label_value(c, x2, rv.y + 108, "Camera", &format!("{}  fov {}", g.cam.mode.label(), u.fov(g.cam.fov)), pal::DIM, 150);
         label_value(c, x2, rv.y + 122, "Picture", &format!("{} ms per frame", g.render_ms as i32), pal::DIM, 150);
         label_value(c, x2, rv.y + 136, "Terrain", if g.rebuilding() { "re-centring..." } else { "ready" }, pal::DIM, 150);
         let low = g.sim.gear_known(g.sim.earth_time());
@@ -505,21 +516,23 @@ pub fn objects_key(g: &mut Game, k: Key) -> bool {
 
 pub const ROW_UNIT_SYSTEM: usize = 0;
 pub const ROW_COORDINATES: usize = 1;
-pub const ROW_TV: usize = 2;
+/// How the field of view of the camera is written: degrees, minutes and seconds, or decimal degrees.
+pub const ROW_FOV_STYLE: usize = 2;
+pub const ROW_TV: usize = 3;
 /// The three parameters of the world that a game started with `--allow-params-edit` can change while it runs (and no other).
-pub const ROW_RANDOM: usize = 3;
-pub const ROW_RADIO: usize = 4;
-pub const ROW_SLOPE: usize = 5;
-pub const ROW_SCANLINES: usize = 6;
-pub const ROW_RESOLUTION: usize = 7;
-pub const ROW_VOLUME: usize = 8;
-pub const ROW_SOUND: usize = 9;
-pub const ROW_WINDOW: usize = 10;
-pub const ROW_FULLSCREEN: usize = 11;
+pub const ROW_RANDOM: usize = 4;
+pub const ROW_RADIO: usize = 5;
+pub const ROW_SLOPE: usize = 6;
+pub const ROW_SCANLINES: usize = 7;
+pub const ROW_RESOLUTION: usize = 8;
+pub const ROW_VOLUME: usize = 9;
+pub const ROW_SOUND: usize = 10;
+pub const ROW_WINDOW: usize = 11;
+pub const ROW_FULLSCREEN: usize = 12;
 /// Rows that open the list of saved games instead of changing a setting.
-pub const ROW_SAVE: usize = 12;
-pub const ROW_LOAD: usize = 13;
-pub const FIRST_UNIT_ROW: usize = 14;
+pub const ROW_SAVE: usize = 13;
+pub const ROW_LOAD: usize = 14;
+pub const FIRST_UNIT_ROW: usize = 15;
 /// A row for every quantity that has units (`units::Quantity::ALL`).
 pub const SETTING_ROWS: usize = FIRST_UNIT_ROW + crate::units::NQ;
 const ROW_H: i32 = 16;
@@ -572,6 +585,7 @@ pub fn setting_text(prefs: &Prefs, random: f32, slope: f64, row: usize) -> (Stri
     match row {
         ROW_UNIT_SYSTEM => ("Unit system".to_string(), prefs.units.system().name().to_string()),
         ROW_COORDINATES => ("Coordinates".to_string(), prefs.units.coord_style().name().to_string()),
+        ROW_FOV_STYLE => ("Field of view".to_string(), prefs.units.fov_style().name().to_string()),
         ROW_TV => ("Old-TV picture effect".to_string(), TV_NAMES[prefs.tv as usize % 4].to_string()),
         ROW_RANDOM => ("Random level (0 fixed, 2 most)".to_string(), level_text(random, Chaos::level_name(random))),
         ROW_RADIO => ("Radio level (0 ideal, 2 rescue)".to_string(), level_text(prefs.radio, radio::name(prefs.radio))),
@@ -682,6 +696,7 @@ pub fn change_setting(prefs: &mut Prefs, row: usize, dir: i32, pace: Pace) {
         _ if locked(prefs, row) => {}
         ROW_UNIT_SYSTEM => prefs.units.cycle_system(),
         ROW_COORDINATES => prefs.units.cycle_coord_style(),
+        ROW_FOV_STYLE => prefs.units.cycle_fov_style(),
         ROW_TV => prefs.tv = step(prefs.tv, 4),
         ROW_RADIO => prefs.radio = radio::step(prefs.radio, dir, pace),
         ROW_SCANLINES => prefs.scanlines = !prefs.scanlines,

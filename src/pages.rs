@@ -339,7 +339,12 @@ fn tape_step(fov: f64) -> f64 {
         f if f > 6.0 => 1.0,
         f if f > 3.0 => 0.5,
         f if f > 1.5 => 0.2,
-        _ => 0.1,
+        // narrower: 1, 2 or 5 of a power of ten, a tenth to a twenty-fifth of the view (down to the one second view)
+        f => {
+            let top = f / 10.0;
+            let p = 10f64.powf(top.log10().floor());
+            [5.0, 2.0, 1.0].into_iter().map(|m| m * p).find(|s| *s <= top * (1.0 + 1e-9)).unwrap_or(p)
+        }
     }
 }
 
@@ -375,7 +380,9 @@ fn tape_label(bearing: f64, fov: f64) -> (String, bool) {
         return (["N", "E", "S", "W"][quarter.rem_euclid(4.0) as usize].to_string(), true);
     }
     let b = bearing.rem_euclid(360.0);
-    (if tape_step(fov) < 1.0 { format!("{:.1}", b) } else { format!("{:.0}", b) }, false)
+    let step = tape_step(fov);
+    let decimals = if step < 1.0 { (-(step.log10() + 1e-9).floor()) as usize } else { 0 };
+    (format!("{:.*}", decimals, b), false)
 }
 
 fn camera_overlay(d: &mut Draw, g: &mut Game, reading: &Option<Reading>, pic: Rect, signal: Option<(f32, bool)>) {
@@ -560,22 +567,33 @@ fn picture_key(c: &mut Canvas, g: &Game, pic: Rect) {
         CamMode::Slope3d => (Layer::Slope, format!("SLOPE   THE ROVER CLIMBS {}\u{b0} ON LOOSE SAND", trim_num(g.sim.max_slope(), 1))),
         _ => return,
     };
-    let entries: Vec<([u8; 3], String)> = match (layer, img.range) {
-        (Layer::Elevation, Some((lo, hi))) => {
-            let decimals = if hi - lo < 12.0 { 1 } else { 0 };
-            (0..5).map(|i| i as f32 / 4.0).map(|t| (local_elevation_colour(t), format!("{:+.*}", decimals, lo + (hi - lo) * t))).collect()
+    // the elevation view has a scale for each thing coloured by heights of its own: the ground in the view, and every body
+    // whose disc it shows (the ends of the map of its relief); with none of them there are no heights to tell
+    let keys: Vec<(String, Vec<([u8; 3], String)>)> = match layer {
+        Layer::Elevation => {
+            let scale = |(lo, hi): (f32, f32)| -> Vec<([u8; 3], String)> {
+                let decimals = if hi - lo < 12.0 { 1 } else { 0 };
+                (0..5).map(|i| i as f32 / 4.0).map(|t| (local_elevation_colour(t), format!("{:+.*}", decimals, lo + (hi - lo) * t))).collect()
+            };
+            let mut keys: Vec<(String, Vec<([u8; 3], String)>)> = img.body_ranges.iter().take(2).map(|(name, r)| (format!("ELEVATION OF {}, METRES", name.to_uppercase()), scale(*r))).collect();
+            if let Some(r) = img.range {
+                keys.push((if keys.is_empty() { caption } else { "ELEVATION OF THE GROUND IN THE VIEW, METRES".to_string() }, scale(r)));
+            }
+            keys
         }
-        _ => legend(layer, None),
+        _ => vec![(caption, legend(layer, None))],
     };
     let cell = 48;
-    let w = (entries.len() as i32 * cell).max(SMALL.width_of(&caption, 1) as i32) + 12;
-    let (x, y) = (pic.x + 6, pic.bottom() - 46);
-    c.fill_rect_alpha(x, y, w, 40, pal::BLACK, 0.6);
-    c.text(x + 6, y + 3, &caption, pal::WHITE, &SMALL, 1);
-    for (i, (col, label)) in entries.iter().enumerate() {
-        let sx = x + 6 + i as i32 * cell;
-        c.fill_rect(sx, y + 18, cell - 2, 7, canvas_colour(*col));
-        c.text_aligned(sx + cell / 2 - 1, y + 26, label, pal::WHITE, &SMALL, 1, Align::Center);
+    for (k, (caption, entries)) in keys.iter().rev().enumerate() {
+        let w = (entries.len() as i32 * cell).max(SMALL.width_of(caption, 1) as i32) + 12;
+        let (x, y) = (pic.x + 6, pic.bottom() - 46 - 44 * k as i32);
+        c.fill_rect_alpha(x, y, w, 40, pal::BLACK, 0.6);
+        c.text(x + 6, y + 3, caption, pal::WHITE, &SMALL, 1);
+        for (i, (col, label)) in entries.iter().enumerate() {
+            let sx = x + 6 + i as i32 * cell;
+            c.fill_rect(sx, y + 18, cell - 2, 7, canvas_colour(*col));
+            c.text_aligned(sx + cell / 2 - 1, y + 26, label, pal::WHITE, &SMALL, 1, Align::Center);
+        }
     }
 }
 
@@ -653,7 +671,7 @@ fn project(g: &Game, lon: f64, lat: f64, pic: Rect) -> Option<(i32, i32, f64)> {
     let p = g.sim.view_pose();
     let world = g.terrain.gen.world;
     let (cx, cy) = world.to_xy(p.lon, p.lat);
-    let cz = g.terrain.height(cx, cy) as f64 + EYE_M;
+    let cz = g.terrain.height(cx, cy) as f64 + g.eye_m();
     let (px, py) = world.to_xy(lon, lat);
     let pz = g.terrain.height(px, py) as f64;
     mark_at(&g.cam, V3::new(px - cx, py - cy, pz - cz), pic)
@@ -686,7 +704,7 @@ fn pose_line(cam: &CameraView, p: &Pose, u: &Units) -> String {
         cam.az,
         compass_point(cam.az),
         cam.el,
-        cam.fov_text(),
+        u.fov(cam.fov),
         p.heading,
         p.pitch,
         p.roll,
@@ -697,22 +715,22 @@ fn pose_line(cam: &CameraView, p: &Pose, u: &Units) -> String {
     )
 }
 
-/// The first line under an orbiter's picture: where its camera points, and where it is and how it moves.
+/// The first line under an orbiter's picture: where its camera points, where it is and how fast it moves (the picture
+/// itself shows its ground track).
 fn orbit_line(cam: &CameraView, name: &str, f: &crate::orbiter::Fix, u: &Units) -> String {
     let dec = cam.aim_decimals();
     format!(
-        "AZ {:0w$.d$}\u{b0} {}  EL {:+.d$}\u{b0}  ROLL {:+.0}\u{b0}  FOV {}   {} OVER {} {}  ALT {}  SPEED {:.3} KM/S  GROUND TRACK {:03.0}\u{b0}",
+        "AZ {:0w$.d$}\u{b0} {}  EL {:+.d$}\u{b0}  ROLL {:+.0}\u{b0}  FOV {}  {} AT {} {}  ALT {}  {:.3} KM/S",
         cam.az,
         compass_point(cam.az),
         cam.el,
         cam.roll,
-        cam.fov_text(),
+        u.fov(cam.fov),
         name,
         u.coord(f.lat, true),
         u.coord(f.lon, false),
         u.fmt(Q::Length, f.alt_m),
         f.speed_kms,
-        f.heading_deg,
         w = 4 + dec,
         d = dec
     )
@@ -744,7 +762,7 @@ fn camera_controls(d: &mut Draw, g: &mut Game, reading: &Option<Reading>) {
     }
     // Shift and Ctrl held while clicking make the coarse and the finest step, like the keys
     let mut x = 2;
-    for (label, key, w) in [("-", '-', 24), ("+", '+', 24), ("HOME", 'h', 44), ("N", 'n', 24), ("BACK", 'b', 40), ("E TYPE AIM", 'e', 80), ("A AUTO CAM", 'a', 80)] {
+    for (label, key, w) in [("-", '-', 24), ("+", '+', 24), ("HOME", 'h', 44), ("N", 'n', 24), ("BACK", 'b', 40), ("E TYPE", 'e', 50), ("A AUTO", 'a', 50)] {
         d.ui.button(c, Rect::new(x, y0 + 19, w, 16), label, Act::Key(Key::Char(key), Mods::NONE), key == 'a' && g.auto.on);
         x += w + 2;
     }
@@ -759,6 +777,9 @@ fn camera_controls(d: &mut Draw, g: &mut Game, reading: &Option<Reading>) {
     // whether the rover and the orbiters share their target, following, map, charts and units
     d.ui.button(c, Rect::new(x, y0 + 19, 64, 16), "^O SHARE", Act::Key(Key::Char('o'), Mods::CTRL), g.shared_views);
     x += 66;
+    // two exposures: the sky as if the planet were not in the picture, the planet in its own
+    d.ui.button(c, Rect::new(x, y0 + 19, 64, 16), "X 2 EXPO", Act::Key(Key::Char('x'), Mods::NONE), g.cam.two_exposures);
+    x += 66;
     txt(c, x + 6, y0 + 22, "Shift big  Ctrl tiny", pal::DIM);
     let p = g.sim.view_pose();
     d.ui.add(Rect::new(0, y0 + 38, W as i32, 14), Act::Key(Key::Char('e'), Mods::NONE));
@@ -766,7 +787,7 @@ fn camera_controls(d: &mut Draw, g: &mut Game, reading: &Option<Reading>) {
         Some(f) if g.on_orbiter() => orbit_line(&g.cam, g.vehicle.short(), f, &d.prefs.units),
         _ => pose_line(&g.cam, &p, &d.prefs.units),
     };
-    txt(c, 6, y0 + 40, &line, pal::TEXT);
+    txt(c, 6, y0 + 40, &ellipsize(&line, 132), pal::TEXT);
     if let Some(r) = reading {
         txt(c, 6, y0 + 53, &ellipsize(&air_line(&r.env, &d.prefs.units), 132), pal::DIM);
     }
@@ -831,6 +852,14 @@ pub fn camera_key(g: &mut Game, k: Key, m: Mods) -> bool {
             Err(e) => g.say(&e),
         },
         Key::Char('f') => g.toggle_follow(),
+        Key::Char('x') => {
+            g.cam.two_exposures = !g.cam.two_exposures;
+            g.say(if g.cam.two_exposures {
+                "two exposures on: the sky as if the planet were not in the picture (its stars, Milky Way and surveys), the planet in its own exposure (X switches it off)"
+            } else {
+                "two exposures off: one exposure for the whole picture"
+            });
+        }
         Key::Char('l') => {
             g.cam.labels = !g.cam.labels;
             g.say(if g.cam.labels { "sky labels on: names of the Sun, moons, planets and the relay orbiter" } else { "sky labels off" });
@@ -1169,28 +1198,39 @@ mod tests {
     }
 
     #[test]
-    fn the_field_of_view_is_written_to_a_tenth_of_a_degree_only_when_it_is_narrow() {
+    fn the_field_of_view_is_written_in_the_chosen_style_and_the_line_keeps_its_length_at_one_second() {
         let mut cam = CameraView::new(0.0);
-        for (fov, text) in [(1.0, "1.0\u{b0}"), (9.94, "9.9\u{b0}"), (10.0, "10\u{b0}"), (70.0, "70\u{b0}"), (180.0, "180\u{b0}")] {
-            cam.fov = fov;
-            assert_eq!(cam.fov_text(), text);
-        }
         cam.fov = 1.0;
         let pose = Pose { t: 0.0, lon: 0.0, lat: 0.0, alt: 0.0, heading: 0.0, pitch: 0.0, roll: 0.0, speed: 0.0, link_up: true };
-        assert!(pose_line(&cam, &pose, &Units::new()).contains("FOV 1.0\u{b0}   ROVER"));
+        let mut u = Units::new();
+        assert!(pose_line(&cam, &pose, &u).contains("FOV 1\u{b0}00'00.0\"   ROVER"), "{}", pose_line(&cam, &pose, &u));
+        u.cycle_fov_style();
+        assert!(pose_line(&cam, &pose, &u).contains("FOV 1.00000\u{b0}   ROVER"), "{}", pose_line(&cam, &pose, &u));
+        // the narrowest view: the aim to ten-millionths of a degree (a pixel is four of them), the lines still fit
+        cam.fov = CameraView::FOV_MIN;
+        let (az, el) = (359.999_999_9, -45.0);
+        let (cam, high) = (CameraView { az, el, ..cam }, Pose { speed: 25.0 / 3.6, alt: -21_999.0, heading: 359.9, pitch: -45.0, roll: -45.0, ..pose });
+        let fix = crate::orbiter::Fix { pos: crate::util::V3::new(0.0, 0.0, 3700.0), speed_kms: 3.456, lon: -179.999_99, lat: -89.999_99, alt_m: 412_345.0, heading_deg: 359.0, sunlit: true, sun: crate::util::V3::new(0.0, 0.0, 1.0) };
+        let mut imperial = Units::new();
+        imperial.cycle_system();
+        for u in [&u, &Units::new(), &imperial] {
+            let (line, orbit) = (pose_line(&cam, &high, u), orbit_line(&CameraView { roll: -179.0, ..cam }, "MPO", &fix, u));
+            assert!(line.contains(".0000000\u{b0}") || line.contains("0000000\u{b0}"), "{}", line);
+            assert!(line.chars().count() <= 132 && orbit.chars().count() <= 132, "{} chars: {}\n{} chars: {}", line.chars().count(), line, orbit.chars().count(), orbit);
+        }
     }
 
     #[test]
     fn the_compass_tape_follows_the_lens_and_stays_readable_from_one_degree_to_the_whole_sky() {
         // the ticks are never crowded nor far apart, and the four compass points always land on a long tick
-        let mut fov = 1.0;
+        let mut fov = 1.0 / 3600.0;
         while fov <= 180.0 {
             let step = tape_step(fov);
             let apart = step * Projector::new(0.0, 0.0, fov * DEG, 800, 1).f * DEG;
             assert!((30.0..=170.0).contains(&apart), "{} degrees: the ticks are {} pixels apart", fov, apart);
             let long = 90.0 / (3.0 * step);
-            assert!((long - long.round()).abs() < 1e-9, "{} degrees: step {}", fov, step);
-            fov += 0.37;
+            assert!((long - long.round()).abs() < 1e-9 * long.max(1.0), "{} degrees: step {}", fov, step);
+            fov = if fov < 1.0 { fov * 1.13 } else { fov + 0.37 };
         }
 
         // 70 degrees, as the game starts: a tick every 10 degrees, a long one every 30, north in the middle

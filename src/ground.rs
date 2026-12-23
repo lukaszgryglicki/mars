@@ -141,46 +141,77 @@ impl Ground for FnGround {
     }
 }
 
-/// Elevation angle (degrees) of the terrain horizon in every direction, as seen from the rover; it decides when
-/// Earth or the relay satellite is hidden behind hills.
+/// Elevation angle (degrees) of the terrain horizon in every direction, as seen from the rover's camera (2 m up, and the
+/// camera mast above that); it decides when Earth or a relay orbiter is hidden behind hills, a ridge or the wall of a
+/// crater: a radio link needs a line of sight over them.
 #[derive(Clone, Debug)]
 pub struct HorizonMask {
     pub x: f64,
     pub y: f64,
-    pub el_deg: [f32; 36],
+    /// The height of the camera mast (m) the mask was made for: the eye is that much higher than the camera of the rover.
+    pub mast: f32,
+    pub el_deg: [f32; MASK_N],
 }
 
-/// Sample distances: 60 m growing by 20 % per step up to 24 km.
-fn horizon_steps() -> impl Iterator<Item = f64> {
-    std::iter::successors(Some(60.0f64), |d| Some(d * 1.2)).take_while(|d| *d <= 24_000.0)
+/// The horizon is sampled every 2 degrees of azimuth: a peak or a notch narrower than that is all that can be missed.
+pub const MASK_N: usize = 180;
+pub const MASK_STEP_DEG: f64 = 360.0 / MASK_N as f64;
+
+/// How far the horizon is looked for from an eye `eye_m` above the ground: 24 km from the camera of the rover, farther
+/// from a raised one (the distance of the horizon grows as the square root of the height), 100 km at most.
+fn horizon_reach(eye_m: f64) -> f64 {
+    (24_000.0 * (eye_m / 2.0).max(1.0).sqrt()).min(100_000.0)
+}
+
+/// Sample distances: 60 m growing by 20 % per step up to `reach`.
+fn horizon_steps(reach: f64) -> impl Iterator<Item = f64> {
+    std::iter::successors(Some(60.0f64), |d| Some(d * 1.2)).take_while(move |d| *d <= reach)
 }
 
 impl HorizonMask {
     pub fn flat(x: f64, y: f64) -> HorizonMask {
-        HorizonMask { x, y, el_deg: [0.0; 36] }
+        HorizonMask { x, y, mast: 0.0, el_deg: [0.0; MASK_N] }
     }
 
     pub fn build(g: &dyn Ground, x: f64, y: f64) -> HorizonMask {
-        let eye = g.height_at(x, y, 4.0) as f64 + 2.0;
-        let mut el_deg = [0.0f32; 36];
+        HorizonMask::build_at(g, x, y, 0.0)
+    }
+
+    /// The mask from the top of a camera mast `mast` metres high.
+    pub fn build_at(g: &dyn Ground, x: f64, y: f64, mast: f64) -> HorizonMask {
+        let eye = g.height_at(x, y, 4.0) as f64 + 2.0 + mast;
+        let reach = horizon_reach(2.0 + mast);
+        let mut el_deg = [0.0f32; MASK_N];
         for (i, e) in el_deg.iter_mut().enumerate() {
-            let az = (i as f64 * 10.0) * DEG;
+            let az = (i as f64 * MASK_STEP_DEG) * DEG;
             let mut best = f64::MIN;
-            for d in horizon_steps() {
+            for d in horizon_steps(reach) {
                 let (px, py) = (x + az.sin() * d, y + az.cos() * d);
                 let h = g.height_at(px, py, (d / 40.0).max(2.0)) as f64 - d * d / (2.0 * R_MARS);
                 best = best.max(((h - eye) / d).atan());
             }
             *e = (best / DEG).max(0.0) as f32;
         }
-        HorizonMask { x, y, el_deg }
+        HorizonMask { x, y, mast: mast as f32, el_deg }
     }
 
-    /// Horizon elevation (degrees) towards a compass azimuth, interpolated between the 10 degree samples.
+    /// A mask from samples every `360 / n` degrees (a save of an older version has 36): interpolated to these.
+    pub fn from_samples(x: f64, y: f64, mast: f32, el: &[f32]) -> HorizonMask {
+        let n = el.len().max(1);
+        let el_deg = std::array::from_fn(|i| {
+            let a = i as f64 * MASK_STEP_DEG / (360.0 / n as f64);
+            let (k, f) = (a.floor() as usize % n, a - a.floor());
+            let (p, q) = (el[k] as f64, el[(k + 1) % n] as f64);
+            (p + (q - p) * f) as f32
+        });
+        HorizonMask { x, y, mast, el_deg }
+    }
+
+    /// Horizon elevation (degrees) towards a compass azimuth, interpolated between the samples.
     pub fn at(&self, az_deg: f64) -> f64 {
-        let a = wrap360(az_deg) / 10.0;
-        let (i, f) = (a.floor() as usize % 36, a - a.floor());
-        let (p, q) = (self.el_deg[i] as f64, self.el_deg[(i + 1) % 36] as f64);
+        let a = wrap360(az_deg) / MASK_STEP_DEG;
+        let (i, f) = (a.floor() as usize % MASK_N, a - a.floor());
+        let (p, q) = (self.el_deg[i] as f64, self.el_deg[(i + 1) % MASK_N] as f64);
         p + (q - p) * f
     }
 }
@@ -212,6 +243,28 @@ mod tests {
         assert!(m.at(270.0) < 0.5, "open to the west: {}", m.at(270.0));
         assert!(m.at(0.0) < 0.5);
         // interpolation between the samples is continuous
-        assert!((m.at(95.0) - 0.5 * (m.at(90.0) + m.at(100.0))).abs() < 1e-6);
+        assert!((m.at(91.0) - 0.5 * (m.at(90.0) + m.at(92.0))).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_narrow_peak_between_the_old_ten_degree_samples_and_a_crater_wall_hide_a_relay_and_a_raised_camera_sees_over_the_wall() {
+        // a peak 3 degrees wide (some 150 m at 3 km) 300 m high at azimuth 45: ten-degree samples at 40 and 50 would miss it
+        let g = FnGround::new(0.0, 0.0, |x, y| {
+            let (d, az) = ((x * x + y * y).sqrt(), x.atan2(y).to_degrees());
+            if (d - 3000.0).abs() < 400.0 && (az - 45.0).abs() < 1.5 { 300.0 } else { 0.0 }
+        });
+        let m = HorizonMask::build(&g, 0.0, 0.0);
+        assert!(m.at(45.0) > 5.0, "the peak hides what is behind it: {}", m.at(45.0));
+        assert!(m.at(40.0) < 0.5 && m.at(50.0) < 0.5, "and nothing else: {} {}", m.at(40.0), m.at(50.0));
+        // the rover at the bottom of a crater 12 km across whose rim is 600 m high: from the camera the wall stands some 5
+        // degrees high all round; from the top of a 150 m mast more than a degree lower
+        let crater = FnGround::new(0.0, 0.0, |x, y| if (x * x + y * y).sqrt() > 6000.0 { 600.0 } else { 0.0 });
+        let (low, high) = (HorizonMask::build(&crater, 0.0, 0.0), HorizonMask::build_at(&crater, 0.0, 0.0, 150.0));
+        assert!(low.at(123.0) > 4.0 && low.at(123.0) < 5.8, "{}", low.at(123.0));
+        assert!(high.at(123.0) < low.at(123.0) - 1.0 && high.mast == 150.0, "{} {}", high.at(123.0), low.at(123.0));
+        // a mask of an older save (36 samples) gives the same horizon at its samples
+        let old: Vec<f32> = (0..36).map(|i| low.at(i as f64 * 10.0) as f32 + i as f32 * 0.01).collect();
+        let back = HorizonMask::from_samples(0.0, 0.0, 0.0, &old);
+        assert!((0..36).all(|i| (back.at(i as f64 * 10.0) - old[i] as f64).abs() < 1e-5));
     }
 }

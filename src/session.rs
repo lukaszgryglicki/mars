@@ -345,7 +345,7 @@ mod tests {
             return;
         };
         let assets = Arc::new(assets);
-        let spec = StartSpec { lon: 137.4417, lat: -4.5895, unix: crate::clock::unix_from_ymdhms(2021, 3, 10, 12, 0, 0.0), heading_deg: 0.0, max_slope_deg: crate::rover::SLOPE_DEFAULT_DEG };
+        let spec = StartSpec { lon: 137.4417, lat: -4.5895, unix: crate::clock::unix_from_ymdhms(2021, 3, 10, 12, 0, 0.0), heading_deg: 0.0, max_slope_deg: crate::rover::SLOPE_DEFAULT_DEG, mast_m: 0.0 };
         let t0 = std::time::Instant::now();
         let loaded = load_blocking(assets, Request::New { spec, chaos: Chaos::default() }).expect("loads");
         eprintln!("game ready in {:.1} s", t0.elapsed().as_secs_f64());

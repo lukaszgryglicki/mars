@@ -74,6 +74,14 @@ impl TileId {
         (self.lon0 as f64 + 2.0, self.lat0 as f64 + 2.0)
     }
 
+    /// The distance (m) from a position to the nearest point of the tile (0 on it); longitude wraps.
+    pub fn distance_m(&self, lon: f64, lat: f64) -> f64 {
+        let (clon, _) = self.center();
+        let off = wrap180(lon - clon);
+        let nearest_lon = if off.abs() <= 2.0 { lon } else { clon + 2.0 * off.signum() };
+        dist_bearing(lon, lat, nearest_lon, lat.clamp(self.lat0 as f64, self.lat0 as f64 + 4.0)).0
+    }
+
     /// The eight surrounding tiles (longitude wraps, poles do not).
     pub fn neighbors(&self) -> Vec<TileId> {
         let mut v = Vec::new();
@@ -912,6 +920,10 @@ pub const FRESH_KEEP_M: f64 = 50.0;
 pub const FRESH_FULL_M: f64 = 150.0;
 /// Farther from the rover than this the arrival of a tile is forgotten: the ground there has long taken it in.
 const FRESH_FORGET_M: f64 = 2_000.0;
+/// A tile that is ready is taken in by the running game when the rover is within this distance of it; one that is
+/// farther away cannot change the ground the rover sees or drives on, and waits until the rover is near (a tile that
+/// something else finished, such as a download of presets running beside the game, is no reason to build the ground again).
+const TAKE_IN_RANGE_M: f64 = 30_000.0;
 
 /// A tile that the running game took in after it began, and where the rover was then.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1107,13 +1119,13 @@ impl CtxStore {
     }
 
     /// The running game takes in the tiles that are ready and that it does not have yet, with the rover at (`lon`,
-    /// `lat`): what a ground built from now on is made from. Returns those tiles; the arrival of a tile far behind the
-    /// rover is forgotten (see `FRESH_FORGET_M`).
+    /// `lat`): what a ground built from now on is made from. Returns those tiles (the ones within `TAKE_IN_RANGE_M` of
+    /// the rover; the others wait); the arrival of a tile far behind the rover is forgotten (see `FRESH_FORGET_M`).
     pub fn take_in(&self, lon: f64, lat: f64) -> Vec<TileId> {
         let ready = self.ready_tiles();
         let mut v = self.view.lock().unwrap_or_else(|e| e.into_inner());
         let current = v.get_or_insert_with(|| Arc::new(TileSet { tiles: ready.iter().copied().collect(), fresh: Vec::new() })).clone();
-        let new: Vec<TileId> = ready.into_iter().filter(|t| !current.tiles.contains(t)).collect();
+        let new: Vec<TileId> = ready.into_iter().filter(|t| !current.tiles.contains(t) && t.distance_m(lon, lat) <= TAKE_IN_RANGE_M).collect();
         let near = |f: &Fresh| dist_bearing(f.lon, f.lat, lon, lat).0 < FRESH_FORGET_M;
         if new.is_empty() && current.fresh.iter().all(near) {
             return new;
@@ -1846,6 +1858,59 @@ mod tests {
     }
 
     #[test]
+    fn a_position_on_a_meridian_between_two_tiles_belongs_to_the_one_to_the_east_also_across_the_antimeridian() {
+        if !jxl::tools_available() {
+            eprintln!("skipped: cjxl/djxl missing");
+            return;
+        }
+        let dir = scratch("tile_meridians");
+        // tiles side by side from 172 degrees east to -172 (the antimeridian is the edge between the second and the third),
+        // each of its own brightness and of a size that is no multiple of a chunk
+        let lons = [172, 176, -180, -176];
+        let value = |lon0: i32| (60 + 40 * lons.iter().position(|l| *l == lon0).unwrap()) as u8;
+        for (i, lon0) in lons.iter().enumerate() {
+            flat_tile(&dir, TileId { lon0: *lon0, lat0: 0 }, 70 + 3 * i, 50 + 2 * i, value(*lon0));
+        }
+        let store = CtxStore::new(&dir);
+        let mut dense = store.sampler();
+        // a hair west of a meridian is the tile to its west; the meridian itself and what is east of it belong to the tile
+        // that begins there; longitudes beyond -180..180 name the places they wrap to
+        let places = [
+            (175.999_999, 172),
+            (176.0, 176),
+            (176.000_001, 176),
+            (179.999_999, 176),
+            (180.0, -180),
+            (180.000_001, -180),
+            (-180.0, -180),
+            (-179.999_999, -180),
+            (-180.000_001, 176),
+            (-176.000_001, -180),
+            (-176.0, -176),
+            (-175.999_999, -176),
+            (540.0, -180),
+            (-540.0, -180),
+            (539.999_999, 176),
+            (-540.000_001, 176),
+        ];
+        for (lon, tile) in places {
+            let want = value(tile) as f32;
+            for lat in [0.0, 1.5, 3.999_999] {
+                for footprint in [0.5, 5.0, 10.0, 30.0, 100.0] {
+                    let direct = store.sample(lon, lat, footprint);
+                    let near = dense.sample(lon, lat, footprint);
+                    assert!(direct.is_some_and(|v| (v - want).abs() < 3.0), "direct sampling at {} {} (footprint {} m): {:?}, wanted {}", lon, lat, footprint, direct, want);
+                    assert!(near.is_some_and(|v| (v - want).abs() < 3.0), "dense sampling at {} {} (footprint {} m): {:?}, wanted {}", lon, lat, footprint, near, want);
+                }
+            }
+        }
+        // beyond the last tiles there is nothing
+        assert!(store.sample(-172.0, 1.0, 5.0).is_none() && dense.sample(-172.0, 1.0, 5.0).is_none());
+        assert!(store.sample(171.999_999, 1.0, 5.0).is_none() && dense.sample(171.999_999, 1.0, 5.0).is_none());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn neighbors_wrap_longitude() {
         let n = TileId { lon0: 176, lat0: 0 }.neighbors();
         assert_eq!(n.len(), 8);
@@ -1937,6 +2002,18 @@ mod tests {
         dir
     }
 
+    /// Whether nobody holds the lock (any more). A program that another thread of the test run starts at that very
+    /// moment holds a copy of the lock's file until it has begun to run, a few hundred microseconds on a quiet machine
+    /// and more on a busy one: so the lock gets some seconds to become free.
+    fn lock_is_free(path: &Path) -> bool {
+        (0..100).any(|k| {
+            if k > 0 {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            TileLock::try_acquire(path).unwrap().is_some()
+        })
+    }
+
     /// A gradient "tile" of w x h pixels written as a TIFF into the work directory.
     fn gradient_tiff(data_dir: &Path, name: &str, w: usize, h: usize) -> PathBuf {
         let px: Vec<u8> = (0..w * h).map(|i| (40 + (i % w) * 150 / w + (i / w) * 60 / h) as u8).collect();
@@ -1983,7 +2060,7 @@ mod tests {
         drop(second);
         // the file stays (deleting it would let two programs hold "the" lock), and the lock is free again
         assert!(path.exists());
-        assert!(TileLock::try_acquire(&path).unwrap().is_some());
+        assert!(lock_is_free(&path));
         // what a program that died left behind, however old, is simply taken
         fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(3600)).unwrap();
         let t0 = Instant::now();
@@ -2312,7 +2389,7 @@ mod tests {
         assert_eq!(prog.stage(), Stage::Failed);
         assert!(prog.message().contains("cancelled"), "{}", prog.message());
         // curl is gone, so the tile is not locked any more, and what it had fetched stays for the next time
-        assert!(TileLock::try_acquire(&dir.join("_work").join("E008_N16.lock")).unwrap().is_some());
+        assert!(lock_is_free(&dir.join("_work").join("E008_N16.lock")));
         assert!(dir.join("_work").join("MurrayLab_GlobalCTXMosaic_V01_E008_N16.zip.part").exists());
         // nothing is started once the program is closing
         let other = store.ensure_from(TileId { lon0: 12, lat0: 16 }, &url);
@@ -2352,7 +2429,7 @@ mod tests {
         assert!(prog.ended.load(Ordering::Relaxed), "the download is still running");
         assert_eq!(prog.stage(), Stage::Failed);
         assert!(prog.message().contains("cancelled"), "{}", prog.message());
-        assert!(TileLock::try_acquire(&dir.join("_work").join("E008_N16.lock")).unwrap().is_some(), "curl still holds the tile");
+        assert!(lock_is_free(&dir.join("_work").join("E008_N16.lock")), "curl still holds the tile");
         stop.store(true, Ordering::Relaxed);
         fs::remove_dir_all(&dir).ok();
     }
@@ -2408,7 +2485,7 @@ mod tests {
         assert_eq!(prog.stage(), Stage::Failed);
         assert!(prog.message().contains("cancelled"), "{}", prog.message());
         // curl is gone, so the tile is not locked any more, and what it had fetched stays to be resumed
-        assert!(TileLock::try_acquire(&dir.join("_work").join("E008_N16.lock")).unwrap().is_some(), "curl still holds the tile");
+        assert!(lock_is_free(&dir.join("_work").join("E008_N16.lock")), "curl still holds the tile");
         assert!(dir.join("_work").join("MurrayLab_GlobalCTXMosaic_V01_E008_N16.zip.part").exists());
         // another place goes on at once instead of waiting for the end of 900 MB nobody wants
         let next = store.claim_from(second, &url);
@@ -2507,7 +2584,7 @@ mod tests {
         assert!(given_up.elapsed() < Duration::from_secs(8), "{:?}", given_up.elapsed());
         assert_eq!(prog.stage(), Stage::Failed);
         assert!(prog.message().contains("cancelled"), "{}", prog.message());
-        assert!(TileLock::try_acquire(&dir.join("_work").join("E008_N16.lock")).unwrap().is_some());
+        assert!(lock_is_free(&dir.join("_work").join("E008_N16.lock")));
         store.shutdown(Duration::from_secs(10));
         stop.store(true, Ordering::Relaxed);
         fs::remove_dir_all(&dir).ok();
@@ -2611,7 +2688,7 @@ mod tests {
         let e = store.import_zip(t, &zip, &prog).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::Interrupted, "{}", e);
         assert!(!dir.join("_work").join("E008_N16.tif").exists() && !dir.join("ctx").join("E008_N16.partial").exists() && !store.is_ready(t));
-        assert!(TileLock::try_acquire(&dir.join("_work").join("E008_N16.lock")).unwrap().is_some(), "the tile is free again");
+        assert!(lock_is_free(&dir.join("_work").join("E008_N16.lock")), "the tile is free again");
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -3004,7 +3081,7 @@ mod tests {
         drop(lock);
         assert!(TileLock::try_acquire(&path).unwrap().is_none(), "curl keeps the lock");
         drop(curl);
-        assert!(TileLock::try_acquire(&path).unwrap().is_some(), "the lock goes with curl");
+        assert!(lock_is_free(&path), "the lock goes with curl");
         stop.store(true, Ordering::Relaxed);
         fs::remove_dir_all(&dir).ok();
     }
@@ -3031,7 +3108,7 @@ mod tests {
         drop(lock);
         assert!(TileLock::try_acquire(&path).unwrap().is_none(), "the encoder keeps the lock");
         pool.drain(&prog, &ConvertParams { distance: 1.5, effort: 7, procs: 1, lock: None }).unwrap();
-        assert!(TileLock::try_acquire(&path).unwrap().is_some(), "the lock goes with the encoder");
+        assert!(lock_is_free(&path), "the lock goes with the encoder");
         assert!(dir.join("ctx").join("noise.jxl").is_file());
         fs::remove_dir_all(&dir).ok();
     }
@@ -3055,7 +3132,7 @@ mod tests {
         drop(lock);
         assert!(TileLock::try_acquire(&path).unwrap().is_none(), "the overview encoder keeps the lock");
         assert!(encoder.wait().unwrap().success());
-        assert!(TileLock::try_acquire(&path).unwrap().is_some(), "the lock goes with the encoder");
+        assert!(lock_is_free(&path), "the lock goes with the encoder");
         assert!(dir.join("ctx").join("tmp_ov.jxl").is_file());
         fs::remove_dir_all(&dir).ok();
     }
@@ -3213,5 +3290,36 @@ mod tests {
         store.forget(t);
         assert!(sm.sample(10.8, 18.0, 1.0).is_some_and(|v| v > 40.0));
         fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The real tile of Meridiani Planum in the data folder, read the way the game reads it (the overview and the chunks that
+    /// `ctx-fetch` made from the file of the server): its size, the brightness of the ground at 5 m and from afar. Nothing is
+    /// written, and nothing is fetched (the store is offline); without the tile the test prints `skipped` and does not count.
+    #[test]
+    fn a_real_tile_of_the_data_folder_gives_the_ground_at_5_m_and_from_afar() {
+        let store = CtxStore::new(&Path::new(env!("CARGO_MANIFEST_DIR")).join("data"));
+        store.set_offline(true);
+        let Some(t) = TileId::parse("E-004_N-04").filter(|t| store.is_ready(*t)) else {
+            eprintln!("skipped: the CTX tile E-004_N-04 is not on this computer");
+            return;
+        };
+        let m = store.tile_meta(t).expect("the size of the tile is told by its last chunk");
+        assert_eq!((m.w, m.h), (47420, 47420), "four degrees of 5 m pixels");
+        let at = |px: usize, py: usize| (t.lon0 as f64 + 4.0 * (px as f64 + 0.5) / m.w as f64, (t.lat0 + 4) as f64 - 4.0 * (py as f64 + 0.5) / m.h as f64);
+        // 64 places 40 m apart round a pixel in the middle of the tile: the ground is there, and it is neither black nor white
+        let (mut sum, mut n) = (0.0, 0);
+        for j in 0..8 {
+            for i in 0..8 {
+                let (lon, lat) = at(20000 + 8 * i, 20000 + 8 * j);
+                sum += store.sample(lon, lat, 5.0).unwrap_or_else(|| panic!("no ground at {:.5} {:.5}", lon, lat)) as f64;
+                n += 1;
+            }
+        }
+        let mean = sum / n as f64;
+        assert!((100.0..200.0).contains(&mean), "mean brightness {:.1}", mean);
+        // the overview (a pixel of it covers 16 x 16 of the tile) shows the same ground from afar
+        let (lon, lat) = at(20028, 20028);
+        let afar = store.sample(lon, lat, 400.0).expect("the overview has the place") as f64;
+        assert!((afar - mean).abs() < 40.0, "5 m: {:.1}, from afar: {:.1}", mean, afar);
     }
 }

@@ -2590,4 +2590,30 @@ mod tests {
         assert_eq!(a.modal, Modal::None);
         assert!(a.game().unwrap().toast_text().is_some_and(|t| t.contains("--no-sound")), "{:?}", a.game().unwrap().toast_text());
     }
+
+    #[test]
+    fn the_a_key_and_its_button_switch_the_auto_camera_on_the_camera_page_and_it_keeps_the_game_as_it_was() {
+        let Some((mut a, _dir)) = gale_app("0") else { return };
+        a.update(0.2);
+        assert!(!a.game().unwrap().auto.on, "a game starts with the camera in the hands of the operator");
+        assert!(click_key(&mut a, Char('a')), "the camera page has the button");
+        assert!(a.game().unwrap().auto.on && a.game().unwrap().toast_text().is_some_and(|t| t.contains("auto camera on")), "{:?}", a.game().unwrap().toast_text());
+        // the picture is drawn with it and says what it does; the game goes on, one second per second
+        let (t, cam) = (a.game().unwrap().sim.earth_time(), a.game().unwrap().cam);
+        for n in 0..20 {
+            a.update(1.0);
+            if n % 5 == 4 {
+                a.draw();
+            }
+        }
+        let g = a.game().unwrap();
+        assert!((g.sim.earth_time() - t - 20.0).abs() < 1e-3, "{}", g.sim.earth_time() - t);
+        assert!((g.cam.az, g.cam.el, g.cam.fov) != (cam.az, cam.el, cam.fov), "it moved the camera: {:?} -> {:?} ({})", cam, g.cam, g.auto.status());
+        press(&mut a, Char('a'));
+        assert!(!a.game().unwrap().auto.on && a.game().unwrap().toast_text().is_some_and(|t| t.contains("auto camera off")));
+        // the other pages have no use for the key
+        press(&mut a, F(3));
+        press(&mut a, Char('a'));
+        assert!(!a.game().unwrap().auto.on);
+    }
 }

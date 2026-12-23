@@ -28,16 +28,44 @@ OpenGL 1.x/2.1 compatibility; a plain software window is the fallback).
   outer part so that the edge is stretched no more than it is at 110 degrees (the compass tape on top follows the lens). Under
   the picture the readout gives the direction and field of view, the rover's heading, pitch, roll, speed and altitude, and the light in lux and as LV (the
   photographer's light value at ISO 100: 15 is full sun on Earth, a Martian noon is about 13 to 14).
+  **The auto camera (key A, or the A AUTO CAM button)** looks around by itself, slowly and at random, so that you can watch the
+  planet like a feed: most of the time it turns along the skyline (the horizon stays in the picture) at changing fields of view
+  (mostly the usual 55 to 90 degrees, now and then a close one or a wide one up to the 180 degree fish-eye, with a slow sweep all the way
+  round), now and then it looks up at the sky (the stars at night) or down at the ground, and now and then it turns to something worth
+  a look and stays with it for a while: the Sun, Phobos, Deimos, Earth and the planets, a lander or a rover of the catalogue
+  within 5 km, the highest ridge, the way the rover is going. It changes the kind of picture rarely (never more often than every 15
+  seconds, the night camera more often after dark). Every movement is smooth: the speed and the acceleration are limited on the screen, so a
+  close view moves as slowly as a wide one. A key, a drag, the wheel or a typed aim holds the auto camera for 20 seconds and it goes
+  on from where you left the camera; A switches it off. It moves the camera only: the clocks, the commands and the delays do not
+  know about it, it stands still in a pause and in a blackout, and it is not saved with the game.
 * **A real sky.** Butterscotch daylight, the blue sunset aureole, twilight, dust storms that dim and tint the view,
   clouds (aphelion belt cirrus, volcano clouds, polar hood, fog, noctilucent clouds), Phobos, Deimos, the planets, Earth and its
   Moon, our two relay orbiters and, at night, the stars and the Milky Way (329 570 stars of the AT-HYG catalogue). The cameras
   are 360 degree and look up to the zenith (U): by day there are no stars, at dusk the first ones and the planets come out,
   a sunrise or sunset is a matter of waiting for it. K points the camera at the next body (the Sun, Phobos, Deimos, Earth, Jupiter ...
-  whatever is above the horizon, Shift+K the previous one) and L puts names and magnitudes on them. A relay orbiter is a
+  whatever is above the horizon, Shift+K the previous one), **follows it as the sky turns** (see the next item) and L puts names and magnitudes on them. A relay orbiter is a
   lit sphere: you see it as a moving star-like point only while it is above the horizon and the sky is dark enough. The
   equatorial one (400 km up) shows for at most about 19 minutes of every 129, and not at all beyond about 26 degrees of
   latitude; the polar one (see Two relay orbiters) is a slow point in the sky of the high latitudes for a good part of its 18.5 hour orbit. The night
   view needs a night: look at the sun elevation in the corner of the picture.
+* **The bodies of the sky up close.** At the highest zoom (the field of view goes down to 0.01 degree, 36 arcseconds) a body is no longer
+  a point of light: **Earth** (about 200 pixels across at 0.01 degree, a gibbous disc with its clouds, oceans and continents),
+  Venus, Mercury, the Moon, Phobos, Deimos, **Jupiter** (its belts and spots, 340 pixels across at 0.02 degree), **Saturn with its rings**
+  (the Cassini division, the shadow of the planet on the rings and of the rings on the planet), Uranus and Neptune, and the large moons
+  Io, Europa, Ganymede, Callisto and Titan are turned, lit globes with the face of their map, and so is **the Sun** (limb darkening, spots). A
+  body is a disc from about two pixels across and a point of light below that, so nothing changes at the usual fields of view. Each camera has a
+  map of its own: the visible and the low-light camera the colour map, the near-infrared camera a near-infrared one (the oceans of Earth are black in it), the
+  ultraviolet camera an ultraviolet one (Earth is a violet haze with bright clouds, Venus has its cloud pattern), the multispectrum picture all
+  three, and **the thermal camera shows temperatures**: Earth's from the infrared brightness temperature that the satellite Suomi NPP measured by day and by night
+  (cold cloud tops, warm oceans and deserts), the other bodies' from the balance of sunlight and their own heat (an estimate). The radar, lidar and 3D pictures show no bodies. The
+  exposure follows the body that fills the picture, as the automatic exposure of a real camera does, so Jupiter is a grey disc with its belts and not
+  a white blot (the Sun is photographed through the equivalent of a solar filter: a grey disc, a black sky). **K points the camera at a body and follows it**: the sky turns
+  about 0.004 degree a second, which carries a body out of a view of 0.01 degree in a couple of seconds, so the camera is aimed again at the body at each step (the
+  overlay says `TRACKING EARTH`) until you move the camera with a key, a drag or the wheel's aim (zooming does not end it), switch the auto camera on, or the body sets.
+  Phobos and Deimos are followed through the shadow of Mars as well (they go dark there, and a message says so; they have not set).
+  The places of the bodies and the turn of the sky are those of the very moment of the picture, not of the last few seconds. Where the
+  maps (or the moons' kernels) are not on the computer the bodies are what they were: points of light and plain discs (`marsrover check-data` says so).
+  The maps are pictures of one day or one mosaic (the Sun's spots are those of the day the picture was taken, the Earth is the Earth of 21 June 2021), see Data.
 * **Sensors and charts.** Pressure, air and ground temperature, wind speed and direction, gas composition,
   dust opacity, UV, cosmic radiation, light level (lux and LV), humidity, longitude, latitude, altitude, slope,
   pitch, roll, power, RTG level, light time, distance to Earth and Sun, Mars date (month, sol, time zone), sols
@@ -173,13 +201,14 @@ OpenGL 1.x/2.1 compatibility; a plain software window is the fallback).
 
 * Rust (edition 2021, stable; built and tested with 1.98.1) and SDL2 (found through `pkg-config`). **FreeBSD 15 and Linux
   (x86-64) are the platforms this is made for**: it is written, played and tested with the real data on FreeBSD; on Linux it builds,
-  passes the tests and plays (an independent review did that on Debian), and `.github/workflows/ci.yml` builds, tests and lints
-  it on every push without the big data. macOS has not been tried.
-* The libjxl command line tools `cjxl` and `djxl` (packages `libjxl-tools`, `libjxl`, `jpeg-xl`): they turn the
-  5 m CTX imagery into small lossy JPEG XL files and read them back. Without them the game still works with the
-  coarser 232 m colour map.
-* `python3` (3.7 or newer) and `curl` to download the data, and room for it: about 63 GB, plus about 250 MB for every 5 m
-  tile you play on (see Data below).
+  passes the tests and plays (an independent review did that on Debian); `make test` and `make lint` need none of the big data. macOS has not been tried.
+* The libjxl command line tools `cjxl` and `djxl` (packages `libjxl-tools`, `libjxl`, `jpeg-xl`). **The data is stored as JPEG XL**
+  (see Data below), so `djxl` reads the elevation model, the maps and the 5 m imagery back and `cjxl` makes them when the data is
+  downloaded, converted or fetched while you drive. Without `djxl` the game has nothing but the original files that were not converted yet
+  (`marsrover check-data` says so), and without `cjxl` a new 5 m tile cannot be made: the 232 m colour map is used instead.
+* `python3` (3.7 or newer) and `curl` to download the data, and room for it: about 67 GB to download (63 GB the core set, 4 GB the pictures of the
+  planets and moons and the kernels of their moons), of which about 26 GB stay once
+  everything is stored as JPEG XL (each original is deleted as soon as its replacement is proven), plus about 300 MB for every 5 m tile you play on (see Data below).
 
 From a bare machine to a first start:
 
@@ -199,7 +228,7 @@ elevation model; `make check-data` says what each file that is still missing wou
 ## Build and run
 
 ```bash
-make data       # first time only: download the planetary data (about 63 GB) into ./data, see Data below
+make data       # first time only: download the planetary data (about 67 GB) into ./data, see Data below
 make release    # only compile the final optimized binary: target/release/marsrover (make build is the same); then ./target/release/marsrover play
 make            # tests, then the release build
 make run        # build if needed, then play: target/release/marsrover play
@@ -229,7 +258,7 @@ make test-tools # the tests of the Python tools (the body-map converter's skip t
 | `--resolution R` | camera picture: `auto`, `low` 320x168, `medium` 480x252 or `high` 640x336 (the largest); remembered |
 | `--no-sound` | silent: the sound system is never opened (no sound card needed) |
 | `--frames N --screenshot F.png` | leave after N frames and save the last picture |
-| `--data DIR`, `--saves DIR` | data and save folders (`$MARS_DATA`, `$MARS_SAVES`; default `./data` and `./saves`); `--data` also goes with `prepare-sky`, `prepare-overview`, `ctx-fetch`, `ctx-import` and `check-data` |
+| `--data DIR`, `--saves DIR` | data and save folders (`$MARS_DATA`, `$MARS_SAVES`; default `./data` and `./saves`); `--data` also goes with `prepare-sky`, `prepare-overview`, `ctx-fetch`, `ctx-import`, `convert-data` and `check-data` |
 
 Environment: `MARS_DATA` and `MARS_SAVES` (folders), `MARS_OFFLINE=1` (never download a CTX tile; the 232 m maps are used
 where a tile is missing), `MARS_SHOTS` (where F12 saves pictures), `MARS_TRACE=1` (timings of loading and tile decoding), `MARS_JXL_DISTANCE` (JPEG XL quality of newly converted tiles, default 1.5; lower is better and bigger).
@@ -238,7 +267,7 @@ Without a window, `marsrover screenshot --out F.png --page 3 --map-zoom 3 --lon 
 renders one console page (`--screen menu|setup|help`, `--overlay pause|help|saves`, `--mode 1..11`, `--az --el --fov` with `--el 90`
 the zenith and `--fov` from 0.01 to 180 degrees, `--labels` to name the sky bodies, `--map-layer`, `--map-zoom 0..11` or `--map-km 0.03..4000`,
 `--chart`, `--chart-window 1..7`, `--radio-level`, `--allow-params-edit`); `marsrover selftest` walks through the menus, the eight console pages, every camera mode and map
-layer, the pause and save screens and a blackout.
+layer, the auto camera, the telescope (K at each body that is up, at the highest zoom, five seconds of play, the camera must still follow it), the pause and save screens, a polar cap, the pole and a blackout.
 
 ## A first mission
 
@@ -262,12 +291,473 @@ reach the rover and its news as long to come back. A first drive, in about a qua
    most 1 km away).
 7. **Save** with F9 at any time; Esc then L loads a game again (see Saving and loading).
 
+## Examples
+
+Every line starts a new game at once (`--new` skips the menu) at a place and a moment, some with the levels of the game; paste
+one into a shell after `make release`. A longitude is east positive, from -180 to 360, or written `137d26m30sE`; a latitude runs
+to exactly 90 north or south; a date is UTC (`2026-04-25T03:50:00Z`, `2026-04-25 03:50:00` or just the day, from 1970 up to now),
+`random` or `best`. The New game screen has the same places (F7 / F8) and moments (Shift+F7 / F8), and every value can be typed
+into its field. The dates were chosen with the real start of a game: all of them begin with a working radio link (direct, or
+through a relay) except the landing of Curiosity (Earth is still below the horizon) and the three solar conjunctions (the Sun is
+in the way), which start in a blackout and wait, as the real mission would. Where a 5 m tile of the ground is not on this
+computer the game downloads it in the background while you play (when it is online) and uses the 232 m map until it arrives;
+`marsrover ctx-fetch all-places` gets the tiles of all the places of the New game list beforehand.
+
+### Landing days
+
+```bash
+# Viking 1 sets down in Chryse Planitia: the first pictures from the ground (20 July 1976)
+./target/release/marsrover play --new --lon -47.9497 --lat 22.2697 --date 1976-07-20T11:53:06Z
+
+# Viking 2 in Utopia Planitia, 47.7 N (3 September 1976); frost covered the stones the next winter
+./target/release/marsrover play --new --lon 134.2809 --lat 47.6673 --date 1976-09-03T22:37:50Z
+
+# Pathfinder lands on airbags in Ares Vallis at 3 in the morning local time: a night start, with Sojourner still
+# inside
+./target/release/marsrover play --new --lon -33.22 --lat 19.13 --date 1997-07-04T16:56:55Z
+
+# Spirit, the first of the twin rovers, in Gusev crater (January 2004)
+./target/release/marsrover play --new --lon 175.4729 --lat -14.5684 --date 2004-01-04T04:25:00Z
+
+# Opportunity bounces into a small crater on Meridiani Planum three weeks later
+./target/release/marsrover play --new --lon -5.5265 --lat -1.9462 --date 2004-01-25T04:54:00Z
+
+# Phoenix at 68 N, where it dug into the ice just under the soil (May 2008)
+./target/release/marsrover play --new --lon -125.75 --lat 68.22 --date 2008-05-25T23:38:00Z
+
+# Curiosity and the sky crane in Gale crater: Earth is still below the horizon, so the game starts in a blackout and
+# waits
+./target/release/marsrover play --new --lon 137.4417 --lat -4.5895 --date 2012-08-06T05:17:57Z
+
+# InSight on the smooth lava of Elysium Planitia (November 2018)
+./target/release/marsrover play --new --lon 135.6234 --lat 4.5024 --date 2018-11-26T19:44:52Z
+
+# Perseverance in Jezero crater: Earth is just above the horizon and the link runs through the polar relay (February
+# 2021)
+./target/release/marsrover play --new --lon 77.4509 --lat 18.4447 --date 2021-02-18T20:43:38Z
+
+# Ingenuity's first flight, 19 April 2021, a short walk from the landing site
+./target/release/marsrover play --new --lon 77.4509 --lat 18.4447 --date 2021-04-19T07:34:00Z
+
+# Zhurong, the first Chinese rover, on the plains of Utopia (May 2021)
+./target/release/marsrover play --new --lon 109.925 --lat 25.066 --date 2021-05-14T23:00:00Z
+
+# The day the Mars Polar Lander was lost, at 76 S near the south pole (3 December 1999)
+./target/release/marsrover play --new --lon 165 --lat -76 --date 1999-12-03T20:15:00Z
+```
+
+### Where the rovers drove
+
+```bash
+# Opportunity at the rim of Victoria crater (September 2006)
+./target/release/marsrover play --new --lon -5.5072 --lat -2.0531 --date 2006-09-27T05:10:00Z
+
+# Opportunity reaches Endeavour crater (August 2011)
+./target/release/marsrover play --new --lon -5.3609 --lat -2.2368 --date 2011-08-09T21:30:00Z
+
+# Opportunity's last word from Perseverance Valley, with the 2018 dust storm closing in (10 June 2018)
+./target/release/marsrover play --new --lon -5.3491 --lat -2.3315 --date 2018-06-10T15:10:00Z
+
+# Spirit on Home Plate (February 2006)
+./target/release/marsrover play --new --lon 175.5256 --lat -14.5996 --date 2006-02-07T15:00:00Z
+
+# Spirit's last downlink, stuck in the sand (March 2010)
+./target/release/marsrover play --new --lon 175.5254 --lat -14.6004 --date 2010-03-24T21:10:00Z
+
+# Curiosity at Gediz Vallis Ridge on Mount Sharp (August 2023)
+./target/release/marsrover play --new --lon 137.4008 --lat -4.773 --date 2023-08-14T18:00:00Z
+
+# Curiosity on Mount Sharp, near the end of its mapped traverse (sol 5107, December 2026)
+./target/release/marsrover play --new --lon 137.3886 --lat -4.8271 --date 2026-12-05T05:00:00Z
+
+# Perseverance at the Three Forks sample depot (January 2023)
+./target/release/marsrover play --new --lon 77.4084 --lat 18.4534 --date 2023-01-28T18:00:00Z
+
+# Perseverance at Cheyava Falls (July 2024)
+./target/release/marsrover play --new --lon 77.3052 --lat 18.4975 --date 2024-07-22T05:20:00Z
+
+# Ingenuity's last hop (January 2024)
+./target/release/marsrover play --new --lon 77.3225 --lat 18.4973 --date 2024-01-20T05:20:00Z
+
+# Zhurong's last fix before the winter silence (April 2022)
+./target/release/marsrover play --new --lon 109.9124 --lat 25.0605 --date 2022-04-12T20:00:00Z
+
+# Sojourner at Barnacle Bill, the first rock read on Mars (July 1997)
+./target/release/marsrover play --new --lon -33.22 --lat 19.13 --date 1997-07-08T03:10:00Z
+```
+
+### Volcanoes and the high ground
+
+```bash
+# The summit of Olympus Mons, 21.2 km up: the highest ground on Mars
+./target/release/marsrover play --new --lon -133.42 --lat 17.36 --date 2026-06-01T23:50:00Z
+
+# The floor of the Olympus caldera, 20 km up
+./target/release/marsrover play --new --lon -133.8 --lat 18.65 --date 2025-03-02T16:30:00Z
+
+# Olympus Mons during the great dust storm Mariner 9 found in 1971: the volcano stands above the dust
+./target/release/marsrover play --new --lon -133.42 --lat 17.36 --date 1971-11-16T23:50:00Z
+
+# Ascraeus Mons, 18 km up
+./target/release/marsrover play --new --lon -104.6 --lat 11.74 --date 2026-02-10T20:20:00Z
+
+# Pavonis Mons, 14 km up, exactly on the equator
+./target/release/marsrover play --new --lon -113.06 --lat 0.02 --date 2025-09-15T20:30:00Z
+
+# Arsia Mons, the southern one of the three Tharsis volcanoes
+./target/release/marsrover play --new --lon -121.42 --lat -8.84 --date 2024-12-12T14:30:00Z
+
+# Elysium Mons, a volcano 14 km up
+./target/release/marsrover play --new --lon 146.66 --lat 24.6 --date 2026-08-01T20:30:00Z
+
+# Alba Mons, the widest volcano: a dome so low that you hardly see you are on it
+./target/release/marsrover play --new --lon -109.6 --lat 40.5 --date 2025-06-30T19:20:00Z
+
+# Apollinaris Mons, a volcano beside Gusev (a moment of the past year, with a link and an afternoon sun)
+./target/release/marsrover play --new --lon 173.6 --lat -8.92 --date best
+```
+
+### Basins and canyons
+
+```bash
+# The floor of Hellas, 8.5 km down: the lowest ground and the thickest air
+./target/release/marsrover play --new --lon 62.14 --lat -32.8 --date 2025-10-11T00:50:00Z
+
+# Hellas in the dust storm of 2001, which began right there in late June
+./target/release/marsrover play --new --lon 62.14 --lat -32.8 --date 2001-07-31T14:00:00Z
+
+# Lyot crater, 7 km down in the northern plains, in northern summer
+./target/release/marsrover play --new --lon 29.16 --lat 50.58 --date 2025-06-30T10:10:00Z
+
+# Argyre Planitia, a southern basin 5 km down
+./target/release/marsrover play --new --lon -44.66 --lat -44.84 --date 2026-03-15T14:40:00Z
+
+# Isidis Planitia, an impact basin 5 km down
+./target/release/marsrover play --new --lon 84.86 --lat 12.58 --date 2024-02-04T14:00:00Z
+
+# Acidalia Planitia, a dark northern plain
+./target/release/marsrover play --new --lon -21 --lat 49 --date 2025-01-21T08:50:00Z
+
+# Melas Chasma in Valles Marineris, the canyon floor between its high walls
+./target/release/marsrover play --new --lon -73 --lat -10.3 --date 2025-07-07T21:00:00Z
+
+# Melas Chasma again, in the global dust storm of 2018
+./target/release/marsrover play --new --lon -73 --lat -10.3 --date 2018-07-05T11:30:00Z
+
+# Coprates Chasma, a canyon floor 5.8 km down
+./target/release/marsrover play --new --lon -57.76 --lat -14.36 --date 2025-12-01T18:20:00Z
+
+# Candor Chasma, with its layered hills
+./target/release/marsrover play --new --lon -71.2 --lat -6.04 --date 2024-08-08T02:10:00Z
+
+# Ius Chasma, the western end of the canyons
+./target/release/marsrover play --new --lon -83.26 --lat -7.22 --date 2023-05-05T17:00:00Z
+
+# Noctis Labyrinthus, the maze of canyons
+./target/release/marsrover play --new --lon -100 --lat -7 --date 2022-10-10T07:20:00Z
+
+# Eberswalde delta, an old river delta inside a crater
+./target/release/marsrover play --new --lon -33.7 --lat -23.9 --date 2021-09-10T09:40:00Z
+
+# Nili Patera, dark dunes on a volcano in Syrtis Major
+./target/release/marsrover play --new --lon 67.3 --lat 8.9 --date 2020-06-06T21:30:00Z
+
+# Oxia Planum, the ExoMars landing region
+./target/release/marsrover play --new --lon -24.5 --lat 18.2 --date 2022-03-03T02:40:00Z
+
+# Airy-0, the little crater that defines longitude zero
+./target/release/marsrover play --new --lon 0 --lat -5.07 --date 2024-04-04T11:30:00Z
+```
+
+### The poles and the ice caps (up to exactly 90 degrees)
+
+```bash
+# The north pole at northern midsummer (Ls 90): the Sun circles the sky at 25 degrees all day
+./target/release/marsrover play --new --lon 0 --lat 90 --date 2025-05-29T23:01:00Z
+
+# The north pole in midwinter (Ls 270): polar night, the stars and a link through the polar relay
+./target/release/marsrover play --new --lon 0 --lat 90 --date 2026-04-25T03:50:00Z
+
+# The north pole at the spring equinox (Ls 0): the Sun just skims the horizon
+./target/release/marsrover play --new --lon 0 --lat 90 --date 2024-11-12T09:32:00Z
+
+# The south pole at southern midsummer (Ls 270): the Sun never sets
+./target/release/marsrover play --new --lon 0 --lat -90 --date 2026-04-25T03:50:00Z
+
+# The south pole in the polar night of southern winter (Ls 87), with a link through the polar relay
+./target/release/marsrover play --new --lon 0 --lat -90 --date 2023-07-05T15:00:00Z
+
+# At the south pole every longitude is the same place; 89.99 S is 600 m from it
+./target/release/marsrover play --new --lon 123 --lat -89.99 --date 2026-04-25T03:50:00Z
+
+# Planum Australe, the layered deposits of the south, at perihelion (Ls 251)
+./target/release/marsrover play --new --lon 0 --lat -87 --date 2026-03-26T03:23:00Z
+
+# The edge of the north polar cap (Planum Boreum) at the spring equinox
+./target/release/marsrover play --new --lon 0 --lat 80 --date 2024-11-12T09:32:00Z
+
+# Korolev crater, 73 N: an 82 km crater full of ice, at northern midsummer
+./target/release/marsrover play --new --lon 165 --lat 73 --date 2025-05-29T23:01:00Z
+
+# Phoenix's latitude in northern midwinter (Ls 270): polar night, with a link through the polar relay
+./target/release/marsrover play --new --lon -125.75 --lat 68.22 --date 2026-04-25T03:50:00Z
+
+# The Mars Polar Lander region (76 S) in southern spring (Ls 256), the season in which the south polar cap retreats
+./target/release/marsrover play --new --lon 165 --lat -76 --date 1999-12-03T20:15:00Z
+
+# 86 N in the northern autumn: the first starry night of the polar winter, with a link
+./target/release/marsrover play --new --lon 45 --lat 86 --date 2026-01-29T15:40:00Z
+```
+
+### Dust storms and the seasons
+
+```bash
+# Gale crater in the global dust storm of 2018, less than a month after Opportunity fell silent
+./target/release/marsrover play --new --lon 137.4417 --lat -4.5895 --date 2018-07-05T00:00:00Z
+
+# The Viking 1 site in the great storm of 1977
+./target/release/marsrover play --new --lon -47.9497 --lat 22.2697 --date 1977-06-13T04:40:00Z
+
+# Spirit in the storm of 2007, when its sky was the darkest of the mission (tau 4.7) and the panels starved
+./target/release/marsrover play --new --lon 175.527 --lat -14.6004 --date 2007-07-25T21:10:00Z
+
+# Gale at aphelion (Ls 90), the clearest, coldest season
+./target/release/marsrover play --new --lon 137.4417 --lat -4.5895 --date 2025-05-30T06:20:00Z
+
+# Gale at perihelion (Ls 251), the season of the storms
+./target/release/marsrover play --new --lon 137.4417 --lat -4.5895 --date 2026-03-26T09:30:00Z
+
+# Jezero at northern spring (Ls 0)
+./target/release/marsrover play --new --lon 77.4509 --lat 18.4447 --date 2024-11-12T05:50:00Z
+```
+
+### Link geometry: the closest approaches and the solar conjunctions
+
+```bash
+# Mars at its closest to Earth for almost 60 000 years (55.8 million km, 3 min 6 s one way); Earth is high in the sky
+./target/release/marsrover play --new --lon -133.8 --lat 18.65 --date 2003-08-27T09:51:00Z
+
+# The close approach of 2018, in the middle of the global storm (57.6 million km, 3 min 12 s)
+./target/release/marsrover play --new --lon -121.42 --lat -8.84 --date 2018-07-31T07:49:00Z
+
+# The close approach of 2020 (62.1 million km, 3 min 27 s)
+./target/release/marsrover play --new --lon -104.6 --lat 11.74 --date 2020-10-06T14:18:00Z
+
+# Solar conjunction of 2021: the Sun is in the way, no link, 22 minutes one way; Sun and Earth stand together near the
+# zenith
+./target/release/marsrover play --new --lon -47.9497 --lat 22.2697 --date 2021-10-08T05:25:00Z
+
+# Solar conjunction of 2023: the same, with the Sun high over Gusev
+./target/release/marsrover play --new --lon 175.4729 --lat -14.5684 --date 2023-11-18T05:45:00Z
+
+# Solar conjunction of 2026, 20 minutes one way
+./target/release/marsrover play --new --lon 84.86 --lat 12.58 --date 2026-01-09T10:07:00Z
+```
+
+### Starry nights, and Earth as an evening star
+
+```bash
+# Gale at night, with a link through the polar relay
+./target/release/marsrover play --new --lon 137.4417 --lat -4.5895 --date 2026-01-01T18:30:00Z
+
+# A night on the summit of Olympus Mons: the clearest stars of the planet
+./target/release/marsrover play --new --lon -133.42 --lat 17.36 --date 2026-02-22T13:20:00Z
+
+# A night on the floor of Hellas, under the thickest air
+./target/release/marsrover play --new --lon 62.14 --lat -32.8 --date 2026-03-01T05:20:00Z
+
+# A night in Jezero
+./target/release/marsrover play --new --lon 77.4509 --lat 18.4447 --date 2026-05-24T09:30:00Z
+
+# A night on Meridiani Planum
+./target/release/marsrover play --new --lon -5.5265 --lat -1.9462 --date 2026-05-02T02:20:00Z
+
+# A night at the bottom of Valles Marineris, a strip of sky between the walls
+./target/release/marsrover play --new --lon -73 --lat -10.3 --date 2026-06-01T02:30:00Z
+
+# Earth as the evening star over Jezero: 28 degrees up, the Sun 12 degrees below the horizon
+./target/release/marsrover play --new --lon 77.4509 --lat 18.4447 --date 2026-11-05T19:50:00Z
+
+# Earth as the morning star over Gale
+./target/release/marsrover play --new --lon 137.4417 --lat -4.5895 --date 2025-04-24T01:20:00Z
+
+# Earth as the evening star over the summit of Olympus Mons
+./target/release/marsrover play --new --lon -133.42 --lat 17.36 --date 2026-11-17T17:30:00Z
+```
+
+### The sky bodies through the telescope
+
+At the highest zoom (the wheel or `-` down to 0.01 degree, or E and a typed field of view) the bodies of the sky are lit globes with a face. K
+points the camera at the next body above the horizon and follows it (the overlay says `TRACKING ...`), the keys 3, 4 and 5 show it in the near
+infrared, the thermal camera (temperatures; the Earth's are measured) and the ultraviolet. The elevations below were read from the game.
+
+```bash
+# Saturn 56 degrees up with its rings and Titan beside it, Phobos 19 degrees up in the east (magnitude -5.2, the crater Stickney), Uranus and Neptune
+./target/release/marsrover play --new --lon 137.4417 --lat -4.5895 --date 2026-01-01T18:30:00Z
+
+# Jupiter 37 degrees up with Io, Europa, Ganymede and Callisto, Saturn 43 degrees, a full Phobos 22 degrees: the evening of Mars' opposition
+./target/release/marsrover play --new --lon 137.4417 --lat -4.5895 --date 2020-10-15T13:00:00Z
+
+# Earth and its Moon 26 degrees up in the twilight over Jezero, Venus 14 degrees up beside them
+./target/release/marsrover play --new --lon 77.4509 --lat 18.4447 --date 2026-11-05T19:50:00Z
+
+# Earth and the Moon 16 degrees up before the dawn over Gale, Phobos and Deimos on the two horizons
+./target/release/marsrover play --new --lon 137.4417 --lat -4.5895 --date 2021-03-10T19:00:00Z
+
+# The Sun, 47 degrees up over Gale: photographed through the equivalent of a solar filter, a grey disc with its limb darkening in a black sky
+./target/release/marsrover play --new --lon 137.4417 --lat -4.5895 --date 2026-08-25T13:35:00Z
+```
+
+### Levels, slopes and the parameter switch
+
+`--radio-level` (0 an ideal link .. 2 a rescue mode), `--random-level` (0 .. 2) and `--max-slope` (4 .. 60 degrees) are chosen
+once for a game; with `--allow-params-edit` the SETTINGS page (F8) can change them while you play.
+
+```bash
+# Learn the controls: an ideal radio link (0) and a world without any randomness (0)
+./target/release/marsrover play --new --lon 137.4417 --lat -4.5895 --date 2026-12-05T06:20:00Z --radio-level 0 \
+    --random-level 0
+
+# The default game spelled out: radio level 1, random level 1, climbs up to 14 degrees
+./target/release/marsrover play --new --lon 137.4417 --lat -4.5895 --date 2026-12-05T06:20:00Z --radio-level 1 \
+    --random-level 1 --max-slope 14
+
+# A hard game in the canyons: a noisy link, a wild world and a rover that climbs only 6 degrees
+./target/release/marsrover play --new --lon -73 --lat -10.3 --date 2025-07-07T21:00:00Z --radio-level 1.5 \
+    --random-level 1.8 --max-slope 6
+
+# The worst of everything on the floor of Hellas: a rescue-mode link (2), the wildest world (2), the weakest climber
+# (4)
+./target/release/marsrover play --new --lon 62.14 --lat -32.8 --date 2025-10-11T00:50:00Z --radio-level 2 \
+    --random-level 2 --max-slope 4
+
+# An extreme climber (60 degrees) on the flank of Arsia Mons
+./target/release/marsrover play --new --lon -120.1 --lat -8.35 --date 2024-12-12T14:20:00Z --max-slope 60
+
+# The tuner's game: random level, radio level and max slope can be changed in the settings page (F8) while you play
+./target/release/marsrover play --new --lon 77.4509 --lat 18.4447 --date 2026-12-18T17:40:00Z --allow-params-edit \
+    --random-level 0.755 --radio-level 0.5 --max-slope 30
+
+# A game you can repeat: the same seed gives the same weather, rocks and glitches
+./target/release/marsrover play --new --lon 137.4417 --lat -4.5895 --date 2026-12-05T06:20:00Z --seed 20261222
+
+# The great storm of 1971 for the brave: Olympus Mons, a rescue-mode link, a wild world, a rover that can be tuned
+./target/release/marsrover play --new --lon -133.42 --lat 17.36 --date 1971-11-16T23:50:00Z --radio-level 1.8 \
+    --random-level 1.5 --max-slope 20 --allow-params-edit
+
+# A deterministic polar night: radio level 0.2 and random level 0 at the north pole in midwinter
+./target/release/marsrover play --new --lon 0 --lat 90 --date 2026-04-25T03:50:00Z --radio-level 0.2 --random-level 0
+```
+
+### Random starts and the best moment
+
+```bash
+# Anywhere, any time since 1970
+./target/release/marsrover play --new --lon random --lat random --date random
+
+# Anywhere, at a moment with a working link and an afternoon sun
+./target/release/marsrover play --new --lon random --lat random --date best
+
+# A random start that is the same every time you type the line
+./target/release/marsrover play --new --lon random --lat random --date random --seed 2026
+
+# Gale, at the best moment of the past year
+./target/release/marsrover play --new --lon 137.4417 --lat -4.5895 --date best
+
+# Gale on a random day since 1970
+./target/release/marsrover play --new --lon 137.4417 --lat -4.5895 --date random
+
+# Somewhere on the equator, at the best moment
+./target/release/marsrover play --new --lon random --lat 0 --date best
+
+# A random place on the 80th parallel north
+./target/release/marsrover play --new --lon random --lat 80 --date best
+```
+
+### Coordinates in other spellings
+
+```bash
+# Gale in degrees, minutes and seconds
+./target/release/marsrover play --new --lon 137d26m30sE --lat 4d35m22sS --date best
+
+# The summit of Olympus Mons in degrees, minutes and seconds, west and north
+./target/release/marsrover play --new --lon 133d25m12sW --lat 17d21m36sN --date best
+
+# East longitudes may run to 360: this is Eagle crater, 5.53 W (Opportunity's landing site)
+./target/release/marsrover play --new --lon 354.4734 --lat -1.9462 --date best
+
+# A negative value can also be written with an equals sign
+./target/release/marsrover play --new --lon=-133.42 --lat=17.36 --date best
+
+# Gusev crater (Spirit's landing site) in degrees, minutes and seconds, east and south
+./target/release/marsrover play --new --lon 175d28m22sE --lat 14d34m06sS --date best
+```
+
+### Window, picture and folders
+
+```bash
+# The biggest window and the sharpest camera picture
+./target/release/marsrover play --new --lon 137.4417 --lat -4.5895 --date best --size 1024x768 --resolution high
+
+# Full screen (F11 toggles it while playing)
+./target/release/marsrover play --new --lon 137.4417 --lat -4.5895 --date best --fullscreen --resolution high
+
+# No OpenGL (a remote desktop, a virtual machine) and a small picture
+./target/release/marsrover play --new --lon 137.4417 --lat -4.5895 --date best --software --size 640x480 \
+    --resolution low
+
+# Silent: the sound system is never opened
+./target/release/marsrover play --new --lon 137.4417 --lat -4.5895 --date best --no-sound
+
+# Data and saves in folders of your own
+./target/release/marsrover play --new --lon 137.4417 --lat -4.5895 --date best --data ./data --saves ./my-saves
+
+# Leave after 600 frames (ten seconds) and keep the last picture
+./target/release/marsrover play --new --lon 137.4417 --lat -4.5895 --date best --frames 600 --screenshot gale.png
+```
+
+### Everything at once
+
+```bash
+# A winter night at 86 N for a rover that can be tuned, in the sharpest picture
+./target/release/marsrover play --new --lon 45 --lat 86 --date 2026-01-29T15:40:00Z --seed 86 --random-level 1.2 \
+    --radio-level 0.8 --max-slope 12 --allow-params-edit --resolution high --size 1024x768
+
+# The 2018 storm at Gale on a hard, repeatable setting
+./target/release/marsrover play --new --lon 137.4417 --lat -4.5895 --date 2018-07-05T00:00:00Z --seed 2018 \
+    --random-level 1.4 --radio-level 1.3 --max-slope 8
+```
+
+### Pictures without a window
+
+```bash
+# The horizon from the top of Olympus Mons, with the sky bodies named
+./target/release/marsrover screenshot --out shots/olympus-summit.png --lon -133.42 --lat 17.36 \
+    --date 2026-06-01T23:50:00Z --el 5 --fov 100 --labels
+
+# The sky of the polar night at the north pole (the zenith is el 90)
+./target/release/marsrover screenshot --out shots/north-pole-night.png --lon 0 --lat 90 --date 2026-04-25T03:50:00Z \
+    --el 40 --fov 140 --labels
+
+# The map page (F3) over the floor of Hellas, 600 km across, in the elevation layer
+./target/release/marsrover screenshot --out shots/hellas-map.png --page 3 --map-layer 4 --map-km 600 --lon 62.14 \
+    --lat -32.8 --date 2025-10-11T00:50:00Z
+
+# Gale in the multispectrum camera (mode 8), in the 2018 storm
+./target/release/marsrover screenshot --out shots/gale-multispectrum.png --mode 8 --lon 137.4417 --lat -4.5895 \
+    --date 2018-07-05T00:00:00Z
+
+# Valles Marineris in the 3D elevation camera (mode 10)
+./target/release/marsrover screenshot --out shots/valles-3d.png --mode 10 --az 90 --fov 120 --lon -73 --lat -10.3 \
+    --date 2025-07-07T21:00:00Z
+```
+
 ## Controls
 
 | Where | Keys |
 |---|---|
 | everywhere | F1 camera, F2 sensors, F3 map, F4 charts, F5 commands, F6 system, F7 objects, F8 settings; Esc menu; P pause; **R recover (the panic key; in the pause menu R resumes)**; F9 quick save; F10 help; F11 full screen; F12 screenshot (`shots/`); `,` quieter, `.` louder, `/` mute; **Shift makes the step of any number a big one, Ctrl a tiny one; E types the number of the page** (camera aim, map scale, chart window, speed limit). The top bar has buttons for MENU, PAUSE, the volume and SHOT; a red R RECOVER button shows above the message line when a slope has stopped the rover |
-| camera | arrows turn, + / - or wheel zoom (0.01 to 180 degrees: 3 % a press, Shift 15 %, Ctrl 0.6 %), drag with the mouse, Tab or 1..9 and 0 pick the picture (11 of them: visible, night, near infrared, thermal, ultraviolet, radar, lidar, multispectrum, thermal triple, 3D elevation, 3D slope; 0 goes from one 3D view to the other), E types the azimuth, elevation and field of view, H home, N north, B back, U look at the zenith, K / Shift+K point at the next / previous sky body (Sun, moons, planets, Earth, relay orbiters), L name the sky bodies, W add a waypoint ahead, D distance ahead, Enter send, S stop, T reductor on / off |
+| camera | arrows turn, + / - or wheel zoom (0.01 to 180 degrees: 3 % a press, Shift 15 %, Ctrl 0.6 %), drag with the mouse, Tab or 1..9 and 0 pick the picture (11 of them: visible, night, near infrared, thermal, ultraviolet, radar, lidar, multispectrum, thermal triple, 3D elevation, 3D slope; 0 goes from one 3D view to the other), E types the azimuth, elevation and field of view, H home, N north, B back, U look at the zenith, K / Shift+K point at the next / previous sky body (Sun, moons, planets, Earth, relay orbiters) and follow it as the sky turns until a key, a drag or an aim moves the camera (zooming does not), L name the sky bodies, A auto camera on / off (it looks around by itself; a key, a drag or the wheel holds it for 20 s), W add a waypoint ahead, D distance ahead, Enter send, S stop, T reductor on / off |
 | map | click adds a waypoint, drag or arrows pan (a cross marks the middle of a moved map: W adds a waypoint there), wheel or + / - zoom (from the whole planet to 30 m across), E types the scale, right click removes, 1..5 layers, G global, C follow the rover, Backspace undo, Delete clear |
 | commands | Enter send the plan, V send a speed limit, [ and ] change it (E types it), S stop, X cancel the selected command, T reductor on / off (with one waypoint planned it sends the drive too), R recover |
 | sensors | Up/Down pick a reading, U change its unit, S metric/imperial/SI, C coordinate style |
@@ -312,22 +802,27 @@ history.** A fresh clone has no data (the game says so and points to `make data`
 
 ```bash
 git clone <this repository> mars && cd mars
-make data       # about 63 GB; resumable: run it again after an interruption
+make data       # about 67 GB to download, about 26 GB kept as JPEG XL (see below); resumable: run it again after an interruption
+make bodies     # optional: the maps of the Sun, the planets and the moons for the highest zoom (see Data), made from the pictures that make data fetched
 make run
 ```
 
 `make data` runs `tools/fetch_data.py`. It knows where every file comes from (the table below), puts it into the right
-subfolder of the data folder (`spice/`, `sky/`, `dem/`, `imagery/`, `objects/`), fetches the big files in several parallel
-ranges (the USGS host gives about 1 MB/s per connection; the 63 GB took a little over 3 hours on the machine this was
-written on), skips what is already complete (its size equals the size the server reports), resumes what is partial, and records the
-time, size, SHA-256 and URL of every file in `data/MANIFEST.tsv`. Options go through `ARGS`:
+subfolder of the data folder (`spice/`, `sky/`, `dem/`, `imagery/`, `objects/`, `bodies/`), fetches the big files in several parallel
+ranges (the USGS host gives about 1 MB/s per connection; the 63 GB of the core set took a little over 3 hours on the machine this was
+written on), skips what is already complete (its size equals the size the server reports, or it is already stored as JPEG XL, see below), resumes what is partial, and records the
+time, size, SHA-256 and URL of every file in `data/MANIFEST.tsv`. After each download it stores a raster image as JPEG XL
+(`marsrover convert-data`) and deletes the original once the replacement is proven, so the disk only ever holds the biggest original on top of what is already converted. Options go through `ARGS`:
 
 | Command | Does |
 |---|---|
-| `make data ARGS="--list"` | shows every file, its source and whether it is already there; downloads nothing |
+| `make data ARGS="--list"` | shows every file, its source and whether it is already there (as the file or as JPEG XL); downloads nothing |
 | `make data ARGS="--data /big/disk/mars-data"` or `MARS_DATA=/big/disk/mars-data make data` | puts the data in another folder (play with `--data DIR` or `MARS_DATA` set the same way) |
 | `make data ARGS="dem sky"` | only the files whose path contains one of these words |
 | `make data ARGS="--conns 4"` | connections per big file (default 12) |
+| `make data ARGS="--no-convert"` | downloads only; the images stay as they came, until `make convert` |
+| `make convert` | `marsrover convert-data` on the data folder: stores every raster image as JPEG XL, proves it, deletes the original; `make convert ARGS="--list"` only says what it would do |
+| `make bodies` | makes the maps of the Sun, the planets and the larger moons (`data/bodies/maps`, 50 sets, 26 MB) from the pictures that `make data` fetched into `data/bodies`; `make bodies ARGS="earth jupiter"` only those. It needs Python 3 with numpy, OpenCV, Pillow and SciPy, and is optional: without the maps the bodies stay discs without a face |
 
 The game makes the rest of `data/` itself: `ctx/` (the 5 m tiles as lossy JPEG XL, fetched on demand, see below),
 `overview/` (the global map cache), `_work/` (scratch files of downloads and conversions) and the star caches in `sky/`.
@@ -341,33 +836,122 @@ cannot and 2 for an unknown option; `--all` also wants every optional file and b
 It honours `--data DIR` and `MARS_DATA` like the game. A place whose 5 m tile is not here is played with the 232 m colour map, and
 with `MARS_OFFLINE=1` it is never fetched.
 
-The core set that `make data` downloads, about 63 GB:
+What `make data` downloads, about 67 GB (63 GB the core set, which the rows down to the human hardware add up to, and 4 GB for the sky bodies at the
+highest zoom, which the game can do without), and what is kept of it (see the next section):
 
-| Data | Size | Use | Source and credit |
-|---|---|---|---|
-| HRSC+MOLA blended elevation, 200 m | 11.4 GB | 3D terrain, slopes, elevation maps | USGS Astrogeology Science Center; NASA MOLA, ESA/DLR/FU Berlin HRSC |
-| Viking MDIM 2.1 colour mosaic, 232 m | 12.7 GB | colour of the ground | USGS Astrogeology Science Center, NASA/JPL |
-| THEMIS infrared day and night, 100 m | 22.8 GB + 15.2 GB | infrared and thermal inertia | Arizona State University THEMIS team, USGS, NASA |
-| NAIF SPICE: `de440s`, `mar099s`, leap seconds, constants | 0.1 GB | positions of the planets, Phobos and Deimos, Earth | NASA/JPL NAIF |
-| AT-HYG v4.0 star catalogue | 0.2 GB | stars | astronexus/athyg (CC BY-SA 4.0), from Hipparcos, Yale BSC, Gliese |
-| Milky Way 2020, 16k | 0.4 GB | the Milky Way | NASA Scientific Visualization Studio, Gaia (ESA/DPAC), Hipparcos/Tycho |
-| Human hardware on Mars and the real rover traverses | 4 MB | objects | azmth.space (CC BY 4.0), from NASA/JPL, HiRISE, NSSDCA, ESA, CNSA |
-| Global CTX mosaic V01, 5 m | on demand | detail from orbit | Caltech Murray Lab; images by MRO CTX, Malin Space Science Systems, NASA/JPL; Earth and Space Science, doi:10.1029/2024EA003555 |
+| Data | Download | Kept as | Use | Source and credit |
+|---|---|---|---|---|
+| HRSC+MOLA blended elevation, 200 m | 11.4 GB | lossless JPEG XL, 1.3 GB | 3D terrain, slopes, elevation maps | USGS Astrogeology Science Center; NASA MOLA, ESA/DLR/FU Berlin HRSC |
+| Viking MDIM 2.1 colour mosaic, 232 m | 12.7 GB | lossy JPEG XL, 1.2 GB | colour of the ground | USGS Astrogeology Science Center, NASA/JPL |
+| THEMIS infrared day and night, 100 m | 22.8 GB + 15.2 GB | lossless JPEG XL, 11.3 GB + 10.5 GB | infrared and thermal inertia | Arizona State University THEMIS team, USGS, NASA |
+| NAIF SPICE: `de440s`, `mar099s`, leap seconds, constants | 0.1 GB | as it is (kernels) | positions of the planets, Phobos and Deimos, Earth | NASA/JPL NAIF |
+| AT-HYG v4.0 star catalogue | 0.2 GB | as it is (catalogue) | stars | astronexus/athyg (CC BY-SA 4.0), from Hipparcos, Yale BSC, Gliese |
+| Milky Way 2020, 16k | 0.4 GB | lossy JPEG XL, 38 MB | the Milky Way | NASA Scientific Visualization Studio, Gaia (ESA/DPAC), Hipparcos/Tycho |
+| Human hardware on Mars and the real rover traverses | 4 MB | as it is (tables) | objects | azmth.space (CC BY 4.0), from NASA/JPL, HiRISE, NSSDCA, ESA, CNSA |
+| NAIF SPICE: `jup365`, `sat441` (the moons of Jupiter and of Saturn) | 1.8 GB | as it is (kernels) | Io, Europa, Ganymede, Callisto and Titan in the sky | NASA/JPL NAIF |
+| Pictures of the Sun, the planets and their larger moons (about 50 files, see below) | 2.5 GB | JPEG XL sets, 0.34 GB with the maps made from them (`bodies/maps`, 26 MB) | the faces of the bodies at the highest zoom, in the bands of the cameras | NASA, USGS Astrogeology, STScI/MAST, ESA, see [License](#license) |
+| Global CTX mosaic V01, 5 m | on demand | lossy JPEG XL chunks, about 300 MB a tile (140 to 580) | detail from orbit | Caltech Murray Lab; images by MRO CTX, Malin Space Science Systems, NASA/JPL; Earth and Space Science, doi:10.1029/2024EA003555 |
 
 The THEMIS night mosaic only reaches 60 degrees of latitude: further out the night infrared map shows no data and the
 ground gets no thermal correction from it. The licence of every data set is listed under [License](#license) at the end.
 
-**5 m CTX imagery is downloaded on demand.** The whole mosaic is 5.7 terapixels (several terabytes), so the game
-fetches one 4 x 4 degree tile when you start in it or drive close to it. The start screen says whether the tile
-is on this computer; if not, a screen says "downloading data..." (about 1.8 GB, 4 to 30 minutes), the zip
-is converted to lossy JPEG XL (about 250 MB, one to two minutes), the original is deleted and the tile stays for
-every later game. A tile is prepared by one program at a time (an operating-system lock on a file in `data/_work`,
-which a program that dies gives up by itself and which a download left running keeps until it has stopped), a damaged
-download is thrown away and fetched again, and a tile that arrives while you drive, even one that another program
-imported, is worked into the ground you see. Closing the game stops a download or conversion that is running (the
-partial download is kept and resumed later) and the next start removes the scratch files a killed program left. If the
-download is impossible the game starts with the 232 m colour map. To fetch tiles
-ahead of time: `marsrover ctx-fetch presets` (the tiles of the first 14 places of the New game list, the classic ones) or `marsrover ctx-fetch E136_N-08 ...`;
+**The faces of the bodies** (`data/bodies`, made into maps by `make bodies`) are what the cameras paint on the Sun, the planets and the
+larger moons at the highest zoom. A map is an 8 bit picture, the longitude growing to the right from -180 to 180 degrees east and the north up; its
+reflectance is `rmax * (v / 255)^2.2`, the maps of the Sun are a pattern with a mean of 1, and `bodies/maps/bodies.json` says for every body and band
+where the map is, its mean, the Minnaert exponent that darkens the limb of a body with an atmosphere, and whether the map is measured or derived. **Derived** means made from a
+measured band with an assumed factor (a body that has no picture in a band of the camera gets one that looks like it), and is no measurement:
+
+| Body | Visible | Near infrared | Ultraviolet | Thermal camera |
+|---|---|---|---|---|
+| Sun | SDO/HMI continuum (the limb darkening is put back by the game) | the same, derived | SDO/AIA 1700 A | 5772 K, limb darkening |
+| Mercury | MESSENGER MDIS colour mosaic, desaturated | MDIS 996 nm | derived from the 433 nm band | estimate |
+| Venus | derived: the cream of the cloud tops with the ultraviolet pattern, faint | derived, fainter | Pioneer Venus Orbiter ultraviolet picture, one face | estimate |
+| Earth | Suomi NPP VIIRS true colour, 21 June 2021 (NASA GIBS), the Blue Marble where it is dark | VIIRS 0.865 um (oceans black) | derived: clouds and ice bright, the ground not seen | **measured**: VIIRS band I5 (11.45 um) brightness temperature, by day and by night |
+| Moon | LRO WAC colour map | LROC 643 nm times the LOLA 1064 nm albedo | derived from the blue | estimate |
+| Phobos, Deimos | Viking mosaics (USGS/DLR, NASA 3D Resources), a reddish tint added | derived | derived | estimate |
+| Jupiter, Saturn, Uranus, Neptune | Hubble WFC3/UVIS OPAL global maps in three filters, calibrated to I/F | the red and the methane filters | the 343 nm filter (Jupiter, Saturn), derived from the blue filter (Uranus, Neptune) | estimate (cloud tops) |
+| Io, Europa, Ganymede, Callisto | Voyager and Galileo mosaics (USGS) | derived | derived | estimate |
+| Titan | derived: the orange haze | Cassini ISS 938 nm, the ground that shows through the haze | derived: the haze absorbs it | estimate |
+
+The thermal camera shows measured temperatures only for the Earth; the other bodies are the equilibrium of the sunlight on a dark surface or the temperature of the cloud
+tops, which is an estimate. The pictures are one day or one mosaic (the spots of the Sun are those of the day the picture was fetched, the Earth's clouds those of 21 June 2021). A body is a disc of its
+mean colour until its map is loaded (a moment after the start), and without the maps (no `bodies/maps/bodies.json`) the bodies stay what they were: points of light and plain discs. The moons of Jupiter and Saturn need their kernels (`spice/jup365.bsp`, `spice/sat441.bsp`); without them they are not in the sky.
+
+**Every raster image is stored as JPEG XL.** A raster image (GeoTIFF, PNG, JPEG, FITS, OpenEXR) is kept as a JPEG XL *set*, a folder
+`NAME.jxlset/` next to where the file was, and the original is deleted once the set is proven. What is stored how depends on what the
+game does with the values, not on the file type:
+
+| Kind of image | Stored as | Why |
+|---|---|---|
+| elevation model, THEMIS infrared day and night (thermal inertia and ground temperature are computed from them), Moon albedo (16-bit), the Earth brightness-temperature maps and the thermal maps made from them, and any raster the converter does not know | **lossless**: every sample comes back exactly (16-bit values, no-data and georeferencing kept, nothing is scaled or converted first) | measurements that the simulation computes with |
+| colour mosaic, the maps and mosaics of the Moon, planets and moons, the Milky Way, the 5 m CTX imagery | **lossy**, with a distance chosen for the use (0.3 for the sky, 0.5 for the colour mosaic, 0.8 for the maps of the bodies, 1.5 for the 5 m tiles) | pictures; what the conversion changed is measured and recorded (the colour mosaic: a mean error of 0.96 on a scale of 255) |
+| JPEG pictures | the JPEG file is **transcoded** losslessly and comes back byte for byte | they are lossy already |
+| FITS images (the planet images of the Hubble OPAL programme, 32-bit floating point) | **lossless**: the file is rebuilt byte for byte, its header is kept in the set | calibrated measurements |
+| kernels, catalogues, object tables, saved games, caches | unchanged | they are no images |
+
+A raster too big to be converted in memory is cut into 2 x 2 parts (north-west, north-east, south-west, south-east) again and
+again, in a regular grid, until every part fits: the estimated memory of encoding and decoding it, with the other workers running at
+the same time, stays within 32 GB (`--budget-gb`), and a decoded part is at most 32 MiB because the game decodes whole parts
+(the elevation model is 32 x 32 parts, the infrared mosaics 64 x 64). The parts cover the raster completely and exactly, and
+`index.json`, written last, says `complete` and records the source it was made from (its name and size: the SHA-256 of the download is in `data/MANIFEST.tsv`, which has a line for every set too), the kind and quality, the georeferencing,
+the no-data value and the proof. **A set that is not complete is never read, and the original is deleted only after the proof:** every part is decoded and compared with
+its source; a lossless set is then read back through the reader of the game and compared sample for sample with the original (a lossy one is
+judged by its error); a JPEG is restored byte for byte and a FITS file rebuilt byte for byte, from the header that the set keeps. What cannot be stored exactly keeps its original, and
+`convert-data` says why (`kept`, which is no failure and no exit code). That is the case for a palette, transparency-keyed or less than 8 bit PNG that is a data raster (reading it as pictures
+would replace its values with colours), and for a GeoTIFF that is placed by a model transformation (a set would not know where it lies); a GeoTIFF is stored with its scale and tie point,
+which is what the game uses, not with its projection keys, and `convert-data` is meant for the equirectangular rasters of the table. A set is never made over a complete set that was made from another file, and an original that changed while its set was being proven is not deleted (both are reported as `failed` and the original stays).
+
+The colour mosaic and the 5 m imagery are pictures, and stored lossy although the game derives the albedo, the surface class and, through them, an estimate of the thermal inertia from their
+brightness (the THEMIS infrared maps that the thermal model also reads are lossless): the error is far below what those estimates tell apart (a mean error of 0.96 on a scale of 255
+for the colour mosaic), and a lossless set would be roughly three to five times as big and need every original fetched again. That is a decision, kept in one place (`policy` in `src/convert.rs`, the colour mosaic
+is `PICTURE_RUNTIME`, and `jxl::DEFAULT_DISTANCE` for the CTX chunks, or `MARS_JXL_DISTANCE` when they are made).
+
+`marsrover convert-data [--list] [--keep-source] [--budget-gb N] [--jobs N] [PATTERN...]` (`make convert`) does this for the data folder; it
+can be interrupted and run again, `--list` says what it would do and `--keep-source` keeps the originals. The game, `marsrover check-data`, the global map cache and
+`tools/fetch_data.py` all count a complete set as the file itself, **so deleting the original never causes a new download**. The game reads a set by
+decoding only the parts a window of the map touches (a cache keeps the recent ones); a place near a pole needs the parts of every
+longitude, so loading it takes about two and a half times as long as it did from the original TIFF (12 to 24 s at the poles), while a place such as Gale (2 s) loads faster than from the TIFF (17 s).
+
+**5 m CTX imagery is fetched in the background while you play.** The whole mosaic is 5.7 terapixels (several terabytes), so the
+game works with one 4 x 4 degree tile at a time. The start screen says whether the tile you start in is on this computer; if not, a
+screen says "downloading data..." (about 1.8 GB, 4 to 30 minutes) and the game begins when the tile is ready (Esc stops
+waiting, the download goes on). Afterwards the game looks ahead: when the rover is within 8 km of a tile that is missing
+(up to 25 km when it drives fast) the tile is asked for, the tile under the rover before the others, and it is downloaded,
+unpacked and converted in background threads, so the controls, the clocks and the delayed telemetry never wait for it. The toast and
+the SYSTEM page (F6, "5 m CTX imagery and other map data") say what each tile is doing: `downloading 612 / 1894 MB`, `unpacking the mosaic`,
+`converting to JPEG XL 240 / 577`, `ready`, or `failed: ... asks again in 10 min`.
+
+What a tile goes through, and what the game sees of it:
+
+1. The zip is downloaded (a partial download is kept and resumed with a range request, a whole one is not fetched again) and the
+   mosaic is unpacked, a stage at a time, by one program at a time (an operating-system lock on a file in `data/_work`, which a
+   program that dies gives up by itself).
+2. The mosaic is converted to lossy JPEG XL chunks of 2048 x 2048 pixels (distance 1.5) and a small overview. The memory the
+   converter needs is estimated before it starts (a few hundred MB per worker, far below the 32 GB budget of the other conversions).
+   Every chunk is decoded again and compared with what was encoded; a chunk that does not come back as it was made fails the
+   conversion, nothing of it is kept, and the tile is tried again later (the zip that was fetched is kept for that). `tile.json` in the tile's folder records what was checked and the memory used.
+3. Only then does the folder appear in `data/ctx/`, whole and in one step, and the zip and the unpacked mosaic are deleted. The renderer and the
+   simulation never see a tile that is partly written, and until it is ready the ground is the 232 m colour map with procedural detail.
+4. The running game takes the tile in without a restart, the commands in flight, the clocks and the telemetry untouched: the
+   ground is built again in the background (about 3 s) and put in use when it is ready, with the terrain, camera and map caches
+   refreshed. **The imagery decides the surface class, the albedo, the thermal inertia and the rocks, so it is not a purely visual change:** a
+   tile that arrives while you drive counts for nothing within 50 m of where the rover was when it was taken in, and fully from 150 m on, so the ground under
+   and around the rover stays what it was (no jump, no new slope, no collision, no lost rover) and what lies farther on is the finer one.
+   A tile is only taken in when it is within 30 km of the rover; a farther one waits until you come near. If the rover has driven
+   away from the place the ground was built for, the ground is built again for where it is now (at most three times).
+
+Crossing a border again and again asks for the tile once (one job serves every crossing); a failed download is asked for again 10
+minutes later (the page says when); several tiles can be queued, the one under the rover jumps the queue, and the others
+are fetched one at a time in no fixed order. A game that is paused takes nothing in, and the clocks stand still. Leaving a game, saving or
+loading it does not touch a download (the job belongs to the store, not to the game: loading a game that starts on a tile that
+is being fetched waits for the same job); closing the game stops a download or conversion that is running (the partial download is kept and
+resumed later, a half-made tile is removed) and the next start removes the scratch files a killed program left. With `MARS_OFFLINE=1` (or when
+the download is impossible) nothing is asked for: the game says once that the tile is not here, plays on with the 232 m colour map, and still finds a tile that
+another program puts into `data/ctx/`. The real tiles of the Murray Lab were registered one by one, so the images do not line up
+perfectly across a tile border (a few pixels, measured on six borders of this computer's data): that is the data, not the game.
+
+To fetch tiles ahead of time: `marsrover ctx-fetch presets` (the tiles of the first 14 places of the New game list, the classic ones),
+`marsrover ctx-fetch all-places` (the tiles of every place of the list: 41 tiles, about 13 GB when converted) or `marsrover ctx-fetch E136_N-08 ...`;
 tiles downloaded by hand are imported with `marsrover ctx-import ZIP...`.
 
 Below the resolution of the maps (a few metres) the terrain is invented: rocks, sand ripples, pebbles and small craters
@@ -415,27 +999,62 @@ current already), `marsrover prepare-overview --rebuild` makes it again even the
   orbits as sunlit spheres (the equatorial one, 400 km up, is in Mars' shadow for about a third of every orbit and never above the horizon
   beyond about 26 degrees of latitude; the polar one is a two-body ellipse at the critical inclination), drawn only against a dark sky. The camera exposure looks at the sky as well as the ground, so a sunset or a
   dust storm is dim instead of blown out.
+* Bodies up close (`bodies`, `globe`, `sky`, `game`): `astro` places the Sun, the planets, the Moon, Phobos, Deimos and, when their kernels are there, the larger
+  moons of Jupiter and Saturn; `sky::SkyModel::resolved` picks the bodies that the camera magnifies to a disc (a radius of 0.9 pixel or more, a body that is lit and has
+  a map); `globe::paint` casts a ray at each pixel against the triaxial ellipsoid of the body, turned as the IAU 2009 elements say, lit by the Sun (Lommel-Seeliger for a body without
+  air, Minnaert for one with it) and covered with the map of the band of the camera (Saturn's rings with their shadows, the Sun with limb darkening); the thermal camera gets
+  temperatures from `globe::paint_thermal` instead. `bodies::Library` reads `bodies.json` and the maps in a thread, so a map that is not loaded yet shows the body in its mean colour.
+  The exposure follows the body at the middle of the picture (a spot meter, blended in by the size of the body in pixels), because a planet is a thousand times brighter than the night around it;
+  a body that the ground hides (a Sun behind a ridge, a moon below the horizon of the terrain) sets neither the exposure nor the range of the thermal camera.
+  The sky turns 0.004 degree a second, so at a field of 0.01 degree the model of the sky is placed again for the moment of the picture (`Game::retime_sky`, at most `fov / 5` seconds old,
+  5 s at the widest views) and `Game::follow_body` aims the camera at the tracked body at every update, until a hand turns the camera or the body sets (a moon of Mars in the shadow of Mars is followed through it: `SkyModel::moon_in_shadow`). None of this touches the simulation,
+  the clocks, the commands or the delays. Tests: `src/bodies.rs`, `src/globe.rs`, `src/sky.rs` and `src/game/sky_flow.rs` (a body followed for five minutes, a body that sets, Phobos followed through an eclipse, Earth at 0.01 degree in four bands,
+  Jupiter, Saturn's rings), `src/render.rs` (a hidden body does not set the exposure), and the `selftest` step that points at every body above the horizon.
 * Environment: pressure from altitude and season, a 1-D soil heat model for ground and air temperature, dust opacity with
   seasonal storms, wind, cosmic radiation and rare solar particle events, composition, light level, clouds.
 * RTG: plutonium-238 has a half-life of 87.7 years (the commonly quoted "about 82" is a rounder figure from the
   older literature); the level starts at 100 % and is shown with seven decimals.
 * Saves are folders `saves/slotN/` (`meta.txt` is readable, `state.bin` is checksummed, `save.lock` keeps two running programs from writing one slot at the same time); `saves/prefs.txt` keeps units, picture settings, chart scales and the randomness, radio level and climb ability that the New game form starts with.
+* 5 m imagery that arrives while you drive: the game owns a *view* of the tiles (`ctx::TileSet`): a ground is built from the tiles the running game
+  has taken in, not from whatever is in the folder, so a tile that another thread or program finishes never changes a ground that is already
+  built. `take_in` adds the tiles that are ready and within 30 km, and remembers where the rover was; the terrain blends such a tile in by distance
+  from that place (nothing within 50 m, all of it from 150 m), because the imagery sets the surface class, the albedo, the thermal inertia, the
+  rocks and the dunes. `Game::manage_rebase` builds the new ground in the background and puts it in use only when the rover is still near the place it was
+  built for. The store's jobs (`ensure`, `ensure_first`, `prioritize`) are shared by every caller, one download and conversion at a time process-wide, with the
+  tile under the rover first. Tests: `src/game/ctx_flow.rs` plays the real game loop against a download fixture (cached tile, arrival while driving, a standing
+  rover, failure and retry, slow conversion, offline, back and forth, a four-tile junction, the antimeridian, pause, leaving / saving / loading, quitting in
+  each stage, the guard that rebuilds the ground, a rebuild that fails and is asked for again) and against the real data of this computer where it is there (`real_tiles_...`; the tile of Meridiani Planum is read through the store in `src/ctx.rs`).
+* The data sets: a raster stored as JPEG XL is a folder of parts (`NAME.jxlset/`, see Data); `geo::GeoRaster` reads either the GeoTIFF or the set
+  (a complete set is preferred), `mosaic::Mosaic` decodes the parts a window needs with a cache that holds at least one row of parts (so a window that wraps round
+  the planet at a pole decodes each part once), and `convert` makes and proves the sets.
+* Known limits, written down so that nobody takes them for bugs (none of them touches the pace of the game, the light-time delays or the simulation):
+  * The real CTX tiles were registered one by one: a few pixels of seam at a border are in the data, and the sampler's bilinear taps stop at the edge of a tile (a sub-pixel effect). Where a tile begins, the texture changes with it.
+  * The time a ground takes to build is estimated for a rover that drives at the speed of the clock. A blackout (which skips the clock) or a very long build can take the rover farther than that:
+    the ground is then built again for where it is, three times at most, and the next one is put in use whatever it is.
+  * A saved game does not keep where the rover stood when a tile arrived (the save format has no field for it): a game loaded after a tile arrived is built with that tile and counts it fully.
+  * A tile is ready when its overview is there; its folder only ever appears whole (by a rename), so an interruption cannot leave one without. A chunk that someone deletes by hand is not repaired by the game
+    (a chunk that cannot be decoded is tried again after 60 s, and fails again): delete the folder of the tile, and it is fetched again.
+  * The read-back that proves a lossless set runs on all the cores whatever `--jobs` says; the memory it holds is at most one part of 32 MiB per core.
+  * Bodies: the maps are single snapshots, only the Earth's thermal map is measured, the librations of the moons and the periodic terms of the IAU rotation models are left out, the moons of Jupiter and Saturn
+    are lit by the Sun without the eclipses of their planet or of each other, the Milky Way is not hidden behind a disc, a planet is not seen in a bright daytime sky, small bodies are not included, and a relay orbiter
+    that goes into the shadow of Mars while the camera follows it ends the tracking ("has set"); only Phobos and Deimos are followed through it.
+  * `make bodies` needs Python 3 with numpy, OpenCV, Pillow and SciPy; with all the maps loaded the game holds about 275 MB more.
 
 ## Source layout
 
 | Module | Contents |
 |---|---|
 | `app`, `runner`, `cli`, `screens`, `ui`, `gfx`, `gl`, `audio` | the program without SDL, the SDL window and loop, command line, menu/setup/help/saves screens, widgets, software canvas, OpenGL presentation, procedural sound |
-| `game`, `pages`, `panels`, `charts`, `mappage`, `mapview`, `prefs`, `units` | the console pages, charts (linear and log axes), maps, settings and display units |
+| `game`, `pages`, `panels`, `charts`, `mappage`, `mapview`, `prefs`, `units`, `autocam` | the console pages, charts (linear and log axes), maps, settings and display units, the auto camera |
 | `sim`, `rover`, `recover`, `comms`, `telemetry`, `save`, `chaos`, `radio`, `setup`, `session` | simulation, machine (climb limits, the reductor gear), the recover planner, radio links (three paths), sensor channels, saved games, randomness level, radio level, start form, loading job |
-| `astro`, `spk`, `clock`, `env`, `world`, `sky`, `stars`, `objects` | ephemeris and geometry, environment model, sky, stars, human objects |
+| `astro`, `spk`, `clock`, `env`, `world`, `sky`, `stars`, `objects`, `bodies`, `globe` | ephemeris and geometry, environment model, sky, stars, human objects, the maps of the bodies of the sky and their painting as lit globes |
 | `render`, `terrain`, `ground`, `region`, `rayobj`, `fx`, `dev` | 3D renderer, terrain clipmap, ground model, map windows, object ray casting, TV effect, development pictures |
-| `geo`, `tiff`, `ctx`, `jxl`, `overview` | reading the big GeoTIFFs, the on-demand CTX store, JPEG XL tools, global map cache |
+| `geo`, `tiff`, `mosaic`, `convert`, `ctx`, `jxl`, `overview` | reading the big rasters (GeoTIFF, or the JPEG XL set that replaces it), the JPEG XL sets and their converter (`convert-data`), the CTX store with its background download, conversion and arrival of tiles, JPEG XL tools, global map cache |
 
 `make test` runs the unit and integration tests through `tools/test_report.py`, which ends with a summary: how many passed, failed,
 were ignored or filtered out, how many of the passes really checked something, and how many skipped themselves (a `SKIP` line) because a
 prerequisite is missing (the data, `cjxl` / `djxl`, `curl`), counted by reason. Plain `cargo test` hides that, a test that skips still
-passes. A computer without the 63 GB, and the CI workflow, run everything that needs no data; `make test-real-data` is the gate for a
+passes. A computer without the data and the JPEG XL tools runs everything that needs neither; `make test-real-data` is the gate for a
 computer that has everything (`check-data --all`, then the same run with `--strict`, which fails when any test had to skip).
 `make selftest` drives the real data through the screens listed above (not the loading and rover-lost screens).
 
@@ -463,10 +1082,15 @@ you redistribute anything.
 | AT-HYG v4.0 star catalogue | CC BY-SA 4.0 (share-alike) | astronexus/athyg; from Hipparcos and Tycho-2 (ESA), Gaia DR3 (ESA/Gaia/DPAC), Yale Bright Star Catalogue, Gliese-Jahreiss |
 | Global CTX mosaic V01, 5 m tiles (on demand) | no licence text found on the publisher's pages; the images are NASA MRO CTX data: cite and acknowledge, fetch one tile at a time | Dickson et al. (2024), *Earth and Space Science*, doi:10.1029/2024EA003555; Caltech Murray Lab; MRO CTX: Malin Space Science Systems, NASA/JPL |
 | Human objects and rover traverses (azmth.space) | CC BY 4.0 (every file carries its own `license` and `citation` fields) | "azmth.space Mars mission catalogue", https://azmth.space/mars/data; data from NASA/JPL-Caltech (MMGIS, PDS Imaging Node), Washington University Analyst's Notebook, CNSA / GRAS (Zhurong, CC BY 4.0) |
+| NAIF SPICE kernels `jup365.bsp` and `sat441.bsp` (the moons of Jupiter and of Saturn) | the same NAIF rules as the other kernels | NASA/JPL NAIF |
+| Pictures of the Sun, Earth, Moon, Venus and Deimos: NASA SDO (HMI and AIA), Suomi NPP VIIRS by NASA GIBS, Blue Marble Next Generation, LRO WAC colour map (NASA SVS), Pioneer Venus Orbiter, NASA 3D Resources | NASA content is generally not subject to copyright in the United States; educational and informational use, computer simulations included, is allowed, NASA is to be acknowledged and no endorsement implied ([NASA media usage guidelines](https://www.nasa.gov/nasa-brand-center/images-and-media/)) | NASA/SDO and the AIA, EVE and HMI science teams; "We acknowledge the use of imagery provided by services from NASA's Global Imagery Browse Services (GIBS), part of NASA's Earth Science Data and Information System (ESDIS)"; NASA Earth Observatory (Blue Marble); NASA/GSFC/Arizona State University (LRO); NASA/Ames (Pioneer Venus) |
+| Maps of Mercury, the Moon (LOLA albedo), Phobos, Io, Europa, Ganymede, Callisto and Titan (USGS Astropedia): MESSENGER MDIS colour mosaic, Viking mosaic with the DLR control, Voyager and Galileo mosaics, Cassini ISS mosaic | public domain (USGS-authored data; [USGS copyrights and credits](https://www.usgs.gov/information-policies-and-instructions/copyrights-and-credits)); USGS asks for credit | USGS Astrogeology Science Center; NASA/JPL-Caltech; MESSENGER: NASA/Johns Hopkins University Applied Physics Laboratory/Carnegie Institution of Washington; Cassini ISS: NASA/JPL/Space Science Institute; Phobos: DLR |
+| Hubble OPAL global maps of Jupiter, Saturn, Uranus and Neptune (STScI/MAST) | public archive data; the programme asks for an acknowledgement | "This work used data acquired from the NASA/ESA HST Space Telescope, associated with OPAL program (PI: Simon, GO13937), and archived by the Space Telescope Science Institute, which is operated by the Association of Universities for Research in Astronomy, Inc., under NASA contract NAS 5-26555. All maps are available at http://dx.doi.org/10.17909/T9G593."; Simon et al. (2015), *ApJ* 812, 55; Wong et al. (2020), *ApJS* 247, 58 |
 | Fonts (the only data inside the source) | public domain ("Public domain font. Share and enjoy.") | X11 misc-fixed 6x13 and 10x20 bitmap fonts, compiled into `src/font_data.rs` by `tools/gen_font.py` |
 
 Everything else (sounds, terrain detail below the map resolution, the sky and the pictures) is generated by the program. The files the
-game builds from the data (`overview/overview_v1.bin`, the star caches and `milkyway_4k.png` in `sky/`, the JPEG XL tiles in `ctx/`)
+game builds from the data (`overview/overview_v1.bin`, the star caches and the 4k Milky Way picture in `sky/`) and every `*.jxlset` folder
+(the JPEG XL sets that replace the GeoTIFF, PNG, JPEG, FITS and OpenEXR files, the JPEG XL tiles in `ctx/`)
 are adaptations and keep the terms of their sources, share-alike included; they live in the git-ignored `data/` and must
 not be committed. When you share screenshots, credit the agencies and projects above (for example "azmth.space" and
 NASA/JPL), and respect the share-alike terms of the CC BY-SA sources.

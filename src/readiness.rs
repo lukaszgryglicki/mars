@@ -27,6 +27,9 @@ const ITEMS: &[Item] = &[
     Item { what: "stars", files: &[STARS_FILE, CATALOG_CSV], gb: 0.2, without: Some("the night sky is plain") },
     Item { what: "Milky Way", files: &[MILKYWAY_FILE, MILKYWAY_EXR], gb: 0.4, without: Some("the night sky has no Milky Way") },
     Item { what: "human objects", files: &["objects/mars-sites.json"], gb: 0.004, without: Some("no landers, rovers or traverses to see and drive to (F7)") },
+    Item { what: "moons of Jupiter", files: &["spice/jup365.bsp"], gb: 1.14, without: Some("Io, Europa, Ganymede and Callisto are not in the sky") },
+    Item { what: "moons of Saturn", files: &["spice/sat441.bsp"], gb: 0.66, without: Some("Titan is not in the sky") },
+    Item { what: "faces of the bodies", files: &["bodies/maps/bodies.json"], gb: 2.5, without: Some("the Sun, the planets and the moons are plain discs at the highest zoom (`make data` fetches the pictures, `make bodies` makes the maps)") },
 ];
 
 /// What the check found.
@@ -162,7 +165,7 @@ mod tests {
         put(&dir, STARS_FILE);
         assert!(check(&dir, &tools).text.contains("ok       stars"));
         // everything, and then a tool that is not there
-        for f in [MDIM_FILE, THEMIS_DAY_FILE, THEMIS_NIGHT_FILE, MILKYWAY_FILE, "objects/mars-sites.json"] {
+        for f in [MDIM_FILE, THEMIS_DAY_FILE, THEMIS_NIGHT_FILE, MILKYWAY_FILE, "objects/mars-sites.json", "spice/jup365.bsp", "spice/sat441.bsp", "bodies/maps/bodies.json"] {
             put(&dir, f);
         }
         let r = check(&dir, &tools);
@@ -181,9 +184,11 @@ mod tests {
         std::fs::write(dir.join(DEM_FILE), b"").unwrap();
         let r = check(&dir, &|_: &str| None);
         assert!(r.text.contains("MISSING  elevation model"), "{}", r.text);
-        // the whole data set that the program reads is about 63 GB, as the README says
+        // the whole data set is about 67 GB, as the README says, 63 GB of it what the game cannot do well without
         let all: f64 = ITEMS.iter().map(|i| i.gb).sum();
-        assert!((62.0..64.0).contains(&all), "{}", all);
+        assert!((66.0..68.0).contains(&all), "{}", all);
+        let game: f64 = ITEMS.iter().filter(|i| !i.files[0].starts_with("bodies/") && !i.files[0].contains("jup365") && !i.files[0].contains("sat441")).map(|i| i.gb).sum();
+        assert!((62.0..64.0).contains(&game), "{}", game);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

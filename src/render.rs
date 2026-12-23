@@ -3,7 +3,9 @@
 //! radar and lidar cameras, the false-colour multispectrum and triple thermal pictures, and the 3D views of the elevation and
 //! slope maps. Sky, clouds, stars, Phobos and Deimos come from `sky`, human-made objects from their part lists.
 
+use crate::bodies::{Band, Library};
 use crate::env::{thermal_solve, Env, ThermalParams};
+use crate::globe;
 use crate::mapview::{local_elevation_colour, slope_colour};
 use crate::objects::{Material, Part};
 use crate::rayobj;
@@ -234,6 +236,9 @@ pub struct Scene<'a> {
     pub cloud_shift: (f64, f64),
     /// The relay orbiters when they are in view and lit; the sky model is too old for them by the time they have moved.
     pub relay: Vec<Point>,
+    /// The maps of the Sun, the planets and their moons: with them, a body that the camera magnifies into a disc shows its
+    /// surface; without them (`None`) it stays the plain disc or point of light of the sky model.
+    pub bodies: Option<&'a Library>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -392,6 +397,18 @@ impl GGeo {
             }
             da *= 1.12;
         }
+    }
+
+    /// Whether the sky is what a direction looks at in the ground grid `g` made for a camera that looks towards `yaw` (the
+    /// grid cell that holds it is not ground).
+    fn sees_sky(&self, g: &[GPix], yaw: f64, dir: V3) -> bool {
+        let az = wrap_pi(dir.x.atan2(dir.y) - yaw);
+        let el = dir.z.clamp(-1.0, 1.0).asin();
+        let x = ((az - self.a_lo) / self.da - 0.5).round() as i64;
+        // above and below the grid the nearest row stands in (see `Frame::lookup`)
+        let y = (((self.e_hi - el) / self.da - 0.5).round() as i64).clamp(0, self.gh as i64 - 1);
+        let x = if self.full { x.rem_euclid(self.gw as i64) } else { x };
+        x < 0 || x >= self.gw as i64 || g[x as usize * self.gh + y as usize].depth < 0.0
     }
 }
 
@@ -558,6 +575,12 @@ struct Frame<'a> {
     geo: &'a GGeo,
     g: &'a [GPix],
     bodies: &'a [Rgb],
+    /// The thermal camera's picture of the discs of the bodies: temperature, and what the day and the night side show, in K;
+    /// empty when there is none (a pixel with 0 K is no body).
+    tbodies: &'a [[f32; 3]],
+    /// The temperatures (K) that the thermal camera's display runs from and to: the range of the ground of Mars, or that of the
+    /// body that it is pointed at.
+    t_range: (f32, f32),
     vis: &'a [Visible],
     beta: f64,
     stars_on: bool,
@@ -864,8 +887,12 @@ impl Frame<'_> {
 
     /// A temperature as a brightness from 0 to 1 over the display range of the thermal camera.
     fn thermal_level(&self, t: f32) -> f32 {
-        let lut = self.scene.thermal;
-        ((t - lut.t_lo) / (lut.t_hi - lut.t_lo)).clamp(0.0, 1.0)
+        ((t - self.t_range.0) / (self.t_range.1 - self.t_range.0)).clamp(0.0, 1.0)
+    }
+
+    /// What the thermal camera sees of a body at a pixel (see `tbodies`), if there is one.
+    fn thermal_body(&self, idx: usize) -> Option<[f32; 3]> {
+        self.tbodies.get(idx).copied().filter(|b| b[0] > 0.0)
     }
 
     /// The daytime and the night-time infrared brightness (0 to 1, as the map layers show it) that the orbiter THEMIS
@@ -927,8 +954,11 @@ impl Frame<'_> {
 
     fn sky_value(&self, dir: V3, idx: usize) -> [f32; 3] {
         match self.set.mode {
-            CamMode::Thermal => [self.thermal_sky(dir), 0.0, 0.0],
-            CamMode::ThermalTriple => [self.thermal_level(self.thermal_sky(dir)), 0.0, 0.0],
+            CamMode::Thermal => [self.thermal_body(idx).map_or_else(|| self.thermal_sky(dir), |b| b[0]), 0.0, 0.0],
+            CamMode::ThermalTriple => match self.thermal_body(idx) {
+                Some(b) => [self.thermal_level(b[0]), self.thermal_level(b[1]), self.thermal_level(b[2])],
+                None => [self.thermal_level(self.thermal_sky(dir)), 0.0, 0.0],
+            },
             CamMode::Elevation3d | CamMode::Slope3d => analysis_sky(dir),
             CamMode::Radar | CamMode::Lidar => [0.0, 0.0, -1.0],
             _ => self.sky_pixel(dir, idx),
@@ -953,10 +983,7 @@ impl Frame<'_> {
                 let y = tone(lum(v) * g);
                 [y * 0.72, y * 0.58, y]
             }
-            CamMode::Thermal => {
-                let lut = self.scene.thermal;
-                ironbow((v[0] - lut.t_lo) / (lut.t_hi - lut.t_lo))
-            }
+            CamMode::Thermal => ironbow((v[0] - self.t_range.0) / (self.t_range.1 - self.t_range.0)),
             CamMode::Radar => {
                 // speckle, then a logarithmic amber display
                 let mut sp = 0.0f32;
@@ -1101,6 +1128,16 @@ impl Frame<'_> {
     }
 }
 
+/// The band of the maps of the bodies that a camera sees them in: the near infrared, the ultraviolet, or the visible light
+/// (also for the low-light camera and the temperature cameras, which have no map of their own).
+fn band_of(mode: CamMode) -> Band {
+    match mode {
+        CamMode::Nir => Band::Nir,
+        CamMode::Uv => Band::Uv,
+        _ => Band::Vis,
+    }
+}
+
 fn haze_beta(env: &Env, mode: CamMode) -> f64 {
     let mut beta = env.tau as f64 / 11_000.0;
     let c = &env.clouds;
@@ -1146,17 +1183,54 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
     });
     let elev = if set.mode == CamMode::Elevation3d { elevation_range(&g) } else { (0.0, 1.0) };
 
+    // the bodies that the camera magnifies into discs with a face (see `globe.rs`); the others stay points of light
+    let lib = scene.bodies.filter(|_| set.mode.is_light() || matches!(set.mode, CamMode::Thermal | CamMode::ThermalTriple));
+    let resolved = lib.map(|l| sky.resolved(&proj, l)).unwrap_or_default();
+    // a body that the ground hides (the Sun behind a ridge, a moon that has not risen) is not in the picture: the exposure and
+    // the range of the thermal camera do not follow what the picture does not show
+    let seen: Vec<_> = resolved.iter().copied().filter(|b| geo.sees_sky(&g, cam.yaw, b.dir)).collect();
+    // spot metering: the exposure follows the body that the camera is pointed at, which is a thousand times brighter than the
+    // night around it and has to be photographed as it is
+    let metered;
+    let set = match lib.filter(|_| set.mode.is_light()).and_then(|l| sky.spot(&seen, &proj, l, band_of(set.mode))) {
+        Some((spot, weight)) => {
+            metered = Settings { gain: (set.gain.max(1e-30).ln() * (1.0 - weight) + spot.ln() * weight).exp(), ..*set };
+            &metered
+        }
+        None => set,
+    };
+
     // stars, planets, moons and the Sun
     let mut bodies = vec![[0.0f32; 3]; if set.mode.is_light() { w * h } else { 0 }];
     let night = sky.sun_el < (-3.0f32).to_radians();
     if set.mode.is_light() {
         let cap = if set.mode == CamMode::LowLight { 9.0 } else { 7.8 };
-        sky.draw_bodies(&mut bodies, &proj, if night || sky.lux_total < 400.0 { scene.stars } else { None }, set.gain, cap, &scene.relay);
+        sky.draw_bodies_with(&mut bodies, &proj, if night || sky.lux_total < 400.0 { scene.stars } else { None }, set.gain, cap, &scene.relay, &resolved);
     } else {
         bodies.clear();
     }
     if bodies.is_empty() {
         bodies = vec![[0.0f32; 3]; w * h];
+    }
+    // the discs, painted in the maps of each band that the picture is made in
+    let mut by_band: Vec<(Band, Vec<Rgb>)> = Vec::new();
+    if let (Some(l), true) = (lib, set.mode.is_light() && !resolved.is_empty()) {
+        for band in if set.mode == CamMode::Multispectrum { vec![Band::Nir, Band::Vis, Band::Uv] } else { vec![band_of(set.mode)] } {
+            let mut buf = bodies.clone();
+            sky.paint_globes(&mut buf, &proj, &resolved, l, band);
+            by_band.push((band, buf));
+        }
+    }
+    // and for the thermal camera: temperatures, shown over the range of the body that it is pointed at
+    let mut tbodies: Vec<[f32; 3]> = Vec::new();
+    let mut t_range = (scene.thermal.t_lo, scene.thermal.t_hi);
+    if let (Some(l), true) = (lib, matches!(set.mode, CamMode::Thermal | CamMode::ThermalTriple) && !resolved.is_empty()) {
+        tbodies = vec![[0.0f32; 3]; w * h];
+        sky.paint_thermal_globes(&mut tbodies, &proj, &resolved, l);
+        if let Some((g, weight)) = globe::subject(&seen, &proj, l) {
+            let (lo, hi) = globe::thermal_range(g);
+            t_range = (lerp(t_range.0, lo, weight), lerp(t_range.1, hi, weight));
+        }
     }
 
     // objects in view
@@ -1189,7 +1263,9 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
             proj: &proj,
             geo: &geo,
             g: &g,
-            bodies: &bodies,
+            bodies: by_band.iter().find(|(b, _)| *b == band_of(s.mode)).map_or(&bodies[..], |(_, v)| &v[..]),
+            tbodies: &tbodies,
+            t_range,
             vis: &vis,
             beta: haze_beta(scene.env, s.mode),
             stars_on: night && scene.stars.is_some() && s.mode.is_light(),
@@ -1378,9 +1454,17 @@ pub(crate) mod tests {
         /// up and `fov` degrees wide, with each `(parts, north)` standing on the ground `north` metres from the origin.
         pub(crate) fn picture(&self, things: &[(&[Part], f64)], eye: f64, pitch: f64, fov: f64) -> Image {
             let objects: Vec<ObjInst> = things.iter().map(|&(parts, y)| ObjInst { parts, x: 0.0, y, z: self.terrain.height(0.0, y) as f64, heading: 0.0, dust: 0.0, warm: false }).collect();
-            let scene = Scene { terrain: &self.terrain, sky: &self.sky, stars: None, milky: None, objects: &objects, env: &self.env, thermal: &self.thermal, cloud_shift: (0.0, 0.0), relay: vec![] };
+            let scene = Scene { terrain: &self.terrain, sky: &self.sky, stars: None, milky: None, objects: &objects, env: &self.env, thermal: &self.thermal, cloud_shift: (0.0, 0.0), relay: vec![], bodies: None };
             let cam = Camera { x: 0.0, y: 0.0, z: self.terrain.height(0.0, 0.0) as f64 + eye, yaw: 0.0, pitch: pitch * DEG, fov: fov * DEG };
             render(&scene, &cam, &Settings { w: 640, h: 336, mode: CamMode::Elevation3d, gain: 1.0, frame: 1, max_range: 80_000.0 })
+        }
+
+        /// A picture (640 by 336) in `mode` from 2 m above the ground at the origin, the camera `yaw` and `pitch` degrees
+        /// from the north and the horizon and `fov` degrees wide, with the discs of the bodies of `lib` (if any).
+        fn photograph(&self, lib: Option<&Library>, mode: CamMode, (yaw, pitch, fov): (f64, f64, f64)) -> Image {
+            let scene = Scene { terrain: &self.terrain, sky: &self.sky, stars: None, milky: None, objects: &[], env: &self.env, thermal: &self.thermal, cloud_shift: (0.0, 0.0), relay: vec![], bodies: lib };
+            let cam = Camera { x: 0.0, y: 0.0, z: self.terrain.height(0.0, 0.0) as f64 + 2.0, yaw: yaw * DEG, pitch: pitch * DEG, fov: fov * DEG };
+            render(&scene, &cam, &Settings { w: 640, h: 336, mode, gain: 1.0, frame: 1, max_range: 80_000.0 })
         }
     }
 
@@ -1450,6 +1534,28 @@ pub(crate) mod tests {
             } else {
                 assert!(seen.is_empty(), "eye {} m: a wall of {} m at {} m is hidden by the curved ground, yet {} pixels of it are drawn", eye, height, north, seen.len());
             }
+        }
+    }
+
+    #[test]
+    fn a_body_that_the_ground_hides_does_not_set_the_exposure_or_the_thermal_range_of_the_picture() {
+        use crate::bodies::{Body, Map, Meta};
+        // the Sun is 30 degrees up in the east of the fixture; a rise of 80 m, 100 m east of the camera, is 38 degrees up
+        let hidden = Lookout::new(|x, _| if x > 100.0 { 80.0 } else { 0.0 });
+        let open = Lookout::new(|_, _| 0.0);
+        let meta = Meta { file: String::new(), rmax: 2.0, kmin: 0.0, kmax: 1.0, mean: [1.0; 3], k: None, real: true };
+        let sun = Library::from_maps(vec![(Body::Sun, Band::Vis, meta, Map::new(2, 1, 1, vec![128, 128], true, 2.0, 0.0))]);
+        // two degrees wide, the Sun is a disc of 50 pixels in the middle of the picture
+        let aim = (90.0, 30.0, 2.0);
+        for mode in [CamMode::Visible, CamMode::Thermal] {
+            let plain = hidden.photograph(None, mode, aim);
+            let with = hidden.photograph(Some(&sun), mode, aim);
+            let seen = changed(&with, &plain);
+            assert!(seen.is_empty(), "{:?}: the Sun behind the rise changes {} pixels of the picture of the rise", mode, seen.len());
+            // the same Sun in the open sky is photographed as itself, and that is another picture
+            let free = open.photograph(None, mode, aim);
+            let shown = open.photograph(Some(&sun), mode, aim);
+            assert!(changed(&shown, &free).len() > 1000, "{:?}: the Sun in the open sky changes the picture", mode);
         }
     }
 }

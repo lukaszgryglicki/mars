@@ -16,8 +16,8 @@ pub const THEMIS_NIGHT_FILE: &str = "imagery/Mars_MO_THEMIS-IR-Night_mosaic_60N6
 
 /// Where the rows of the raster come from.
 enum Source {
-    Tiff(Tiff),
-    Mosaic(Mosaic),
+    Tiff(Box<Tiff>),
+    Mosaic(Box<Mosaic>),
 }
 
 impl Source {
@@ -92,14 +92,14 @@ impl GeoRaster {
         let (width, height, bits, sample_format) = (tiff.width, tiff.height, tiff.bits, tiff.sample_format);
         let (samples, little) = (tiff.samples as usize, tiff.is_little_endian());
         let (nodata, scale, tie) = (tiff.nodata, tiff.pixel_scale, tiff.tiepoint);
-        GeoRaster::new(Source::Tiff(tiff), (width, height, bits, sample_format, samples, little), nodata, scale, tie, clon)
+        GeoRaster::new(Source::Tiff(Box::new(tiff)), (width, height, bits, sample_format, samples, little), nodata, scale, tie, clon)
     }
 
     /// A raster from a set (`dir` is the folder, which must be whole).
     pub fn open_set(dir: &Path, clon: f64) -> io::Result<GeoRaster> {
         let mosaic = Mosaic::open(dir)?;
         let l = mosaic.layout().clone();
-        GeoRaster::new(Source::Mosaic(mosaic), (l.width, l.height, l.bits, l.sample_format, l.channels, true), l.nodata, l.pixel_scale, l.tiepoint, clon)
+        GeoRaster::new(Source::Mosaic(Box::new(mosaic)), (l.width, l.height, l.bits, l.sample_format, l.channels, true), l.nodata, l.pixel_scale, l.tiepoint, clon)
     }
 
     fn new(

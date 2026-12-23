@@ -1,0 +1,381 @@
+//! The sky through the running game: a body that K turned the camera to is followed while the sky turns, a camera that
+//! magnifies the sky is drawn from the sky of its own moment, and the bodies that the magnification turns into discs show
+//! their faces in the light of each camera. The real data of Gale stands in for the planet; a test without the data (the
+//! tile of Gale, the ephemeris, the maps of the bodies) prints `SKIP` and does not count.
+
+use super::tests::gale_game;
+use super::*;
+use crate::autocam::angle_between;
+use crate::bodies::{Band, Body};
+use crate::env::Surface;
+
+const LON: f64 = 137.4417;
+const LAT: f64 = -4.5895;
+
+/// The Earth is 13 to 16 degrees up in the east before dawn at Gale and the Sun is 18 degrees below the horizon.
+fn earth_before_dawn() -> f64 {
+    crate::clock::unix_from_ymdhms(2021, 3, 10, 19, 0, 0.0)
+}
+
+/// Jupiter and Saturn are 37 and 44 degrees up in the west on a night of 2020 and the Sun is 34 degrees below the horizon.
+fn giants_at_night() -> f64 {
+    crate::clock::unix_from_ymdhms(2020, 10, 15, 13, 0, 0.0)
+}
+
+fn prefs() -> Prefs {
+    Prefs { quality: 3, ..Prefs::default() }
+}
+
+/// K until the camera points at `name`; false when the body is not in the sky.
+fn point_at(g: &mut Game, name: &str) -> bool {
+    for _ in 0..40 {
+        match g.point_at_body(1) {
+            Some((n, _, _)) if n == name => return true,
+            Some(_) => {}
+            None => return false,
+        }
+    }
+    false
+}
+
+/// A game at Gale whose camera sees the sky of the moment `view` (UTC seconds): the operator sees the rover, and the sky it
+/// has, one light time ago.
+fn game_viewing(view: f64) -> Option<Game> {
+    let probe = gale_game(view)?;
+    let late = view - probe.sim.view_time();
+    if late.abs() < 1.0 {
+        return Some(probe);
+    }
+    drop(probe);
+    gale_game(view + late)
+}
+
+/// Where a sky made for this very moment puts a body (azimuth and elevation, degrees), for a rover that stands where it is.
+fn truth(g: &Game, name: &str) -> Option<(f64, f64)> {
+    let pose = g.sim.view_pose();
+    let (x, y) = g.terrain.gen.world.to_xy(pose.lon, pose.lat);
+    let ground = g.terrain.sample(x, y);
+    let site = Site { lon: pose.lon, lat: pose.lat, alt_m: ground.h as f64 };
+    let grid = g.terrain.gen.world.convergence(x, y);
+    let surf = world::surface_of(ground.albedo, ground.ti);
+    let c = world::conditions(&g.assets.astro, &g.sim.chaos, site, grid, g.sim.view_time(), &surf)?;
+    // a moon of Mars that is dark in the shadow of Mars is where it is as well
+    let dir = c.model.bodies(&[]).into_iter().find(|b| b.name == name).map(|b| b.dir).or_else(|| c.model.moon_in_shadow(name))?;
+    let (az, el) = az_el(dir);
+    Some((wrap360(az / DEG), el / DEG))
+}
+
+#[test]
+fn a_body_that_k_turned_to_stays_in_the_middle_of_a_telescope_while_the_sky_turns() {
+    let Some(mut g) = gale_game(earth_before_dawn()) else { return };
+    g.cam.fov = 0.01;
+    assert!(g.render_camera(&prefs()));
+    assert!(point_at(&mut g, "Earth"), "the Earth is up");
+    assert_eq!(g.tracking(), Some("Earth"));
+    let (start, clock0, pose0) = ((g.cam.az, g.cam.el), g.sim.view_time(), g.sim.view_pose());
+
+    // five minutes at the pace of the game: the aim never leaves the Earth by more than 5 % of a view of 0.01 degrees
+    let mut worst = 0.0f64;
+    for _ in 0..300 {
+        g.update(1.0);
+        let (az, el) = truth(&g, "Earth").expect("the Earth is still up");
+        worst = worst.max(angle_between(g.cam.az, g.cam.el, az, el));
+    }
+    assert!(worst < 0.0005, "the camera was {:.5} degrees off the Earth at worst", worst);
+    assert_eq!(g.tracking(), Some("Earth"));
+    // the sky did turn in the meantime (about 0.004 degrees a second), and the game's clocks and the rover went on as usual
+    let turned = angle_between(start.0, start.1, g.cam.az, g.cam.el);
+    assert!(turned > 1.0 && turned < 1.5, "the aim turned by {:.3} degrees", turned);
+    assert!((g.sim.view_time() - clock0 - 300.0).abs() < 0.1, "{}", g.sim.view_time() - clock0);
+    let pose = g.sim.view_pose();
+    assert_eq!((pose.lon, pose.lat), (pose0.lon, pose0.lat), "the rover stood still");
+
+    // a picture of a telescope is drawn again when the sky has moved a pixel or two; a zoom does not end the following
+    g.dirty = false;
+    g.update(0.5);
+    assert!(g.dirty, "0.002 degrees are 130 pixels of a view of 0.01 degrees");
+    g.cam.zoom(4.0);
+    g.update(1.0);
+    assert_eq!(g.tracking(), Some("Earth"));
+    let (az, el) = truth(&g, "Earth").unwrap();
+    assert!(angle_between(g.cam.az, g.cam.el, az, el) < 0.0005);
+
+    // a paused game stands still, and goes on from where the sky is when it is let go
+    g.paused = true;
+    let held = (g.cam.az, g.cam.el);
+    g.update(30.0);
+    assert_eq!((g.cam.az, g.cam.el), held);
+    assert_eq!(g.tracking(), Some("Earth"));
+    g.paused = false;
+    g.update(1.0);
+    assert_ne!((g.cam.az, g.cam.el), held);
+
+    // a hand on the camera ends the following, and nothing takes the camera from the hand again
+    g.cam.turn(0.0004, 0.0);
+    assert_eq!(g.tracking(), None, "a camera that is not where the following put it is in a hand");
+    let kept = (g.cam.az, g.cam.el);
+    g.update(1.0);
+    assert_eq!((g.cam.az, g.cam.el), kept);
+    assert_eq!(g.tracking(), None);
+    let (az, el) = truth(&g, "Earth").unwrap();
+    for _ in 0..60 {
+        g.update(1.0);
+    }
+    let (az2, el2) = truth(&g, "Earth").unwrap();
+    assert!(angle_between(az, el, az2, el2) > 0.2, "and the Earth leaves the picture of a telescope in a minute");
+
+    // K to the next body follows that one; the auto camera, which was looking round by itself, leaves the camera to the sky
+    g.auto.set_on(true);
+    g.update(1.0);
+    assert!(g.point_at_body(1).is_some());
+    let name = g.tracking().expect("the next body is followed");
+    assert_ne!(name, "Earth");
+    let before = (g.cam.az, g.cam.el);
+    g.update(5.0);
+    assert_eq!(g.tracking(), Some(name));
+    assert!(angle_between(before.0, before.1, g.cam.az, g.cam.el) < 0.1, "only the sky moved the camera: {:?} -> {:?} ({}), fov {}, auto {}", before, (g.cam.az, g.cam.el), name, g.cam.fov, g.auto.status());
+    g.stop_tracking();
+    assert_eq!(g.tracking(), None);
+}
+
+#[test]
+fn a_body_that_sets_is_let_go_with_a_word_and_the_camera_stays_where_it_is() {
+    let Some(astro) = crate::sim::tests::astro() else { return };
+    let site = Site { lon: LON, lat: LAT, alt_m: 0.0 };
+    let up = |t: f64| world::conditions(&astro, &Chaos::deterministic(), site, 0.0, t, &Surface::default()).is_some_and(|c| c.model.bodies(&[]).iter().any(|b| b.name == "Earth"));
+    // the minute of the afternoon of 2021-03-10 in which the Earth goes below the horizon, to a second
+    let t0 = crate::clock::unix_from_ymdhms(2021, 3, 10, 4, 0, 0.0);
+    let Some(minute) = (0..300).map(|k| t0 + 60.0 * k as f64).find(|&t| up(t) && !up(t + 60.0)) else {
+        eprintln!("SKIP: the Earth does not set in the five hours after 04:00 UTC on 2021-03-10");
+        return;
+    };
+    let (mut lo, mut hi) = (minute, minute + 60.0);
+    for _ in 0..8 {
+        let mid = 0.5 * (lo + hi);
+        if up(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let Some(mut g) = game_viewing(lo - 100.0) else { return };
+    g.cam.fov = 0.5;
+    assert!(g.render_camera(&prefs()));
+    assert!(point_at(&mut g, "Earth"), "the Earth is up a minute and a half before it sets");
+    let mut ended = None;
+    for k in 0..200 {
+        g.update(1.0);
+        if g.tracking().is_none() {
+            ended = Some(k);
+            break;
+        }
+    }
+    let k = ended.expect("the Earth set and the following ended");
+    assert!((95..=105).contains(&k), "the following ended after {} s: the Earth sets after 100", k);
+    assert!(g.toast_text().is_some_and(|t| t.contains("Earth has set")), "{:?}", g.toast_text());
+    assert!(!g.sky_bodies().iter().any(|b| b.name == "Earth"));
+    let (az, el) = (g.cam.az, g.cam.el);
+    assert!(el.abs() < 1.0, "the camera stayed at the horizon where the Earth set: {}", el);
+    g.update(30.0);
+    assert_eq!((g.cam.az, g.cam.el), (az, el), "nothing moves the camera after it");
+}
+
+#[test]
+fn a_telescope_is_drawn_from_the_sky_of_its_own_moment_and_a_wide_view_from_the_one_made_five_seconds_ago() {
+    let Some(mut g) = gale_game(earth_before_dawn()) else { return };
+    g.cam.fov = 70.0;
+    assert!(g.render_camera(&prefs()));
+    let (made, sky_t) = g.cond.as_ref().map(|c| (c.t, c.sky_t)).unwrap();
+    assert_eq!(made, sky_t, "a new sky is made for its own moment");
+    g.update(3.0);
+    assert!(g.render_camera(&prefs()));
+    assert_eq!(g.cond.as_ref().map(|c| (c.t, c.sky_t)), Some((made, sky_t)), "a wide picture does with the sky made three seconds ago");
+
+    g.cam.fov = 0.01;
+    assert!(g.render_camera(&prefs()));
+    let tv = g.sim.view_time();
+    let c = g.cond.as_ref().unwrap();
+    assert_eq!(c.t, made, "the air is the one made before");
+    assert!((c.sky_t - tv).abs() < 1e-9 && tv - made > 2.9, "the bodies of a telescope are placed for the moment of the picture");
+    // and so are the names that the picture carries: those of a sky made for this moment
+    let shot = g.sky_shot.clone().unwrap();
+    assert!(shot.bodies.iter().any(|b| b.name == "Earth"));
+    for b in &shot.bodies {
+        if let Some((az, el)) = truth(&g, b.name) {
+            let (baz, bel) = az_el(b.dir);
+            assert!(angle_between(az, el, wrap360(baz / DEG), bel / DEG) < 1e-6, "{}", b.name);
+        }
+    }
+}
+
+/// Waits (at most two minutes) until the maps of a body are read; false (and a line that says so) when there are none.
+fn maps_of(g: &Game, body: Body, bands: &[Band]) -> bool {
+    if bands.iter().any(|b| g.assets.bodies.meta(body, *b).is_none()) {
+        eprintln!("SKIP: no maps of {} on this computer (tools/make_bodies.py)", body.name());
+        return false;
+    }
+    let t0 = std::time::Instant::now();
+    while bands.iter().any(|b| g.assets.bodies.map(body, *b).is_none()) {
+        if t0.elapsed().as_secs() > 120 {
+            panic!("the maps of {} were not read in two minutes", body.name());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    true
+}
+
+/// What a picture shows of a body in the dark: the pixels that are not the black of the sky, their extent, brightness and spread.
+struct Disc {
+    lit: usize,
+    width: usize,
+    height: usize,
+    mean: f64,
+    spread: f64,
+    red: f64,
+    lum: Vec<f64>,
+}
+
+fn disc(img: &Image) -> Disc {
+    let lum: Vec<f64> = img.rgb.chunks_exact(3).map(|p| 0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64).collect();
+    let (mut lit, mut sum, mut sum2, mut red) = (0usize, 0.0, 0.0, 0.0);
+    let (mut x0, mut x1, mut y0, mut y1) = (usize::MAX, 0, usize::MAX, 0);
+    for (i, l) in lum.iter().enumerate() {
+        if *l > 12.0 {
+            let (x, y) = (i % img.w, i / img.w);
+            (x0, x1, y0, y1) = (x0.min(x), x1.max(x), y0.min(y), y1.max(y));
+            lit += 1;
+            sum += l;
+            sum2 += l * l;
+            red += img.rgb[i * 3] as f64;
+        }
+    }
+    let n = lit.max(1) as f64;
+    Disc { lit, width: if lit > 0 { x1 - x0 + 1 } else { 0 }, height: if lit > 0 { y1 - y0 + 1 } else { 0 }, mean: sum / n, spread: (sum2 / n - (sum / n).powi(2)).max(0.0).sqrt(), red: red / n, lum }
+}
+
+/// The mean difference of the brightness of two pictures where both show something.
+fn difference(a: &Disc, b: &Disc) -> f64 {
+    let both: Vec<f64> = a.lum.iter().zip(&b.lum).filter(|(x, y)| **x > 12.0 && **y > 12.0).map(|(x, y)| (x - y).abs()).collect();
+    both.iter().sum::<f64>() / both.len().max(1) as f64
+}
+
+#[test]
+fn the_earth_at_the_highest_magnification_has_a_face_in_each_camera() {
+    let Some(mut g) = gale_game(earth_before_dawn()) else { return };
+    if !maps_of(&g, Body::Earth, &[Band::Vis, Band::Nir, Band::Uv, Band::TDay, Band::TNight]) {
+        return;
+    }
+    g.cam.fov = CameraView::FOV_MIN;
+    assert!(g.render_camera(&prefs()));
+    assert!(point_at(&mut g, "Earth"));
+    let radius = {
+        let cc = g.cond.as_ref().unwrap();
+        let globe = cc.cond.model.globes.iter().find(|x| x.body == Body::Earth).unwrap();
+        globe.px_radius(&crate::sky::Projector::new(g.cam.az * DEG, g.cam.el * DEG, g.cam.fov * DEG, RESOLUTIONS[2].0, RESOLUTIONS[2].1))
+    };
+    assert!((60.0..140.0).contains(&radius), "the Earth is a disc of {:.0} pixels across at 0.01 degrees", 2.0 * radius);
+
+    let mut shots = Vec::new();
+    for mode in [CamMode::Visible, CamMode::Nir, CamMode::Uv, CamMode::Thermal] {
+        g.cam.mode = mode;
+        assert!(g.render_camera(&prefs()));
+        let d = disc(g.picture.as_ref().unwrap());
+        eprintln!("{:12} lit {:6} px, {} x {} px, mean {:.0}, spread {:.0}, red {:.0}", mode.label(), d.lit, d.width, d.height, d.mean, d.spread, d.red);
+        shots.push((mode, d));
+    }
+    for (mode, d) in &shots {
+        assert!(d.lit as f64 > 0.25 * std::f64::consts::PI * radius * radius, "{}: {} lit pixels for a disc of radius {:.0}", mode.label(), d.lit, radius);
+        assert!(d.spread > 15.0, "{}: the disc is a plain colour (spread {:.1})", mode.label(), d.spread);
+        assert!(d.width as f64 <= 2.0 * radius + 3.0 && d.height as f64 <= 2.0 * radius + 3.0, "{}: {} x {} px", mode.label(), d.width, d.height);
+    }
+    // the thermal camera sees the whole disc (the night side too, as temperatures), a camera of light only what the Sun lights
+    let (thermal, visible) = (&shots[3].1, &shots[0].1);
+    assert!(thermal.width as f64 > 1.9 * radius && thermal.height as f64 > 1.9 * radius, "{} x {} px", thermal.width, thermal.height);
+    assert!(thermal.lit as f64 > 1.2 * visible.lit as f64, "{} against {}", thermal.lit, visible.lit);
+    assert!(thermal.red > 150.0, "warm is red and yellow in the colours of the thermal camera: {:.0}", thermal.red);
+    // each band has its own picture of the same disc: the oceans are dark in the near infrared, the ultraviolet is a haze
+    for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+        let diff = difference(&shots[a].1, &shots[b].1);
+        eprintln!("{} against {}: {:.1}", shots[a].0.label(), shots[b].0.label(), diff);
+        assert!(diff > 4.0, "{} and {} show the same: {:.1}", shots[a].0.label(), shots[b].0.label(), diff);
+    }
+}
+
+#[test]
+fn jupiter_has_its_bands_and_saturn_its_rings_at_the_highest_magnification() {
+    let Some(mut g) = gale_game(giants_at_night()) else { return };
+    if !maps_of(&g, Body::Jupiter, &[Band::Vis, Band::Uv]) || !maps_of(&g, Body::Saturn, &[Band::Vis]) {
+        return;
+    }
+    g.cam.fov = 0.02;
+    assert!(g.render_camera(&prefs()));
+    let size = |g: &Game, body: Body| {
+        let cc = g.cond.as_ref().unwrap();
+        let globe = cc.cond.model.globes.iter().find(|x| x.body == body).unwrap();
+        globe.px_radius(&crate::sky::Projector::new(g.cam.az * DEG, g.cam.el * DEG, g.cam.fov * DEG, RESOLUTIONS[2].0, RESOLUTIONS[2].1))
+    };
+
+    assert!(point_at(&mut g, "Jupiter"));
+    let jupiter = size(&g, Body::Jupiter);
+    assert!(g.render_camera(&prefs()));
+    let vis = disc(g.picture.as_ref().unwrap());
+    eprintln!("Jupiter: radius {:.0} px, lit {}, {} x {}, spread {:.1}", jupiter, vis.lit, vis.width, vis.height, vis.spread);
+    assert!(vis.lit as f64 > 0.8 * std::f64::consts::PI * jupiter * jupiter, "a disc of radius {:.0} px: {} pixels", jupiter, vis.lit);
+    assert!(vis.spread > 4.0, "the bands of the cloud tops give the disc more than a colour: {:.1}", vis.spread);
+    g.cam.mode = CamMode::Uv;
+    assert!(g.render_camera(&prefs()));
+    let uv = disc(g.picture.as_ref().unwrap());
+    assert!(uv.lit as f64 > 0.8 * std::f64::consts::PI * jupiter * jupiter && difference(&vis, &uv) > 4.0, "the ultraviolet picture is another one");
+    g.cam.mode = CamMode::Visible;
+
+    assert!(point_at(&mut g, "Saturn"));
+    let saturn = size(&g, Body::Saturn);
+    assert!(g.render_camera(&prefs()));
+    let rings = disc(g.picture.as_ref().unwrap());
+    eprintln!("Saturn: radius {:.0} px, lit {}, {} x {}, spread {:.1}", saturn, rings.lit, rings.width, rings.height, rings.spread);
+    // the rings reach out to 2.3 times the radius of the planet: the lit part is far bigger than the disc of the planet
+    assert!(rings.width.max(rings.height) as f64 > 3.0 * saturn, "{} x {} px for a planet of radius {:.0}", rings.width, rings.height, saturn);
+    assert!(rings.lit as f64 > 1.3 * std::f64::consts::PI * saturn * saturn, "{} lit pixels: the planet alone has {:.0}", rings.lit, std::f64::consts::PI * saturn * saturn);
+}
+
+/// Phobos sets in the east of Gale (UTC): lit to 21:20, then dark in the shadow of Mars from 30 degrees up to the last minutes
+/// before it sets, lit again, at about 22:15.
+fn phobos_before_its_eclipse() -> f64 {
+    crate::clock::unix_from_ymdhms(2026, 11, 12, 21, 15, 0.0)
+}
+
+#[test]
+fn a_moon_that_goes_dark_in_the_shadow_of_mars_is_followed_through_it_and_is_lost_only_when_it_sets() {
+    let Some(mut g) = game_viewing(phobos_before_its_eclipse()) else { return };
+    g.cam.fov = 0.35;
+    assert!(g.render_camera(&prefs()));
+    assert!(point_at(&mut g, "Phobos"), "Phobos is up and lit");
+    let (mut dark, mut worst, mut said, mut ended) = (None::<(f64, f64)>, 0.0f64, false, false);
+    for k in 0..9000 {
+        // the link is down at night (the Earth is never far from the Sun in the sky of Mars): a blackout would skip the clock in
+        // strides that depend on the speed of the machine, and ends the half second that the game simulates per update
+        g.sim.blackout = None;
+        g.update(0.5);
+        let Some(name) = g.tracking() else {
+            ended = true;
+            break;
+        };
+        assert_eq!(name, "Phobos");
+        if g.sky_bodies().iter().all(|b| b.name != "Phobos") {
+            let t = g.sim.view_time();
+            dark = Some(dark.map_or((t, t), |(from, _)| (from, t)));
+            said |= g.toast_text().is_some_and(|t| t.contains("shadow of Mars"));
+        }
+        // lit or dark, the camera is where Phobos is
+        if k % 20 == 0 {
+            let (az, el) = truth(&g, "Phobos").expect("a body that is followed is above the horizon");
+            worst = worst.max(angle_between(g.cam.az, g.cam.el, az, el));
+        }
+    }
+    assert!(ended, "Phobos sets within the hour");
+    assert!(worst < 0.001, "the camera was {:.5} degrees off Phobos at worst", worst);
+    let (from, to) = dark.expect("Phobos went dark in the shadow of Mars");
+    assert!(to - from > 2900.0, "the camera followed Phobos through {:.0} s of the dark: 52 minutes of the eclipse are above the horizon", to - from);
+    assert!(said, "the eclipse is said");
+    assert!(truth(&g, "Phobos").is_none() && g.toast_text().is_some_and(|t| t.contains("has set")), "it ended when Phobos set: {:?}", g.toast_text());
+}

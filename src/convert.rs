@@ -111,6 +111,11 @@ trait Source: Sync {
     fn layout(&self) -> &Layout;
     /// Rows `y0..y0+n`, pixel by pixel, 16 bit samples little-endian (what `Mosaic::read_row` gives).
     fn rows(&self, y0: usize, n: usize, out: &mut Vec<u8>) -> io::Result<()>;
+    /// The samples that `rows` gives are not those of the file: a palette was turned into colours, or samples of fewer than
+    /// 8 bits into 8 bit ones.
+    fn expanded(&self) -> bool {
+        false
+    }
 }
 
 struct TiffSource {
@@ -121,6 +126,9 @@ struct TiffSource {
 impl TiffSource {
     fn open(path: &Path) -> io::Result<TiffSource> {
         let t = Tiff::open(path).map_err(|e| unsupported(format!("not read as a TIFF: {}", e)))?;
+        if t.model_transform {
+            return Err(unsupported("a GeoTIFF placed by a model transformation (a set keeps a pixel scale and a tie point, nothing else)"));
+        }
         let ok = matches!((t.bits, t.sample_format, t.samples), (8, 1, 1..=4) | (16, 1 | 2, 1));
         if !ok {
             return Err(unsupported(format!("{} bit samples of format {} with {} per pixel cannot be stored exactly", t.bits, t.sample_format, t.samples)));
@@ -163,6 +171,7 @@ impl Source for TiffSource {
 struct PngSource {
     layout: Layout,
     data: Vec<u8>,
+    expanded: bool,
 }
 
 impl PngSource {
@@ -170,6 +179,8 @@ impl PngSource {
         let mut decoder = png::Decoder::new(BufReader::new(fs::File::open(path)?));
         decoder.set_transformations(png::Transformations::EXPAND);
         let mut reader = decoder.read_info().map_err(|e| unsupported(format!("not read as a PNG: {}", e)))?;
+        // a palette, a transparent colour and samples of fewer than 8 bits are expanded by the decoder
+        let expanded = reader.info().color_type == png::ColorType::Indexed || (reader.info().bit_depth as u8) < 8 || reader.info().trns.is_some();
         if reader.output_buffer_size() as u64 > budget / 2 {
             return Err(unsupported("a PNG this big is not decoded into memory"));
         }
@@ -197,13 +208,17 @@ impl PngSource {
             }
         }
         let layout = Layout { width: frame.width as usize, height: frame.height as usize, channels, bits, sample_format: 1, nodata: None, pixel_scale: None, tiepoint: None };
-        Ok(PngSource { layout, data })
+        Ok(PngSource { layout, data, expanded })
     }
 }
 
 impl Source for PngSource {
     fn layout(&self) -> &Layout {
         &self.layout
+    }
+
+    fn expanded(&self) -> bool {
+        self.expanded
     }
 
     fn rows(&self, y0: usize, n: usize, out: &mut Vec<u8>) -> io::Result<()> {
@@ -636,13 +651,14 @@ fn fits_image(bytes: &[u8]) -> io::Result<(usize, usize, usize)> {
     Ok((head, n1, n2))
 }
 
-/// The file the set stands for, made from the tile again (header, samples as FITS writes them, padding), must be the
-/// original, byte for byte: so every sample, the NaNs and the signs of the zeros included, has come back.
-fn fits_proof(original: &[u8], head: usize, tile: &Path, work: &Path, threads: u8) -> io::Result<()> {
+/// The file the set stands for, made from the tile and the header the set keeps (header, samples as FITS writes them,
+/// padding), must be the original, byte for byte: so every sample, the NaNs and the signs of the zeros included, has come
+/// back, and the header that the set holds is the one of the file.
+fn fits_proof(original: &[u8], header: &[u8], tile: &Path, work: &Path, threads: u8) -> io::Result<()> {
     let back = work.join("back.pfm");
     jxl::decode_to_file(tile, &back, threads)?;
     let (_, _, rows) = jxl::read_pfm(&back)?;
-    let mut file = original[..head].to_vec();
+    let mut file = header.to_vec();
     rows.chunks_exact(4).for_each(|s| file.extend_from_slice(&[s[3], s[2], s[1], s[0]]));
     file.resize(original.len(), 0);
     if file != original {
@@ -671,7 +687,7 @@ fn convert_fits(path: &Path, opts: &Options, log: &dyn Fn(&str)) -> io::Result<S
             return Err(bad(format!("the encoder failed ({})", status)));
         }
         fs::rename(&part, tile)?;
-        fits_proof(&original, head, tile, work, threads)?;
+        fits_proof(&original, &original[..head], tile, work, threads)?;
         let layout = Layout { width: w, height: h, channels: 1, bits: 32, sample_format: 3, nodata: None, pixel_scale: None, tiepoint: None };
         let verified = Verified { exact: true, mean_error: 0.0, max_error: 0, samples: (w * h) as u64 };
         Ok(Made { kind: Kind::Lossless, distance: 0.0, effort: 7, layout, verified, companions: vec![(FITS_HEADER, original[..head].to_vec())] })
@@ -693,8 +709,9 @@ fn reverify(path: &Path, set: &Path, index: &Index, opts: &Options) -> io::Resul
         "exr" => exr_proof(path, &tile, &work, threads),
         "jpg" | "jpeg" => jpeg_proof(path, &tile, &work, threads).map(|_| index.verified.clone().unwrap_or(Verified { exact: true, mean_error: 0.0, max_error: 0, samples: 0 })),
         _ => fs::read(path).and_then(|bytes| {
-            let (head, _, _) = fits_image(&bytes)?;
-            fits_proof(&bytes, head, &tile, &work, threads)?;
+            // the header comes from the set, which is what restores the file once the original is gone
+            let header = fs::read(set.join(FITS_HEADER))?;
+            fits_proof(&bytes, &header, &tile, &work, threads)?;
             Ok(index.verified.clone().unwrap_or(Verified { exact: true, mean_error: 0.0, max_error: 0, samples: 0 }))
         }),
     };
@@ -712,6 +729,9 @@ fn convert_one(path: &Path, policy: Policy, opts: &Options, log: &dyn Fn(&str)) 
         _ => {}
     }
     let source = open_source(path, opts.budget)?;
+    if policy.kind == Kind::Lossless && source.expanded() {
+        return Err(unsupported("the values of this PNG (a palette, a transparent colour or samples of fewer than 8 bits) would be replaced by the colours and the 8 bit samples that reading it gives"));
+    }
     let l = source.layout().clone();
     if policy.kind == Kind::Lossy && l.bits != 8 {
         return Err(unsupported("a lossy conversion of 16 bit samples is not offered"));
@@ -886,6 +906,19 @@ fn delete_original(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The size and the time of a file: what tells that a file was replaced while a set was made and proven.
+fn stamp_of(path: &Path) -> Option<(u64, std::time::SystemTime)> {
+    fs::metadata(path).and_then(|m| Ok((m.len(), m.modified()?))).ok()
+}
+
+/// The file whose whole set stands where the set of `path` would. A set belongs to the file it was made from, which may be
+/// gone (it is deleted once its set is proven): the set of another file is not replaced.
+fn other_owner(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_string_lossy().to_string();
+    let index = Index::read(&mosaic::set_path(path)).ok()?;
+    (index.complete && index.source != name).then_some(index.source)
+}
+
 /// Converts what in `data` is not converted yet (all the rasters that `discover` finds, or those whose path contains one
 /// of `only`), and, unless `opts.keep_source`, deletes the originals whose sets are proven good: a set that was made
 /// earlier and is whole is trusted if it was verified and was made from a file of this name and size.
@@ -901,10 +934,11 @@ pub fn run(data: &Path, only: &[String], opts: &Options, log: &dyn Fn(&str)) -> 
             continue;
         }
         let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let stamp = stamp_of(&path);
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let earlier = mosaic::whole_set(&path).filter(|(_, i)| i.verified.as_ref().is_some_and(|v| v.exact || i.kind == Kind::Lossy) && i.source == name && i.source_bytes == size);
         log(&format!("{} ({:.1} MB)", rel, size as f64 / 1e6));
-        let status = if let Some((set, index)) = earlier {
+        let mut status = if let Some((set, index)) = earlier {
             log("  already converted and proven");
             if opts.keep_source {
                 Status::Already
@@ -919,6 +953,9 @@ pub fn run(data: &Path, only: &[String], opts: &Options, log: &dyn Fn(&str)) -> 
                     }
                 }
             }
+        } else if let Some(owner) = other_owner(&path) {
+            log(&format!("  FAILED: its set is the set of {}, whose original may be gone (the original is kept)", owner));
+            Status::Failed(format!("its set is the set of {}, which is not replaced", owner))
         } else {
             match convert_one(&path, policy(&rel), opts, log) {
                 Ok(s) => {
@@ -944,12 +981,18 @@ pub fn run(data: &Path, only: &[String], opts: &Options, log: &dyn Fn(&str)) -> 
         };
         let mut deleted = false;
         if !opts.keep_source && matches!(status, Status::Converted(_) | Status::Already) {
-            match delete_original(&path) {
-                Ok(()) => {
-                    deleted = true;
-                    log("  original deleted");
+            // the proof took a while, and the file may have been replaced (downloaded again) meanwhile
+            if stamp_of(&path) != stamp {
+                log("  the original changed while its set was proven (the original is kept)");
+                status = Status::Failed("the original changed while its set was proven".to_string());
+            } else {
+                match delete_original(&path) {
+                    Ok(()) => {
+                        deleted = true;
+                        log("  original deleted");
+                    }
+                    Err(e) => log(&format!("  the original could not be deleted: {}", e)),
                 }
-                Err(e) => log(&format!("  the original could not be deleted: {}", e)),
             }
         }
         outcomes.push(Outcome { rel, status, deleted });
@@ -1150,6 +1193,36 @@ mod tests {
         }
         t.extend_from_slice(&(text.len() as u32 + 1).to_le_bytes());
         t.extend_from_slice(&value);
+        t.extend_from_slice(&0u32.to_le_bytes());
+        t
+    }
+
+    /// Adds one tag (its type, count and bytes) to the single directory of a little-endian TIFF.
+    fn with_tag(mut t: Vec<u8>, tag: u16, typ: u16, count: u32, mut value: Vec<u8>) -> Vec<u8> {
+        let ifd = u32::from_le_bytes(t[4..8].try_into().unwrap()) as usize;
+        let n = u16::from_le_bytes(t[ifd..ifd + 2].try_into().unwrap()) as usize;
+        let entries = t[ifd + 2..ifd + 2 + n * 12].to_vec();
+        // up to four bytes are kept in the entry itself, more lie elsewhere in the file
+        let field = if value.len() <= 4 {
+            value.resize(4, 0);
+            [value[0], value[1], value[2], value[3]]
+        } else {
+            let off = t.len() as u32;
+            t.extend_from_slice(&value);
+            while t.len() % 2 == 1 {
+                t.push(0);
+            }
+            off.to_le_bytes()
+        };
+        let new_ifd = t.len() as u32;
+        t[4..8].copy_from_slice(&new_ifd.to_le_bytes());
+        t.extend_from_slice(&((n + 1) as u16).to_le_bytes());
+        t.extend_from_slice(&entries);
+        for v in [tag, typ] {
+            t.extend_from_slice(&v.to_le_bytes());
+        }
+        t.extend_from_slice(&count.to_le_bytes());
+        t.extend_from_slice(&field);
         t.extend_from_slice(&0u32.to_le_bytes());
         t
     }
@@ -1497,6 +1570,31 @@ mod tests {
     }
 
     #[test]
+    fn a_window_as_wide_as_the_raster_decodes_each_tile_of_a_row_of_tiles_once_when_it_wraps_round() {
+        if !tools() {
+            return;
+        }
+        let dir = folder("band");
+        let (w, h) = (256usize, 128usize);
+        let vals: Vec<i16> = (0..w * h).map(|i| ((noise(i) % 30000) as i32 - 15000) as i16).collect();
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let path = dir.join("dem/t.tif");
+        write_global_raster(&path, (w, h), 16, 1, &bytes);
+        let out = run(&dir, &[], &Options { keep_source: true, ..options(512) }, &quiet);
+        assert_eq!(summary(&out[0]).tiles, 64, "eight rows of eight tiles");
+        // the rows of the ground around a pole: all the way round the planet, in two pieces where the row wraps
+        let m = Mosaic::open(&mosaic::set_path(&path)).unwrap().with_small_cache();
+        for y in 0..h {
+            let mut row = vec![0u8; w * 2];
+            m.read_row(y, 100, w - 100, &mut row[200..]).unwrap();
+            m.read_row(y, 0, 100, &mut row[..200]).unwrap();
+            assert!(row[..200] == bytes[y * w * 2..y * w * 2 + 200] && row[200..] == bytes[y * w * 2 + 200..(y + 1) * w * 2], "row {}", y);
+        }
+        assert_eq!(m.decodes(), 64, "a tile is decoded once for all the rows it has, not again for every row");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn the_comparison_of_a_tile_with_its_original_holds_lossless_to_every_sample_and_lossy_to_its_bounds() {
         let l = Layout { width: 4, height: 1, channels: 1, bits: 8, sample_format: 1, nodata: Some(0.0), pixel_scale: None, tiepoint: None };
         assert_eq!(compare(&[1, 2, 3, 4], &[1, 2, 3, 4], &l, Kind::Lossless).unwrap(), (0.0, 0));
@@ -1665,6 +1763,118 @@ mod tests {
         put(&dir, "o/good.fits", &good);
         let out = run(&dir, &["good".to_string()], &options(u64::MAX), &quiet);
         assert!(out.len() == 1 && summary(&out[0]).verified.exact && out[0].deleted);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_set_stays_with_the_file_it_was_made_from_and_an_original_that_changed_meanwhile_is_not_deleted() {
+        if !tools() {
+            return;
+        }
+        let dir = folder("owner");
+        // a.tif is converted and gone: a.png would have the same set, and must not replace it
+        put(&dir, "same/a.tif", &make_tiff(8, 8, 8, 1, &[1u8; 64]));
+        let out = run(&dir, &[], &options(u64::MAX), &quiet);
+        assert!(out.len() == 1 && summary(&out[0]).verified.exact && out[0].deleted, "{:?}", out);
+        write_png(&dir.join("same/a.png"), (8, 8), png::ColorType::Grayscale, png::BitDepth::Eight, &[2u8; 64]);
+        let out = run(&dir, &[], &options(u64::MAX), &quiet);
+        assert!(out.len() == 1 && matches!(&out[0].status, Status::Failed(why) if why.contains("a.tif")) && !out[0].deleted, "{:?}", out);
+        assert!(dir.join("same/a.png").exists());
+        assert_eq!(mosaic::whole_set(&dir.join("same/a.tif")).map(|(_, i)| i.source), Some("a.tif".to_string()), "the set of a.tif was replaced");
+        // an original that is replaced while its set is proven (downloaded again) stays: the proof was of the file before
+        let late = dir.join("late/b.tif");
+        put(&dir, "late/b.tif", &make_tiff(8, 8, 8, 1, &[3u8; 64]));
+        let newer = make_tiff(10, 10, 8, 1, &[4u8; 100]);
+        let swap = |m: &str| {
+            if m.contains(" MB -> ") {
+                fs::write(&late, &newer).unwrap();
+            }
+        };
+        let out = run(&dir, &["late/".to_string()], &options(u64::MAX), &swap);
+        assert!(out.len() == 1 && matches!(&out[0].status, Status::Failed(why) if why.contains("changed")) && !out[0].deleted, "{:?}", out);
+        assert_eq!(fs::read(&late).unwrap(), newer);
+        // the new file is converted on the next run, and then it goes
+        let out = run(&dir, &["late/".to_string()], &options(u64::MAX), &quiet);
+        assert!(out.len() == 1 && summary(&out[0]).verified.exact && out[0].deleted && !late.exists(), "{:?}", out);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_fits_original_is_deleted_only_when_the_header_that_the_set_keeps_restores_it() {
+        if !tools() {
+            return;
+        }
+        let dir = folder("fitsheader");
+        let fits = make_fits(5, 4, &(1..=20).collect::<Vec<u32>>(), &["COMMENT kept in the set"]);
+        let path = put(&dir, "bodies/x/f.fits", &fits);
+        let out = run(&dir, &[], &Options { keep_source: true, ..options(u64::MAX) }, &quiet);
+        assert!(out.len() == 1 && summary(&out[0]).verified.exact && !out[0].deleted, "{:?}", out);
+        let header = dir.join("bodies/x/f.jxlset").join(FITS_HEADER);
+        assert_eq!(fs::read(&header).unwrap(), fits[..2880]);
+        // a set without its header, or with another one, does not give the file back: the original stays
+        fs::remove_file(&header).unwrap();
+        let out = run(&dir, &[], &options(u64::MAX), &quiet);
+        assert!(out.len() == 1 && matches!(out[0].status, Status::Failed(_)) && !out[0].deleted && path.exists(), "{:?}", out);
+        let mut other = fits[..2880].to_vec();
+        other[5 * 80 + 12] = b'Z';
+        fs::write(&header, &other).unwrap();
+        let out = run(&dir, &[], &options(u64::MAX), &quiet);
+        assert!(out.len() == 1 && matches!(out[0].status, Status::Failed(_)) && !out[0].deleted && path.exists(), "{:?}", out);
+        // with its own header the set is proven, and the file goes
+        fs::write(&header, &fits[..2880]).unwrap();
+        let out = run(&dir, &[], &options(u64::MAX), &quiet);
+        assert!(out.len() == 1 && matches!(out[0].status, Status::Already) && out[0].deleted && !path.exists(), "{:?}", out);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_png_of_values_that_reading_would_replace_is_kept_as_data_and_a_picture_is_converted_in_its_colours() {
+        if !tools() {
+            return;
+        }
+        let dir = folder("pngvalues");
+        let palette_png = |rel: &str| {
+            let path = dir.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut enc = png::Encoder::new(io::BufWriter::new(fs::File::create(path).unwrap()), 8, 8);
+            enc.set_color(png::ColorType::Indexed);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_palette(vec![60u8, 60, 60, 110, 100, 90, 160, 150, 140, 210, 200, 190]);
+            let classes: Vec<u8> = (0..64).map(|i| (i / 16) as u8).collect();
+            enc.write_header().unwrap().write_image_data(&classes).unwrap();
+        };
+        // class numbers as palette indices and a mask of two bit values are data: reading them would give colours and
+        // 8 bit samples instead of the values of the file, so they stay as they are
+        palette_png("unknown/classes.png");
+        write_png(&dir.join("unknown/mask.png"), (8, 8), png::ColorType::Grayscale, png::BitDepth::Two, &[0b0110_0110u8; 16]);
+        // the same palette picture is a picture: it is shown in its colours
+        palette_png("bodies/maps/picture.png");
+        let out = run(&dir, &[], &options(u64::MAX), &quiet);
+        assert_eq!(out.len(), 3);
+        for o in &out {
+            match o.rel.as_str() {
+                "bodies/maps/picture.png" => assert!(matches!(&o.status, Status::Converted(s) if s.kind == Kind::Lossy) && o.deleted, "{}: {:?}", o.rel, o.status),
+                _ => assert!(matches!(&o.status, Status::Kept(why) if why.contains("PNG")) && !o.deleted && dir.join(&o.rel).exists(), "{}: {:?}", o.rel, o.status),
+            }
+        }
+        assert_eq!(sets(&dir), ["bodies/maps/picture.jxlset"]);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_tiff_placed_by_a_model_transformation_is_kept_because_a_set_would_not_know_where_it_lies() {
+        if !tools() {
+            return;
+        }
+        let dir = folder("transform");
+        let plain = make_tiff(8, 8, 8, 1, &[5u8; 64]);
+        let matrix: Vec<u8> = (0..16).flat_map(|i| (i as f64).to_le_bytes()).collect();
+        put(&dir, "unknown/placed.tif", &with_tag(plain.clone(), 34264, 12, 16, matrix));
+        put(&dir, "unknown/plain.tif", &plain);
+        let out = run(&dir, &[], &options(u64::MAX), &quiet);
+        assert_eq!(out.len(), 2);
+        assert!(matches!(&out[0].status, Status::Kept(why) if why.contains("model transformation")) && !out[0].deleted && dir.join("unknown/placed.tif").exists(), "{:?}", out[0]);
+        assert!(summary(&out[1]).verified.exact && out[1].deleted, "{:?}", out[1]);
         fs::remove_dir_all(dir).ok();
     }
 }

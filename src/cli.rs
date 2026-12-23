@@ -24,7 +24,9 @@ USAGE
   marsrover [play] [options]       play the game (the default)
   marsrover screenshot --out FILE  render one screen without a window and save it as a PNG
   marsrover selftest [--out DIR]   walk through the main screens and a blackout, check them and time them
-  marsrover ctx-fetch TILE...|presets   download 5 m CTX tiles now (E136_N-08 ...) instead of on demand
+  marsrover ctx-fetch TILE...|presets|all-places
+                                   download 5 m CTX tiles now (E136_N-08 ...) instead of on demand; presets: the tiles of
+                                   the first 14 places of the New game list, all-places: those of every place of it
   marsrover ctx-import ZIP...      import tile zips that were downloaded by hand
   marsrover prepare-overview [--rebuild]
                                    build the global map cache now; it is also built when needed (missing, or made from
@@ -457,6 +459,41 @@ fn selftest(args: &[String]) -> Result<(), String> {
     if let Some(g) = app.game_mut() {
         g.cam.mode = CamMode::Visible;
     }
+    rep.lines.push("the auto camera".to_string());
+    if let Some(g) = app.game_mut() {
+        g.page = Page::Camera;
+        g.dirty = true;
+    }
+    let before = app.game().map(|g| g.cam).ok_or("no game")?;
+    app.handle(Ev::Key(Key::Char('a'), Mods::NONE));
+    for _ in 0..60 {
+        app.update(1.0);
+    }
+    shot(&mut app, &out, "21_auto_camera", &mut rep, 200_000)?;
+    {
+        let g = app.game().ok_or("no game")?;
+        rep.lines.push(format!(
+            "  after a minute: azimuth {:.0} -> {:.0}, elevation {:+.0} -> {:+.0}, field of view {:.0} -> {:.0}, {}",
+            before.az,
+            g.cam.az,
+            before.el,
+            g.cam.el,
+            before.fov,
+            g.cam.fov,
+            g.auto.status()
+        ));
+        rep.check(g.auto.on && (g.cam.az, g.cam.el, g.cam.fov) != (before.az, before.el, before.fov), "the auto camera moved the camera by itself");
+    }
+    app.handle(Ev::Key(Key::Char('a'), Mods::NONE));
+    rep.check(app.game().is_some_and(|g| !g.auto.on), "the A key switches the auto camera off again");
+    rep.lines.push("the sky at the highest magnification (K, then a telescope's field of view)".to_string());
+    match telescope_scenario(&mut app, &assets, &out, &mut rep) {
+        Ok(()) => {}
+        Err(e) => rep.check(false, &format!("telescope scenario: {}", e)),
+    }
+    if let Some(g) = app.game_mut() {
+        g.cam = crate::game::CameraView::new(g.sim.view_pose().heading as f64);
+    }
     rep.lines.push("map layers".to_string());
     for (i, layer) in Layer::ALL.iter().enumerate() {
         if let Some(g) = app.game_mut() {
@@ -503,6 +540,56 @@ fn selftest(args: &[String]) -> Result<(), String> {
     } else {
         Err(format!("selftest failed: {}", rep.failures.join("; ")))
     }
+}
+
+/// K to the bodies of the sky and the field of view of a telescope: the camera follows each body that is above the horizon, and
+/// the picture shows it as a disc with the face its map gives it (pictures `22_telescope_<body>.png`).
+fn telescope_scenario(app: &mut App, assets: &Arc<Assets>, out: &std::path::Path, rep: &mut Report) -> Result<(), String> {
+    use crate::bodies::{Band, Body};
+    let wanted = [("Sun", Body::Sun, 0.6), ("Earth", Body::Earth, 0.01), ("Jupiter", Body::Jupiter, 0.02), ("Saturn", Body::Saturn, 0.02), ("Venus", Body::Venus, 0.01), ("Phobos", Body::Phobos, 0.35), ("Deimos", Body::Deimos, 0.05)];
+    if let Some(g) = app.game_mut() {
+        g.page = Page::Camera;
+        g.cam = crate::game::CameraView::new(g.sim.view_pose().heading as f64);
+        g.dirty = true;
+    }
+    let mut seen = 0;
+    for (name, body, fov) in wanted {
+        let mut found = false;
+        for _ in 0..30 {
+            app.handle(Ev::Key(Key::Char('k'), Mods::NONE));
+            if app.game().is_some_and(|g| g.cam.body == name) {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            rep.lines.push(format!("  {} is not above the horizon now", name));
+            continue;
+        }
+        // the map of a body is read in a thread the first time the body is a disc
+        let t0 = std::time::Instant::now();
+        while assets.bodies.meta(body, Band::Vis).is_some() && assets.bodies.map(body, Band::Vis).is_none() && t0.elapsed().as_secs() < 60 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if let Some(g) = app.game_mut() {
+            g.cam.fov = fov;
+            g.dirty = true;
+        }
+        // a few seconds of the game: the sky turns and the camera follows
+        for _ in 0..5 {
+            app.update(1.0);
+        }
+        shot(app, out, &format!("22_telescope_{}", name.to_lowercase()), rep, 200_000)?;
+        let g = app.game().ok_or("no game")?;
+        let followed = g.tracking() == Some(name) || !g.sky_bodies().iter().any(|b| b.name == name);
+        rep.check(followed, &format!("the camera follows {} at {} degrees", name, fov));
+        seen += 1;
+    }
+    rep.check(seen > 0, "at least one body of the sky was pointed at and drawn");
+    if let Some(g) = app.game_mut() {
+        g.stop_tracking();
+    }
+    Ok(())
 }
 
 /// Starts shortly before the rover loses the link (far side of Mars) and checks that the black screen shows, the time
@@ -558,7 +645,7 @@ fn polar_scenario(app: &mut App, assets: &Arc<Assets>, out: &std::path::Path, re
     let in_spring = |t: f64| astro.ls_deg(clock::et_from_unix(t)).is_some_and(|ls| (25.0..=75.0).contains(&ls));
     for (lon, lat, tag) in [(20.0, 85.0, "cap"), (0.0, 90.0, "pole")] {
         let moment = (0..72)
-            .find_map(|k| crate::setup::best_moment(astro, lon, lat, now - 10.0 * 86_400.0 * k as f64).filter(|t| in_spring(*t)))
+            .find_map(|k| crate::setup::best_moment(astro, lon, lat, now - 10.0 * 86_400.0 * k as f64).filter(|t| *t <= now && in_spring(*t)))
             .ok_or(format!("no spring moment with the Sun up and a link at {} N in the last Mars year", lat))?;
         app.open_new_game_screen();
         {

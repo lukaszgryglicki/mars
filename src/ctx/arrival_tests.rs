@@ -134,26 +134,26 @@ fn a_tile_that_arrives_is_taken_in_once_and_grounds_made_before_it_do_not_see_it
     assert!(old.sample(138.0, -2.0, 5.0).is_none(), "a sampler of the old set does not read the new tile");
     assert!(store.sample(138.0, -2.0, 5.0).is_some(), "the store itself has it");
 
-    // the game takes it in once, with the place the rover is expected at
-    assert_eq!(store.take_in(138.0, -3.9), vec![B]);
-    assert!(store.take_in(138.0, -3.9).is_empty(), "a tile is taken in once");
+    // the game takes it in once, with the place the rover is expected at (it is near the next tile east of B too)
+    assert_eq!(store.take_in(139.8, -3.9), vec![B]);
+    assert!(store.take_in(139.8, -3.9).is_empty(), "a tile is taken in once");
     let now = store.view();
     assert!(now.contains(A) && now.contains(B) && now.len() == 2);
     assert_eq!(now.fresh().len(), 1);
-    assert_eq!((now.fresh()[0].tile, now.fresh()[0].lon, now.fresh()[0].lat), (B, 138.0, -3.9));
+    assert_eq!((now.fresh()[0].tile, now.fresh()[0].lon, now.fresh()[0].lat), (B, 139.8, -3.9));
     assert!(old.sample(138.0, -2.0, 5.0).is_none(), "a ground that was built before still does not see it");
     assert!(store.sampler_in(&now).sample(138.0, -2.0, 5.0).is_some_and(|v| v > 100.0));
 
     // the rover drove on while the ground was built: the place of the arrival moves, for that tile only
     install(&store, &dir, C, 64, 64, &flat(90));
-    assert_eq!(store.take_in(138.0, -3.9), vec![C]);
-    store.reanchor(&[B], 138.001, -3.89);
+    assert_eq!(store.take_in(139.8, -3.9), vec![C]);
+    store.reanchor(&[B], 139.801, -3.89);
     let moved: Vec<(TileId, f64, f64)> = store.view().fresh().iter().map(|f| (f.tile, f.lon, f.lat)).collect();
-    assert!(moved.contains(&(B, 138.001, -3.89)) && moved.contains(&(C, 138.0, -3.9)), "{:?}", moved);
+    assert!(moved.contains(&(B, 139.801, -3.89)) && moved.contains(&(C, 139.8, -3.9)), "{:?}", moved);
     assert!(store.view().contains(B) && store.view().contains(C));
 
     // an arrival that is far behind the rover is forgotten: a ground made from now on has the tile in full
-    assert!(store.take_in(138.0, -3.9 + 0.1).is_empty());
+    assert!(store.take_in(139.8, -3.9 + 0.1).is_empty());
     assert!(store.view().fresh().is_empty() && store.view().contains(B) && store.view().contains(C));
     store.reanchor(&[B], 1.0, 1.0);
     assert!(store.view().fresh().is_empty());
@@ -161,7 +161,45 @@ fn a_tile_that_arrives_is_taken_in_once_and_grounds_made_before_it_do_not_see_it
     // a game that begins is made from every tile that is here, none of them an arrival
     store.begin_game();
     assert!(store.view().contains(C) && store.view().fresh().is_empty());
-    assert!(store.take_in(138.0, -3.9).is_empty());
+    assert!(store.take_in(139.8, -3.9).is_empty());
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_tile_that_is_ready_far_from_the_rover_waits_until_the_rover_is_near_and_distances_run_round_the_planet() {
+    // zero on the tile, the distance to its edge off it, and across the antimeridian
+    let km = |d: f64| d / 1000.0;
+    assert_eq!(A.distance_m(138.0, -6.0), 0.0);
+    // half a degree of longitude at 6 degrees south is 29.4 km; a degree of latitude is 59.2 km
+    assert!((km(A.distance_m(140.5, -6.0)) - 29.4).abs() < 1.0 && (km(A.distance_m(135.5, -6.0)) - 29.4).abs() < 1.0);
+    assert!((km(A.distance_m(138.0, -3.0)) - 59.2).abs() < 1.0 && (km(A.distance_m(138.0, -9.0)) - 59.2).abs() < 1.0);
+    let (west, east) = (TileId { lon0: 176, lat0: -4 }, TileId { lon0: -180, lat0: -4 });
+    assert_eq!((west.distance_m(179.0, -2.0), east.distance_m(-179.0, -2.0)), (0.0, 0.0));
+    assert!((km(west.distance_m(-179.5, -2.0)) - 29.6).abs() < 1.0 && (km(east.distance_m(179.5, -2.0)) - 29.6).abs() < 1.0);
+
+    if !jxl::tools_available() {
+        eprintln!("skipped: cjxl/djxl missing");
+        return;
+    }
+    let dir = scratch("take_in_far");
+    let store = CtxStore::new(&dir);
+    install(&store, &dir, A, 64, 64, &flat(100));
+    store.begin_game();
+    // something else finished a tile on the other side of the planet (a download of presets runs beside the game)
+    let far = TileId { lon0: -100, lat0: 0 };
+    install(&store, &dir, far, 64, 64, &flat(120));
+    assert!(store.take_in(138.0, -6.0).is_empty(), "a tile a hundred degrees away is no reason to build the ground again");
+    assert!(!store.view().contains(far) && store.view().fresh().is_empty());
+    // a tile at the edge of the range is taken in, one beyond it is not
+    let (edge, beyond) = (TileId { lon0: 144, lat0: -8 }, TileId { lon0: 148, lat0: -8 });
+    install(&store, &dir, edge, 64, 64, &flat(110));
+    install(&store, &dir, beyond, 64, 64, &flat(130));
+    // the rover is 25 km west of the tile `edge` (144 to 148 degrees east): that one is within range, `beyond` (148 to 152) is not
+    let (lon, lat) = destination(144.0, -6.0, 270.0, 25_000.0);
+    assert_eq!(store.take_in(lon, lat), vec![edge], "the tile that is 25 km away is taken in, the one that is 4 degrees farther is not");
+    // the rover comes near the one that waited, and a tile that has been waiting is taken in like any other
+    assert_eq!(store.take_in(-98.0, 2.0), vec![far]);
+    assert!(store.view().contains(far) && store.view().contains(edge) && !store.view().contains(beyond));
     fs::remove_dir_all(&dir).ok();
 }
 

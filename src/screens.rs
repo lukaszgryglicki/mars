@@ -282,7 +282,7 @@ pub fn setup(c: &mut Canvas, ui: &mut Ui, s: &Setup, preview: Option<&Preview>, 
         }
         Some((t, false)) => {
             txt(c, pv.x + 10, y, &format!("5 m imagery tile {}: not here yet. It is downloaded now (about 2 GB, ten minutes or more),", t.name()), pal::AMBER);
-            txt(c, pv.x + 10, y + 13, "converted to a ~250 MB JPEG XL file and kept, so the next start at this place is instant.", pal::AMBER);
+            txt(c, pv.x + 10, y + 13, "converted to a ~300 MB JPEG XL file and kept, so the next start at this place is instant.", pal::AMBER);
         }
         None => {
             txt(c, pv.x + 10, y, "No 5 m imagery covers this latitude: the game uses the Viking colour map and procedural detail.", pal::DIM);
@@ -411,7 +411,7 @@ pub fn saves(c: &mut Canvas, ui: &mut Ui, mode: SaveMode, slots: &[SlotInfo], se
 
 const HELP: [(&str, &str); 9] = [
     ("PAGES", "F1 camera, F2 sensors, F3 map, F4 charts, F5 commands, F6 system, F7 objects, F8 settings (units, levels, save and load, window, sound). Esc opens the pause menu, P pauses, F9 quick save, F10 this help, F11 full screen, F12 screenshot. , and . change the volume, / mutes. Every key or click that changes a number takes a big step with Shift and a tiny one with Ctrl; E (or the TYPE button) types the number itself. The buttons do it all with the mouse."),
-    ("CAMERA F1", "Arrows or a drag turn the 360\u{b0} camera, + and - or the wheel zoom from 0.01\u{b0} to 180\u{b0}. Tab or 1-9 and 0 pick one of 11 pictures: visible, night, near infrared, thermal, ultraviolet, radar, lidar, multispectrum (R infrared, G visible, B ultraviolet), thermal triple (R thermal, G IR day, B IR night), 3D elevation and 3D slope (0 toggles). H home, N north, B back, W waypoint ahead, D how far ahead. U looks up, K turns to the Sun, the moons, planets and orbiters in turn (Shift+K back), L names them."),
+    ("CAMERA F1", "Arrows or a drag turn the 360\u{b0} camera, + and - or the wheel zoom from 0.01\u{b0} to 180\u{b0}. Tab or 1-9 and 0 pick one of 11 pictures: visible, night, near infrared, thermal, ultraviolet, radar, lidar, multispectrum (R infrared, G visible, B ultraviolet), thermal triple (R thermal, G IR day, B IR night), 3D elevation and 3D slope (0 toggles). H home, N north, B back, W waypoint ahead, D how far ahead. U looks up, K turns to the next body of the sky (Shift+K back) and follows it until you turn the camera, L names them. A is the auto camera: it looks round by itself; a key, a drag or the wheel holds it for 20 s."),
     ("MAP F3", "Click the map to add a waypoint (up to 10 per command), drag or arrow keys pan (W: a waypoint at the cross in the middle), wheel or + and - zoom from the whole planet down to 30 m, right click removes one. 1-5 or L change the layer (colour, IR day, IR night, elevation, slope). G global view, C back to the rover, Backspace undoes, Delete clears the plan."),
     ("COMMANDS F5", "Enter sends the plan. Commands travel at light speed, wait for a link and run in order; AT ROVER and BACK TO OP count down to the rover and back to you. V sets the speed limit ([ and ] change it), S stops the rover and clears its queue, X cancels the selected one. T switches the reductor on or off: 10 degrees more climb, 5 km/h at most, one waypoint up to 1 km. R is the panic key, also a red button after a stop on a slope: it drops all commands and drives one way out, 1 km at most."),
     ("SENSORS F2, CHARTS F4", "Up and Down pick a reading, U changes its unit. Sensors: S metric / imperial / SI, C coordinate style. Charts: 1-7 choose the window, + and - stretch it, Left and Right scroll back (Home: the start, End: live), L a log scale for readings that are never negative (the light level, say). The first two hours were recorded before you started."),
@@ -423,7 +423,7 @@ const HELP: [(&str, &str); 9] = [
 
 /// Pixels under a heading of the help and between its paragraphs.
 const HELP_HEAD_H: i32 = 13;
-const HELP_GAP: i32 = 4;
+const HELP_GAP: i32 = 3;
 
 pub fn help(c: &mut Canvas, ui: &mut Ui) {
     c.clear(pal::BG);
@@ -602,7 +602,7 @@ mod tests {
         }
         assert!(y <= 566, "the help text ends at {} and the button starts at 566", y);
         let all = HELP.iter().map(|(h, b)| format!("{} {}", h, b)).collect::<Vec<_>>().join("\n");
-        for word in ["reductor", "panic", "red button", "log scale", "Max slope", "--allow-params-edit", "Radio level", "multispectrum", "thermal triple", "3D slope", "BACK TO OP", "Ctrl", "0.01"] {
+        for word in ["reductor", "panic", "red button", "log scale", "Max slope", "--allow-params-edit", "Radio level", "multispectrum", "thermal triple", "3D slope", "BACK TO OP", "Ctrl", "0.01", "auto camera"] {
             assert!(all.contains(word), "the help does not mention {:?}", word);
         }
     }

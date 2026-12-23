@@ -213,14 +213,16 @@ fn serve_one(mut s: TcpStream, shared: &Shared, stop: &AtomicBool) -> io::Result
     };
     s.write_all(&body[from..gate])?;
     s.flush()?;
-    while gate < n {
-        if stop.load(Ordering::Relaxed) {
-            return Ok(());
+    if gate < n {
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            if shared.tiles.lock().unwrap().get(&name).is_some_and(|e| e.open) {
+                return s.write_all(&body[gate..]);
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
-        if shared.tiles.lock().unwrap().get(&name).is_some_and(|e| e.open) {
-            return s.write_all(&body[gate..]);
-        }
-        std::thread::sleep(Duration::from_millis(5));
     }
     Ok(())
 }

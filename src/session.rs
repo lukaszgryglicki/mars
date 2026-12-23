@@ -2,6 +2,7 @@
 //! prepares a new or resumed game (fetching CTX imagery on demand, loading map windows, building the terrain).
 
 use crate::astro::Astro;
+use crate::bodies::Library;
 use crate::chaos::Chaos;
 use crate::ctx::{self, TileId};
 use crate::geo::Geo;
@@ -34,6 +35,8 @@ pub struct Assets {
     pub astro: Arc<Astro>,
     pub sky: Option<Arc<Sky>>,
     pub catalog: Arc<Catalog>,
+    /// The maps of the Sun, the planets and their moons (none: the bodies of the sky stay plain discs and points of light).
+    pub bodies: Arc<Library>,
     overview: Mutex<OverviewState>,
 }
 
@@ -51,7 +54,7 @@ impl Assets {
                 None
             }
         };
-        Ok(Assets { data: data.to_path_buf(), geo: Arc::new(geo), astro: Arc::new(astro), sky, catalog: Arc::new(Catalog::load(data)), overview: Mutex::new(OverviewState::Missing) })
+        Ok(Assets { data: data.to_path_buf(), geo: Arc::new(geo), astro: Arc::new(astro), sky, catalog: Arc::new(Catalog::load(data)), bodies: Arc::new(Library::open(data)), overview: Mutex::new(OverviewState::Missing) })
     }
 
     /// The whole-planet picture if it is ready.

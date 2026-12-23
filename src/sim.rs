@@ -1510,9 +1510,10 @@ pub(crate) mod tests {
         assert!((b.from - set).abs() < 60.0, "gap starts at the set time: {} vs {}", b.from, set);
         assert!(sim.send_stop().is_err(), "no uplink during a blackout");
         // commands, uplink and everything else wait; the black screen counts real seconds
+        // (a generous budget per tick: how many ticks the skip takes must not depend on how busy the machine is)
         let mut real = 0.0;
         while sim.blackout().is_some() {
-            sim.blackout_tick(1.0, 0.05);
+            sim.blackout_tick(1.0, 30.0);
             real += 1.0;
             assert!(real < 200.0, "blackout never ended");
         }

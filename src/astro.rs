@@ -13,6 +13,11 @@ pub const BODY_EARTH: i32 = 399;
 pub const BODY_MOON: i32 = 301;
 pub const BODY_PHOBOS: i32 = 401;
 pub const BODY_DEIMOS: i32 = 402;
+pub const BODY_IO: i32 = 501;
+pub const BODY_EUROPA: i32 = 502;
+pub const BODY_GANYMEDE: i32 = 503;
+pub const BODY_CALLISTO: i32 = 504;
+pub const BODY_TITAN: i32 = 606;
 
 /// Equatorial / polar radii of Mars (m), used for the surface radius at a latitude.
 pub const MARS_A: f64 = 3_396_190.0;
@@ -123,9 +128,19 @@ impl Astro {
     pub fn open(spice_dir: &Path) -> io::Result<Astro> {
         let a = spice_dir.join("de440s.bsp");
         let b = spice_dir.join("mar099s.bsp");
-        Ok(Astro {
-            eph: Ephemeris::open(&[a.as_path(), b.as_path()])?,
-        })
+        // the large moons of Jupiter and Saturn have kernels of their own; without them the sky has none of those moons
+        let moons: Vec<_> = ["jup365.bsp", "sat441.bsp"].iter().map(|f| spice_dir.join(f)).filter(|p| p.is_file()).collect();
+        let mut files = vec![a.as_path(), b.as_path()];
+        files.extend(moons.iter().map(|p| p.as_path()));
+        match Ephemeris::open(&files) {
+            Ok(eph) => Ok(Astro { eph }),
+            Err(e) if files.len() > 2 => {
+                let eph = Ephemeris::open(&files[..2])?;
+                eprintln!("note: {}: the moons of Jupiter and Saturn are left out of the sky", e);
+                Ok(Astro { eph })
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub fn frame(&self, et: f64) -> MarsFrame {
@@ -227,6 +242,20 @@ impl Astro {
             let v = self.mars_to(id, et)?;
             planets.push(self.body_state(id, name, radius, v, sun));
         }
+        // the outer planets and the large moons of Jupiter and Saturn: what the sky has of them never stops the rest
+        for (id, name, radius) in [
+            (7, "Uranus", 25_362.0),
+            (8, "Neptune", 24_622.0),
+            (BODY_IO, "Io", 1821.6),
+            (BODY_EUROPA, "Europa", 1560.8),
+            (BODY_GANYMEDE, "Ganymede", 2634.1),
+            (BODY_CALLISTO, "Callisto", 2410.3),
+            (BODY_TITAN, "Titan", 2575.0),
+        ] {
+            if let Some(v) = self.mars_to(id, et) {
+                planets.push(self.body_state(id, name, radius, v, sun));
+            }
+        }
         let ph = self.moon_pos(BODY_PHOBOS, et)?;
         let de = self.moon_pos(BODY_DEIMOS, et)?;
         Some(Snapshot {
@@ -278,6 +307,14 @@ impl Astro {
             BODY_MOON => 0.28 + 0.0215 * i + lg,
             5 => -9.395 - 3.7e-4 * i + 6.16e-4 * i * i + lg,
             6 => -9.0 + 0.044 * i + lg,
+            7 => -7.19 + lg,
+            8 => -6.87 + lg,
+            // the moons of the giants shine by their own geometric albedo, at their own distance from the Sun
+            BODY_IO => diffuse_mag(r_helio, 0.63, radius_km, dist, phase),
+            BODY_EUROPA => diffuse_mag(r_helio, 0.67, radius_km, dist, phase),
+            BODY_GANYMEDE => diffuse_mag(r_helio, 0.43, radius_km, dist, phase),
+            BODY_CALLISTO => diffuse_mag(r_helio, 0.17, radius_km, dist, phase),
+            BODY_TITAN => diffuse_mag(r_helio, 0.22, radius_km, dist, phase),
             BODY_PHOBOS => diffuse_mag(sun.norm() / AU_KM, 0.071, radius_km, dist, phase),
             _ => diffuse_mag(sun.norm() / AU_KM, 0.068, radius_km, dist, phase),
         };
@@ -571,11 +608,67 @@ mod tests {
         for k in 0..800 {
             let s = a.snapshot(et(2020, 1, 1, 0, 0) + k as f64 * 5.0 * 86_400.0).unwrap();
             for p in &s.planets {
-                assert!((-6.0..9.0).contains(&p.mag), "{} {:+.1} at phase {:.0} degrees", p.name, p.mag, p.phase_deg);
+                assert!((-6.0..9.5).contains(&p.mag), "{} {:+.1} at phase {:.0} degrees", p.name, p.mag, p.phase_deg);
                 wide += (p.name == "Mercury" && p.phase_deg > 90.0) as i32;
             }
         }
         assert!(wide > 50, "Mercury is more than half lit as seen from Mars on {} of 800 samples", wide);
+    }
+
+    #[test]
+    fn the_outer_planets_and_the_large_moons_of_the_giants_are_where_their_kernels_put_them() {
+        let Some(a) = astro() else { return };
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/spice");
+        if !dir.join("jup365.bsp").exists() || !dir.join("sat441.bsp").exists() {
+            eprintln!("skipped: the kernels of the moons of Jupiter and Saturn are not downloaded");
+            return;
+        }
+        let s = a.snapshot(et(2026, 12, 23, 12, 0)).unwrap();
+        let find = |name: &str| s.planets.iter().find(|p| p.name == name).unwrap_or_else(|| panic!("{} is in the sky model", name));
+        // the moons orbit their planet: Io at 421 700 km, Callisto at 1 883 000 km, Titan at 1 222 000 km
+        for (moon, planet, within_km) in [("Io", "Jupiter", 450_000.0), ("Europa", "Jupiter", 700_000.0), ("Ganymede", "Jupiter", 1_100_000.0), ("Callisto", "Jupiter", 1_900_000.0), ("Titan", "Saturn", 1_250_000.0)] {
+            let (m, p) = (find(moon), find(planet));
+            let apart = (m.vec - p.vec).norm();
+            assert!(apart < within_km && apart > 0.2 * within_km, "{} is {:.0} km from {}", moon, apart, planet);
+            assert!((m.mag as f64) > -2.0 && (m.mag as f64) < 9.5, "{} {:+.1}", moon, m.mag);
+        }
+        // the moons are in the order of their sizes
+        assert!(find("Ganymede").radius_km > find("Callisto").radius_km && find("Callisto").radius_km > find("Io").radius_km);
+        for planet in ["Uranus", "Neptune"] {
+            let p = find(planet);
+            let au = p.dist_km / AU_KM;
+            let (lo, hi) = if planet == "Uranus" { (15.0, 22.0) } else { (28.0, 32.0) };
+            assert!((lo..hi).contains(&au), "{} is {:.1} AU away", planet, au);
+            assert!((5.0..8.5).contains(&p.mag), "{} {:+.1}", planet, p.mag);
+        }
+    }
+
+    #[test]
+    fn without_the_kernels_of_the_moons_or_with_a_damaged_one_the_sky_is_the_same_without_those_moons() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/spice");
+        if !dir.join("de440s.bsp").exists() || !dir.join("mar099s.bsp").exists() {
+            eprintln!("skipped: SPICE kernels not downloaded");
+            return;
+        }
+        let scratch = std::env::temp_dir().join(format!("marsrover_kernels_{}", std::process::id()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        for f in ["de440s.bsp", "mar099s.bsp"] {
+            let _ = std::os::unix::fs::symlink(dir.join(f), scratch.join(f));
+        }
+        let moons = |a: &Astro| a.snapshot(et(2026, 12, 23, 12, 0)).unwrap().planets.iter().filter(|p| ["Io", "Europa", "Ganymede", "Callisto", "Titan"].contains(&p.name)).count();
+        let a = Astro::open(&scratch).expect("the two kernels of the game are enough");
+        assert_eq!(moons(&a), 0);
+        assert!(a.snapshot(et(2026, 12, 23, 12, 0)).unwrap().planets.iter().any(|p| p.name == "Uranus"), "Uranus is in the planetary kernel");
+        // a kernel of the moons that is cut short does not stop the game: the moons are left out
+        std::fs::write(scratch.join("jup365.bsp"), b"DAF/SPK cut short").unwrap();
+        let a = Astro::open(&scratch).expect("a damaged optional kernel is left out");
+        assert_eq!(moons(&a), 0);
+        assert!(a.snapshot(et(2026, 12, 23, 12, 0)).is_some());
+        // a damaged kernel of the game itself is still an error (the link to the real kernel goes first: nothing is written through it)
+        std::fs::remove_file(scratch.join("mar099s.bsp")).unwrap();
+        std::fs::write(scratch.join("mar099s.bsp"), b"DAF/SPK cut short").unwrap();
+        assert!(Astro::open(&scratch).is_err());
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     #[test]

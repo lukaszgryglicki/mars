@@ -1,6 +1,7 @@
 //! Development commands: pictures of the terrain levels and test renders of the camera views.
 
 use crate::astro::Astro;
+use crate::bodies::Library;
 use crate::chaos::Chaos;
 use crate::env::{declination, Site};
 use crate::geo::Geo;
@@ -112,6 +113,7 @@ pub fn render_test(args: &[String], data: &Path) {
         let (az, el) = crate::astro::az_el(b.dir);
         println!("  sky {} az {:.1} el {:.1} mag {:.1}", b.name, az / DEG, el / DEG, b.mag);
     }
+    let bodies = Library::open(data);
     let scene = Scene {
         terrain: &terrain,
         sky: &cond.model,
@@ -122,6 +124,7 @@ pub fn render_test(args: &[String], data: &Path) {
         thermal: &lut,
         cloud_shift: (0.0, 0.0),
         relay,
+        bodies: Some(&bodies),
     };
     let cam = Camera { x: 0.0, y: 0.0, z: ground.h as f64 + 2.0, yaw, pitch, fov };
     let modes: Vec<CamMode> = if which == "all" { CamMode::ALL.to_vec() } else { CamMode::ALL.iter().copied().filter(|m| m.label().to_lowercase().replace(' ', "").starts_with(&which.to_lowercase().replace(' ', ""))).collect() };

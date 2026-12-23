@@ -50,6 +50,18 @@ pub struct Conditions {
     pub model: SkyModel,
 }
 
+impl Conditions {
+    /// Moves the bodies of the sky model to another moment of the same place: where they are and how the sky is turned. The
+    /// air (`sky`, `env`, the light and the clouds of the model) stays as it was made. False when the ephemeris has nothing
+    /// for that moment.
+    pub fn retime(&mut self, astro: &Astro, unix: f64) -> bool {
+        let Some(snap) = astro.snapshot(clock::et_from_unix(unix)) else { return false };
+        self.model.retime(&self.site, &snap, &self.enu);
+        self.snap = snap;
+        true
+    }
+}
+
 /// Light of Phobos and Deimos on the ground (lux), from their phase and elevation.
 fn moon_illuminance(snap: &Snapshot, enu: &Enu, site: &Site) -> f64 {
     let rover_km = (astro::surface_radius(site.lat) + site.alt_m) / 1000.0;

@@ -3,6 +3,7 @@
 
 use crate::astro::{az_el, Astro};
 use crate::audio::SoundParams;
+use crate::autocam::{AutoCam, Interest, Surroundings};
 use crate::chaos::Chaos;
 use crate::ctx::{Stage, TileId, FRESH_KEEP_M};
 use crate::env::{declination, Site};
@@ -44,6 +45,10 @@ const REBASE_DRAWN_M: f64 = 25_000.0;
 const PREFETCH_RETRY_S: f64 = 600.0;
 /// How long the ground takes to build, as long as no ground has been built yet (s).
 const BUILD_SECS_GUESS: f64 = 5.0;
+/// The auto camera looks at the landers and rovers of the catalogue this near (m), and is told what there is around the
+/// rover this often (real seconds).
+const AUTO_LOOK_RANGE_M: f64 = 5_000.0;
+const AUTO_SURROUNDINGS_S: f64 = 1.5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -235,6 +240,19 @@ struct CondCache {
     gen_id: usize,
     cond: Conditions,
     lut: ThermalLut,
+    /// The moment the bodies of `cond.model` are placed for (`t` when it was made; see `Game::retime_sky`).
+    sky_t: f64,
+}
+
+/// The body that the camera follows after K, and where it has put the camera last: a camera that is somewhere else has been
+/// moved by a hand, and the following ends.
+#[derive(Clone, Copy, Debug)]
+struct Tracking {
+    name: &'static str,
+    az: f64,
+    el: f64,
+    /// The body is in the shadow of Mars (a moon of Mars is dark there): the camera follows it through it, and that is said once.
+    dark: bool,
 }
 
 struct RebaseJob {
@@ -245,6 +263,8 @@ struct RebaseJob {
     /// The randomness the terrain of the job is built with.
     chaos: Chaos,
     started: std::time::Instant,
+    /// The job was begun for imagery that has arrived (`Game::refresh_terrain`): a job that fails asks for it again.
+    refresh: bool,
 }
 
 pub struct Game {
@@ -253,6 +273,10 @@ pub struct Game {
     pub terrain: Terrain,
     pub page: Page,
     pub cam: CameraView,
+    /// The camera that looks around by itself (key A).
+    pub auto: AutoCam,
+    auto_sur: Option<(f64, Surroundings)>,
+    track: Option<Tracking>,
     pub plan: Vec<(f64, f64)>,
     pub speed_kmh: f64,
     pub cmd_sel: usize,
@@ -302,12 +326,16 @@ impl Game {
     pub fn new(assets: Arc<Assets>, loaded: Loaded) -> Game {
         let Loaded { sim, terrain } = loaded;
         let heading = sim.view_pose().heading as f64;
+        let seed = sim.chaos.seed ^ 0xA070_CA3D;
         Game {
             assets,
             sim,
             terrain,
             page: Page::Camera,
             cam: CameraView::new(heading),
+            auto: AutoCam::new(seed),
+            auto_sur: None,
+            track: None,
             plan: Vec::new(),
             speed_kmh: 12.0,
             cmd_sel: 0,
@@ -380,6 +408,86 @@ impl Game {
             self.prefetch_at = self.real_t;
             self.prefetch_neighbours();
         }
+        self.follow_body();
+        self.drive_auto_camera(dt);
+    }
+
+    /// Lets the auto camera move the camera, when it is on and there is something to see (not in a blackout, not after the
+    /// loss of the rover).
+    fn drive_auto_camera(&mut self, dt: f64) {
+        if !self.auto.on || self.sim.blackout().is_some() || self.sim.game_over().is_some() {
+            return;
+        }
+        if self.auto_sur.as_ref().is_none_or(|(at, _)| self.real_t - at >= AUTO_SURROUNDINGS_S) {
+            self.auto_sur = self.surroundings().map(|s| (self.real_t, s));
+        }
+        let Some((_, sur)) = self.auto_sur.as_ref() else { return };
+        if self.auto.tick(dt, &mut self.cam, sur) {
+            self.dirty = true;
+        }
+    }
+
+    /// What there is around the rover for the auto camera to look at: the bodies in the sky, the landers and rovers
+    /// of the catalogue near it, the highest ridge of the skyline and the way the rover is going. `None` until the sky has
+    /// been drawn once.
+    fn surroundings(&self) -> Option<Surroundings> {
+        let cc = self.cond.as_ref()?;
+        let pose = self.sim.view_pose();
+        let world = self.terrain.gen.world;
+        let (cx, cy) = world.to_xy(pose.lon, pose.lat);
+        let eye = self.terrain.height(cx, cy) as f64 + EYE_M;
+        let horizon = self.sim.mask.clone();
+        let mut interests: Vec<Interest> = self
+            .sky_bodies()
+            .iter()
+            .map(|b| {
+                let (az, el) = az_el(b.dir);
+                // the Sun is looked at now and then, the moons often, the bright planets and Earth as much as their light says
+                let weight = match b.name {
+                    "Sun" => 1.2,
+                    "Phobos" | "Deimos" => 2.5,
+                    _ => (1.8 - 0.35 * b.mag as f64).clamp(0.4, 2.2),
+                };
+                Interest { name: b.name.to_string(), az: az / DEG, el: el / DEG, fov: 8.0, weight, sky: true }
+            })
+            .collect();
+        let mut machines: Vec<(f64, Interest)> = self
+            .sim
+            .catalog
+            .near(self.sim.view_time(), pose.lon, pose.lat, AUTO_LOOK_RANGE_M)
+            .iter()
+            .filter_map(|p| {
+                let (px, py) = world.to_xy(p.lon, p.lat);
+                let (dx, dy) = (px - cx, py - cy);
+                let d = dx.hypot(dy);
+                // one right under the camera is not worth turning to
+                if d < 20.0 {
+                    return None;
+                }
+                let up = self.terrain.height(px, py) as f64 + 1.0 - eye - sag(d);
+                // a thing some 8 m across fills about a third of the picture
+                let fov = (6.0 * (4.0 / d).atan() / DEG).clamp(10.0, 45.0);
+                let weight = 3.0 * (1.0 - d / AUTO_LOOK_RANGE_M).max(0.2) * if p.active { 1.5 } else { 1.0 };
+                let name = self.sim.catalog.items[p.idx].name.clone();
+                Some((d, Interest { name, az: wrap360(dx.atan2(dy) / DEG), el: (up / d).atan() / DEG, fov, weight, sky: false }))
+            })
+            .collect();
+        machines.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // the auto camera finds a thing again by its name: the nearest of the same name is the one
+        let mut near: Vec<Interest> = Vec::new();
+        for (_, i) in machines {
+            if near.len() < 6 && !near.iter().any(|x| x.name == i.name) {
+                near.push(i);
+            }
+        }
+        interests.extend(near);
+        let (ridge_az, ridge_el) = horizon.el_deg.iter().enumerate().fold((0.0, 0.0), |best, (i, e)| if *e as f64 > best.1 { (i as f64 * 10.0, *e as f64) } else { best });
+        if ridge_el > 3.0 {
+            interests.push(Interest { name: "the highest ridge".to_string(), az: ridge_az, el: ridge_el, fov: 45.0, weight: 1.5 + (ridge_el / 10.0).min(1.5), sky: false });
+        }
+        let heading = pose.heading as f64;
+        interests.push(Interest { name: "the way ahead".to_string(), az: wrap360(heading), el: horizon.at(heading), fov: 70.0, weight: if pose.speed > 0.1 { 2.5 } else { 0.8 }, sky: false });
+        Some(Surroundings { horizon, sun_up: cc.cond.model.sun_el > 0.0, interests })
     }
 
     fn manage_rebase(&mut self) {
@@ -428,10 +536,12 @@ impl Game {
                         self.say(&format!("terrain rebuild failed: {}", e));
                         self.sim.rebase_failed();
                         self.rebase_retry_at = self.real_t + 30.0;
+                        self.refresh_terrain |= job.refresh;
                     }
                     None => {
                         self.sim.rebase_failed();
                         self.rebase_retry_at = self.real_t + 30.0;
+                        self.refresh_terrain |= job.refresh;
                     }
                 }
             }
@@ -443,6 +553,7 @@ impl Game {
         let mut anchor = (self.terrain.gen.world.lon0, self.terrain.gen.world.lat0);
         let region = (self.terrain.gen.region.lon, self.terrain.gen.region.lat);
         let pose = self.sim.view_pose();
+        let refresh_asked = self.refresh_terrain;
         // the simulation asks for it, or the drawn terrain is far from the rover (the simulation skipped ahead)
         let mut request = self
             .sim
@@ -450,6 +561,8 @@ impl Game {
             .or_else(|| (crate::util::dist_bearing(region.0, region.1, pose.lon, pose.lat).0 > 1.2 * REBASE_DRAWN_M).then_some((pose.lon, pose.lat)))
             // imagery that arrived after the ground was drawn is worked in by building the ground again here
             .or_else(|| std::mem::take(&mut self.refresh_terrain).then_some((pose.lon, pose.lat)));
+        // the job that takes the request of the imagery with it asks for it again if it fails
+        let refresh = refresh_asked && !self.refresh_terrain;
         if self.sim.take_rebased() {
             // the simulation moved its own ground (it skipped ahead through a blackout): the picture is built on the same
             // frame, so that what is drawn is what the rover drives on, and the frame is not re-anchored a second time
@@ -458,7 +571,7 @@ impl Game {
         }
         if let Some((lon, lat)) = request {
             let chaos = self.sim.chaos;
-            let job = Arc::new(RebaseJob { result: Mutex::new(None), done: AtomicBool::new(false), gen: self.sim.ground_gen(), chaos, started: std::time::Instant::now() });
+            let job = Arc::new(RebaseJob { result: Mutex::new(None), done: AtomicBool::new(false), gen: self.sim.ground_gen(), chaos, started: std::time::Instant::now(), refresh });
             let (j, assets) = (job.clone(), self.assets.clone());
             std::thread::spawn(move || {
                 let r = build_world(&assets, chaos, anchor, lon, lat);
@@ -503,7 +616,15 @@ impl Game {
     #[cfg(test)]
     pub(crate) fn inject_finished_rebase(&mut self, built: (Arc<dyn Ground>, Terrain), gen: u64) {
         let chaos = self.sim.chaos;
-        self.rebase = Some(Arc::new(RebaseJob { result: Mutex::new(Some(Ok(built))), done: AtomicBool::new(true), gen, chaos, started: std::time::Instant::now() }));
+        self.rebase = Some(Arc::new(RebaseJob { result: Mutex::new(Some(Ok(built))), done: AtomicBool::new(true), gen, chaos, started: std::time::Instant::now(), refresh: false }));
+    }
+
+    /// A terrain job that has failed (begun for imagery that had arrived when `refresh`).
+    #[cfg(test)]
+    pub(crate) fn inject_failed_rebase(&mut self, refresh: bool) {
+        let chaos = self.sim.chaos;
+        let result = Mutex::new(Some(Err("the ground could not be built".to_string())));
+        self.rebase = Some(Arc::new(RebaseJob { result, done: AtomicBool::new(true), gen: self.sim.ground_gen(), chaos, started: std::time::Instant::now(), refresh }));
     }
 
     /// Takes in the 5 m imagery that has arrived, and starts the download of the CTX tiles around the rover when it
@@ -661,8 +782,24 @@ impl Game {
                 // ground under frost is held at the frost point: the sensor value says nothing about the bare ground
                 if cond.env.ice_cover > 0.05 { None } else { Some((surf.albedo, surf.ti, cond.env.ground_temp_c + 273.15)) },
             );
-            self.cond = Some(CondCache { t: tv, x, y, gen_id, cond, lut });
+            self.cond = Some(CondCache { t: tv, x, y, gen_id, cond, lut, sky_t: tv });
         }
+    }
+
+    /// Moves the bodies of the cached sky to the view time `tv` when they were placed more than `max_age` seconds from it. The
+    /// sky is made for a place and a moment and kept for five seconds, which a camera magnifying the sky a thousand times
+    /// cannot do with: the planets move 0.004 degrees in a second.
+    fn retime_sky(&mut self, tv: f64, max_age: f64) {
+        let Some(cc) = self.cond.as_mut() else { return };
+        if (tv - cc.sky_t).abs() > max_age && cc.cond.retime(&self.assets.astro, tv) {
+            cc.sky_t = tv;
+        }
+    }
+
+    /// The age of the sky that a picture of this field of view (degrees) may be drawn from, seconds: the bodies move less than
+    /// a pixel of the picture in it, and never more than the sky is kept anyway.
+    fn sky_age_for(fov: f64) -> f64 {
+        (fov * 0.2).clamp(0.001, 5.0)
     }
 
     /// The picture size to render at under the quality preference.
@@ -685,6 +822,7 @@ impl Game {
         let tv = self.sim.view_time();
         let (x, y) = self.terrain.gen.world.to_xy(pose.lon, pose.lat);
         self.refresh_conditions(tv, &pose, x, y);
+        self.retime_sky(tv, Self::sky_age_for(self.cam.fov));
         let Some(cc) = self.cond.as_ref() else { return false };
         let (w, h) = self.resolution(prefs);
         let world = self.terrain.gen.world;
@@ -706,7 +844,7 @@ impl Game {
         let sky = self.assets.sky.as_ref();
         let relay = relay_in_sky(&self.assets.astro, &cc.cond, tv, &pose);
         let bodies = cc.cond.model.bodies(&relay);
-        let scene = Scene { terrain: &self.terrain, sky: &cc.cond.model, stars: sky.map(|s| &s.catalog), milky: sky.and_then(|s| s.milkyway.as_ref()), objects: &insts, env: &cc.cond.env, thermal: &cc.lut, cloud_shift: self.cloud_shift, relay };
+        let scene = Scene { terrain: &self.terrain, sky: &cc.cond.model, stars: sky.map(|s| &s.catalog), milky: sky.and_then(|s| s.milkyway.as_ref()), objects: &insts, env: &cc.cond.env, thermal: &cc.lut, cloud_shift: self.cloud_shift, relay, bodies: Some(&*self.assets.bodies) };
         let cam = Camera { x, y, z: self.terrain.height(x, y) as f64 + EYE_M, yaw: self.cam.az * DEG, pitch: self.cam.el * DEG, fov: self.cam.fov * DEG };
         self.frame = self.frame.wrapping_add(1);
         let set = Settings { w, h, mode: self.cam.mode, gain: auto_gain(&cc.cond.model, self.cam.mode), frame: self.frame, max_range: 80_000.0 };
@@ -762,6 +900,8 @@ impl Game {
     /// Turns the camera to the next (`step` 1) or previous (-1) body in the sky. Returns what it points at: the name, the
     /// elevation (degrees) and the magnitude; `None` when the sky is not known yet.
     pub fn point_at_body(&mut self, step: i32) -> Option<(&'static str, f64, f32)> {
+        // the camera is aimed where the body is now, not where it was when the sky was made
+        self.retime_sky(self.sim.view_time(), 0.0);
         let bodies = self.sky_bodies();
         if bodies.is_empty() {
             return None;
@@ -773,8 +913,50 @@ impl Game {
         self.cam.az = wrap360(az / DEG);
         self.cam.el = (el / DEG).clamp(-45.0, CameraView::EL_MAX);
         self.cam.body = b.name;
+        self.track = Some(Tracking { name: b.name, az: self.cam.az, el: self.cam.el, dark: false });
         self.dirty = true;
         Some((b.name, el / DEG, b.mag))
+    }
+
+    /// The body that the camera follows after K, as long as the camera is still where the following put it.
+    pub fn tracking(&self) -> Option<&'static str> {
+        self.track.filter(|t| (self.cam.az, self.cam.el, self.cam.body) == (t.az, t.el, t.name)).map(|t| t.name)
+    }
+
+    /// The camera stays where it is.
+    pub fn stop_tracking(&mut self) {
+        self.track = None;
+    }
+
+    /// Keeps the camera on the body that K turned it to as the sky turns, until a hand moves the camera or the body sets.
+    fn follow_body(&mut self) {
+        let Some(t) = self.track else { return };
+        if self.tracking().is_none() {
+            self.track = None;
+            return;
+        }
+        // the sky of this very moment, not of the one made a few seconds ago
+        self.retime_sky(self.sim.view_time(), 0.0);
+        let lit = self.sky_bodies().into_iter().find(|b| b.name == t.name).map(|b| b.dir);
+        // a moon of Mars goes dark in the shadow of Mars and comes out of it: it has not set, and the camera goes on with it
+        let dark = lit.is_none();
+        let Some(dir) = lit.or_else(|| self.cond.as_ref().and_then(|c| c.cond.model.moon_in_shadow(t.name))) else {
+            self.track = None;
+            self.say(&format!("{} has set: the camera stays where it is", t.name));
+            return;
+        };
+        if dark && !t.dark {
+            self.say(&format!("{} is in the shadow of Mars: the camera follows it through", t.name));
+        }
+        let (az, el) = az_el(dir);
+        let (az, el) = (wrap360(az / DEG), (el / DEG).clamp(-45.0, CameraView::EL_MAX));
+        // the picture is drawn again when the aim has moved by a pixel or two of it (640 of them make the field of view)
+        if wrap180(az - self.cam.az).abs() * (el * DEG).cos() + (el - self.cam.el).abs() > self.cam.fov / 320.0 {
+            self.dirty = true;
+        }
+        self.cam.az = az;
+        self.cam.el = el;
+        self.track = Some(Tracking { az, el, dark, ..t });
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -915,6 +1097,9 @@ pub fn build_world(assets: &Assets, chaos: Chaos, anchor: (f64, f64), lon: f64, 
 mod ctx_flow;
 
 #[cfg(test)]
+mod sky_flow;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -963,7 +1148,7 @@ mod tests {
     }
 
     /// A game at Gale on the real data at a moment, or `None` when the data or Gale's CTX tile is not on this computer.
-    fn gale_game(unix: f64) -> Option<Game> {
+    pub(super) fn gale_game(unix: f64) -> Option<Game> {
         let data = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data");
         let assets = Arc::new(Assets::open(&data).ok()?);
         let (lon, lat) = (137.4417, -4.5895);
@@ -1099,7 +1284,8 @@ mod tests {
             assert!(at(x, y).is_finite(), "the corner ({}, {}) is below the horizon", x, y);
         }
 
-        // the Sun in the middle of the picture, as a disc that fills a 1 degree view and a point in a fish-eye
+        // the Sun in the middle of the picture, as a disc that fills a 1 degree view and a point in a fish-eye: a disc that
+        // fills the picture is metered for itself (a mid grey with its limb darker), a small one saturates
         g.cam.el = 0.0;
         g.point_at_body(1);
         assert_eq!(g.cam.body, "Sun");
@@ -1108,7 +1294,14 @@ mod tests {
             assert!(g.render_camera(&prefs));
             let img = g.picture.as_ref().unwrap();
             let i = ((img.h / 2) * img.w + img.w / 2) * 3;
-            assert!(img.rgb[i..i + 3].iter().all(|&v| v > 240), "{} degrees: the middle of the picture is {:?}", fov, &img.rgb[i..i + 3]);
+            let middle = &img.rgb[i..i + 3];
+            if fov <= 6.0 {
+                assert!(middle.iter().all(|&v| (100..200).contains(&v)), "{} degrees: the middle of the picture is {:?}", fov, middle);
+            } else if fov >= 70.0 {
+                assert!(middle.iter().all(|&v| v > 240), "{} degrees: the middle of the picture is {:?}", fov, middle);
+            } else {
+                assert!(middle.iter().all(|&v| v > 100), "{} degrees: the middle of the picture is {:?}", fov, middle);
+            }
         }
     }
 
@@ -1202,5 +1395,93 @@ mod tests {
         eprintln!("relay orbiter: up and lit for {} of 120 minutes, brightest magnitude {:+.1}", n, best);
         assert!((-1.0..4.0).contains(&best), "the best pass is about as bright as a star or a planet: {}", best);
         assert!(seen.iter().flatten().all(|p| (p.name == crate::sky::RELAY_NAME || p.name == crate::sky::RELAY2_NAME) && p.dir.z > 0.0));
+    }
+
+    #[test]
+    fn the_auto_camera_is_told_what_there_is_to_look_at() {
+        // local morning at Gale: the Sun is up
+        let Some(mut g) = gale_game(crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0)) else { return };
+        assert!(g.surroundings().is_none(), "nothing is known of the sky before the first picture");
+        assert!(g.render_camera(&Prefs::default()));
+        let sur = g.surroundings().expect("the sky is known");
+        let sun_el = g.conditions_at_camera().unwrap().sky.sun_el.to_degrees();
+        assert!(sur.sun_up && sun_el > 5.0, "{}", sun_el);
+        let mut names: Vec<&str> = sur.interests.iter().map(|i| i.name.as_str()).collect();
+        let n = names.len();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), n, "a name stands for one thing: {:?}", sur.interests);
+        assert!(sur.interests.iter().all(|i| i.az.is_finite() && (0.0..360.0).contains(&i.az) && i.el.is_finite() && i.fov > 0.0 && i.weight > 0.0), "{:?}", sur.interests);
+        // the sky: the bodies that the K key goes through, above the horizon
+        let sky: Vec<&Interest> = sur.interests.iter().filter(|i| i.sky).collect();
+        assert_eq!(sky.len(), g.sky_bodies().len());
+        assert!(sky.iter().any(|i| i.name == "Sun" && (i.el - sun_el).abs() < 0.3), "{:?}", sky);
+        assert!(sky.iter().all(|i| i.el > -0.5), "{:?}", sky);
+        // the way the rover is going is always there; the machines of the catalogue are on the ground, not in the sky
+        let ahead = sur.interests.iter().find(|i| i.name == "the way ahead").expect("it can always look the way the rover goes");
+        assert!(crate::autocam::angle_between(ahead.az, 0.0, g.sim.view_pose().heading as f64, 0.0) < 1e-6 && !ahead.sky);
+        assert!(sur.interests.iter().filter(|i| !i.sky).all(|i| i.el.abs() < 45.0), "{:?}", sur.interests);
+        // the skyline is the one the radio link is judged with
+        assert_eq!(sur.horizon.el_deg, g.sim.mask.el_deg);
+    }
+
+    #[test]
+    fn the_auto_camera_turns_zooms_and_changes_the_picture_by_itself_and_leaves_the_clocks_alone() {
+        let Some(mut g) = gale_game(crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0)) else { return };
+        assert!(g.render_camera(&Prefs::default()));
+        let (t0, real0) = (g.sim.earth_time(), g.real_t);
+        let steps = |g: &mut Game, n: usize| (0..n).for_each(|_| g.update(0.05));
+        // off: the camera is the operator's alone
+        let start = g.cam;
+        steps(&mut g, 200);
+        assert_eq!((g.cam.az, g.cam.el, g.cam.fov, g.cam.mode), (start.az, start.el, start.fov, start.mode));
+
+        // on: three minutes of game time
+        g.auto.set_on(true);
+        let (mut turned, mut changes) = (0.0, 0);
+        let (mut fov_lo, mut fov_hi) = (g.cam.fov, g.cam.fov);
+        for _ in 0..3600 {
+            let before = g.cam;
+            g.dirty = false;
+            g.update(0.05);
+            if (g.cam.az, g.cam.el, g.cam.fov) != (before.az, before.el, before.fov) {
+                assert!(g.dirty, "a camera that moved is drawn again");
+            }
+            turned += wrap180(g.cam.az - before.az).abs();
+            (fov_lo, fov_hi) = (fov_lo.min(g.cam.fov), fov_hi.max(g.cam.fov));
+            assert!((CameraView::FOV_MIN..=CameraView::FOV_MAX).contains(&g.cam.fov) && (-45.0..=CameraView::EL_MAX).contains(&g.cam.el) && (0.0..360.0).contains(&g.cam.az), "{:?}", g.cam);
+            changes += (g.cam.mode != before.mode) as usize;
+        }
+        eprintln!("auto camera, 180 s: turned {:.0} degrees, field of view {:.0} to {:.0}, {} changes of the picture, now {}", turned, fov_lo, fov_hi, changes, g.auto.status());
+        assert!(turned > 30.0, "it turns: {}", turned);
+        assert!(fov_hi > fov_lo * 1.2, "it zooms: {} to {}", fov_lo, fov_hi);
+        assert!((1..=9).contains(&changes), "it changes the picture now and then, slowly: {} times in 180 s", changes);
+        // the game went on as it does without it: one game second per second, nothing sent, nothing moved by the camera
+        assert!((g.sim.earth_time() - t0 - 180.0 - 10.0).abs() < 1e-3, "{}", g.sim.earth_time() - t0);
+        assert!((g.real_t - real0 - 190.0).abs() < 1e-6);
+        assert!(g.sim.cmds.is_empty() && g.plan.is_empty());
+
+        // a paused game keeps its camera still
+        let held = g.cam;
+        g.paused = true;
+        steps(&mut g, 200);
+        assert_eq!((g.cam.az, g.cam.el, g.cam.fov, g.cam.mode), (held.az, held.el, held.fov, held.mode), "paused");
+        g.paused = false;
+
+        // a hand on the camera holds the auto camera, and the camera stays where the hand left it
+        g.cam.turn(7.0, 0.0);
+        let hand = g.cam;
+        g.update(0.05);
+        assert!(g.auto.held_s() > 19.0 && g.auto.status().starts_with("HELD"), "{} {}", g.auto.held_s(), g.auto.status());
+        steps(&mut g, 100);
+        assert_eq!((g.cam.az, g.cam.el, g.cam.fov, g.cam.mode), (hand.az, hand.el, hand.fov, hand.mode), "held");
+        steps(&mut g, 400);
+        assert!(g.auto.held_s() == 0.0 && (g.cam.az, g.cam.el, g.cam.fov) != (hand.az, hand.el, hand.fov), "after twenty seconds it goes on");
+
+        // and off again: the camera stays
+        g.auto.set_on(false);
+        let off = g.cam;
+        steps(&mut g, 200);
+        assert_eq!((g.cam.az, g.cam.el, g.cam.fov, g.cam.mode), (off.az, off.el, off.fov, off.mode));
     }
 }

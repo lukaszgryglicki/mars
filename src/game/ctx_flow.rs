@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::ctx::fixtures::*;
-use crate::ctx::{CtxStore, MANIFEST};
+use crate::ctx::{CtxStore, FRESH_KEEP_M, MANIFEST};
 use crate::session::Request;
 use crate::sim::StartSpec;
 use crate::telemetry::NCH;
@@ -14,9 +14,30 @@ use std::time::{Duration, Instant};
 
 const A: TileId = TileId { lon0: 136, lat0: -8 };
 const B: TileId = TileId { lon0: 136, lat0: -4 };
+/// East of `A`, and east of `B`: the four tiles meet at 140 degrees east, 4 degrees south.
+const C: TileId = TileId { lon0: 140, lat0: -8 };
+const D: TileId = TileId { lon0: 140, lat0: -4 };
+/// The tiles on both sides of the antimeridian, just south of the equator.
+const WEST_OF_180: TileId = TileId { lon0: 176, lat0: -4 };
+const EAST_OF_180: TileId = TileId { lon0: -180, lat0: -4 };
 /// Pixels along a side of the tiles of the little world.
 const PX: usize = 256;
 const LON: f64 = 137.4417;
+
+/// The folder of the ephemeris of the real data, when the tools the tests need are here and the ephemeris is: `None`
+/// (and a line that says so) otherwise, and the test that asked does not count.
+fn tools_and_kernels() -> Option<PathBuf> {
+    if !can_download() {
+        eprintln!("skipped: cjxl/djxl or curl missing");
+        return None;
+    }
+    let spice = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data").join("spice");
+    if !spice.join("de440s.bsp").exists() || !spice.join("mar099s.bsp").exists() {
+        eprintln!("skipped: SPICE kernels not downloaded");
+        return None;
+    }
+    Some(spice)
+}
 
 struct Fx {
     dir: PathBuf,
@@ -37,27 +58,62 @@ impl Drop for Fx {
 impl Fx {
     /// `None` (and a line that says so) when what the tests need is not on this computer: those tests do not count.
     fn new(name: &str) -> Option<Fx> {
-        if !can_download() {
-            eprintln!("skipped: cjxl/djxl or curl missing");
+        Fx::at(name, LON, -4.0)
+    }
+
+    /// The little world, with a start (UTC) from which the link to Earth stays up for hours at (`lon`, `lat`).
+    fn at(name: &str, lon: f64, lat: f64) -> Option<Fx> {
+        let spice = tools_and_kernels()?;
+        let turn = take_turn();
+        let dir = scratch(name);
+        std::os::unix::fs::symlink(&spice, dir.join("spice")).unwrap();
+        // sixteen waves round the planet: the elevation model is the same on both sides of the antimeridian
+        let (w, h) = (1440usize, 720usize);
+        let metres: Vec<u8> = (0..w * h).flat_map(|i| ((3000.0 + 400.0 * ((i % w) as f64 * std::f64::consts::TAU * 16.0 / w as f64).sin() * ((i / w) as f64 * 0.05).cos()) as u16).to_le_bytes()).collect();
+        crate::geo::tests::write_global_raster(&dir.join(crate::geo::DEM_FILE), (w, h), 16, 1, &metres);
+        Some(Fx::finish(dir, lon, lat, turn))
+    }
+
+    /// The real planet of the data folder: its elevation model, maps and ephemeris are linked into a scratch folder (nothing
+    /// is written to `data`), the 5 m imagery `tiles` has to be there and is put into the store by `link`. The store is
+    /// offline. `None` (and a line that says so) when what it needs is not on this computer: such a test does not count.
+    fn real(name: &str, lon: f64, lat: f64, tiles: &[TileId]) -> Option<Fx> {
+        use crate::geo::{DEM_FILE, MDIM_FILE, THEMIS_DAY_FILE, THEMIS_NIGHT_FILE};
+        let spice = tools_and_kernels()?;
+        let data = spice.parent().unwrap().to_path_buf();
+        if let Some(f) = [DEM_FILE, MDIM_FILE, THEMIS_DAY_FILE, THEMIS_NIGHT_FILE].iter().find(|f| !crate::mosaic::present(&data.join(f))) {
+            eprintln!("skipped: {} is not downloaded", f);
             return None;
         }
-        let spice = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data").join("spice");
-        if !spice.join("de440s.bsp").exists() || !spice.join("mar099s.bsp").exists() {
-            eprintln!("skipped: SPICE kernels not downloaded");
+        if let Some(t) = tiles.iter().find(|t| !data.join("ctx").join(t.name()).join("ov.jxl").is_file()) {
+            eprintln!("skipped: the 5 m imagery {} is not downloaded", t.name());
             return None;
         }
         let turn = take_turn();
         let dir = scratch(name);
-        std::os::unix::fs::symlink(&spice, dir.join("spice")).unwrap();
-        let (w, h) = (1440usize, 720usize);
-        let metres: Vec<u8> = (0..w * h).flat_map(|i| ((3000.0 + 400.0 * ((i % w) as f64 * 0.07).sin() * ((i / w) as f64 * 0.05).cos()) as u16).to_le_bytes()).collect();
-        crate::geo::tests::write_global_raster(&dir.join(crate::geo::DEM_FILE), (w, h), 16, 1, &metres);
+        for folder in ["spice", "dem", "imagery"] {
+            std::os::unix::fs::symlink(data.join(folder), dir.join(folder)).unwrap();
+        }
+        let fx = Fx::finish(dir, lon, lat, turn);
+        fx.assets.geo.ctx.set_offline(true);
+        Some(fx)
+    }
+
+    fn finish(dir: PathBuf, lon: f64, lat: f64, turn: std::sync::MutexGuard<'static, ()>) -> Fx {
         let server = Server::start();
-        let assets = Arc::new(Assets::open(&dir).expect("the little world opens"));
+        let assets = Arc::new(Assets::open(&dir).expect("the world opens"));
         assets.geo.ctx.set_offline(false);
         assets.geo.ctx.set_base_url(&server.base);
-        let start = crate::sim::tests::linked_start(&assets.astro, LON, -4.0, crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0), 240);
-        Some(Fx { dir, server, assets, start, _turn: turn })
+        // the operator sees the rover as it was one light time ago (some 13 minutes): the link is up from then on, too
+        let start = crate::sim::tests::linked_start(&assets.astro, lon, lat, crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0), 270) + 1200.0;
+        Fx { dir, server, assets, start, _turn: turn }
+    }
+
+    /// A tile of the real data comes into the store the way a tile that another program imported does: the folder of the
+    /// tile, whole, is there from one moment to the next.
+    fn link(&self, t: TileId) {
+        let from = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data").join("ctx").join(t.name());
+        std::os::unix::fs::symlink(from, self.dir.join("ctx").join(t.name())).unwrap();
     }
 
     fn ctx(&self) -> Arc<CtxStore> {
@@ -71,7 +127,12 @@ impl Fx {
 
     /// A tile the server has; the size of its file (some 400 kB: a transfer that stops half way has written something).
     fn serve(&self, t: TileId, f: &dyn Fn(usize, usize) -> u8) -> usize {
-        let zip = padded_zip_bytes(t, PX, PX, f, 400_000);
+        self.serve_sized(t, PX, 400_000, f)
+    }
+
+    /// A tile of `px` x `px` pixels the server has, with `pad` bytes of noise in its file.
+    fn serve_sized(&self, t: TileId, px: usize, pad: usize, f: &dyn Fn(usize, usize) -> u8) -> usize {
+        let zip = padded_zip_bytes(t, px, px, f, pad);
         let n = zip.len();
         self.server.add(t, zip);
         n
@@ -81,6 +142,16 @@ impl Fx {
         let spec = StartSpec { lon, lat, unix: self.start, heading_deg: heading, max_slope_deg: 45.0 };
         let loaded = session::load_blocking(self.assets.clone(), Request::New { spec, chaos: Chaos::deterministic() }).expect("the game loads");
         Game::new(self.assets.clone(), loaded)
+    }
+
+    /// The program ends and runs again on the same folder: the store is closed the way quitting closes it, and a new
+    /// store and new assets open what was left. The server is the same.
+    fn reopen(&mut self) {
+        self.assets.geo.ctx.shutdown(crate::ctx::SHUTDOWN_WAIT);
+        let assets = Arc::new(Assets::open(&self.dir).expect("the world opens again"));
+        assets.geo.ctx.set_offline(false);
+        assets.geo.ctx.set_base_url(&self.server.base);
+        self.assets = assets;
     }
 
     /// What is in the work folder besides the locks.
@@ -109,6 +180,38 @@ fn north_of_border(g: &Game, m: f64) -> bool {
     g.sim.truth_pose().lat > -4.0 + m / M_PER_DEG
 }
 
+/// How far (m) the rover is east of the antimeridian, negative while it is west of it.
+fn east_of_180(g: &Game) -> f64 {
+    let p = g.sim.truth_pose();
+    wrap180(p.lon - 180.0) * M_PER_DEG * (p.lat * DEG).cos()
+}
+
+/// The place `east` m east and `north` m north of (`lon`, `lat`).
+fn offset(lon: f64, lat: f64, east: f64, north: f64) -> (f64, f64) {
+    let (lo, la) = destination(lon, lat, 90.0, east);
+    destination(lo, la, 0.0, north)
+}
+
+/// Waits (real time) until `f` is true; the test fails with `what` after `secs`.
+fn wait_for(what: &str, secs: u64, f: &dyn Fn() -> bool) {
+    let t0 = Instant::now();
+    while !f() {
+        assert!(t0.elapsed() < Duration::from_secs(secs), "{}", what);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Plays on for `n` calls of `dt` seconds; how long the slowest call took.
+fn play(g: &mut Game, dt: f64, n: usize) -> Duration {
+    let mut slowest = Duration::ZERO;
+    for _ in 0..n {
+        let t = Instant::now();
+        g.update(dt);
+        slowest = slowest.max(t.elapsed());
+    }
+    slowest
+}
+
 /// The telemetry as numbers that compare bit for bit (a sensor without a value is NaN).
 fn signature(h: &[crate::sim::Stamped<[f32; NCH]>]) -> Vec<(u64, u64, Vec<u32>)> {
     h.iter().map(|s| (s.t.to_bits(), s.known.to_bits(), s.v.iter().map(|v| v.to_bits()).collect())).collect()
@@ -118,21 +221,77 @@ fn commands(g: &Game) -> Vec<(u32, u64, u64)> {
     g.sim.cmds.iter().map(|c| (c.id, c.sent.to_bits(), c.arrive.to_bits())).collect()
 }
 
-/// What two grounds say about the places around (lon, lat) at the given distances and bearings: how many places they
-/// differ at (in height, material, albedo or thermal inertia), and how many places were looked at.
-fn differences(old: &Arc<dyn Ground>, new: &Arc<dyn Ground>, (lon, lat): (f64, f64), distances: &[f64]) -> (usize, usize) {
-    let (mut differ, mut seen) = (0, 0);
+/// What two grounds say about the places around (lon, lat) at the given distances (m) and at twelve bearings: for each
+/// place its longitude, latitude and whether the grounds differ there (in height, material, albedo or thermal inertia).
+fn compare(old: &Arc<dyn Ground>, new: &Arc<dyn Ground>, (lon, lat): (f64, f64), distances: &[f64]) -> Vec<(f64, f64, bool)> {
+    let mut out = Vec::new();
     for &d in distances {
         for bearing in (0..360).step_by(30) {
             let (lo, la) = destination(lon, lat, bearing as f64, d);
             let ((xo, yo), (xn, yn)) = (old.to_xy(lo, la), new.to_xy(lo, la));
             let (so, sn) = (old.surface(xo, yo), new.surface(xn, yn));
             let same = (old.height_at(xo, yo, 0.5) - new.height_at(xn, yn, 0.5)).abs() < 1e-3 && old.material(xo, yo) == new.material(xn, yn) && so.albedo == sn.albedo && so.ti == sn.ti;
-            differ += !same as usize;
-            seen += 1;
+            out.push((lo, la, !same));
         }
     }
-    (differ, seen)
+    out
+}
+
+/// Plays the game at the pace of real time, as it is played (the rover drives on while the ground is built), until it has
+/// taken in the tile `new`. Every step has to be one that a rover can make: it does not jump, and its speed changes by no
+/// more than its motors and brakes can do; `each` looks at the game before every step. Returns the ground the game had
+/// before the step that took the tile in, the one it has now, and the pose of the rover then.
+fn play_at_real_pace_until_taken_in(g: &mut Game, new: TileId, describe: &dyn Fn() -> String, mut each: impl FnMut(&Game)) -> (Arc<dyn Ground>, Arc<dyn Ground>, Pose) {
+    let (t0, mut last) = (Instant::now(), Instant::now());
+    loop {
+        assert!(t0.elapsed() < Duration::from_secs(120), "the tile was not worked in: {}", describe());
+        each(g);
+        let had = g.terrain.gen.tiles.contains(new);
+        let (ground0, pose0) = (g.sim.ground().clone(), g.sim.truth_pose());
+        let dt = last.elapsed().as_secs_f64().clamp(0.005, 0.25);
+        last = Instant::now();
+        g.update(dt);
+        let pose1 = g.sim.truth_pose();
+        // the simulation takes steps of 0.1 s: a call may carry the rover on by one step more than the time it was given
+        let span = dt + 0.1;
+        let moved = dist_bearing(pose0.lon, pose0.lat, pose1.lon, pose1.lat).0;
+        assert!(moved < 4.0 * span * 1.25 + 0.3, "the rover jumped {} m in {} s (speed {} -> {}, tile in {} -> {}, {})", moved, dt, pose0.speed, pose1.speed, had, g.terrain.gen.tiles.contains(new), describe());
+        let dv = (pose1.speed - pose0.speed) as f64;
+        assert!(
+            (-2.0 * span - 1e-6..=0.6 * span + 1e-6).contains(&dv),
+            "the speed changed by more than the rover can: {} -> {} (tile in {} -> {}, {}, over {:?}, commands {:?}, toast {:?})",
+            pose0.speed,
+            pose1.speed,
+            had,
+            g.terrain.gen.tiles.contains(new),
+            describe(),
+            g.sim.game_over(),
+            g.sim.cmds.iter().map(|c| (c.id, c.truth_state().clone())).collect::<Vec<_>>(),
+            g.toast_text()
+        );
+        if !had && g.terrain.gen.tiles.contains(new) {
+            return (ground0, g.sim.ground().clone(), pose1);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// What the arrival of a tile did to the ground, seen from the rover at `p`: the ground was built again; within 50 m of the
+/// place the tile was taken in at, which is near the rover, it is what it was (height, surface class, albedo, thermal
+/// inertia); farther away the new imagery counts, at more than `far_share` of the places looked at.
+fn ground_after_an_arrival(g: &Game, old: &Arc<dyn Ground>, after: &Arc<dyn Ground>, p: Pose, far_share: f64) {
+    assert!(!Arc::ptr_eq(old, after), "the ground was built again");
+    assert_eq!(g.terrain.gen.tiles.fresh().len(), 1, "the tile is one that arrived");
+    let anchor = g.terrain.gen.tiles.fresh()[0];
+    let off = dist_bearing(anchor.lon, anchor.lat, p.lon, p.lat).0;
+    assert!(off <= 0.6 * FRESH_KEEP_M, "the tile was taken in {} m from where the rover is", off);
+    let near = compare(old, after, (p.lon, p.lat), &[0.0, 2.0, 7.0, 15.0, 25.0, 35.0, 45.0, 60.0, 80.0]);
+    let kept: Vec<_> = near.iter().filter(|&&(lo, la, _)| dist_bearing(anchor.lon, anchor.lat, lo, la).0 < FRESH_KEEP_M).collect();
+    assert!(kept.len() > 4 * 12, "places that are in the zone of the old ground: {}", kept.len());
+    assert!(kept.iter().all(|&&(_, _, differs)| !differs), "the ground within {} m of {:.6} {:.6} changed ({} m from the rover): {:?}", FRESH_KEEP_M, anchor.lon, anchor.lat, off, kept.iter().filter(|k| k.2).collect::<Vec<_>>());
+    let far = compare(old, after, (p.lon, p.lat), &[300.0, 500.0, 800.0]);
+    let changed = far.iter().filter(|f| f.2).count();
+    assert!(changed as f64 > far_share * far.len() as f64, "the imagery changes the ground far from the rover: {} of {}", changed, far.len());
 }
 
 #[test]
@@ -162,20 +321,28 @@ fn crossing_into_a_tile_that_is_here_downloads_and_converts_nothing() {
 #[test]
 fn a_tile_that_arrives_while_the_rover_drives_into_it_is_worked_in_and_the_rover_is_left_alone() {
     let Some(fx) = Fx::new("flow_arrival") else { return };
-    fx.have(A, &checker(70, 190, 3));
-    let len = fx.serve(B, &checker(190, 70, 3));
+    let start = destination(LON, -4.0, 180.0, 400.0);
+    arrival_while_driving(&fx, A, B, start, 0.0, &|g| north_of_border(g, 150.0));
+}
+
+/// The tile `have` is in the store, `new` is not: the server has it and keeps it half way until the test lets it go. The
+/// rover starts on `have` near the border and drives towards `bearing` across it, on the fallback, until `across` says
+/// it is well on `new`; then the tile is let through and the game is played at the pace of real time until the tile is
+/// worked in. Returns the game and the grounds it had before and after.
+fn arrival_while_driving(fx: &Fx, have: TileId, new: TileId, (lon, lat): (f64, f64), bearing: f64, across: &dyn Fn(&Game) -> bool) -> (Game, Arc<dyn Ground>, Arc<dyn Ground>) {
+    fx.have(have, &checker(70, 190, 3));
+    let len = fx.serve(new, &checker(190, 70, 3));
     // the download stops half way, at the gate, until the test lets it go on
-    fx.server.set(B, Mode::Gate { after: len / 2 });
-    let (lon, lat) = destination(LON, -4.0, 180.0, 400.0);
-    let mut g = fx.game(lon, lat, 0.0);
+    fx.server.set(new, Mode::Gate { after: len / 2 });
+    let mut g = fx.game(lon, lat, bearing);
     let ctx = fx.ctx();
-    assert!(g.terrain.gen.tiles.contains(A) && !g.terrain.gen.tiles.contains(B));
+    assert!(g.terrain.gen.tiles.contains(have) && !g.terrain.gen.tiles.contains(new));
 
     // the border is near: the tile is asked for at once, in the background
     g.update(0.5);
-    let job = ctx.job(B).expect("a job for the tile north of the border");
-    assert!(g.toast_text().is_some_and(|t| t.starts_with("downloading 5 m imagery E136_N-04")), "{:?}", g.toast_text());
-    assert!(play_until(&mut g, 0.5, 60, |_| fx.server.gets(B) == 1 && job.stage() == Stage::Download && job.done.load(Ordering::Relaxed) > 0), "the download starts: {}", job.label());
+    let job = ctx.job(new).expect("a job for the tile across the border");
+    assert!(g.toast_text().is_some_and(|t| t.starts_with(&format!("downloading 5 m imagery {}", new.name()))), "{:?}", g.toast_text());
+    assert!(play_until(&mut g, 0.5, 60, |_| fx.server.gets(new) == 1 && job.stage() == Stage::Download && job.done.load(Ordering::Relaxed) > 0), "the download starts: {}", job.label());
 
     // the download waits and the game goes on: every call returns, and the clocks run by what was asked for
     let (play0, earth0) = (g.play_t, g.sim.earth_time());
@@ -187,75 +354,47 @@ fn a_tile_that_arrives_while_the_rover_drives_into_it_is_worked_in_and_the_rover
         std::thread::sleep(Duration::from_millis(3));
     }
     assert!(slowest < Duration::from_secs(2), "an update took {:?} while a tile was being fetched", slowest);
-    assert!((g.play_t - play0 - 50.0).abs() < 1e-6 && (g.sim.earth_time() - earth0 - 50.0).abs() < 1e-3);
+    assert!(
+        (g.play_t - play0 - 50.0).abs() < 1e-6 && (g.sim.earth_time() - earth0 - 50.0).abs() < 1e-3,
+        "the clocks ran by {} (play) and {} (console) seconds for 50 asked for, {:?}",
+        g.play_t - play0,
+        g.sim.earth_time() - earth0,
+        g.sim.blackout().map(|_| "a blackout")
+    );
     assert_eq!(job.stage(), Stage::Download);
     let shown = g.downloads();
-    assert!(shown.iter().any(|(t, s)| *t == B && s.starts_with("downloading") && s.contains("MB")), "{:?}", shown);
-    assert!(!ctx.is_ready(B) && !ctx.tile_dir(B).exists() && !g.terrain.gen.tiles.contains(B), "nothing of a tile that is not whole is seen");
+    assert!(shown.iter().any(|(t, s)| *t == new && s.starts_with("downloading") && s.contains("MB")), "{:?}", shown);
+    assert!(!ctx.is_ready(new) && !ctx.tile_dir(new).exists() && !g.terrain.gen.tiles.contains(new), "nothing of a tile that is not whole is seen");
 
     // the rover drives across the border on the fallback: the colour map and the procedural detail
-    let id = g.sim.send_drive(vec![destination(lon, lat, 0.0, 1_400.0)], 4.0).unwrap();
-    assert!(play_until(&mut g, 1.0, 240, |g| north_of_border(g, 150.0)), "the rover drives across the border");
+    let id = g.sim.send_drive(vec![destination(lon, lat, bearing, 1_400.0)], 4.0).unwrap();
+    assert!(play_until(&mut g, 1.0, 240, |g| across(g)), "the rover drives across the border");
     let p = g.sim.truth_pose();
-    assert_eq!(TileId::containing(p.lon, p.lat), Some(B));
-    assert!(Arc::ptr_eq(&ctx.job(B).unwrap(), &job) && fx.server.gets(B) == 1, "crossing the border asks for nothing again");
-    assert!(!g.terrain.gen.tiles.contains(B) && !ctx.is_ready(B));
+    assert_eq!(TileId::containing(p.lon, p.lat), Some(new));
+    assert!(Arc::ptr_eq(&ctx.job(new).unwrap(), &job) && fx.server.gets(new) == 1, "crossing the border asks for nothing again");
+    assert!(!g.terrain.gen.tiles.contains(new) && !ctx.is_ready(new));
     assert!(g.sim.truth_pose().speed > 3.0, "the rover is on its way");
 
-    // the download goes on: while the tile is extracted and converted the ground is the old one and it never shows a half tile
+    // the download goes on: while the tile is extracted and converted the ground is the old one and it never shows a half tile.
+    // From here the game is played at the pace of real time, as it is: the ground is built in a second or two while the rover drives.
     let (cmds0, hist0, earth0) = (commands(&g), signature(&g.sim.history), g.sim.earth_time());
-    fx.server.open(B);
-    let mut before = (g.sim.ground().clone(), g.sim.truth_pose());
-    let (mut seen, mut stages) = (None, Vec::new());
-    let t0 = Instant::now();
-    while seen.is_none() {
-        assert!(t0.elapsed() < Duration::from_secs(120), "the tile was not worked in: {} ({})", job.label(), job.message());
-        if ctx.is_ready(B) {
-            assert!(ctx.tile_dir(B).join("ov.jxl").is_file() && ctx.tile_dir(B).join(MANIFEST).is_file() && ctx.tile_dir(B).join("c_0_0.jxl").is_file(), "a tile is seen whole or not at all");
+    fx.server.open(new);
+    let mut stages = Vec::new();
+    let (old, after, p) = play_at_real_pace_until_taken_in(&mut g, new, &|| format!("{} ({})", job.label(), job.message()), |g| {
+        if ctx.is_ready(new) {
+            assert!(ctx.tile_dir(new).join("ov.jxl").is_file() && ctx.tile_dir(new).join(MANIFEST).is_file() && ctx.tile_dir(new).join("c_0_0.jxl").is_file(), "a tile is seen whole or not at all");
         } else {
-            assert!(!ctx.tile_dir(B).exists(), "a tile that is not whole is not there");
+            assert!(!ctx.tile_dir(new).exists(), "a tile that is not whole is not there");
+            assert!(!g.terrain.gen.tiles.contains(new));
         }
         if stages.last() != Some(&job.stage()) {
             stages.push(job.stage());
         }
-        let had = g.terrain.gen.tiles.contains(B);
-        let (ground0, pose0) = (g.sim.ground().clone(), g.sim.truth_pose());
-        g.update(0.5);
-        let pose1 = g.sim.truth_pose();
-        assert!(dist_bearing(pose0.lon, pose0.lat, pose1.lon, pose1.lat).0 < 4.0 * 0.5 * 1.5 + 0.3, "the rover jumped");
-        let dv = pose1.speed - pose0.speed;
-        assert!(
-            (-2.0 * 0.5 - 1e-6..=0.6 * 0.5 + 1e-6).contains(&dv),
-            "the speed changed by more than the rover can: {} -> {} (tile in {} -> {}, {:?}, over {:?}, commands {:?}, toast {:?})",
-            pose0.speed,
-            pose1.speed,
-            had,
-            g.terrain.gen.tiles.contains(B),
-            job.stage(),
-            g.sim.game_over(),
-            g.sim.cmds.iter().map(|c| (c.id, c.truth_state().clone())).collect::<Vec<_>>(),
-            g.toast_text()
-        );
-        if !had && g.terrain.gen.tiles.contains(B) {
-            seen = Some((ground0, g.sim.ground().clone(), pose1));
-        }
-        before = (g.sim.ground().clone(), pose1);
-        std::thread::sleep(Duration::from_millis(3));
-    }
-    let _ = before;
-    let (old, new, p) = seen.unwrap();
+    });
     assert!(stages.contains(&Stage::Download) && job.stage() == Stage::Done, "{:?} {}", stages, job.label());
-    assert!(!Arc::ptr_eq(&old, &new), "the ground was built again");
-    assert_eq!(g.terrain.gen.tiles.fresh().len(), 1, "the tile is one that arrived");
     assert!(g.prefetch.is_empty() && g.downloads().is_empty(), "the tile is no longer being fetched");
-    assert_eq!(fx.server.gets(B), 1);
-
-    // the ground the rover stands on, and 40 m around it, is what it was; far away it is the new one
-    let (near, near_seen) = differences(&old, &new, (p.lon, p.lat), &[0.0, 2.0, 7.0, 15.0, 25.0, 35.0, 40.0]);
-    assert_eq!((near, near_seen), (0, 7 * 12), "the ground around the rover changed under it");
-    let (far, far_seen) = differences(&old, &new, (p.lon, p.lat), &[300.0, 500.0, 800.0]);
-    assert!(far > far_seen / 4, "the imagery changes the ground far from the rover: {} of {}", far, far_seen);
-
+    assert_eq!(fx.server.gets(new), 1);
+    ground_after_an_arrival(&g, &old, &after, p, 0.25);
     // the game was not reset: the same commands, the same telemetry so far, the clocks ran on
     let cmds1 = commands(&g);
     assert_eq!(cmds1[..cmds0.len()], cmds0[..]);
@@ -271,6 +410,7 @@ fn a_tile_that_arrives_while_the_rover_drives_into_it_is_worked_in_and_the_rover
     }
     assert!(g.sim.game_over().is_none() && !matches!(g.sim.cmds.iter().find(|c| c.id == id).map(|c| c.truth_state().clone()), Some(crate::sim::CmdState::Aborted(_))));
     assert!(fx.leftovers().is_empty(), "{:?}", fx.leftovers());
+    (g, old, after)
 }
 
 #[test]
@@ -298,4 +438,516 @@ fn a_rover_that_stands_still_keeps_its_pose_to_the_last_digit_when_imagery_arriv
         g.update(1.0);
     }
     assert_eq!(pose(&g)[..6], first[..6]);
+}
+
+#[test]
+fn a_download_that_fails_is_shown_with_its_next_try_and_is_not_asked_for_again_before_then() {
+    let Some(fx) = Fx::new("flow_failure") else { return };
+    fx.have(A, &checker(70, 190, 3));
+    fx.serve(B, &checker(190, 70, 3));
+    fx.server.set(B, Mode::Status(404));
+    let (lon, lat) = destination(LON, -4.0, 180.0, 400.0);
+    let mut g = fx.game(lon, lat, 0.0);
+    let ctx = fx.ctx();
+    g.update(0.5);
+    let first = ctx.job(B).expect("the tile is asked for");
+    // a small step: the retry is counted from the ask in the game's own time, which must not run far ahead of the real one while a loaded machine is slow to refuse
+    assert!(play_until(&mut g, 0.01, 60, |_| first.stage() == Stage::Failed), "the refusal is noticed: {}", first.label());
+    let asked = fx.server.hits().len();
+    assert!(asked > 0, "the server was asked");
+    let shown = g.downloads();
+    assert!(shown.len() == 1 && shown[0].0 == B && shown[0].1.starts_with("failed: ") && (shown[0].1.ends_with("asks again in 10 min") || shown[0].1.ends_with("asks again in 9 min")), "{:?}", shown);
+    assert!(!ctx.is_ready(B) && !g.terrain.gen.tiles.contains(B) && g.sim.game_over().is_none() && !g.rebuilding(), "the game goes on with what it has");
+
+    // the ten minutes (of the game's real time, which the clocks of the game follow) are nearly over: nothing was asked for,
+    // the game stayed quick and its clocks ran
+    let (play0, earth0, steps) = (g.play_t, g.sim.earth_time(), ((590.0 - g.real_t) / 10.0).ceil() as usize);
+    let slowest = play(&mut g, 10.0, steps);
+    assert!((590.0..600.0).contains(&g.real_t), "{}", g.real_t);
+    assert!(slowest < Duration::from_secs(2), "an update took {:?}", slowest);
+    assert!((g.play_t - play0 - 10.0 * steps as f64).abs() < 1e-6 && (g.sim.earth_time() - earth0 - 10.0 * steps as f64).abs() < 1e-3);
+    assert_eq!(fx.server.hits().len(), asked, "nothing is asked for before the ten minutes are over");
+    assert!(Arc::ptr_eq(&ctx.job(B).unwrap(), &first), "the job that failed is the one that is shown: {} / {}", ctx.job(B).unwrap().label(), first.label());
+    assert!(g.downloads()[0].1.ends_with("asks again in 1 min"), "{:?}", g.downloads());
+
+    // the server is well again: the next try goes through and the tile is worked in
+    fx.server.set(B, Mode::Normal);
+    play(&mut g, 10.0, 3);
+    let second = ctx.job(B).unwrap();
+    assert!(!Arc::ptr_eq(&second, &first) && second.stage() != Stage::Failed, "a new job: {}", second.label());
+    assert!(play_until(&mut g, 0.5, 120, |g| g.terrain.gen.tiles.contains(B)), "the tile arrives: {}", second.label());
+    assert!(second.stage() == Stage::Done && g.downloads().is_empty());
+    assert!(fx.server.hits().len() > asked && fx.leftovers().is_empty(), "{:?}", fx.leftovers());
+}
+
+#[test]
+fn a_tile_that_takes_long_to_convert_shows_each_stage_while_the_game_stays_quick_and_keeps_its_ground() {
+    let Some(fx) = Fx::new("flow_slow") else { return };
+    fx.have(A, &checker(70, 190, 3));
+    // noise does not compress: the encoder needs seconds for a tile of this size
+    fx.serve_sized(B, 2048, 0, &noise);
+    let (lon, lat) = destination(LON, -4.0, 180.0, 400.0);
+    let mut g = fx.game(lon, lat, 0.0);
+    let ctx = fx.ctx();
+    let before = g.sim.ground().clone();
+    g.update(0.5);
+    let job = ctx.job(B).expect("the tile is asked for");
+    let (mut samples, mut slowest, t0) = (Vec::<(Stage, f32)>::new(), Duration::ZERO, Instant::now());
+    while !g.terrain.gen.tiles.contains(B) {
+        assert!(t0.elapsed() < Duration::from_secs(240), "the tile was not worked in: {} ({})", job.label(), job.message());
+        assert_ne!(job.stage(), Stage::Failed, "{}", job.message());
+        samples.push((job.stage(), job.fraction()));
+        if job.stage() == Stage::Convert {
+            assert!(job.label().starts_with("converting to JPEG XL "), "{}", job.label());
+        }
+        if !ctx.is_ready(B) {
+            assert!(Arc::ptr_eq(g.sim.ground(), &before) && !ctx.tile_dir(B).exists() && !g.rebuilding(), "until the tile is whole the ground is the one the rover has");
+        }
+        let t = Instant::now();
+        g.update(0.05);
+        slowest = slowest.max(t.elapsed());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(slowest < Duration::from_secs(2), "an update took {:?} while the tile was converted", slowest);
+    let stages: Vec<Stage> = samples.iter().map(|s| s.0).fold(Vec::new(), |mut v, s| {
+        if v.last() != Some(&s) {
+            v.push(s);
+        }
+        v
+    });
+    assert!(stages.contains(&Stage::Convert), "the stages that were seen: {:?}", stages);
+    let order = |s: &Stage| [Stage::Idle, Stage::Download, Stage::Extract, Stage::Convert, Stage::Done].iter().position(|x| x == s).unwrap();
+    assert!(stages.windows(2).all(|w| order(&w[0]) < order(&w[1])), "the stages follow each other: {:?}", stages);
+    // within a stage the progress only grows (the first and last look of a stage may be torn by the switch to the next one)
+    for stage in [Stage::Download, Stage::Convert] {
+        let run: Vec<f32> = samples.windows(3).filter(|w| w[0].0 == stage && w[1].0 == stage && w[2].0 == stage).map(|w| w[1].1).collect();
+        assert!(run.windows(2).all(|w| w[1] >= w[0] - 1e-6), "the progress of {:?} went back: {:?}", stage, run);
+    }
+    assert_eq!(job.stage(), Stage::Done);
+    assert!(fx.leftovers().is_empty(), "{:?}", fx.leftovers());
+}
+
+#[test]
+fn offline_a_missing_tile_is_told_once_nothing_is_downloaded_and_a_tile_that_appears_is_worked_in() {
+    let Some(fx) = Fx::new("flow_offline") else { return };
+    fx.have(A, &checker(70, 190, 3));
+    fx.serve(B, &checker(190, 70, 3));
+    fx.ctx().set_offline(true);
+    let (lon, lat) = destination(LON, -4.0, 180.0, 400.0);
+    let mut g = fx.game(lon, lat, 0.0);
+    let ctx = fx.ctx();
+    g.update(0.5);
+    assert!(g.toast_text().is_some_and(|t| t.contains("E136_N-04") && t.contains("(offline)") && t.contains("232 m map")), "{:?}", g.toast_text());
+    g.toast = None;
+    play(&mut g, 2.0, 100);
+    assert!(g.toast_text().is_none(), "it is told once: {:?}", g.toast_text());
+    assert!(fx.server.hits().is_empty() && ctx.job(B).is_none(), "nothing is asked for and no job is made");
+    assert_eq!(g.downloads(), vec![(B, "offline: not downloaded, the 232 m map is used".to_string())]);
+    assert!(!g.terrain.gen.tiles.contains(B) && g.sim.game_over().is_none());
+
+    // another program puts the tile there: the game finds it and works it in
+    install(&CtxStore::new(&fx.dir), &fx.dir, B, PX, PX, &checker(190, 70, 3));
+    assert!(play_until(&mut g, 0.5, 60, |g| g.terrain.gen.tiles.contains(B)), "the tile that was put there is found");
+    assert!(g.downloads().is_empty() && fx.server.hits().is_empty());
+}
+
+#[test]
+fn crossing_the_border_back_and_forth_asks_for_the_tile_once_and_the_one_job_serves_every_crossing() {
+    let Some(fx) = Fx::new("flow_back_forth") else { return };
+    fx.have(A, &checker(70, 190, 3));
+    let len = fx.serve(B, &checker(190, 70, 3));
+    fx.server.set(B, Mode::Gate { after: len / 2 });
+    let (lon, lat) = destination(LON, -4.0, 180.0, 400.0);
+    let mut g = fx.game(lon, lat, 0.0);
+    let ctx = fx.ctx();
+    g.update(0.5);
+    let job = ctx.job(B).expect("the tile is asked for");
+    // north across the border, back south across it, and north across it again
+    let north = destination(lon, lat, 0.0, 1_000.0);
+    g.sim.send_drive(vec![north, (lon, lat), north], 4.0).unwrap();
+    let (mut crossings, mut north_side) = (0, false);
+    assert!(
+        play_until(&mut g, 1.0, 600, |g| {
+            let now = north_of_border(g, 0.0);
+            if now != north_side {
+                crossings += 1;
+                north_side = now;
+            }
+            crossings >= 3 && g.sim.truth_pose().speed < 0.05
+        }),
+        "the rover crossed {} times",
+        crossings
+    );
+    assert_eq!(crossings, 3, "north, south and north again");
+    assert!(Arc::ptr_eq(&ctx.job(B).unwrap(), &job) && job.stage() == Stage::Download, "{}", job.label());
+    assert_eq!(fx.server.gets(B), 1, "one download for all the crossings");
+    assert_eq!(g.prefetch.len(), 1, "one tile is being fetched: {:?}", g.downloads());
+    assert!(!g.terrain.gen.tiles.contains(B) && g.sim.game_over().is_none());
+
+    fx.server.open(B);
+    assert!(play_until(&mut g, 0.5, 120, |g| g.terrain.gen.tiles.contains(B)), "the tile arrives: {}", job.label());
+    assert!(job.stage() == Stage::Done && fx.server.gets(B) == 1 && g.downloads().is_empty());
+}
+
+#[test]
+fn at_a_four_tile_junction_the_tile_under_the_rover_is_fetched_before_the_ones_that_were_asked_for_earlier() {
+    let (lon, lat) = offset(140.0, -4.0, -300.0, -300.0);
+    let Some(fx) = Fx::at("flow_junction", lon, lat) else { return };
+    fx.have(A, &checker(70, 190, 3));
+    let len = fx.serve(C, &checker(120, 150, 3));
+    fx.serve(B, &checker(190, 70, 3));
+    fx.serve(D, &checker(60, 200, 3));
+    // the download that begins first waits half way: the others wait for their turn behind it
+    fx.server.set(C, Mode::Gate { after: len / 2 });
+    let mut g = fx.game(lon, lat, 45.0);
+    let ctx = fx.ctx();
+    assert_eq!(TileId::containing(lon, lat), Some(A));
+    // (tiles that are asked for at the same moment begin in no fixed order, so the first of them is asked for before the others)
+    let first = ctx.ensure(C);
+    wait_for("the first download begins", 60, &|| fx.server.gets(C) == 1 && first.stage() == Stage::Download);
+    let (second, third) = (ctx.ensure(B), ctx.ensure(D));
+    // the game asks for what it needs around the rover: the tiles that are being fetched are joined, none is started twice
+    g.update(0.5);
+    assert!(Arc::ptr_eq(&ctx.job(C).unwrap(), &first) && Arc::ptr_eq(&ctx.job(B).unwrap(), &second) && Arc::ptr_eq(&ctx.job(D).unwrap(), &third));
+    assert_eq!(g.prefetch.len(), 3, "{:?}", g.downloads());
+    play(&mut g, 0.5, 20);
+    assert_eq!((fx.server.gets(B), fx.server.gets(D)), (0, 0), "the others wait for their turn: {} / {}", second.label(), third.label());
+    assert!(second.label().starts_with("waiting") && third.label().starts_with("waiting"), "{} / {}", second.label(), third.label());
+
+    // the rover drives across the junction and stops on the tile that is across it from where it began
+    g.sim.send_drive(vec![destination(lon, lat, 45.0, 850.0)], 4.0).unwrap();
+    assert!(play_until(&mut g, 1.0, 600, |g| { TileId::containing(g.sim.truth_pose().lon, g.sim.truth_pose().lat) == Some(D) && g.sim.truth_pose().speed < 0.05 }), "the rover is on {}", D.name());
+    play(&mut g, 1.0, 10);
+    assert_eq!(fx.server.order(), vec![C.name()], "the download that runs is not stopped, and no other has started");
+    assert!(third.label().starts_with("waiting: the tile under the rover goes first") || third.label().starts_with("waiting for another download"), "{}", third.label());
+
+    // it goes on: the tile under the rover comes next, then the one that was asked for before it
+    fx.server.open(C);
+    assert!(play_until(&mut g, 0.5, 180, |g| [B, C, D].iter().all(|t| g.terrain.gen.tiles.contains(*t))), "all of them arrive: {:?}", g.downloads());
+    assert_eq!(fx.server.order(), vec![C.name(), D.name(), B.name()], "the order the downloads were started in");
+    assert!([B, C, D].iter().all(|t| ctx.job(*t).is_some_and(|j| j.stage() == Stage::Done)) && g.downloads().is_empty());
+    assert!(g.sim.game_over().is_none() && fx.leftovers().is_empty(), "{:?}", fx.leftovers());
+}
+
+#[test]
+fn across_the_antimeridian_the_tile_that_arrives_is_the_one_on_the_other_side_and_nothing_shifts() {
+    let (lon, lat) = offset(180.0, -2.0, -400.0, 0.0);
+    let Some(fx) = Fx::at("flow_antimeridian", lon, lat) else { return };
+    assert_eq!((TileId::containing(lon, lat), TileId::containing(180.0, lat), TileId::containing(-179.9999, lat)), (Some(WEST_OF_180), Some(EAST_OF_180), Some(EAST_OF_180)));
+    let (g, old, after) = arrival_while_driving(&fx, WEST_OF_180, EAST_OF_180, (lon, lat), 90.0, &|g| east_of_180(g) > 150.0);
+    assert!(g.terrain.gen.tiles.contains(WEST_OF_180) && g.terrain.gen.tiles.contains(EAST_OF_180));
+    // the two sides of the antimeridian are one place: positions, heights and the map frame do not jump
+    let world = &g.terrain.gen.world;
+    let (a, b) = (world.to_xy(179.9999, -2.0), world.to_xy(-179.9999, -2.0));
+    assert!((a.0 - b.0).abs() < 30.0 && (a.1 - b.1).abs() < 1.0, "{:?} {:?}", a, b);
+    for ground in [&old, &after] {
+        for k in 0..5 {
+            let la = -2.0 + 0.00001 * k as f64;
+            let (w, e) = ((ground.to_xy(179.999_999, la)), ground.to_xy(-179.999_999, la));
+            let (hw, he) = (ground.height_at(w.0, w.1, 0.5), ground.height_at(e.0, e.1, 0.5));
+            assert!((hw - he).abs() < 0.5, "the ground is {} m higher on the east side of the antimeridian than 12 cm west of it (latitude {})", he - hw, la);
+        }
+    }
+}
+
+#[test]
+fn a_paused_game_takes_in_nothing_and_its_clocks_stand_still_while_the_tile_is_made_and_it_is_worked_in_when_the_game_goes_on() {
+    let Some(fx) = Fx::new("flow_pause") else { return };
+    fx.have(A, &checker(70, 190, 3));
+    let len = fx.serve_sized(B, 2048, 0, &noise);
+    fx.server.set(B, Mode::Gate { after: len / 2 });
+    let (lon, lat) = destination(LON, -4.0, 180.0, 400.0);
+    let mut g = fx.game(lon, lat, 0.0);
+    let ctx = fx.ctx();
+    g.update(0.5);
+    let job = ctx.job(B).expect("the tile is asked for");
+    assert!(play_until(&mut g, 0.5, 60, |_| fx.server.gets(B) == 1 && job.stage() == Stage::Download && job.done.load(Ordering::Relaxed) > 0), "{}", job.label());
+
+    // paused in the middle of the download: the tile goes through all its stages in the store while the game stands still
+    g.paused = true;
+    let (earth0, play0, real0, ground0) = (g.sim.earth_time(), g.play_t, g.real_t, g.sim.ground().clone());
+    let (cmds0, hist0) = (commands(&g), signature(&g.sim.history));
+    fx.server.open(B);
+    let (mut stages, t0) = (Vec::new(), Instant::now());
+    while job.stage() != Stage::Done {
+        assert!(t0.elapsed() < Duration::from_secs(180), "{} ({})", job.label(), job.message());
+        assert_ne!(job.stage(), Stage::Failed, "{}", job.message());
+        if stages.last() != Some(&job.stage()) {
+            stages.push(job.stage());
+        }
+        g.update(0.25);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(stages.contains(&Stage::Convert), "{:?}", stages);
+    play(&mut g, 1.0, 40);
+    assert!(ctx.is_ready(B) && !ctx.view().contains(B), "the tile is here and a game that is paused does not take it in");
+    assert!(!g.terrain.gen.tiles.contains(B) && Arc::ptr_eq(g.sim.ground(), &ground0) && !g.rebuilding());
+    assert!(g.real_t > real0 + 10.0 && g.play_t == play0 && g.sim.earth_time() == earth0, "the clocks of a paused game stand still");
+    assert!(commands(&g) == cmds0 && signature(&g.sim.history) == hist0);
+
+    // the game goes on and builds the ground for the tile; it is paused again while the ground is built
+    g.paused = false;
+    assert!(play_until(&mut g, 0.5, 30, |g| g.rebuilding()), "the ground is built for the tile");
+    g.paused = true;
+    let t0 = Instant::now();
+    while !g.rebase.as_ref().is_some_and(|j| j.done.load(Ordering::Acquire)) {
+        assert!(t0.elapsed() < Duration::from_secs(60), "the ground is not built");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    play(&mut g, 1.0, 20);
+    assert!(g.rebuilding() && !g.terrain.gen.tiles.contains(B), "a paused game does not put in use the ground that was built meanwhile");
+    g.paused = false;
+    assert!(play_until(&mut g, 0.5, 30, |g| g.terrain.gen.tiles.contains(B)), "the ground is put in use when the game goes on");
+    assert!(g.sim.earth_time() > earth0 && g.sim.game_over().is_none() && fx.server.gets(B) == 1);
+    assert!(fx.leftovers().is_empty(), "{:?}", fx.leftovers());
+}
+
+#[test]
+fn leaving_saving_and_loading_while_a_tile_is_fetched_share_one_job_and_the_game_that_comes_after_begins_with_the_tile() {
+    let Some(fx) = Fx::new("flow_ownership") else { return };
+    fx.have(A, &checker(70, 190, 3));
+    let len = fx.serve(B, &checker(190, 70, 3));
+    fx.server.set(B, Mode::Gate { after: len / 2 });
+    let (lon, lat) = destination(LON, -4.0, 180.0, 100.0);
+    let mut g = fx.game(lon, lat, 0.0);
+    let ctx = fx.ctx();
+    g.update(0.5);
+    let job = ctx.job(B).expect("the tile is asked for");
+    assert!(play_until(&mut g, 0.5, 60, |_| fx.server.gets(B) == 1 && job.stage() == Stage::Download && job.done.load(Ordering::Relaxed) > 0), "{}", job.label());
+
+    // the rover drives into the tile that is not here, and the game is saved there
+    g.sim.send_drive(vec![destination(lon, lat, 0.0, 400.0)], 4.0).unwrap();
+    assert!(play_until(&mut g, 1.0, 600, |g| north_of_border(g, 120.0)), "the rover is on the tile");
+    let (saved, at) = (g.sim.state(), g.sim.truth_pose());
+    assert!(!ctx.is_ready(B) && !g.terrain.gen.tiles.contains(B));
+
+    // leaving the game does not stop what it asked for
+    drop(g);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(Arc::ptr_eq(&ctx.job(B).unwrap(), &job) && job.stage() == Stage::Download && fx.server.gets(B) == 1, "{}", job.label());
+
+    // loading the saved game puts the rover on a tile that is not here: the loading waits for the job that is running,
+    // and gives it up without stopping it
+    let first = session::start(fx.assets.clone(), Request::Resume(Box::new(saved.clone())));
+    wait_for("the loading joins the job", 60, &|| first.ctx.lock().unwrap().as_ref().is_some_and(|(t, p)| *t == B && Arc::ptr_eq(p, &job)));
+    first.cancel.store(true, Ordering::Relaxed);
+    wait_for("the loading ends", 60, &|| first.is_finished());
+    assert!(matches!(first.take(), Some(Err(e)) if e == "cancelled"));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(Arc::ptr_eq(&ctx.job(B).unwrap(), &job) && job.stage() == Stage::Download && fx.server.gets(B) == 1, "the download the game asked for goes on: {}", job.label());
+
+    // loading it again, the tile comes while the loading waits: the game begins with the tile, and none of it is an arrival
+    let second = session::start(fx.assets.clone(), Request::Resume(Box::new(saved)));
+    wait_for("the loading joins the job again", 60, &|| second.ctx.lock().unwrap().is_some());
+    fx.server.open(B);
+    wait_for("the game loads", 120, &|| second.is_finished());
+    let g = Game::new(fx.assets.clone(), second.take().expect("a result").expect("the game loads"));
+    assert!(g.terrain.gen.tiles.contains(A) && g.terrain.gen.tiles.contains(B) && g.terrain.gen.tiles.fresh().is_empty());
+    let p = g.sim.truth_pose();
+    assert!(dist_bearing(at.lon, at.lat, p.lon, p.lat).0 < 1.0, "the rover is where it was saved");
+    assert_eq!(fx.server.gets(B), 1, "one download for the game, the saves and the loadings");
+    assert!(job.stage() == Stage::Done && fx.leftovers().is_empty(), "{:?}", fx.leftovers());
+}
+
+#[test]
+fn quitting_while_a_tile_downloads_keeps_what_was_fetched_and_the_next_run_goes_on_from_there() {
+    let Some(mut fx) = Fx::new("flow_quit_download") else { return };
+    fx.have(A, &checker(70, 190, 3));
+    let len = fx.serve(B, &checker(190, 70, 3));
+    fx.server.set(B, Mode::Gate { after: len / 2 });
+    let (lon, lat) = destination(LON, -4.0, 180.0, 400.0);
+    let mut g = fx.game(lon, lat, 0.0);
+    let ctx = fx.ctx();
+    g.update(0.5);
+    let job = ctx.job(B).expect("the tile is asked for");
+    assert!(play_until(&mut g, 0.5, 60, |_| fx.server.gets(B) == 1 && job.stage() == Stage::Download && job.done.load(Ordering::Relaxed) > 50_000), "{}", job.label());
+
+    // quitting: the download is stopped, what was fetched stays, nothing else does
+    drop(g);
+    let t = Instant::now();
+    ctx.shutdown(crate::ctx::SHUTDOWN_WAIT);
+    assert!(t.elapsed() < Duration::from_secs(5) && job.stage() == Stage::Failed, "{:?} {}", t.elapsed(), job.label());
+    assert_eq!(fx.leftovers(), vec!["MurrayLab_GlobalCTXMosaic_V01_E136_N-04.zip.part".to_string()]);
+    assert!(std::fs::metadata(fx.dir.join("_work/MurrayLab_GlobalCTXMosaic_V01_E136_N-04.zip.part")).unwrap().len() > 0 && !ctx.is_ready(B));
+
+    // the next run asks for the rest of the file, not for all of it, and the tile arrives
+    fx.reopen();
+    fx.server.open(B);
+    let mut g = fx.game(lon, lat, 0.0);
+    assert!(play_until(&mut g, 0.5, 120, |g| g.terrain.gen.tiles.contains(B)), "the tile arrives: {:?}", g.downloads());
+    let gets: Vec<_> = fx.server.hits().into_iter().filter(|h| !h.head && h.tile == B.name()).collect();
+    assert!(gets.len() == 2 && gets[0].from == 0 && gets[1].from > 0, "the second try goes on from where the first stopped: {:?}", gets);
+    assert!(fx.leftovers().is_empty(), "{:?}", fx.leftovers());
+}
+
+#[test]
+fn quitting_while_a_tile_converts_leaves_nothing_half_made_and_the_next_run_converts_the_file_it_has() {
+    let Some(mut fx) = Fx::new("flow_quit_convert") else { return };
+    fx.have(A, &checker(70, 190, 3));
+    fx.serve_sized(B, 2048, 0, &noise);
+    let (lon, lat) = destination(LON, -4.0, 180.0, 400.0);
+    let mut g = fx.game(lon, lat, 0.0);
+    let ctx = fx.ctx();
+    g.update(0.5);
+    let job = ctx.job(B).expect("the tile is asked for");
+    assert!(play_until(&mut g, 0.1, 120, |_| job.stage() == Stage::Convert || job.stage() == Stage::Failed), "{}", job.label());
+    assert_eq!(job.stage(), Stage::Convert, "{}", job.message());
+
+    // quitting while the encoders work: they are stopped and what they made is removed, the file that was fetched stays
+    drop(g);
+    ctx.shutdown(crate::ctx::SHUTDOWN_WAIT);
+    assert_eq!(job.stage(), Stage::Failed);
+    assert_eq!(fx.leftovers(), vec!["MurrayLab_GlobalCTXMosaic_V01_E136_N-04.zip".to_string()]);
+    assert!(!ctx.is_ready(B) && !ctx.tile_dir(B).exists());
+
+    // the next run converts that file and downloads nothing
+    fx.reopen();
+    let mut g = fx.game(lon, lat, 0.0);
+    assert!(play_until(&mut g, 0.5, 180, |g| g.terrain.gen.tiles.contains(B)), "the tile arrives: {:?}", g.downloads());
+    assert_eq!(fx.server.gets(B), 1, "the file that was whole is not fetched again");
+    assert!(fx.leftovers().is_empty(), "{:?}", fx.leftovers());
+}
+
+#[test]
+fn a_ground_that_was_built_for_a_tile_taken_in_far_from_the_rover_is_built_again_and_not_put_in_use() {
+    let Some(fx) = Fx::new("flow_guard") else { return };
+    fx.have(A, &checker(70, 190, 3));
+    let (lon, lat) = destination(LON, -4.0, 180.0, 400.0);
+    let mut g = fx.game(lon, lat, 0.0);
+    let ctx = fx.ctx();
+    fx.have(B, &checker(190, 70, 3));
+    let far = destination(lon, lat, 0.0, 450.0);
+    let build = |g: &Game, ctx: &Arc<CtxStore>| {
+        ctx.reanchor(&[B], far.0, far.1);
+        let p = g.sim.truth_pose();
+        crate::game::build_world(&fx.assets, g.sim.chaos, (g.terrain.gen.world.lon0, g.terrain.gen.world.lat0), p.lon, p.lat).expect("the ground is built")
+    };
+    // taken in 450 m from the rover: the ground of that arrival is not put in use, the place is moved to the rover and the ground built again
+    assert_eq!(ctx.take_in(far.0, far.1), vec![B]);
+    for tries in 1..=3 {
+        let built = build(&g, &ctx);
+        g.inject_finished_rebase(built, g.sim.ground_gen());
+        let ground = g.sim.ground().clone();
+        g.update(0.1);
+        assert_eq!(g.guard_tries, tries);
+        assert!(Arc::ptr_eq(g.sim.ground(), &ground) && !g.terrain.gen.tiles.contains(B) && g.refresh_terrain, "try {}: the ground that was built is not put in use", tries);
+        let anchor = ctx.view().fresh()[0];
+        let p = g.sim.truth_pose();
+        assert!(dist_bearing(anchor.lon, anchor.lat, p.lon, p.lat).0 < 1.0, "the place moves to where the rover is");
+        g.refresh_terrain = false;
+    }
+    // a ground that keeps coming up wrong is put in use after the third try: the game is not held up for ever
+    let built = build(&g, &ctx);
+    g.inject_finished_rebase(built, g.sim.ground_gen());
+    let ground = g.sim.ground().clone();
+    g.update(0.1);
+    assert!(g.terrain.gen.tiles.contains(B) && g.guard_tries == 0 && !Arc::ptr_eq(g.sim.ground(), &ground));
+    assert!(g.sim.game_over().is_none());
+}
+
+#[test]
+fn a_rebuild_that_fails_for_a_tile_that_has_arrived_is_asked_for_again_and_the_tile_is_worked_in_after_the_pause() {
+    let Some(fx) = Fx::new("flow_failed_rebuild") else { return };
+    fx.have(A, &checker(70, 190, 3));
+    let (lon, lat) = destination(LON, -4.0, 180.0, 400.0);
+    let mut g = fx.game(lon, lat, 0.0);
+    let on_show = Arc::as_ptr(&g.terrain.gen);
+
+    // the ground that a tile that has arrived asks for is built by a job that knows what it was begun for
+    g.refresh_terrain = true;
+    g.manage_rebase();
+    assert!(g.rebase.as_ref().is_some_and(|j| j.refresh) && !g.refresh_terrain, "the job took the request with it");
+    assert!(play_until(&mut g, 0.1, 120, |g| !g.rebuilding()), "the ground is built");
+    assert!(!g.refresh_terrain && Arc::as_ptr(&g.terrain.gen) != on_show, "a ground that was built asks for nothing more");
+
+    // the job fails: the arrival is not forgotten, and the ground is built again once the pause after a failure is over
+    let on_show = Arc::as_ptr(&g.terrain.gen);
+    g.inject_failed_rebase(true);
+    g.manage_rebase();
+    assert!(g.refresh_terrain && !g.rebuilding(), "the ground is asked for again");
+    assert!(g.toast_text().is_some_and(|t| t.contains("terrain rebuild failed")), "{:?}", g.toast_text());
+    g.manage_rebase();
+    assert!(!g.rebuilding(), "the pause after a failure is kept");
+    g.real_t += 31.0;
+    g.manage_rebase();
+    assert!(g.rebase.as_ref().is_some_and(|j| j.refresh) && !g.refresh_terrain, "the ground is built again");
+    assert!(play_until(&mut g, 0.1, 120, |g| !g.rebuilding()), "the ground is built");
+    assert!(!g.refresh_terrain && Arc::as_ptr(&g.terrain.gen) != on_show);
+
+    // a job that no arrival asked for leaves nothing to ask for when it fails
+    g.inject_failed_rebase(false);
+    g.manage_rebase();
+    assert!(!g.refresh_terrain && !g.rebuilding());
+}
+
+/// The real planet: a rover on Meridiani Planum (west of 4 degrees west, where Opportunity drove) drives east out of the
+/// 5 m imagery it has, across the border, onto a tile that is not in the store when the game begins and comes into it
+/// while the rover drives. The real elevation model, maps and tiles go through the real chunk decoder and the real
+/// ground; only the download is not real (a store that is offline makes none: the tests above have it go through the
+/// whole pipeline, and `ctx-fetch` has done it with the real server for every tile of the data folder). The two tiles
+/// are different images that were registered on their own, so the ground differs across the border: the rover has
+/// to be left alone by that, too.
+#[test]
+fn real_tiles_a_rover_drives_across_the_border_onto_the_tile_that_comes_into_the_store_on_the_way() {
+    let (west, east) = (TileId { lon0: -8, lat0: -4 }, TileId { lon0: -4, lat0: -4 });
+    let Some(fx) = Fx::real("flow_real", -4.0, -2.0, &[west, east]) else { return };
+    fx.link(west);
+    let ctx = fx.ctx();
+    let east_of_border = |g: &Game| {
+        let p = g.sim.truth_pose();
+        (p.lon + 4.0) * M_PER_DEG * (p.lat * DEG).cos()
+    };
+    let (lon, lat) = destination(-4.0, -2.0, 270.0, 300.0);
+    let t0 = Instant::now();
+    let mut g = fx.game(lon, lat, 90.0);
+    eprintln!("real data: the game begins after {:.1} s", t0.elapsed().as_secs_f64());
+    assert!(g.terrain.gen.tiles.contains(west) && !g.terrain.gen.tiles.contains(east) && g.terrain.gen.tiles.fresh().is_empty());
+
+    // the tile across the border is not here and nothing is downloaded: the game says so once and goes on with the 232 m map
+    g.update(0.5);
+    assert!(g.toast_text().is_some_and(|t| t.contains(&east.name()) && t.contains("(offline)")), "{:?}", g.toast_text());
+    assert!(ctx.job(east).is_none() && fx.server.hits().is_empty());
+    assert_eq!(g.downloads(), vec![(east, "offline: not downloaded, the 232 m map is used".to_string())]);
+
+    // the rover drives over the border onto the 232 m map and well beyond it
+    let id = g.sim.send_drive(vec![destination(lon, lat, 90.0, 1_800.0)], 4.0).unwrap();
+    assert!(play_until(&mut g, 1.0, 300, |g| east_of_border(g) > 400.0), "the rover drives over the border: {:?}", g.sim.truth_pose());
+    assert!(g.sim.truth_pose().speed > 3.0 && g.sim.game_over().is_none() && !g.terrain.gen.tiles.contains(east));
+    assert_eq!(TileId::containing(g.sim.truth_pose().lon, g.sim.truth_pose().lat), Some(east));
+
+    // the tile comes into the store: the game is played at the pace of real time until it has taken it in
+    let (cmds0, hist0, earth0) = (commands(&g), signature(&g.sim.history), g.sim.earth_time());
+    fx.link(east);
+    let mut previous: Option<Pose> = None;
+    let (mut worst_alt, mut worst_tilt) = (0.0f64, 0.0f64);
+    let t1 = Instant::now();
+    let (old, after, p) = play_at_real_pace_until_taken_in(&mut g, east, &|| format!("the real tile {}", east.name()), |g| {
+        let p = g.sim.truth_pose();
+        if let Some(q) = previous {
+            worst_alt = worst_alt.max((p.alt - q.alt).abs() as f64);
+            worst_tilt = worst_tilt.max((p.pitch - q.pitch).abs().max((p.roll - q.roll).abs()) as f64);
+        }
+        previous = Some(p);
+    });
+    eprintln!("real data: the tile was taken in {:.1} s after it came, the ground built in about {:.1} s; per step at most {:.2} m of height and {:.2} degrees of tilt", t1.elapsed().as_secs_f64(), g.build_secs, worst_alt, worst_tilt);
+    assert!(worst_alt < 1.6 && worst_tilt < 10.0, "the rover's height or tilt jumped: {} m, {} degrees", worst_alt, worst_tilt);
+    // the step in which the new ground was put in use: the rover is on the same ground, so it does not jump
+    let before = previous.expect("the game ran");
+    let (jump_alt, jump_tilt) = ((p.alt - before.alt).abs(), (p.pitch - before.pitch).abs().max((p.roll - before.roll).abs()));
+    eprintln!("real data: in the step that put the new ground in use the rover's height changed by {:.3} m and its tilt by {:.2} degrees", jump_alt, jump_tilt);
+    assert!(jump_alt < 0.3 && jump_tilt < 3.0, "the rover's height or tilt jumped when the ground was put in use: {} m, {} degrees", jump_alt, jump_tilt);
+    ground_after_an_arrival(&g, &old, &after, p, 0.1);
+    let near = compare(&old, &after, (p.lon, p.lat), &[300.0, 500.0, 800.0]);
+    eprintln!("real data: {} of {} places 300 to 800 m from the rover are different with the tile", near.iter().filter(|f| f.2).count(), near.len());
+
+    // nothing of the game was reset, and the rover goes on over the ground that has the tile in it
+    assert_eq!(commands(&g)[..cmds0.len()], cmds0[..]);
+    let hist1 = signature(&g.sim.history);
+    assert!(hist1.len() >= hist0.len() && hist1[..hist0.len()] == hist0[..] && g.sim.earth_time() > earth0);
+    for _ in 0..120 {
+        g.update(1.0);
+    }
+    assert!(g.sim.game_over().is_none(), "{:?}", g.sim.game_over());
+    assert!(!matches!(g.sim.cmds.iter().find(|c| c.id == id).map(|c| c.truth_state().clone()), Some(crate::sim::CmdState::Aborted(_))), "the drive was not stopped");
+    assert!(g.downloads().is_empty() && ctx.job(east).is_none() && fx.server.hits().is_empty(), "nothing was downloaded");
 }

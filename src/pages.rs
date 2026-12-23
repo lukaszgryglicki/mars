@@ -349,6 +349,14 @@ fn camera_overlay(d: &mut Draw, g: &mut Game, reading: &Option<Reading>, pic: Re
         let text = format!("WEAK SIGNAL {:.0}%{}", q * 100.0, if held { "  FRAME HELD" } else { "" });
         c.text_shadow(pic.x + 22, pic.y + 50, &text, if q < 0.2 { pal::RED } else { pal::AMBER }, &SMALL);
     }
+    let mut line = pic.y + 63;
+    if g.auto.on {
+        c.text_shadow(pic.x + 22, line, &format!("AUTO CAMERA: {}", g.auto.status()), pal::CYAN, &SMALL);
+        line += 13;
+    }
+    if let Some(name) = g.tracking() {
+        c.text_shadow(pic.x + 22, line, &format!("TRACKING {}", name.to_uppercase()), pal::CYAN, &SMALL);
+    }
     if let Some(r) = reading {
         let sun = r.sky.sun_el.to_degrees();
         c.text_aligned(pic.right() - 8, pic.y + 24, &format!("SUN {:+.0}\u{b0}  LTST {}", sun, hms(r.sky.ltst_h)), pal::WHITE, &SMALL, 1, Align::Right);
@@ -561,11 +569,11 @@ fn camera_controls(d: &mut Draw, g: &mut Game, reading: &Option<Reading>) {
     }
     // Shift and Ctrl held while clicking make the coarse and the finest step, like the keys
     let mut x = 2;
-    for (label, key, w) in [("-", '-', 24), ("+", '+', 24), ("HOME", 'h', 44), ("N", 'n', 24), ("BACK", 'b', 40), ("E TYPE AIM", 'e', 80)] {
-        d.ui.button(c, Rect::new(x, y0 + 19, w, 16), label, Act::Key(Key::Char(key), Mods::NONE), false);
+    for (label, key, w) in [("-", '-', 24), ("+", '+', 24), ("HOME", 'h', 44), ("N", 'n', 24), ("BACK", 'b', 40), ("E TYPE AIM", 'e', 80), ("A AUTO CAM", 'a', 80)] {
+        d.ui.button(c, Rect::new(x, y0 + 19, w, 16), label, Act::Key(Key::Char(key), Mods::NONE), key == 'a' && g.auto.on);
         x += w + 2;
     }
-    txt(c, x + 6, y0 + 22, "arrows turn  +/- zoom  Shift: coarse step  Ctrl: finest  click the AZ/EL/FOV line to type", pal::DIM);
+    txt(c, x + 6, y0 + 22, "arrows turn  +/- zoom  Shift coarse  Ctrl finest  click AZ/EL/FOV to type", pal::DIM);
     let p = g.sim.view_pose();
     d.ui.add(Rect::new(0, y0 + 38, W as i32, 14), Act::Key(Key::Char('e'), Mods::NONE));
     txt(c, 6, y0 + 40, &pose_line(&g.cam, &p, &d.prefs.units), pal::TEXT);
@@ -618,10 +626,22 @@ pub fn camera_key(g: &mut Game, k: Key, m: Mods) -> bool {
             g.say(if g.cam.labels { "sky labels on: names of the Sun, moons, planets and the relay orbiter" } else { "sky labels off" });
         }
         Key::Char('k') => match g.point_at_body(if m.shift { -1 } else { 1 }) {
-            Some((name, el, mag)) => g.say(&format!("{}: elevation {:+.0}\u{b0}, magnitude {:+.1} (K next, Shift+K previous)", name, el, mag)),
+            Some((name, el, mag)) => g.say(&format!("{}: elevation {:+.0}\u{b0}, magnitude {:+.1} (K next, Shift+K previous; the camera follows it until you turn it)", name, el, mag)),
             None => g.say("no sky yet"),
         },
         Key::Char('b') => g.cam.az = wrap360(g.sim.view_pose().heading as f64 + 180.0),
+        Key::Char('a') => {
+            let on = !g.auto.on;
+            g.auto.set_on(on);
+            if on {
+                g.stop_tracking();
+            }
+            g.say(&if on {
+                format!("auto camera on: it looks around by itself, a key, a drag or the wheel holds it for {:.0} s (A switches it off)", crate::autocam::HOLD_S)
+            } else {
+                "auto camera off".to_string()
+            });
+        }
         Key::Char('d') => g.cam.ahead = (g.cam.ahead + 1) % AHEAD_M.len(),
         Key::Char('w') => match g.add_waypoint_ahead() {
             Ok(()) => {

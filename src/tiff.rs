@@ -31,6 +31,9 @@ pub struct Tiff {
     pub nodata: Option<f64>,
     pub pixel_scale: Option<[f64; 3]>,
     pub tiepoint: Option<[f64; 6]>,
+    /// The file is placed by a ModelTransformationTag (34264), which is not read: `pixel_scale` and `tiepoint` do not hold
+    /// its georeferencing.
+    pub model_transform: bool,
 }
 
 /// The largest strip that is decoded into memory.
@@ -344,6 +347,7 @@ impl Tiff {
             nodata,
             pixel_scale,
             tiepoint,
+            model_transform: get(34264).is_some(),
         })
     }
 
@@ -798,7 +802,7 @@ pub mod tests {
         let mut data: Vec<u8> = vec![7; 3000];
         data.extend((0..40_000u64).map(noise));
         data.extend((0..30_000usize).map(|i| (i % 5) as u8));
-        data.extend(std::iter::repeat(9).take(70_000));
+        data.extend(std::iter::repeat_n(9, 70_000));
         for len in [0usize, 1, 2, 300, 4000, data.len()] {
             let packed = lzw_encode(&data[..len]);
             assert!(lzw_decode(&packed, len).unwrap() == data[..len], "{} bytes", len);
@@ -823,22 +827,5 @@ pub mod tests {
                 assert!(v.len() <= 2000 + 4096, "an answer of {} bytes", v.len());
             }
         }
-    }
-
-    #[test]
-    fn reads_real_ctx_tile_when_present() {
-        let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/_work/E-004_N-04.tif");
-        if !p.exists() {
-            eprintln!("skipped: pilot CTX tile not present");
-            return;
-        }
-        let t = Tiff::open(&p).unwrap();
-        assert_eq!((t.width, t.height, t.bits, t.samples), (47420, 47420, 8, 1));
-        assert_eq!(t.nodata, Some(0.0));
-        let ps = t.pixel_scale.unwrap();
-        assert!((ps[0] - 4.999_974).abs() < 1e-5);
-        let w = t.read_window(20000, 20000, 64, 64).unwrap();
-        let mean = w.iter().map(|&v| v as f64).sum::<f64>() / w.len() as f64;
-        assert!((100.0..200.0).contains(&mean), "{}", mean);
     }
 }

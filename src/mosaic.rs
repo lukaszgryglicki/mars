@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -414,6 +414,11 @@ pub fn stamp_file(original: &Path) -> PathBuf {
 /// The least a cache keeps, and the most one cut of a raster that is read along its rows needs.
 const MIN_CACHE: usize = 96 << 20;
 
+/// The most a cache keeps for one row of tiles. A window as wide as the raster (the ground around a pole) is read along
+/// all the tiles of such a row, line after line and in two pieces where it wraps round the planet: a tile that was
+/// let go in between is decoded again, line after line.
+const MAX_BAND_CACHE: usize = 2 << 30;
+
 #[derive(Default)]
 struct Cache {
     tiles: HashMap<usize, (Arc<Vec<u8>>, u64)>,
@@ -432,6 +437,12 @@ pub struct Mosaic {
     index: Index,
     bx: Vec<usize>,
     by: Vec<usize>,
+    /// The decoded bytes of the biggest row of tiles.
+    band: usize,
+    /// What the cache keeps at the least (`MIN_CACHE`).
+    min_cache: usize,
+    /// How many tiles were decoded so far.
+    decoded: AtomicUsize,
     cache: Mutex<Cache>,
     arrived: Condvar,
     broken: AtomicBool,
@@ -447,7 +458,22 @@ impl Mosaic {
         if !(l.bits == 8 || (l.bits == 16 && l.channels == 1)) || !(1..=4).contains(&l.channels) {
             return Err(bad("a set of this sample layout cannot be read"));
         }
-        Ok(Mosaic { dir: dir.to_path_buf(), bx: bounds(l.width, n), by: bounds(l.height, n), index, cache: Mutex::new(Cache::default()), arrived: Condvar::new(), broken: AtomicBool::new(false) })
+        let (bx, by) = (bounds(l.width, n), bounds(l.height, n));
+        let band = (0..n).map(|j| l.width * (by[j + 1] - by[j]) * l.bytes_per_pixel()).max().unwrap_or(0);
+        Ok(Mosaic { dir: dir.to_path_buf(), bx, by, band, min_cache: MIN_CACHE, decoded: AtomicUsize::new(0), index, cache: Mutex::new(Cache::default()), arrived: Condvar::new(), broken: AtomicBool::new(false) })
+    }
+
+    /// A reader whose cache keeps no more than a row of tiles (and the tiles of one read), for the tests of the cache.
+    #[cfg(test)]
+    pub(crate) fn with_small_cache(mut self) -> Mosaic {
+        self.min_cache = 0;
+        self
+    }
+
+    /// How many tiles this reader has decoded so far.
+    #[cfg(test)]
+    pub(crate) fn decodes(&self) -> usize {
+        self.decoded.load(Ordering::Relaxed)
     }
 
     pub fn index(&self) -> &Index {
@@ -468,6 +494,7 @@ impl Mosaic {
 
     /// The samples of tile `k` as `read_row` gives them.
     fn decode(&self, k: usize) -> io::Result<Vec<u8>> {
+        self.decoded.fetch_add(1, Ordering::Relaxed);
         let n = self.side();
         let (i, j) = (k % n, k / n);
         let (w, h) = (self.bx[i + 1] - self.bx[i], self.by[j + 1] - self.by[j]);
@@ -528,7 +555,7 @@ impl Mosaic {
                     }
                 }
                 self.arrived.notify_all();
-                let room = MIN_CACHE.max(cache.span + cache.span / 2);
+                let room = self.min_cache.max(cache.span + cache.span / 2).max((self.band + self.band / 4).min(MAX_BAND_CACHE));
                 while cache.bytes > room && cache.tiles.len() > 1 {
                     let Some(oldest) = cache.tiles.iter().filter(|(k, _)| !ks.contains(k)).min_by_key(|(_, e)| e.1).map(|(k, _)| *k) else { break };
                     if let Some((gone, _)) = cache.tiles.remove(&oldest) {

@@ -486,11 +486,11 @@ mod tests {
     #[test]
     fn real_milky_way_is_bright_along_the_galactic_plane() {
         let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("data").join(MILKYWAY_FILE);
-        if !p.exists() {
-            eprintln!("skipped: Milky Way cache not built");
+        if !crate::mosaic::present(&p) {
+            eprintln!("skipped: Milky Way picture not downloaded");
             return;
         }
-        let mw = MilkyWay::load(&p).unwrap();
+        let mw = MilkyWay::load_any(&p).unwrap();
         let lum = |v: V3| {
             let c = mw.sample(v);
             (c[0] + c[1] + c[2]) / 3.0

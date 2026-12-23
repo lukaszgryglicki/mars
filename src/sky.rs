@@ -3,15 +3,17 @@
 //! exposure and show stars exactly as faint as that exposure allows.
 
 use crate::astro::{surface_radius, Enu, Snapshot};
+use crate::bodies::{Band, Body, Library};
 use crate::comms::RelaySight;
 use crate::env::{CloudKind, Clouds, Env, Site, SkyState, SOLAR_CONST};
+use crate::globe::{self, Globe, Look};
 use crate::stars::{MilkyWay, StarCatalog};
 use crate::util::*;
 use std::f64::consts::{FRAC_PI_2, PI};
 
 pub type Rgb = [f32; 3];
 
-const LM_PER_W: f64 = 93.0;
+pub(crate) const LM_PER_W: f64 = 93.0;
 /// Illuminance of a magnitude 0 star, lux.
 const LUX_MAG0: f64 = 2.54e-6;
 const SUN_RADIUS_KM: f64 = 695_700.0;
@@ -170,6 +172,9 @@ pub struct SkyModel {
     pub aur_col: Rgb,
     pub discs: Vec<Disc>,
     pub points: Vec<Point>,
+    /// The Sun, Phobos and Deimos, the planets and the large moons as bodies with a face: where they are, how they are turned
+    /// and lit, for the pictures that magnify them into discs.
+    pub globes: Vec<Globe>,
     /// East/north/up -> inertial (ICRF) and back.
     pub to_icrf: M3,
     pub to_local: M3,
@@ -185,6 +190,90 @@ pub struct SkyModel {
 
 fn shape(e: f32) -> f32 {
     0.75 + (-e / 0.314).exp()
+}
+
+/// Where the bodies of the sky are, as seen from a place, and how the sky is turned: the part of the model that the passing
+/// of a few seconds changes.
+struct Geometry {
+    sun: V3,
+    sun_radius: f32,
+    discs: Vec<Disc>,
+    points: Vec<Point>,
+    globes: Vec<Globe>,
+    /// East/north/up from the inertial frame (ICRF).
+    to_local: M3,
+}
+
+fn geometry(site: &Site, snap: &Snapshot, enu: &Enu, sun_up: bool) -> Geometry {
+    let rover_km = (surface_radius(site.lat) + site.alt_m) / 1000.0;
+    let rover_icrf = snap.frame.m.transpose().mulv(enu.u * rover_km);
+    let topo = |v: V3| -> (V3, f64) {
+        let t = v - rover_icrf;
+        (snap.local_dir(t, enu), t.norm())
+    };
+    let sun_vec = snap.sun - rover_icrf;
+    let sun = snap.local_dir(sun_vec, enu);
+    let sun_radius = (SUN_RADIUS_KM / sun_vec.norm()).atan() as f32;
+
+    let mut discs = Vec::new();
+    for b in [&snap.phobos, &snap.deimos] {
+        let (dir, dist) = topo(b.vec);
+        let albedo: f64 = if b.id == crate::astro::BODY_PHOBOS { 0.071 } else { 0.068 };
+        // as the rover sees the moon: its range and phase angle, not those at the centre of Mars (Phobos overhead is 3 400 km closer)
+        let phase = (snap.sun - b.vec).unit().dot((rover_icrf - b.vec).unit()).clamp(-1.0, 1.0).acos() / DEG;
+        discs.push(Disc {
+            name: b.name,
+            dir,
+            radius: (b.radius_km / dist).atan(),
+            albedo: albedo as f32,
+            mag: crate::astro::diffuse_mag(snap.sun.norm() / AU_KM, albedo, b.radius_km, dist, phase) as f32,
+            lit: !snap.in_mars_shadow(b),
+        });
+    }
+    let mut points = Vec::new();
+    for b in &snap.planets {
+        let (dir, _) = topo(b.vec);
+        let rgb = match b.id {
+            399 => tint(0.80, 0.90, 1.0),
+            301 => tint(1.0, 0.98, 0.92),
+            199 => tint(0.9, 0.85, 0.8),
+            299 => tint(1.0, 0.96, 0.85),
+            5 => tint(1.0, 0.93, 0.80),
+            7 => tint(0.75, 0.92, 0.95),
+            8 => tint(0.65, 0.78, 1.0),
+            crate::astro::BODY_IO => tint(1.0, 0.90, 0.62),
+            crate::astro::BODY_TITAN => tint(1.0, 0.80, 0.55),
+            crate::astro::BODY_EUROPA | crate::astro::BODY_GANYMEDE | crate::astro::BODY_CALLISTO => tint(1.0, 0.97, 0.92),
+            _ => tint(1.0, 0.90, 0.70),
+        };
+        points.push(Point { name: b.name, dir, mag: b.mag, rgb });
+    }
+
+    let to_local = M3([[enu.e.x, enu.e.y, enu.e.z], [enu.n.x, enu.n.y, enu.n.z], [enu.u.x, enu.u.y, enu.u.z]]).mul(&snap.frame.m);
+    let from_local = to_local.transpose();
+    let mut globes = Vec::new();
+    let mut add = |body: Body, dir: V3, dist_km: f64, sun_from_body: V3, lux: f64, lit: bool| {
+        globes.push(Globe {
+            body,
+            name: body.name(),
+            dir,
+            dist_km,
+            to_body: body.rotation(snap.et).mul(&from_local),
+            sun: sun_from_body,
+            pole: to_local.mulv(body.pole(snap.et)),
+            lux,
+            lit,
+        });
+    };
+    add(Body::Sun, sun, sun_vec.norm(), sun, 0.0, sun_up);
+    for (b, lit) in [(&snap.phobos, !snap.in_mars_shadow(&snap.phobos)), (&snap.deimos, !snap.in_mars_shadow(&snap.deimos))].into_iter().chain(snap.planets.iter().map(|b| (b, true))) {
+        let Some(body) = Body::from_name(b.name) else { continue };
+        let (dir, dist) = topo(b.vec);
+        let from_sun = snap.sun - b.vec;
+        let r_au = from_sun.norm() / AU_KM;
+        add(body, dir, dist, snap.local_dir(from_sun, enu), SOLAR_CONST * LM_PER_W / (r_au * r_au), lit);
+    }
+    Geometry { sun, sun_radius, discs, points, globes, to_local }
 }
 
 impl SkyModel {
@@ -225,44 +314,7 @@ impl SkyModel {
         }
         let shape_norm = 2.0 * acc * std::f32::consts::FRAC_PI_2 / n as f32;
 
-        let rover_km = (surface_radius(site.lat) + site.alt_m) / 1000.0;
-        let rover_icrf = snap.frame.m.transpose().mulv(enu.u * rover_km);
-        let topo = |v: V3| -> (V3, f64) {
-            let t = v - rover_icrf;
-            (snap.local_dir(t, enu), t.norm())
-        };
-        let sun_vec = snap.sun - rover_icrf;
-        let sun = snap.local_dir(sun_vec, enu);
-        let sun_radius = (SUN_RADIUS_KM / sun_vec.norm()).atan() as f32;
-
-        let mut discs = Vec::new();
-        for b in [&snap.phobos, &snap.deimos] {
-            let (dir, dist) = topo(b.vec);
-            let albedo: f64 = if b.id == crate::astro::BODY_PHOBOS { 0.071 } else { 0.068 };
-            // as the rover sees the moon: its range and phase angle, not those at the centre of Mars (Phobos overhead is 3 400 km closer)
-            let phase = (snap.sun - b.vec).unit().dot((rover_icrf - b.vec).unit()).clamp(-1.0, 1.0).acos() / DEG;
-            discs.push(Disc {
-                name: b.name,
-                dir,
-                radius: (b.radius_km / dist).atan(),
-                albedo: albedo as f32,
-                mag: crate::astro::diffuse_mag(snap.sun.norm() / AU_KM, albedo, b.radius_km, dist, phase) as f32,
-                lit: !snap.in_mars_shadow(b),
-            });
-        }
-        let mut points = Vec::new();
-        for b in &snap.planets {
-            let (dir, _) = topo(b.vec);
-            let rgb = match b.id {
-                399 => tint(0.80, 0.90, 1.0),
-                301 => tint(1.0, 0.98, 0.92),
-                199 => tint(0.9, 0.85, 0.8),
-                299 => tint(1.0, 0.96, 0.85),
-                5 => tint(1.0, 0.93, 0.80),
-                _ => tint(1.0, 0.90, 0.70),
-            };
-            points.push(Point { name: b.name, dir, mag: b.mag, rgb });
-        }
+        let Geometry { sun, sun_radius, discs, points, globes, to_local: m } = geometry(site, snap, enu, e_dir_n > 0.0);
 
         let cloud_h = env.clouds.base_m.max(1.0) as f64;
         let dip = (crate::astro::MARS_A / (crate::astro::MARS_A + cloud_h)).acos();
@@ -272,7 +324,6 @@ impl SkyModel {
         let sun_dif = (e_dif - moon) as f32;
         let ambient_lux = sun_dif * (0.3 + 0.7 * smoothstep(0.01, 1.0, sun_dif)) + 0.02 * moon as f32;
         let aur_amp = 0.5 * ambient_lux / (sky.sun_el.sin().max(0.15) as f32) * (-ceff as f32).exp();
-        let m = crate::util::M3([[enu.e.x, enu.e.y, enu.e.z], [enu.n.x, enu.n.y, enu.n.z], [enu.u.x, enu.u.y, enu.u.z]]).mul(&snap.frame.m);
         SkyModel {
             sun,
             sun_el: el,
@@ -288,6 +339,7 @@ impl SkyModel {
             aur_col,
             discs,
             points,
+            globes,
             to_icrf: m.transpose(),
             to_local: m,
             clouds: env.clouds,
@@ -374,6 +426,12 @@ impl SkyModel {
     /// Adds stars, planets, Phobos, Deimos, the Sun and `extra` (the relay orbiters, which move too fast for the model)
     /// to a linear radiance buffer.
     pub fn draw_bodies(&self, buf: &mut [Rgb], proj: &Projector, cat: Option<&StarCatalog>, gain: f32, mag_cap: f32, extra: &[Point]) {
+        self.draw_bodies_with(buf, proj, cat, gain, mag_cap, extra, &[]);
+    }
+
+    /// As `draw_bodies`, but the bodies in `resolved` (see `resolved`) are left out: they are painted as the discs they are
+    /// by `paint_globes`.
+    pub fn draw_bodies_with(&self, buf: &mut [Rgb], proj: &Projector, cat: Option<&StarCatalog>, gain: f32, mag_cap: f32, extra: &[Point], resolved: &[&Globe]) {
         let lim = self.star_limit(gain, proj.f).min(mag_cap);
         if let Some(cat) = cat {
             // dust dims every star by at least 1.086 tau magnitudes (at the zenith)
@@ -390,17 +448,76 @@ impl SkyModel {
             }
         }
         for p in self.points.iter().chain(extra) {
-            if p.mag > lim + 1.0 && p.mag > 2.0 {
+            if (p.mag > lim + 1.0 && p.mag > 2.0) || resolved.iter().any(|g| g.name == p.name) {
                 continue;
             }
             if let Some((x, y)) = proj.project(p.dir) {
                 splat(buf, proj, x, y, LUX_MAG0 * 10f64.powf(-0.4 * p.mag as f64) * self.extinction(p.dir.z), p.rgb);
             }
         }
-        for dsc in &self.discs {
+        for dsc in self.discs.iter().filter(|d| !resolved.iter().any(|g| g.name == d.name)) {
             self.draw_disc(buf, proj, dsc);
         }
-        self.draw_sun(buf, proj);
+        if !resolved.iter().any(|g| g.body == Body::Sun) {
+            self.draw_sun(buf, proj);
+        }
+    }
+
+    /// The bodies that a picture shows as discs with a face: those with maps whose disc is at least `globe::MIN_PX` pixels in
+    /// radius (the others stay the points and plain discs of the model), lit, in the picture; the farthest first, so that a
+    /// nearer one covers one behind it.
+    pub fn resolved(&self, proj: &Projector, lib: &Library) -> Vec<&Globe> {
+        let mut v: Vec<&Globe> = self.globes.iter().filter(|g| g.lit && lib.has(g.body) && g.px_radius(proj) >= globe::MIN_PX && g.in_picture(proj)).collect();
+        v.sort_by(|a, b| b.dist_km.total_cmp(&a.dist_km));
+        v
+    }
+
+    /// Paints the bodies of `resolved` as discs in the maps of a band (the Sun with its picture, Saturn with its rings).
+    pub fn paint_globes(&self, buf: &mut [Rgb], proj: &Projector, resolved: &[&Globe], lib: &Library, band: Band) {
+        for g in resolved {
+            let look = Look { lib, band, extinction: self.extinction(g.dir.z) };
+            if g.body == Body::Sun {
+                self.paint_sun(buf, proj, g, &look);
+            } else {
+                globe::paint(g, buf, proj, &look);
+            }
+        }
+    }
+
+    fn paint_sun(&self, buf: &mut [Rgb], proj: &Projector, g: &Globe, look: &Look) {
+        let omega = PI * (self.sun_radius as f64).powi(2);
+        globe::paint_sun(g, buf, proj, look, self.e_dir_n as f64 / omega, self.dir_col);
+    }
+
+    /// The temperatures of the bodies of `resolved` for the thermal camera (see `globe::paint_thermal`).
+    pub fn paint_thermal_globes(&self, buf: &mut [[f32; 3]], proj: &Projector, resolved: &[&Globe], lib: &Library) {
+        for g in resolved {
+            globe::paint_thermal(g, buf, proj, lib);
+        }
+    }
+
+    /// The exposure for the body that the camera is pointed at: the gain that shows its disc at mid-grey, and how much that
+    /// counts (0 for a body of a few pixels, 1 for one of ten or more). `None` when no disc with a face is in the middle of the
+    /// picture.
+    pub fn spot(&self, resolved: &[&Globe], proj: &Projector, lib: &Library, band: Band) -> Option<(f32, f32)> {
+        let (g, w) = globe::subject(resolved, proj, lib)?;
+        let look = Look { lib, band, extinction: self.extinction(g.dir.z) };
+        let l = globe::mean_radiance(g, &look, self.e_dir_n as f64 / (PI * (self.sun_radius as f64).powi(2)));
+        (l > 0.0).then(|| (0.25 / l, w))
+    }
+
+    /// The places of the bodies and the turn of the sky at another moment (`snap` and `enu` made for it, for the site the
+    /// model was made for). The air does not change with it. A model is made every few seconds, and a camera that magnifies the
+    /// sky a thousand times sees a planet leave the picture in a second or two.
+    pub fn retime(&mut self, site: &Site, snap: &Snapshot, enu: &Enu) {
+        let Geometry { sun, sun_radius, discs, points, globes, to_local } = geometry(site, snap, enu, self.e_dir_n > 0.0);
+        self.sun = sun;
+        self.sun_radius = sun_radius;
+        self.discs = discs;
+        self.points = points;
+        self.globes = globes;
+        self.to_icrf = to_local.transpose();
+        self.to_local = to_local;
     }
 
     /// A relay orbiter as a point of light: a sphere of 4 m radius and albedo 0.35 lit by the Sun, seen under its
@@ -423,6 +540,11 @@ impl SkyModel {
         v.extend(self.points.iter().chain(relay).map(|p| SkyBody { name: p.name, dir: p.dir, mag: p.mag }));
         v.retain(|b| b.dir.z > 0.0);
         v
+    }
+
+    /// Where a moon of Mars is that is above the horizon but dark in the shadow of Mars (`bodies` leaves it out).
+    pub fn moon_in_shadow(&self, name: &str) -> Option<V3> {
+        self.discs.iter().find(|d| !d.lit && d.name == name && d.dir.z > 0.0).map(|d| d.dir)
     }
 
     fn draw_disc(&self, buf: &mut [Rgb], proj: &Projector, dsc: &Disc) {
@@ -635,17 +757,21 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn model(el_deg: f64, tau: f32) -> SkyModel {
-        let site = Site { lon: 0.0, lat: 0.0, alt_m: 0.0 };
-        let enu = crate::astro::enu(0.0, 0.0);
         // the sun at elevation `el` towards the east in the local frame: up = +x, east = +y
         let el = el_deg * DEG;
-        let sun_dir = V3::new(el.sin(), el.cos(), 0.0);
-        let sn = snap(sun_dir);
+        model_for(el_deg, tau, &snap(V3::new(el.sin(), el.cos(), 0.0)))
+    }
+
+    /// The model of `model` for another `Snapshot` of the same place.
+    fn model_for(el_deg: f64, tau: f32, sn: &Snapshot) -> SkyModel {
+        let site = Site { lon: 0.0, lat: 0.0, alt_m: 0.0 };
+        let enu = crate::astro::enu(0.0, 0.0);
+        let el = el_deg * DEG;
         let ls = 150.0;
         let sk = SkyState { unix: 1.6e9, sun_el: el, sun_az: PI / 2.0, ltst_h: 12.0 - el_deg / 15.0, ls_deg: ls, sun_au: orbit_r_au(ls), mars_year: 35, moon_lux: 0.0 };
         let mut env = sample_env(&site, &sk, &Surface::default(), &Chaos::deterministic());
         env.tau = tau;
-        SkyModel::new(&site, &sk, &env, &sn, &enu, 7)
+        SkyModel::new(&site, &sk, &env, sn, &enu, 7)
     }
 
     fn lum(c: Rgb) -> f32 {
@@ -1094,5 +1220,59 @@ pub(crate) mod tests {
         let both = [relay.unwrap(), polar];
         let names: Vec<&str> = night.bodies(&both).iter().map(|b| b.name).collect();
         assert_eq!(&names[names.len() - 2..], [RELAY_NAME, RELAY2_NAME], "{:?}", names);
+    }
+
+    #[test]
+    fn a_model_moved_to_another_moment_has_the_bodies_where_a_model_made_for_that_moment_has_them() {
+        let site = Site { lon: 0.0, lat: 0.0, alt_m: 0.0 };
+        let enu = crate::astro::enu(0.0, 0.0);
+        let mut later = snap(V3::new(0.5, 0.78, 0.1));
+        later.et = 600.0;
+        later.phobos.vec = V3::new(8800.0, 3300.0, 400.0);
+        later.planets[0].vec = V3::new(2.0e7, 1.0e8, 5.5e7);
+        let mut moved = model_for(20.0, 0.5, &snap(V3::new(0.5, 0.8, 0.1)));
+        let fresh = model_for(20.0, 0.5, &later);
+        let air = (moved.tau, moved.e_top, moved.e_dir_n, moved.lux_total, moved.sun_el);
+        assert!(moved.sun != fresh.sun && moved.discs[0].dir != fresh.discs[0].dir, "the two moments are not the same");
+
+        moved.retime(&site, &later, &enu);
+        assert_eq!((moved.sun, moved.sun_radius, moved.to_local, moved.to_icrf), (fresh.sun, fresh.sun_radius, fresh.to_local, fresh.to_icrf));
+        let discs = |m: &SkyModel| m.discs.iter().map(|d| (d.name, d.dir, d.radius, d.mag, d.lit)).collect::<Vec<_>>();
+        let points = |m: &SkyModel| m.points.iter().map(|p| (p.name, p.dir, p.mag)).collect::<Vec<_>>();
+        assert_eq!(discs(&moved), discs(&fresh));
+        assert_eq!(points(&moved), points(&fresh));
+        assert_eq!(moved.globes.len(), fresh.globes.len());
+        for (a, b) in moved.globes.iter().zip(&fresh.globes) {
+            assert_eq!((a.body, a.dir, a.dist_km, a.to_body, a.sun, a.pole, a.lux, a.lit), (b.body, b.dir, b.dist_km, b.to_body, b.sun, b.pole, b.lux, b.lit), "{}", a.name);
+        }
+        // the air is the one of the moment the model was made for
+        assert_eq!(air, (moved.tau, moved.e_top, moved.e_dir_n, moved.lux_total, moved.sun_el));
+        assert_eq!(moved.bodies(&[]).iter().map(|b| (b.name, b.dir)).collect::<Vec<_>>(), fresh.bodies(&[]).iter().map(|b| (b.name, b.dir)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_body_is_drawn_as_a_disc_only_when_it_is_lit_has_a_map_and_the_picture_magnifies_it_enough() {
+        let mut m = model(30.0, 0.5);
+        let earth = m.globes.iter().find(|g| g.body == Body::Earth).expect("the Earth is in the fixture").clone();
+        let (az, el) = crate::astro::az_el(earth.dir);
+        let view = |fov: f64, d_az: f64| Projector::new(az + d_az, el, fov * DEG, 640, 336);
+        let map = crate::bodies::Map::new(2, 1, 1, vec![255, 255], true, 1.0, 0.0);
+        let meta = crate::bodies::Meta { file: String::new(), rmax: 1.0, kmin: 0.0, kmax: 1.0, mean: [0.3; 3], k: None, real: true };
+        let with_map = Library::from_maps(vec![(Body::Earth, Band::Vis, meta, map)]);
+        let no_maps = Library::open(std::path::Path::new("/nonexistent/mars-data"));
+        let names = |m: &SkyModel, p: &Projector, lib: &Library| m.resolved(p, lib).iter().map(|g| g.name).collect::<Vec<_>>();
+
+        // at 0.01 degrees the Earth (0.0033 degrees in radius) is a disc of some 200 pixels
+        assert!(earth.px_radius(&view(0.01, 0.0)) > 100.0);
+        assert_eq!(names(&m, &view(0.01, 0.0), &with_map), ["Earth"]);
+        assert!(names(&m, &view(0.01, 0.0), &no_maps).is_empty(), "no maps, no discs: the sky is the one of the points");
+        assert!(names(&m, &view(0.01, 0.1), &with_map).is_empty(), "not in the picture");
+        assert!(names(&m, &view(20.0, 0.0), &with_map).is_empty(), "far less than a pixel at the field of view of the usual picture");
+        assert!(names(&m, &view(4.0, 0.0), &with_map).is_empty(), "half a pixel in radius is still a point");
+        assert_eq!(names(&m, &view(1.0, 0.0), &with_map), ["Earth"], "a disc of four pixels already has a face");
+        // the Sun, Phobos and Deimos have no map in this library: they stay what they were
+        assert!(names(&m, &Projector::new(PI / 2.0, 30.0 * DEG, 0.6 * DEG, 640, 336), &with_map).is_empty());
+        m.globes.iter_mut().for_each(|g| g.lit = false);
+        assert!(names(&m, &view(0.01, 0.0), &with_map).is_empty(), "a body in the shadow of Mars is not painted");
     }
 }

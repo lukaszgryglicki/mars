@@ -14,10 +14,12 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
+    import jxlset
     import make_bodies
     import numpy as np
     MISSING = None
 except ImportError as e:  # an optional dependency of the converter
+    jxlset = None
     make_bodies = None
     MISSING = str(e)
 
@@ -130,10 +132,12 @@ class ReadFits(unittest.TestCase):
         self.refused(header(["SIMPLE  =                    T", "BITPIX  =                  -32", "NAXIS   =                    2", "NAXIS2  =                    3"]), "NAXIS1")
         self.refused(header(image_cards(5, 3)[:3] + ["NAXIS1  =               3600.5", "NAXIS2  =                    3"]), "NAXIS1")
 
-    @unittest.skipUnless(os.path.exists(REAL), "prerequisite missing: %s (make data-bodies)" % REAL)
+    # the file is deleted once its JPEG XL set is proven (src/convert.rs): the set is what the game's data holds
+    @unittest.skipUnless(
+        jxlset is not None and (os.path.isfile(REAL) or (jxlset.present(REAL) and jxlset.tools_available())),
+        "prerequisite missing: neither %s nor its JPEG XL set, or cjxl/djxl (make data)" % REAL)
     def test_a_real_opal_mosaic_is_read(self):
-        with open(REAL, "rb") as f:
-            (a, hdr), _ = self.read(f.read())
+        a, hdr = make_bodies.read_fits(REAL)
         self.assertEqual((a.shape, str(a.dtype), hdr["FILTER"]), ((1800, 3600), "float32", "F275W"))
         self.assertTrue(np.isfinite(a).any())
 

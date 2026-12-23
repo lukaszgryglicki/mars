@@ -7,6 +7,7 @@ pub mod app;
 pub mod astro;
 pub mod audio;
 pub mod autocam;
+pub mod bodies;
 pub mod chaos;
 pub mod charts;
 pub mod cli;
@@ -21,6 +22,7 @@ pub mod font_data;
 pub mod fx;
 pub mod game;
 pub mod geo;
+pub mod globe;
 pub mod gl;
 pub mod gfx;
 pub mod ground;
@@ -46,8 +48,6 @@ pub mod save;
 pub mod screens;
 pub mod session;
 pub mod setup;
-#[cfg(test)]
-mod repro_temp; // REPRO_TEMP
 pub mod sim;
 pub mod sky;
 pub mod spk;
@@ -135,18 +135,16 @@ pub fn run_cli() {
             store.clean_work();
             let mut tiles: Vec<ctx::TileId> = Vec::new();
             for a in &args[1..] {
-                if a == "presets" {
-                    for p in setup::PRESETS.iter().take(setup::CORE_PLACES) {
-                        if let Some(t) = ctx::TileId::containing(p.lon, p.lat) {
-                            if !tiles.contains(&t) {
-                                tiles.push(t);
-                            }
+                if a == "presets" || a == "all-places" {
+                    for t in setup::tiles_of_places(if a == "presets" { setup::CORE_PLACES } else { setup::PRESETS.len() }) {
+                        if !tiles.contains(&t) {
+                            tiles.push(t);
                         }
                     }
                 } else if let Some(t) = ctx::TileId::parse(a) {
                     tiles.push(t);
                 } else {
-                    eprintln!("not a tile name: {} (use a name like E136_N-08, or the word presets)", a);
+                    eprintln!("not a tile name: {} (use a name like E136_N-08, or the word presets or all-places)", a);
                     failed = true;
                 }
             }

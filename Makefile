@@ -26,12 +26,18 @@ run: release
 selftest: release
 	./$(BINARY) selftest --out shots/selftest
 
-# Downloads the planetary data (about 63 GB) into ./data (or $MARS_DATA) and stores every raster image as JPEG XL (lossy for the
+# Downloads the planetary data (about 67 GB, 63 GB of it what the game cannot do well without) into ./data (or $MARS_DATA) and stores every raster image as JPEG XL (lossy for the
 # pictures, lossless for the measurements; the original is deleted once its set is proven to give it back), which needs the game:
 # 5 m CTX tiles are fetched later, on demand, while playing. make data ARGS="--list" shows what is there and what is missing;
 # ARGS="--data DIR" picks the folder; ARGS="--no-convert" keeps the rasters as they are downloaded; run it again to resume.
 data: release
 	$(PYTHON) tools/fetch_data.py $(ARGS)
+
+# Makes the maps that the cameras show of the Sun, the planets and their larger moons at the highest zoom (./data/bodies/maps) from the
+# pictures that `make data` fetched into ./data/bodies; ARGS="earth jupiter" makes only those. Python 3 with numpy, OpenCV, Pillow and
+# SciPy is needed, and the game (the pictures are read from their JPEG XL sets with it).
+bodies: release
+	MARSROVER=./$(BINARY) $(PYTHON) tools/make_bodies.py $(ARGS)
 
 # Stores the raster images that are still in ./data as JPEG XL sets (ARGS="--list" shows which, ARGS="--keep-source" keeps the originals).
 convert: release
@@ -62,4 +68,4 @@ lint:
 clean:
 	PATH="$(BUILD_PATH)" $(CARGO) clean
 
-.PHONY: all build release debug run selftest data convert check-data test test-real-data test-tools lint clean
+.PHONY: all build release debug run selftest data bodies convert check-data test test-real-data test-tools lint clean

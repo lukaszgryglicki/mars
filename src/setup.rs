@@ -56,7 +56,7 @@ pub struct Preset {
 }
 
 /// Interesting places (east longitude, planetocentric latitude). The first `CORE_PLACES` are the ones that
-/// `marsrover ctx-fetch presets` downloads the 5 m tiles of; the start screen lists them all.
+/// `marsrover ctx-fetch presets` downloads the 5 m tiles of (`all-places` takes all of them); the start screen lists them all.
 pub const PRESETS: [Preset; 44] = [
     Preset { name: "Gale crater", lon: 137.4417, lat: -4.5895, note: "Curiosity's plains below Mount Sharp" },
     Preset { name: "Jezero crater", lon: 77.4509, lat: 18.4447, note: "river delta, Perseverance" },
@@ -111,6 +111,20 @@ pub const PRESETS: [Preset; 44] = [
 
 /// How many of the first places `marsrover ctx-fetch presets` fetches the 5 m tiles of (a tile is about 2 GB).
 pub const CORE_PLACES: usize = 14;
+
+/// The 5 m CTX tiles of the first `places` places of the list, each once (a place at the poles, beyond the mosaic, has none).
+pub fn tiles_of_places(places: usize) -> Vec<crate::ctx::TileId> {
+    let mut tiles = Vec::new();
+    for p in PRESETS.iter().take(places) {
+        if let Some(t) = crate::ctx::TileId::containing(p.lon, p.lat) {
+            if !tiles.contains(&t) {
+                tiles.push(t);
+            }
+        }
+    }
+    tiles
+}
+
 /// Rows of the places list and of the dates list on the start screen; both scroll.
 pub const PLACE_ROWS: usize = 9;
 pub const WHEN_ROWS: usize = 4;
@@ -623,6 +637,23 @@ mod tests {
         for p in PRESETS.iter() {
             assert!(parse_lon(&lon_text(p.lon)).is_some(), "{}", p.name);
             assert!(parse_lat(&lat_text(p.lat)).is_some(), "{}", p.name);
+        }
+    }
+
+    #[test]
+    fn the_tiles_of_the_places_are_listed_once_the_core_ones_first_and_each_place_is_on_its_tile() {
+        let core = tiles_of_places(CORE_PLACES);
+        let all = tiles_of_places(PRESETS.len());
+        assert!(!core.is_empty() && core.len() <= CORE_PLACES && all.len() <= PRESETS.len() && core.len() <= all.len());
+        assert_eq!(all[..core.len()], core[..], "the tiles of the first places come first");
+        let unique: std::collections::HashSet<_> = all.iter().collect();
+        assert_eq!(unique.len(), all.len(), "a tile is listed once");
+        for p in PRESETS.iter() {
+            let t = crate::ctx::TileId::containing(p.lon, p.lat);
+            assert_eq!(t.is_some(), p.lat.abs() < 88.0, "{}: the mosaic ends at 88 degrees", p.name);
+            if let Some(t) = t {
+                assert!(all.contains(&t), "{}: its tile is not listed", p.name);
+            }
         }
     }
 

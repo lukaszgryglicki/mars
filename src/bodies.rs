@@ -1,0 +1,569 @@
+//! The Sun, the planets and their larger moons as bodies with a face: how each is turned in space (the IAU rotation elements
+//! of the NAIF planetary constants kernel, leading terms) and the maps of their surfaces in the bands of the cameras.
+//! `globe.rs` paints them; `tools/make_bodies.py` makes the maps.
+
+use crate::mosaic;
+use crate::util::*;
+use std::collections::HashMap;
+use std::f64::consts::FRAC_PI_2;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Body {
+    Sun,
+    Mercury,
+    Venus,
+    Earth,
+    Moon,
+    Phobos,
+    Deimos,
+    Jupiter,
+    Io,
+    Europa,
+    Ganymede,
+    Callisto,
+    Saturn,
+    Titan,
+    Uranus,
+    Neptune,
+}
+
+/// The pole (right ascension, declination: value at J2000 and change per Julian century, degrees) and the prime meridian
+/// (angle at J2000 and change per day, degrees) of a body, and its radii (km, the axis towards the prime meridian first).
+struct Row {
+    body: Body,
+    name: &'static str,
+    ra: [f64; 2],
+    dec: [f64; 2],
+    pm: [f64; 2],
+    axes: [f64; 3],
+    /// Bare rock or ice: its brightness falls off by Lommel-Seeliger's law; a body with clouds by Minnaert's.
+    airless: bool,
+}
+
+const ROWS: [Row; 16] = [
+    Row { body: Body::Sun, name: "Sun", ra: [286.13, 0.0], dec: [63.87, 0.0], pm: [84.176, 14.1844], axes: [695_700.0, 695_700.0, 695_700.0], airless: false },
+    Row { body: Body::Mercury, name: "Mercury", ra: [281.0103, -0.0328], dec: [61.4155, -0.0049], pm: [329.5988, 6.1385108], axes: [2440.53, 2440.53, 2438.26], airless: true },
+    Row { body: Body::Venus, name: "Venus", ra: [272.76, 0.0], dec: [67.16, 0.0], pm: [160.20, -1.4813688], axes: [6051.8, 6051.8, 6051.8], airless: false },
+    Row { body: Body::Earth, name: "Earth", ra: [0.0, -0.641], dec: [90.0, -0.557], pm: [190.147, 360.9856235], axes: [6378.1366, 6378.1366, 6356.7519], airless: false },
+    Row { body: Body::Moon, name: "Moon", ra: [269.9949, 0.0031], dec: [66.5392, 0.0130], pm: [38.3213, 13.17635815], axes: [1737.4, 1737.4, 1737.4], airless: true },
+    Row { body: Body::Phobos, name: "Phobos", ra: [317.67071657, -0.10844326], dec: [52.88627266, -0.06134706], pm: [35.18774440, 1128.84475928], axes: [13.0, 11.4, 9.1], airless: true },
+    Row { body: Body::Deimos, name: "Deimos", ra: [316.65705808, -0.10518014], dec: [53.50992033, -0.05979094], pm: [79.39932954, 285.16188899], axes: [7.8, 6.0, 5.1], airless: true },
+    Row { body: Body::Jupiter, name: "Jupiter", ra: [268.056595, -0.006499], dec: [64.495303, 0.002413], pm: [284.95, 870.536], axes: [71_492.0, 71_492.0, 66_854.0], airless: false },
+    Row { body: Body::Io, name: "Io", ra: [268.05, -0.009], dec: [64.50, 0.003], pm: [200.39, 203.4889538], axes: [1829.4, 1819.4, 1815.7], airless: true },
+    Row { body: Body::Europa, name: "Europa", ra: [268.08, -0.009], dec: [64.51, 0.003], pm: [36.022, 101.3747235], axes: [1562.6, 1560.3, 1559.5], airless: true },
+    Row { body: Body::Ganymede, name: "Ganymede", ra: [268.20, -0.009], dec: [64.57, 0.003], pm: [44.064, 50.3176081], axes: [2631.2, 2631.2, 2631.2], airless: true },
+    Row { body: Body::Callisto, name: "Callisto", ra: [268.72, -0.009], dec: [64.83, 0.003], pm: [259.51, 21.5710715], axes: [2410.3, 2410.3, 2410.3], airless: true },
+    Row { body: Body::Saturn, name: "Saturn", ra: [40.589, -0.036], dec: [83.537, -0.004], pm: [38.90, 810.7939024], axes: [60_268.0, 60_268.0, 54_364.0], airless: false },
+    Row { body: Body::Titan, name: "Titan", ra: [39.4827, 0.0], dec: [83.4279, 0.0], pm: [186.5855, 22.5769768], axes: [2575.15, 2574.78, 2574.47], airless: false },
+    Row { body: Body::Uranus, name: "Uranus", ra: [257.311, 0.0], dec: [-15.175, 0.0], pm: [203.81, -501.1600928], axes: [25_559.0, 25_559.0, 24_973.0], airless: false },
+    Row { body: Body::Neptune, name: "Neptune", ra: [299.36, 0.0], dec: [43.46, 0.0], pm: [249.978, 541.1397757], axes: [24_764.0, 24_764.0, 24_341.0], airless: false },
+];
+
+impl Body {
+    pub const ALL: [Body; 16] = [
+        Body::Sun,
+        Body::Mercury,
+        Body::Venus,
+        Body::Earth,
+        Body::Moon,
+        Body::Phobos,
+        Body::Deimos,
+        Body::Jupiter,
+        Body::Io,
+        Body::Europa,
+        Body::Ganymede,
+        Body::Callisto,
+        Body::Saturn,
+        Body::Titan,
+        Body::Uranus,
+        Body::Neptune,
+    ];
+
+    fn row(self) -> &'static Row {
+        ROWS.iter().find(|r| r.body == self).expect("every body has a row")
+    }
+
+    pub fn name(self) -> &'static str {
+        self.row().name
+    }
+
+    /// The word of the map files: `earth` for the maps `earth_vis`, `earth_nir`...
+    pub fn key(self) -> String {
+        self.name().to_lowercase()
+    }
+
+    pub fn from_name(name: &str) -> Option<Body> {
+        ROWS.iter().find(|r| r.name == name).map(|r| r.body)
+    }
+
+    /// The radii of the body (km): the axis towards the prime meridian, the one 90 degrees east of it, the polar one.
+    pub fn axes_km(self) -> [f64; 3] {
+        self.row().axes
+    }
+
+    pub fn airless(self) -> bool {
+        self.row().airless
+    }
+
+    /// The pole's right ascension and declination (radians) and the prime meridian's angle (radians) at `et` (seconds
+    /// after J2000).
+    fn angles(self, et: f64) -> (f64, f64, f64) {
+        let r = self.row();
+        let (d, t) = (et / 86_400.0, et / (86_400.0 * 36_525.0));
+        ((r.ra[0] + r.ra[1] * t) * DEG, (r.dec[0] + r.dec[1] * t) * DEG, ((r.pm[0] + r.pm[1] * d) % 360.0) * DEG)
+    }
+
+    /// ICRF -> body fixed (x to the prime meridian, z to the north pole), as the frame of Mars is built.
+    pub fn rotation(self, et: f64) -> M3 {
+        let (ra, dec, w) = self.angles(et);
+        M3::rz(w).mul(&M3::rx(FRAC_PI_2 - dec).mul(&M3::rz(ra + FRAC_PI_2)))
+    }
+
+    /// The direction of the north pole in the ICRF.
+    pub fn pole(self, et: f64) -> V3 {
+        let (ra, dec, _) = self.angles(et);
+        V3::new(dec.cos() * ra.cos(), dec.cos() * ra.sin(), dec.sin())
+    }
+}
+
+/// The kinds of map a body can have: its reflectance in the bands of the cameras, and for the Earth its brightness
+/// temperature by day and by night.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Band {
+    Vis,
+    Nir,
+    Uv,
+    TDay,
+    TNight,
+}
+
+impl Band {
+    pub fn key(self) -> &'static str {
+        match self {
+            Band::Vis => "vis",
+            Band::Nir => "nir",
+            Band::Uv => "uv",
+            Band::TDay => "tday",
+            Band::TNight => "tnight",
+        }
+    }
+}
+
+/// What `bodies.json` says about one map.
+#[derive(Clone, Debug)]
+pub struct Meta {
+    pub file: String,
+    /// A reflectance map holds `rmax * (v / 255) ** 2.2` for its byte `v`.
+    pub rmax: f32,
+    /// A temperature map holds `kmin + (kmax - kmin) * v / 255`.
+    pub kmin: f32,
+    pub kmax: f32,
+    /// Mean of the map (the reflectance by colour channel, or the temperature in K).
+    pub mean: [f32; 3],
+    /// Minnaert's exponent of the body in this band (the maps of the giants were corrected for it).
+    pub k: Option<f32>,
+    /// Measured, not derived from another band.
+    pub real: bool,
+}
+
+const GAMMA: f64 = 2.2;
+
+fn gamma_lut() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = [0.0f32; 256];
+        for (v, x) in t.iter_mut().enumerate() {
+            *x = (v as f64 / 255.0).powf(GAMMA) as f32;
+        }
+        t
+    })
+}
+
+fn encode(linear: f32) -> u8 {
+    ((linear.clamp(0.0, 1.0) as f64).powf(1.0 / GAMMA) * 255.0 + 0.5) as u8
+}
+
+struct Level {
+    w: usize,
+    h: usize,
+    data: Vec<u8>,
+}
+
+/// A map of the surface of a body, longitude from -180 to 180 degrees east to the right and the north up (a picture of
+/// the Sun's disc: `lookup_uv`), with its halved copies for the small discs.
+pub struct Map {
+    levels: Vec<Level>,
+    ch: usize,
+    gamma: bool,
+    scale: f32,
+    offset: f32,
+}
+
+impl Map {
+    /// `data` are the bytes of the picture, `ch` (1 or 3) per pixel. A reflectance map has its bytes in gamma 2.2: `scale`
+    /// is `rmax` and `offset` 0; a temperature map has them linear: `offset` is `kmin` and `scale` the span of the map.
+    pub fn new(w: usize, h: usize, ch: usize, data: Vec<u8>, gamma: bool, scale: f32, offset: f32) -> Map {
+        assert!(w > 0 && h > 0 && (ch == 1 || ch == 3) && data.len() == w * h * ch);
+        let mut levels = vec![Level { w, h, data }];
+        while levels.last().is_some_and(|l| l.w >= 128 && l.h >= 64) {
+            let l = levels.last().expect("there is a level");
+            let (nw, nh) = (l.w / 2, l.h / 2);
+            let mut data = vec![0u8; nw * nh * ch];
+            let lut = gamma_lut();
+            for y in 0..nh {
+                for x in 0..nw {
+                    for c in 0..ch {
+                        let at = |dx: usize, dy: usize| l.data[((2 * y + dy) * l.w + 2 * x + dx) * ch + c];
+                        data[(y * nw + x) * ch + c] = if gamma {
+                            encode((lut[at(0, 0) as usize] + lut[at(1, 0) as usize] + lut[at(0, 1) as usize] + lut[at(1, 1) as usize]) * 0.25)
+                        } else {
+                            ((at(0, 0) as u32 + at(1, 0) as u32 + at(0, 1) as u32 + at(1, 1) as u32 + 2) / 4) as u8
+                        };
+                    }
+                }
+            }
+            levels.push(Level { w: nw, h: nh, data });
+        }
+        Map { levels, ch, gamma, scale, offset }
+    }
+
+    pub fn size(&self) -> (usize, usize) {
+        (self.levels[0].w, self.levels[0].h)
+    }
+
+    pub fn channels(&self) -> usize {
+        self.ch
+    }
+
+    fn texel(&self, l: &Level, x: i64, y: i64, wrap: bool) -> [f32; 3] {
+        let x = if wrap { x.rem_euclid(l.w as i64) } else { x.clamp(0, l.w as i64 - 1) } as usize;
+        let y = y.clamp(0, l.h as i64 - 1) as usize;
+        let at = (y * l.w + x) * self.ch;
+        let dec = |v: u8| if self.gamma { gamma_lut()[v as usize] * self.scale } else { self.offset + self.scale * v as f32 / 255.0 };
+        if self.ch == 1 {
+            let v = dec(l.data[at]);
+            [v, v, v]
+        } else {
+            [dec(l.data[at]), dec(l.data[at + 1]), dec(l.data[at + 2])]
+        }
+    }
+
+    fn bilinear(&self, l: &Level, u: f64, v: f64, wrap: bool) -> [f32; 3] {
+        let (x, y) = (u * l.w as f64 - 0.5, v * l.h as f64 - 0.5);
+        let (x0, y0) = (x.floor(), y.floor());
+        let (fx, fy) = ((x - x0) as f32, (y - y0) as f32);
+        let (x0, y0) = (x0 as i64, y0 as i64);
+        let (a, b, c, d) = (self.texel(l, x0, y0, wrap), self.texel(l, x0 + 1, y0, wrap), self.texel(l, x0, y0 + 1, wrap), self.texel(l, x0 + 1, y0 + 1, wrap));
+        let mut out = [0.0f32; 3];
+        for k in 0..3 {
+            out[k] = (a[k] * (1.0 - fx) + b[k] * fx) * (1.0 - fy) + (c[k] * (1.0 - fx) + d[k] * fx) * fy;
+        }
+        out
+    }
+
+    /// The map at (`u`, `v`) in 0..1 from the left and from the top, between the two levels around `lod` (0 the full map,
+    /// 1 its half); `wrap` lets the longitude go round.
+    pub fn lookup_uv(&self, u: f64, v: f64, lod: f32, wrap: bool) -> [f32; 3] {
+        let lod = lod.clamp(0.0, (self.levels.len() - 1) as f32);
+        let (l0, t) = (lod.floor() as usize, lod.fract());
+        let a = self.bilinear(&self.levels[l0], u, v, wrap);
+        if t < 1e-3 || l0 + 1 >= self.levels.len() {
+            return a;
+        }
+        let b = self.bilinear(&self.levels[l0 + 1], u, v, wrap);
+        [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+    }
+
+    /// The map at a longitude (east) and a latitude, radians.
+    pub fn lookup(&self, lon: f64, lat: f64, lod: f32) -> [f32; 3] {
+        self.lookup_uv(lon / TAU + 0.5, 0.5 - lat / std::f64::consts::PI, lod, true)
+    }
+
+    /// How many halvings of the map make a texel as big as a pixel, when `texels` texels of the full map lie in one.
+    pub fn lod_for(texels: f64) -> f32 {
+        texels.max(1.0).log2() as f32
+    }
+}
+
+enum Slot {
+    Loading,
+    Ready(Arc<Map>),
+    Failed,
+}
+
+/// The maps of the bodies that are on this computer, read when a body is first seen as a disc (in a thread, so that the
+/// picture is never held up: until a map is there the body is painted in its mean colour).
+pub struct Library {
+    dir: PathBuf,
+    meta: HashMap<(Body, Band), Meta>,
+    slots: Arc<Mutex<HashMap<(Body, Band), Slot>>>,
+}
+
+fn number(v: &serde_json::Value) -> Option<f32> {
+    v.as_f64().map(|x| x as f32)
+}
+
+impl Library {
+    /// The maps in `data/bodies/maps` that `bodies.json` lists (none when there is no such file).
+    pub fn open(data: &Path) -> Library {
+        let dir = data.join("bodies").join("maps");
+        let mut meta = HashMap::new();
+        let listed = std::fs::read(dir.join("bodies.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+        if let Some(bodies) = listed.as_ref().and_then(|v| v.get("bodies")).and_then(|b| b.as_object()) {
+            for body in Body::ALL {
+                for band in [Band::Vis, Band::Nir, Band::Uv, Band::TDay, Band::TNight] {
+                    let Some(e) = bodies.get(&body.key()).and_then(|b| b.get(band.key())) else { continue };
+                    let Some(file) = e.get("file").and_then(|f| f.as_str()) else { continue };
+                    let mean = match e.get("mean") {
+                        Some(serde_json::Value::Array(a)) if a.len() == 3 => [number(&a[0]).unwrap_or(0.1), number(&a[1]).unwrap_or(0.1), number(&a[2]).unwrap_or(0.1)],
+                        Some(m) => {
+                            let m = number(m).unwrap_or(0.1);
+                            [m, m, m]
+                        }
+                        None => [0.1; 3],
+                    };
+                    let get = |k: &str, d: f32| e.get(k).and_then(number).unwrap_or(d);
+                    meta.insert(
+                        (body, band),
+                        Meta { file: file.to_string(), rmax: get("rmax", 1.0), kmin: get("kmin", 0.0), kmax: get("kmax", 1.0), mean, k: e.get("k").and_then(number), real: e.get("real").and_then(|r| r.as_bool()).unwrap_or(false) },
+                    );
+                }
+            }
+        }
+        Library { dir, meta, slots: Arc::new(Mutex::new(HashMap::new())) }
+    }
+
+    /// A library of maps that are made at once, for the tests.
+    #[cfg(test)]
+    pub fn from_maps(maps: Vec<(Body, Band, Meta, Map)>) -> Library {
+        let mut meta = HashMap::new();
+        let mut slots = HashMap::new();
+        for (body, band, m, map) in maps {
+            meta.insert((body, band), m);
+            slots.insert((body, band), Slot::Ready(Arc::new(map)));
+        }
+        Library { dir: PathBuf::new(), meta, slots: Arc::new(Mutex::new(slots)) }
+    }
+
+    pub fn meta(&self, body: Body, band: Band) -> Option<&Meta> {
+        self.meta.get(&(body, band))
+    }
+
+    pub fn has(&self, body: Body) -> bool {
+        [Band::Vis, Band::Nir, Band::Uv].iter().any(|b| self.meta.contains_key(&(body, *b)))
+    }
+
+    /// The mean reflectance of a body in a band (what its disc is painted in until the map is read); a middling grey for a
+    /// body without a map.
+    pub fn mean(&self, body: Body, band: Band) -> [f32; 3] {
+        self.meta(body, band).map_or([0.12; 3], |m| m.mean)
+    }
+
+    /// The map, when it is read; the first ask starts reading it.
+    pub fn map(&self, body: Body, band: Band) -> Option<Arc<Map>> {
+        let meta = self.meta.get(&(body, band))?;
+        {
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            match slots.get(&(body, band)) {
+                Some(Slot::Ready(m)) => return Some(m.clone()),
+                Some(Slot::Loading) | Some(Slot::Failed) => return None,
+                None => {
+                    slots.insert((body, band), Slot::Loading);
+                }
+            }
+        }
+        let (slots, meta, dir) = (self.slots.clone(), meta.clone(), self.dir.clone());
+        let spawned = std::thread::Builder::new().name(format!("map-{}-{}", body.key(), band.key())).spawn(move || {
+            let loaded = load(&dir, &meta, band);
+            let slot = match loaded {
+                Ok(m) => Slot::Ready(Arc::new(m)),
+                Err(e) => {
+                    eprintln!("note: the {} map of {} cannot be read ({}): it is drawn in its mean colour", band.key(), body.name(), e);
+                    Slot::Failed
+                }
+            };
+            slots.lock().unwrap_or_else(|e| e.into_inner()).insert((body, band), slot);
+        });
+        if spawned.is_err() {
+            self.slots.lock().unwrap_or_else(|e| e.into_inner()).insert((body, band), Slot::Failed);
+        }
+        None
+    }
+
+    /// Reads the map now (for the tests and the tools).
+    pub fn map_now(&self, body: Body, band: Band) -> io::Result<Arc<Map>> {
+        let meta = self.meta.get(&(body, band)).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such map"))?;
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(Slot::Ready(m)) = slots.get(&(body, band)) {
+            return Ok(m.clone());
+        }
+        let m = Arc::new(load(&self.dir, meta, band)?);
+        slots.insert((body, band), Slot::Ready(m.clone()));
+        Ok(m)
+    }
+}
+
+fn load(dir: &Path, meta: &Meta, band: Band) -> io::Result<Map> {
+    let original = dir.join(&meta.file);
+    let (w, h, ch, data) = match mosaic::whole_set(&original) {
+        Some((set, _)) => {
+            let m = mosaic::Mosaic::open(&set)?;
+            let l = m.layout().clone();
+            if l.bits != 8 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "the map has not 8 bit samples"));
+            }
+            (l.width, l.height, l.channels, m.read_all()?)
+        }
+        None => read_png(&original)?,
+    };
+    let thermal = matches!(band, Band::TDay | Band::TNight);
+    let (data, ch) = match ch {
+        1 | 3 => (data, ch),
+        2 => (data.chunks_exact(2).map(|p| p[0]).collect(), 1),
+        4 => (data.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect(), 3),
+        _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "the map has a strange number of channels")),
+    };
+    Ok(if thermal { Map::new(w, h, ch, data, false, meta.kmax - meta.kmin, meta.kmin) } else { Map::new(w, h, ch, data, true, meta.rmax, 0.0) })
+}
+
+/// A map that is still a PNG file (the libjxl tools were not there to store it as JPEG XL).
+fn read_png(path: &Path) -> io::Result<(usize, usize, usize, Vec<u8>)> {
+    let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m.to_string());
+    let mut reader = png::Decoder::new(io::BufReader::new(std::fs::File::open(path)?)).read_info().map_err(|e| bad(&e.to_string()))?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).map_err(|e| bad(&e.to_string()))?;
+    if info.bit_depth != png::BitDepth::Eight {
+        return Err(bad("the map has not 8 bit samples"));
+    }
+    buf.truncate(info.buffer_size());
+    let ch = match info.color_type {
+        png::ColorType::Grayscale => 1,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Rgb => 3,
+        png::ColorType::Rgba => 4,
+        png::ColorType::Indexed => return Err(bad("an indexed map")),
+    };
+    Ok((info.width as usize, info.height as usize, ch, buf))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The elements of the table are the ones of the kernel `data/spice/pck00011.tpc` (IAU 2009), which has them for every
+    /// body, its radii too.
+    #[test]
+    fn the_rotation_elements_and_radii_are_those_of_the_planetary_constants_kernel() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/spice/pck00011.tpc");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            eprintln!("skipped: the planetary constants kernel is not downloaded");
+            return;
+        };
+        let text = text.replace("D+", "e+").replace("D-", "e-");
+        let values = |id: i32, what: &str| -> Vec<f64> {
+            let key = format!("BODY{}_{}", id, what);
+            let at = text.find(&key).unwrap_or_else(|| panic!("{} is not in the kernel", key));
+            let rest = &text[at + key.len()..];
+            let open = rest.find('(').expect("an opening bracket");
+            let close = rest.find(')').expect("a closing bracket");
+            rest[open + 1..close].split_whitespace().map(|v| v.parse().unwrap_or_else(|_| panic!("{} is not a number", v))).collect()
+        };
+        let ids = [(Body::Sun, 10), (Body::Mercury, 199), (Body::Venus, 299), (Body::Earth, 399), (Body::Moon, 301), (Body::Phobos, 401), (Body::Deimos, 402), (Body::Jupiter, 599), (Body::Io, 501), (Body::Europa, 502), (Body::Ganymede, 503), (Body::Callisto, 504), (Body::Saturn, 699), (Body::Titan, 606), (Body::Uranus, 799), (Body::Neptune, 899)];
+        for (body, id) in ids {
+            let r = body.row();
+            let (ra, dec, pm, radii) = (values(id, "POLE_RA"), values(id, "POLE_DEC"), values(id, "PM"), values(id, "RADII"));
+            assert!((ra[0] - r.ra[0]).abs() < 1e-6 && (ra[1] - r.ra[1]).abs() < 1e-9, "{} pole ra {:?} {:?}", r.name, ra, r.ra);
+            assert!((dec[0] - r.dec[0]).abs() < 1e-6 && (dec[1] - r.dec[1]).abs() < 1e-9, "{} pole dec {:?} {:?}", r.name, dec, r.dec);
+            assert!((pm[0] - r.pm[0]).abs() < 1e-6 && (pm[1] - r.pm[1]).abs() < 1e-9, "{} prime meridian {:?} {:?}", r.name, pm, r.pm);
+            for k in 0..3 {
+                assert!((radii[k] - r.axes[k]).abs() < 1e-6, "{} radius {} {:?} {:?}", r.name, k, radii, r.axes);
+            }
+        }
+    }
+
+    fn checks() -> Map {
+        // 4 x 2 pixels: grey levels of the byte, so that the decoded values are easy to tell
+        Map::new(4, 2, 1, vec![0, 64, 128, 255, 255, 128, 64, 0], true, 1.0, 0.0)
+    }
+
+    #[test]
+    fn a_map_decodes_its_gamma_wraps_round_in_longitude_and_stops_at_the_poles() {
+        let m = checks();
+        let lut = gamma_lut();
+        // the middle of the first pixel (longitude -135, latitude +45 degrees)
+        let a = m.lookup(-135.0 * DEG, 45.0 * DEG, 0.0)[0];
+        assert!((a - lut[0]).abs() < 1e-6, "{}", a);
+        let b = m.lookup(135.0 * DEG, 45.0 * DEG, 0.0)[0];
+        assert!((b - lut[255]).abs() < 1e-6, "{}", b);
+        // halfway between the last pixel and the first one is a seam that is closed: the two are mixed
+        let seam = m.lookup(180.0 * DEG, 45.0 * DEG, 0.0)[0];
+        assert!((seam - (lut[0] + lut[255]) * 0.5).abs() < 1e-6, "{}", seam);
+        assert!((m.lookup(-180.0 * DEG, 45.0 * DEG, 0.0)[0] - seam).abs() < 1e-6);
+        // the poles repeat the row at the edge instead of reading beyond it
+        assert!((m.lookup(-135.0 * DEG, 90.0 * DEG, 0.0)[0] - lut[0]).abs() < 1e-6);
+        assert!((m.lookup(-135.0 * DEG, -90.0 * DEG, 0.0)[0] - lut[255]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_halved_copy_of_a_map_averages_the_light_not_the_bytes() {
+        // a 128 x 64 map of black and white pixels in a checker pattern: its halved copy is the mean light, 0.5
+        let mut data = vec![0u8; 128 * 64];
+        for (i, v) in data.iter_mut().enumerate() {
+            *v = if (i % 128 + i / 128) % 2 == 0 { 0 } else { 255 };
+        }
+        let m = Map::new(128, 64, 1, data, true, 1.0, 0.0);
+        let half = m.lookup_uv(0.3, 0.4, 1.0, true)[0];
+        assert!((half - 0.5).abs() < 0.02, "{}", half);
+        // the byte in the middle (128) would have been 0.22
+        assert!(half > 0.4);
+    }
+
+    #[test]
+    fn a_temperature_map_is_linear_in_kelvin() {
+        let m = Map::new(2, 2, 1, vec![0, 255, 0, 255], false, 150.0, 180.0);
+        assert!((m.lookup_uv(0.25, 0.5, 0.0, true)[0] - 180.0).abs() < 1e-3);
+        assert!((m.lookup_uv(0.75, 0.5, 0.0, true)[0] - 330.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_library_lists_the_maps_of_the_json_and_says_what_it_has() {
+        let dir = std::env::temp_dir().join(format!("marsrover_bodies_{}", std::process::id()));
+        let maps = dir.join("bodies").join("maps");
+        std::fs::create_dir_all(&maps).unwrap();
+        std::fs::write(
+            maps.join("bodies.json"),
+            r#"{"version":1,"gamma":2.2,"bodies":{"earth":{"vis":{"file":"earth_vis.png","mean":[0.3,0.35,0.4],"rmax":1.02,"real":true,"note":"x"},
+            "tday":{"file":"earth_tday.png","mean":267.0,"kmin":180.0,"kmax":330.0,"real":true,"note":"y"}},"jupiter":{"nir":{"file":"j.png","mean":0.6,"rmax":1.3,"k":0.9,"real":false,"note":"z"}}}}"#,
+        )
+        .unwrap();
+        let lib = Library::open(&dir);
+        assert!(lib.has(Body::Earth) && lib.has(Body::Jupiter) && !lib.has(Body::Moon));
+        assert_eq!(lib.mean(Body::Earth, Band::Vis), [0.3, 0.35, 0.4]);
+        assert_eq!(lib.mean(Body::Jupiter, Band::Nir), [0.6; 3]);
+        assert_eq!(lib.meta(Body::Jupiter, Band::Nir).unwrap().k, Some(0.9));
+        assert_eq!(lib.meta(Body::Earth, Band::TDay).unwrap().kmin, 180.0);
+        assert_eq!(lib.mean(Body::Moon, Band::Vis), [0.12; 3]);
+        // a map that is not on the disk is never there, and says so once
+        assert!(lib.map(Body::Moon, Band::Vis).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_png_map_is_read_when_it_was_not_stored_as_jpeg_xl() {
+        let dir = std::env::temp_dir().join(format!("marsrover_bodies_png_{}", std::process::id()));
+        let maps = dir.join("bodies").join("maps");
+        std::fs::create_dir_all(&maps).unwrap();
+        let pixels: Vec<u8> = (0..8 * 4 * 3).map(|i| (i * 5 % 256) as u8).collect();
+        crate::util::write_png(&maps.join("moon_vis.png"), 8, 4, 3, &pixels).unwrap();
+        std::fs::write(maps.join("bodies.json"), r#"{"bodies":{"moon":{"vis":{"file":"moon_vis.png","mean":[0.1,0.1,0.1],"rmax":0.5,"real":true}}}}"#).unwrap();
+        let lib = Library::open(&dir);
+        let m = lib.map_now(Body::Moon, Band::Vis).unwrap();
+        assert_eq!((m.size(), m.channels()), ((8, 4), 3));
+        let v = m.lookup_uv(0.5 / 8.0, 0.5 / 4.0, 0.0, true);
+        assert!((v[0] - gamma_lut()[pixels[0] as usize] * 0.5).abs() < 1e-6 && (v[2] - gamma_lut()[pixels[2] as usize] * 0.5).abs() < 1e-6, "{:?}", v);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

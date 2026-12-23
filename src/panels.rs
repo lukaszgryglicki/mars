@@ -257,7 +257,7 @@ pub fn system(d: &mut Draw, g: &mut Game) {
         return;
     };
     // an orbiter on show: its own moment, place and power; it drives nothing and takes no commands
-    let orbiter = g.on_orbiter().then(|| (g.vehicle, r.env.lux > 0.0));
+    let orbiter = g.on_orbiter().then_some((g.vehicle, r.env.lux > 0.0));
     let rover_pose = g.sim.view_pose();
     let pose = if orbiter.is_some() { r.pose } else { rover_pose };
     // everything here is what the rover reported one light time ago, like the pose

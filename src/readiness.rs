@@ -128,7 +128,7 @@ pub fn check(data: &Path, find: &dyn Fn(&str) -> Option<PathBuf>) -> Report {
             p.with_extension("jxl").exists() || p.with_extension("none").exists()
         })
         .count();
-    let _ = writeln!(text, "sky survey tiles: {} of the {} that come with the data on this computer (`marsrover sky-fetch`, about 1.8 GB); the finer ones are downloaded when a close look at the sky needs them", here, kept.len());
+    let _ = writeln!(text, "sky survey tiles: {} of the {} that come with the data on this computer (`marsrover sky-fetch`, about 1.9 GB); the finer ones are downloaded when a close look at the sky needs them", here, kept.len());
     let cache = crate::overview::path(data);
     let _ = match std::fs::metadata(&cache) {
         Ok(m) => writeln!(text, "global map cache: {} ({}); it is made again by itself when a raster changes", cache.display(), size(m.len())),

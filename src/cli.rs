@@ -392,6 +392,12 @@ fn screenshot(args: &[String]) -> Result<(), String> {
         }
         settle(&mut app, 4);
     }
+    // a close map is drawn finer once the ground model has made its pixels (in the background, as in the game)
+    let t0 = std::time::Instant::now();
+    while app.game().is_some_and(|g| g.page == crate::game::Page::Map && g.map.refining()) && t0.elapsed().as_secs() < 120 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        settle(&mut app, 1);
+    }
     app.screenshot(&out)?;
     println!("screenshot written to {}", out.display());
     Ok(())

@@ -2274,10 +2274,10 @@ mod tests {
         assert!(st.blackout.is_some());
         let mut b = Sim::restore(a.clone(), Arc::new(Catalog::builtin()), Arc::new(FnGround::flat(lon, lat, 0.0)), st).unwrap();
         assert!(b.blackout().is_some());
-        let mut real = 0.0;
-        while b.blackout().is_some() && real < 200.0 {
+        // each tick skips what 0.05 s of this computer can: a busy machine needs more ticks, so the bound is the time
+        let start = std::time::Instant::now();
+        while b.blackout().is_some() && start.elapsed().as_secs() < 120 {
             b.blackout_tick(1.0, 0.05);
-            real += 1.0;
         }
         assert!(b.blackout().is_none(), "the restored blackout finishes");
         assert!(b.pose_at(b.view_time()).link_up);

@@ -26,7 +26,7 @@ run: release
 selftest: release
 	./$(BINARY) selftest --out shots/selftest
 
-# Downloads the planetary data (about 67 GB, 63 GB of it what the game cannot do well without) into ./data (or $MARS_DATA) and stores every raster image as JPEG XL (lossy for the
+# Downloads the planetary data (about 72 GB, 66 GB of it what the game cannot do well without) into ./data (or $MARS_DATA) and stores every raster image as JPEG XL (lossy for the
 # pictures, lossless for the measurements; the original is deleted once its set is proven to give it back), which needs the game:
 # 5 m CTX tiles are fetched later, on demand, while playing. make data ARGS="--list" shows what is there and what is missing;
 # ARGS="--data DIR" picks the folder; ARGS="--no-convert" keeps the rasters as they are downloaded; run it again to resume.

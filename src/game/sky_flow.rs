@@ -640,7 +640,7 @@ fn the_thermal_camera_of_an_orbiter_sees_the_warm_dust_of_the_milky_way_and_ever
         let (plane, high) = ((plane.0, plane.2, plane.3), (high.0, high.2, high.3));
         g.cam.fov = 8.0;
         g.cam.mode = CamMode::Radar;
-        let mut radio = |g: &mut Game, d: V3, on: bool| {
+        let radio = |g: &mut Game, d: V3, on: bool| {
             g.aim_at(d);
             maps.set_enabled(on);
             settled_picture(g, &maps);

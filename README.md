@@ -76,7 +76,7 @@ OpenGL 1.x/2.1 compatibility; a plain software window is the fallback).
   outshines it), and every radar hears the radio sky where no echo comes back: the 408 MHz sky of Haslam with the radio sources of
   NVSS and SUMSS, faint green, brightest towards the centre of the Milky Way. Round a bright star that the game draws itself the
   survey pictures (burnt out, with halos, rings and spikes) give way to the clean maps of the Milky Way. The coarse maps of the bands
-  come with the data (`marsrover sky-fetch`, part of `make data`, about 1.8 GB); the finer tiles are downloaded from the CDS HiPS
+  come with the data (`marsrover sky-fetch`, part of `make data`, about 1.9 GB); the finer tiles are downloaded from the CDS HiPS
   servers when a view needs them and kept as JPEG XL in `data/sky/hips`, the badge says `DATA: SKY <survey> O<order> <n> tiles`
   meanwhile and F6 has a SKY line; offline (`MARS_OFFLINE=1`) the most detailed map that is here is used. The surveys are shown
   as they were taken: DSS2 changes colour from plate to plate, and the empty sky of a thermal view, spread over a kelvin or so,
@@ -923,7 +923,7 @@ It honours `--data DIR` and `MARS_DATA` like the game. A place whose 5 m tile is
 with `MARS_OFFLINE=1` it is never fetched.
 
 What `make data` downloads, about 72 GB (66 GB the core set, which the rows down to the human hardware add up to, 4 GB for the sky bodies at the
-highest zoom and 2 GB of sky survey tiles, which the game can do without), and what is kept of it (see the next section):
+highest zoom and 1.9 GB of sky survey tiles, which the game can do without), and what is kept of it (see the next section):
 
 | Data | Download | Kept as | Use | Source and credit |
 |---|---|---|---|---|
@@ -937,7 +937,7 @@ highest zoom and 2 GB of sky survey tiles, which the game can do without), and w
 | Human hardware on Mars and the real rover traverses | 4 MB | as it is (tables) | objects | azmth.space (CC BY 4.0), from NASA/JPL, HiRISE, NSSDCA, ESA, CNSA |
 | NAIF SPICE: `jup365`, `sat441` (the moons of Jupiter and of Saturn) | 1.8 GB | as it is (kernels) | Io, Europa, Ganymede, Callisto and Titan in the sky | NASA/JPL NAIF |
 | Pictures of the Sun, the planets and their larger moons (about 50 files, see below) | 2.5 GB | JPEG XL sets, 0.34 GB with the maps made from them (`bodies/maps`, 26 MB) | the faces of the bodies at the highest zoom, in the bands of the cameras | NASA, USGS Astrogeology, STScI/MAST, ESA, see [License](#license) |
-| Sky surveys to HiPS order 4 (2MASS, GALEX, AllWISE W3; Haslam 408 MHz to order 2; NVSS and SUMSS from order 2), `marsrover sky-fetch` | 1.8 GB, 20,477 tiles (3,552 of them outside a survey) | JPEG XL, lossless from the JPEG and PNG tiles | the near infrared, ultraviolet, thermal and radio sky | CDS HiPS, see [License](#license) |
+| Sky surveys to HiPS order 4 (2MASS, GALEX, AllWISE W3; Haslam 408 MHz to order 2; NVSS and SUMSS from order 2), `marsrover sky-fetch` | 1.9 GB, 20,592 tiles (17,040 of them, the other 3,552 outside a survey) | JPEG XL, lossless from the JPEG and PNG tiles | the near infrared, ultraviolet, thermal and radio sky | CDS HiPS, see [License](#license) |
 | Finer sky survey tiles (DSS2 to order 9, Pan-STARRS to 11, the others to 6 to 9) | on demand | JPEG XL, lossless from the tiles | the sky zoomed in, down to 0.2" a pixel | CDS HiPS, see [License](#license) |
 | Global CTX mosaic V01, 5 m | on demand | lossy JPEG XL chunks, about 300 MB a tile (140 to 580) | detail from orbit | Caltech Murray Lab; images by MRO CTX, Malin Space Science Systems, NASA/JPL; Earth and Space Science, doi:10.1029/2024EA003555 |
 

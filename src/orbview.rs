@@ -972,6 +972,11 @@ pub fn render(scene: &OrbitScene, cam: &OrbitCam, set: &Settings) -> Image {
         }
     }
     let active_body = |k: usize| abodies.get(k).copied().filter(|b| b[0].is_finite());
+    // the sky behind the stars in the most detailed maps of the bands of the picture that its pixels need
+    // (in space the thermal camera sees the warm dust of the Milky Way and the radar hears the radio sky)
+    let sky_bands: Vec<crate::skymaps::SkyBand> = modes.iter().filter(|m| m.is_light() || matches!(m, CamMode::Thermal | CamMode::ThermalTriple | CamMode::Radar)).filter_map(|&m| crate::skymaps::band_of_mode(m)).collect();
+    let views = sky.sky_views(scene.milky, scene.stars, &proj, &sky_bands);
+    let view_of = |m: CamMode| crate::skymaps::band_of_mode(m).and_then(|b| views.iter().find(|(v, _)| *v == b)).map(|(_, v)| v);
 
     // the ranges that the false-colour displays are spread over: those of the ground in the picture
     let ground_vals = |f: &dyn Fn(&Px) -> f32| -> Vec<f32> { main.iter().filter(|p| p.ground).map(f).collect() };
@@ -984,8 +989,28 @@ pub fn render(scene: &OrbitScene, cam: &OrbitCam, set: &Settings) -> Image {
         let half = (0.5 * (hi - lo)).max(min_half);
         (mid - half, mid + half)
     };
+    // the temperature of the sky where no ground and no body is: that of space and of the air over the limb, and through
+    // them that of the warm dust of the Milky Way (WISE W3, about 56 to 60 K at 12 micrometres) where its maps are here
+    let thermal = matches!(set.mode, CamMode::Thermal | CamMode::ThermalTriple);
+    let sky_t: Vec<f32> = if thermal {
+        let view = view_of(CamMode::Thermal);
+        (0..w * h)
+            .into_par_iter()
+            .map(|k| {
+                let p = &main[k];
+                if p.ground || tbodies.get(k).is_some_and(|b| b[0] > 0.0) {
+                    return f32::NAN;
+                }
+                let dl = proj.dir((k % w) as f64 + 0.5, (k / w) as f64 + 0.5);
+                sky.infrared_kelvin(view, dl).map_or(p.v[0], |t| p.v[0] + (t - 3.0) * p.trans)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let t_range = match (set.mode, subject) {
         (CamMode::Thermal | CamMode::ThermalTriple, Some((g, weight))) if weight > 0.5 => globe::thermal_range(g),
+        (CamMode::Thermal | CamMode::ThermalTriple, _) if main.iter().filter(|p| p.ground).count() < 2 => spread(sky_t.iter().copied().filter(|t| t.is_finite()).collect(), 0.5),
         (CamMode::Thermal | CamMode::ThermalTriple, _) => spread(ground_vals(&|p| p.v[0]), 10.0),
         _ => (100.0, 300.0),
     };
@@ -1001,14 +1026,14 @@ pub fn render(scene: &OrbitScene, cam: &OrbitCam, set: &Settings) -> Image {
                 if p.ground {
                     p.v
                 } else {
-                    tbodies.get(k).filter(|b| b[0] > 0.0).map_or(p.v, |b| [b[0], 0.0, 0.0])
+                    tbodies.get(k).filter(|b| b[0] > 0.0).map_or([sky_t[k], 0.0, 0.0], |b| [b[0], 0.0, 0.0])
                 }
             }
             CamMode::ThermalTriple => {
                 if p.ground {
                     [level(p.v[0]), p.v[1], p.v[2]]
                 } else {
-                    tbodies.get(k).filter(|b| b[0] > 0.0).map_or([level(p.v[0]), 0.0, 0.0], |b| [level(b[0]), level(b[1]), level(b[2])])
+                    tbodies.get(k).filter(|b| b[0] > 0.0).map_or([level(sky_t[k]), 0.0, 0.0], |b| [level(b[0]), level(b[1]), level(b[2])])
                 }
             }
             CamMode::Elevation3d | CamMode::Slope3d => {
@@ -1023,7 +1048,15 @@ pub fn render(scene: &OrbitScene, cam: &OrbitCam, set: &Settings) -> Image {
                 };
                 [0, 1, 2].map(|c| (base[c] as f32 / 255.0 * k).clamp(0.0, 1.0))
             }
-            CamMode::Radar | CamMode::Lidar => {
+            CamMode::Radar => {
+                if p.ground {
+                    p.v
+                } else {
+                    // no echo from open space: the noise of the radio sky
+                    active_body(k).unwrap_or_else(|| [0.0, sky.radio_kelvin(view_of(CamMode::Radar), dl).unwrap_or(0.0), -1.0])
+                }
+            }
+            CamMode::Lidar => {
                 if p.ground {
                     p.v
                 } else {
@@ -1036,7 +1069,7 @@ pub fn render(scene: &OrbitScene, cam: &OrbitCam, set: &Settings) -> Image {
                 } else {
                     let buf = by_band.iter().find(|(b, _)| *b == band_of(m)).map_or(&bodies, |(_, v)| v);
                     let b = buf[k];
-                    let mw = scene.milky.map_or([0.0; 3], |mw| sky.milky_way(mw, dl));
+                    let mw = scene.milky.map_or([0.0; 3], |mw| sky.milky_way_in(mw, view_of(m), dl));
                     [0, 1, 2].map(|c| p.v[c] + (b[c] + mw[c]) * p.trans)
                 }
             }
@@ -1086,7 +1119,7 @@ fn finish(mode: CamMode, v: [f32; 3], g: f32, t_range: (f32, f32), r_range: (f32
         CamMode::Thermal => ironbow((v[0] - t_range.0) / (t_range.1 - t_range.0)),
         CamMode::Radar => {
             if v[2] < 0.0 {
-                return [0.0, 0.02, 0.0];
+                return crate::render::radio_sky(v[1]);
             }
             let mut sp = 0.0f32;
             for look in 0..4u32 {

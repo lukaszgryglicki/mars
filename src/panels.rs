@@ -383,7 +383,13 @@ pub fn system(d: &mut Draw, g: &mut Game) {
     for (i, (t, text)) in downloads.iter().enumerate().take(5) {
         txt(c, dl.x + 8, dl.y + 28 + i as i32 * 14, &format!("{}  {}", t.name(), text), pal::CYAN);
     }
-    if downloads.is_empty() {
+    let sky = g.sky_downloads();
+    if let Some(a) = &sky {
+        let row = downloads.len().min(5) as i32;
+        let text = format!("SKY  {}: {} tile{} of the sky behind the stars at this zoom", a.what, a.tiles, if a.tiles == 1 { "" } else { "s" });
+        txt(c, dl.x + 8, dl.y + 28 + row * 14, &text, pal::CYAN);
+    }
+    if downloads.is_empty() && sky.is_none() {
         txt(c, dl.x + 8, dl.y + 28, "No downloads running. Tiles near the rover download in the background.", pal::DIM);
     }
     let ov = match g.assets.overview_status() {
@@ -514,8 +520,9 @@ pub const ROW_FULLSCREEN: usize = 11;
 pub const ROW_SAVE: usize = 12;
 pub const ROW_LOAD: usize = 13;
 pub const FIRST_UNIT_ROW: usize = 14;
-pub const SETTING_ROWS: usize = FIRST_UNIT_ROW + 14;
-const ROW_H: i32 = 17;
+/// A row for every quantity that has units (`units::Quantity::ALL`).
+pub const SETTING_ROWS: usize = FIRST_UNIT_ROW + crate::units::NQ;
+const ROW_H: i32 = 16;
 
 /// What a click or a key on a locked parameter says.
 pub const LOCKED_TEXT: &str = "the random level, the radio level and the max slope are locked: start the game with --allow-params-edit to change them";

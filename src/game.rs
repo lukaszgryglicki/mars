@@ -846,6 +846,11 @@ impl Game {
         v
     }
 
+    /// The tiles of the maps of the sky behind the stars that are being downloaded for the views (`skymaps`), if any.
+    pub fn sky_downloads(&self) -> Option<crate::skymaps::Activity> {
+        self.assets.sky.as_ref()?.milkyway.as_ref()?.maps.as_ref()?.activity()
+    }
+
     /// The data made in the background right now: the CTX tiles that are downloaded, unpacked or converted to JPEG XL,
     /// or wait for their turn (the one under the rover first).
     pub fn background_jobs(&self) -> Vec<(TileId, Arc<crate::ctx::Progress>)> {

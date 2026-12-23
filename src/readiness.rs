@@ -26,6 +26,7 @@ const ITEMS: &[Item] = &[
     Item { what: "infrared by night", files: &[THEMIS_NIGHT_FILE], gb: 15.2, without: Some("no night infrared map, and no thermal correction from it") },
     Item { what: "stars", files: &[STARS_FILE, CATALOG_CSV], gb: 0.2, without: Some("the night sky is plain") },
     Item { what: "Milky Way", files: &[MILKYWAY_FILE, MILKYWAY_EXR], gb: 0.4, without: Some("the night sky has no Milky Way") },
+    Item { what: "Milky Way, 64k", files: &[crate::skymaps::MILKYWAY_64K], gb: 3.21, without: Some("a close look at the night sky has no more detail than the 4k picture where the sky surveys are not downloaded") },
     Item { what: "human objects", files: &["objects/mars-sites.json"], gb: 0.004, without: Some("no landers, rovers or traverses to see and drive to (F7)") },
     Item { what: "moons of Jupiter", files: &["spice/jup365.bsp"], gb: 1.14, without: Some("Io, Europa, Ganymede and Callisto are not in the sky") },
     Item { what: "moons of Saturn", files: &["spice/sat441.bsp"], gb: 0.66, without: Some("Titan, Mimas, Enceladus, Tethys, Dione, Rhea, Iapetus and Phoebe are not in the sky") },
@@ -119,6 +120,15 @@ pub fn check(data: &Path, find: &dyn Fn(&str) -> Option<PathBuf>) -> Report {
     let store = crate::ctx::CtxStore::new(data);
     let tiles = std::fs::read_dir(data.join("ctx")).into_iter().flatten().flatten().filter_map(|e| crate::ctx::TileId::parse(&e.file_name().to_string_lossy())).filter(|t| store.is_ready(*t)).count();
     let _ = writeln!(text, "\n5 m CTX imagery: {} tiles of 4 x 4 degrees on this computer; a tile you play in is downloaded then (about 1.8 GB, 4 to 30 minutes)", tiles);
+    let kept = crate::skymaps::kept_tiles();
+    let here = kept
+        .iter()
+        .filter(|&&(s, order, npix)| {
+            let p = data.join(crate::skymaps::HIPS_DIR).join(crate::skymaps::hips_rel(&crate::skymaps::SURVEYS[s], order, npix));
+            p.with_extension("jxl").exists() || p.with_extension("none").exists()
+        })
+        .count();
+    let _ = writeln!(text, "sky survey tiles: {} of the {} that come with the data on this computer (`marsrover sky-fetch`, about 1.8 GB); the finer ones are downloaded when a close look at the sky needs them", here, kept.len());
     let cache = crate::overview::path(data);
     let _ = match std::fs::metadata(&cache) {
         Ok(m) => writeln!(text, "global map cache: {} ({}); it is made again by itself when a raster changes", cache.display(), size(m.len())),
@@ -171,7 +181,7 @@ mod tests {
         put(&dir, STARS_FILE);
         assert!(check(&dir, &tools).text.contains("ok       stars"));
         // everything, and then a tool that is not there
-        for f in [MDIM_FILE, THEMIS_DAY_FILE, THEMIS_NIGHT_FILE, MILKYWAY_FILE, "objects/mars-sites.json", "spice/jup365.bsp", "spice/sat441.bsp", "bodies/maps/bodies.json"]
+        for f in [MDIM_FILE, THEMIS_DAY_FILE, THEMIS_NIGHT_FILE, MILKYWAY_FILE, crate::skymaps::MILKYWAY_64K, "objects/mars-sites.json", "spice/jup365.bsp", "spice/sat441.bsp", "bodies/maps/bodies.json"]
             .into_iter()
             .chain(["spice/plu060.bsp", "spice/ura184_part-3.bsp", "spice/nep097.bsp", "spice/codes_300ast_20100725.bsp", crate::stars::NGC_CSV, crate::gravity::FILE])
         {
@@ -193,13 +203,13 @@ mod tests {
         std::fs::write(dir.join(DEM_FILE), b"").unwrap();
         let r = check(&dir, &|_: &str| None);
         assert!(r.text.contains("MISSING  elevation model"), "{}", r.text);
-        // the whole data set is about 69 GB, as the README says, 63 GB of it what the game cannot do well without (the bodies of the
+        // the whole data set is about 72 GB, as the README says, 66 GB of it what the game cannot do well without (the bodies of the
         // sky beyond the planets are extras)
         let all: f64 = ITEMS.iter().map(|i| i.gb).sum();
-        assert!((68.5..70.0).contains(&all), "{}", all);
+        assert!((71.5..73.5).contains(&all), "{}", all);
         let extra = |i: &&Item| i.files[0].starts_with("bodies/") || i.files[0] == crate::stars::NGC_CSV || (i.files[0].starts_with("spice/") && i.without.is_some());
         let game: f64 = ITEMS.iter().filter(|i| !extra(i)).map(|i| i.gb).sum();
-        assert!((62.0..64.0).contains(&game), "{}", game);
+        assert!((65.5..67.0).contains(&game), "{}", game);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

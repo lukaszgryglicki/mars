@@ -286,3 +286,13 @@ def convert_data(data, *patterns):
     if exe is None or not tools_available():
         return None
     return subprocess.run([exe, "convert-data", "--data", data, *patterns]).returncode == 0
+
+
+def sky_fetch(data):
+    """Runs `marsrover sky-fetch`: the coarse tiles of the surveys of the infrared, ultraviolet, thermal and radio sky that the game
+    keeps (data/sky/hips). True when they are all there, False when some failed, None when it cannot be run (no build of the game,
+    or no libjxl tools)."""
+    exe = marsrover()
+    if exe is None or not tools_available():
+        return None
+    return subprocess.run([exe, "sky-fetch", "--data", data]).returncode == 0

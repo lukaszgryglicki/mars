@@ -1453,3 +1453,40 @@ fn a_tile_stopped_at_the_quit_is_finished_at_the_next_start_before_a_game_can_be
     third.begin_loading(Request::New { spec, chaos: Chaos::deterministic() }, Screen::Menu);
     assert!(third.loading_job().is_some(), "and a game begins");
 }
+
+#[test]
+fn an_orbiter_that_looks_closely_at_a_place_without_its_5_m_imagery_downloads_it_in_the_background_and_says_so() {
+    let Some(fx) = Fx::new("flow_orbit_close") else { return };
+    fx.have(A, &checker(70, 190, 3));
+    let mut g = fx.game(LON, -4.0, 0.0);
+    let prefs = Prefs { quality: 1, ..Prefs::default() };
+    g.look_through(Node::Lmo);
+    // a wide look straight down: its pixels are far coarser than the 5 m imagery, nothing is asked for
+    (g.cam.el, g.cam.roll, g.cam.fov) = (-90.0, 0.0, CameraView::ORBIT_FOV);
+    assert!(g.render_camera(&prefs));
+    let (lon, lat, fp) = g.orbit_aim().expect("LMO looks at the ground");
+    assert!(fp > crate::orbview::GEN_FP_M, "a pixel of {:.0} m", fp);
+    let t = TileId::containing(lon, lat).unwrap();
+    assert!(t != A && t != B && t != C, "the place under LMO, {}, is far from the rover's", t.name());
+    assert!(fx.ctx().job(t).is_none() && fx.server.hits().iter().all(|h| h.tile != t.name()), "a wide look asks for nothing");
+    // the narrowest look at the same place: a pixel of centimetres, the tile is fetched first and the console says so
+    let n = fx.serve(t, &checker(70, 190, 3));
+    fx.server.set(t, Mode::Gate { after: n / 2 });
+    g.cam.fov = CameraView::FOV_MIN;
+    assert!(g.render_camera(&prefs));
+    let (lon2, lat2, fp2) = g.orbit_aim().unwrap();
+    assert!(fp2 <= crate::orbview::GEN_FP_M && TileId::containing(lon2, lat2) == Some(t), "{:.3} m at {} {}", fp2, lon2, lat2);
+    let say = g.toast_text().unwrap_or("").to_string();
+    assert!(say.contains(&t.name()) && say.contains("close look of LMO"), "{:?}", say);
+    let job = fx.ctx().job(t).expect("the tile is being made");
+    wait_for("the download is on its way", 60, &|| job.done.load(Ordering::Relaxed) > 0 || job.is_finished());
+    let shown = badge(&mut g).expect("the badge shows a download");
+    assert!(shown.contains(&t.name()) && shown.contains("downloading"), "{:?}", shown);
+    assert!(g.downloads().iter().any(|(d, _)| *d == t), "the system page lists it");
+    fx.server.open(t);
+    wait_for("the tile is made", 120, &|| fx.ctx().is_ready(t));
+    // no second request on the next pictures of the close look
+    let gets = fx.server.gets(t);
+    assert!(g.render_camera(&prefs));
+    assert_eq!(fx.server.gets(t), gets);
+}

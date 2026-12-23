@@ -296,6 +296,17 @@ class Tools(Sets):
             sys.argv = argv
         self.assertIn("JPEG XL  dem/x.tif", out.getvalue())
         self.assertIn("missing  dem/y.tif", out.getvalue())
+        self.assertIn("sky/hips", out.getvalue(), "the tiles of the sky surveys come with everything")
+        # the word dem leaves the sky surveys out; hips alone asks for nothing else
+        for words, files, sky in ((["dem"], True, False), (["hips"], False, True)):
+            sys.argv = ["fetch_data.py", "--list", *words]
+            try:
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(fetch_data.main(), 0)
+            finally:
+                sys.argv = argv
+            self.assertEqual("dem/y.tif" in out.getvalue(), files, words)
+            self.assertEqual("sky/hips" in out.getvalue(), sky, words)
 
     def test_the_body_maps_are_made_from_pictures_that_exist_only_as_sets(self):
         old = make_bodies.WORK

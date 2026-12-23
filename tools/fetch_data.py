@@ -23,6 +23,11 @@ that are fetched in parallel with curl and written in place (sparse .part file +
 The pictures of the Sun, the planets and their moons (data/bodies, about 6 GB with the kernels)
 are turned into the maps that the game shows at the highest zoom by tools/make_bodies.py (make bodies).
 
+The coarse maps of the infrared, ultraviolet, thermal and radio sky (2MASS, GALEX, WISE W3, Haslam 408 MHz, NVSS and SUMSS from
+the CDS HiPS servers, about 20,600 tiles in data/sky/hips) come through `marsrover sky-fetch` after the files (selected by the
+words sky or hips); their detailed maps, and those of the visible sky (DSS2, Pan-STARRS), are downloaded by the game when a view
+needs them.
+
 Every raster image (TIFF, PNG, JPEG, FITS, OpenEXR) is stored as JPEG XL once it is downloaded: `marsrover convert-data` (the game,
 built with `make release`, and the libjxl tools cjxl and djxl are needed) cuts it into tiles that fit in the memory cap (32 GB unless
 --memory-cap says otherwise), lossy for the pictures and lossless for the measurements, proves that the tiles give it back, and
@@ -454,6 +459,21 @@ def convert(rel):
     return done
 
 
+SKY_HIPS = "sky/hips"
+
+
+def fetch_sky():
+    """The coarse tiles of the sky surveys (marsrover sky-fetch). False when some could not be downloaded."""
+    log("downloading the coarse maps of the infrared, ultraviolet, thermal and radio sky (marsrover sky-fetch)")
+    done = jxlset.sky_fetch(DATA)
+    if done is None:
+        log("%s: the game downloads them when it needs them (sky-fetch needs the game, make release, and the libjxl tools)" % SKY_HIPS)
+        return True
+    if not done:
+        log("FAILED some tiles of %s (run it again)" % SKY_HIPS)
+    return done
+
+
 def main():
     global DATA
     args = sys.argv[1:]
@@ -500,7 +520,8 @@ def main():
             words.append(a)
             i += 1
     todo = [(u, r) for u, r in FILES + SMALL if not words or any(w in r for w in words)]
-    if not todo:
+    hips = not words or any(w in SKY_HIPS for w in words)
+    if not todo and not hips:
         print("no file matches %s; the files are:" % " ".join(words), file=sys.stderr)
         for _, rel in FILES + SMALL:
             print("  " + rel, file=sys.stderr)
@@ -516,6 +537,8 @@ def main():
             else:
                 state = "missing"
             print("%-8s %s\n         %s" % (state, rel, url))
+        if hips:
+            print("%-8s %s\n         %s" % ("tiles", SKY_HIPS, "marsrover sky-fetch (the CDS HiPS servers; --list there says what is left)"))
         return 0
     unconverted = []
     for attempt in range(1, 4):
@@ -536,7 +559,8 @@ def main():
             log("all %d files complete" % len(todo))
             if unconverted:
                 log("%d raster files could not be converted to JPEG XL and stay as they are: %s" % (len(unconverted), " ".join(unconverted)))
-            return 1 if unconverted else 0
+            sky = fetch_sky() if hips else True
+            return 1 if unconverted or not sky else 0
         todo = failed
         log("pass %d finished, %d failed, retrying in 60 s" % (attempt, len(failed)))
         time.sleep(60)

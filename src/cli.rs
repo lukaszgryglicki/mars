@@ -37,6 +37,10 @@ USAGE
                                    lossless, big ones in 2x2 tiles within the memory cap, default 32 GB; --budget-gb is
                                    the --memory-cap of this command), prove each set good, and only then delete the
                                    original; --list says what would be done
+  marsrover sky-fetch [--list] [--jobs N]
+                                   download the coarse maps of the infrared, ultraviolet, thermal and radio sky (2MASS,
+                                   GALEX, WISE W3, Haslam 408 MHz, NVSS, SUMSS; about 20,600 tiles) now; their detailed
+                                   maps and those of the visible sky (DSS2, Pan-STARRS) come when a view needs them
   marsrover check-data [--all]     say which data files and tools are there, what the game does without the missing ones and
                                    how much is still to download; exit status 1 when the game cannot start (--all: when
                                    anything at all is missing)
@@ -77,7 +81,7 @@ SCREENSHOT OPTIONS (besides the place options above)
   --labels           name the Sun, moons, planets and the relay orbiters in the picture
   --map-layer 1..5   colour, IR day, IR night, elevation, slope        --map-zoom 0..11   --map-km KM (0.03 .. 4000, 0 = planet)
   --chart N          selected reading on the charts page               --chart-window 1..7
-  (--data DIR also works for ctx-fetch, ctx-import, prepare-overview, prepare-sky, convert-data and check-data;
+  (--data DIR also works for ctx-fetch, ctx-import, prepare-overview, prepare-sky, convert-data, sky-fetch and check-data;
    --memory-cap GB works for every command)
 ";
 

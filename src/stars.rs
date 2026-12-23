@@ -359,12 +359,14 @@ impl StarCatalog {
     }
 }
 
-/// The Milky Way background, 8-bit gamma encoded; `sample` returns relative linear brightness (0..1).
+/// The Milky Way background, 8-bit gamma encoded; `sample` returns relative linear brightness (0..1). `maps` are the
+/// detailed maps of the sky behind it in every band (`skymaps`), for the views that need more than its 5.3' pixels.
 pub struct MilkyWay {
     pub w: usize,
     pub h: usize,
     pub rgb: Vec<u8>,
     lut: [f32; 256],
+    pub maps: Option<std::sync::Arc<crate::skymaps::SkyMaps>>,
 }
 
 const MW_GAMMA: f32 = 2.2;
@@ -375,7 +377,7 @@ impl MilkyWay {
         for (i, l) in lut.iter_mut().enumerate() {
             *l = (i as f32 / 255.0).powf(MW_GAMMA);
         }
-        MilkyWay { w, h, rgb, lut }
+        MilkyWay { w, h, rgb, lut, maps: None }
     }
 
     pub fn load(path: &Path) -> io::Result<MilkyWay> {
@@ -538,6 +540,7 @@ impl Sky {
         } else {
             None
         };
+        let milkyway = milkyway.map(|mw| MilkyWay { maps: crate::skymaps::SkyMaps::open(data_dir), ..mw });
         let mut catalog = StarCatalog::load(&stars)?;
         catalog.named = named_sky(data_dir);
         Ok(Sky { catalog, milkyway })

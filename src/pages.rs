@@ -175,6 +175,16 @@ pub fn busy_badge(jobs: &[(TileId, Arc<Progress>)]) -> Option<(String, f32)> {
     Some((format!("DATA: CTX {} {} {:.0}%{}", t.name(), what, p.fraction() * 100.0, more), p.fraction()))
 }
 
+/// The badge of the tiles of the maps of the sky that are being downloaded (no share of the work is known).
+pub fn sky_badge(a: &crate::skymaps::Activity) -> (String, f32) {
+    (format!("DATA: SKY {} {} tile{}", a.what, a.tiles, if a.tiles == 1 { "" } else { "s" }), 0.0)
+}
+
+/// What the badge of the background work says: the CTX tiles first, else the tiles of the sky.
+pub fn badge_of(g: &Game) -> Option<(String, f32)> {
+    busy_badge(&g.background_jobs()).or_else(|| g.sky_downloads().map(|a| sky_badge(&a)))
+}
+
 /// The badge of the background work at the right of the first message line, left of "PAUSED" when the game is paused.
 pub fn busy_rect(paused: bool) -> Rect {
     let w = 244;
@@ -220,8 +230,9 @@ pub fn frame(d: &mut Draw, g: &mut Game) {
     // message line
     c.fill_rect(0, LOG_Y, W as i32, H as i32 - LOG_Y, pal::PANEL);
     c.hline(0, LOG_Y, W as i32, pal::BORDER);
-    // data made in the background (a CTX tile downloaded or converted): a badge on every page, a click shows the list (F6)
-    let busy = busy_badge(&g.background_jobs()).map(|b| (b, busy_rect(g.paused)));
+    // data made in the background (a CTX tile downloaded or converted, tiles of the sky downloaded): a badge on every page, a
+    // click shows the list (F6)
+    let busy = badge_of(g).map(|b| (b, busy_rect(g.paused)));
     let lines = g.sim.log_recent(3);
     for (i, l) in lines.iter().rev().enumerate() {
         let text = format!("{} {}", &utc(l.t)[11..], l.v.text);

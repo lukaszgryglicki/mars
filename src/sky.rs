@@ -470,9 +470,48 @@ impl SkyModel {
 
     /// Milky Way radiance towards a local direction.
     pub fn milky_way(&self, mw: &MilkyWay, d: V3) -> Rgb {
-        let c = mw.sample(self.to_icrf.mulv(d));
+        self.milky_way_in(mw, None, d)
+    }
+
+    /// The radiance of the sky behind the stars towards a local direction, from the most detailed map of `view` that is
+    /// there (`skymaps`), else from the game's Milky Way picture.
+    pub fn milky_way_in(&self, mw: &MilkyWay, view: Option<&crate::skymaps::View>, d: V3) -> Rgb {
+        let icrf = self.to_icrf.mulv(d);
         let k = MW_PEAK * self.extinction(d.z) as f32;
-        [c[0] * k, c[1] * k * 0.95, c[2] * k * 0.9]
+        match view.and_then(|v| v.sample(icrf)) {
+            Some((c, _)) => [c[0] * k, c[1] * k, c[2] * k],
+            None => {
+                let c = mw.sample(icrf);
+                [c[0] * k, c[1] * k * 0.95, c[2] * k * 0.9]
+            }
+        }
+    }
+
+    /// The brightness temperature (K) of the sky at 12 micrometres towards a local direction, from the WISE W3 maps of
+    /// `view` (`skymaps`); None where they are not here.
+    pub fn infrared_kelvin(&self, view: Option<&crate::skymaps::View>, d: V3) -> Option<f32> {
+        view?.sample(self.to_icrf.mulv(d)).map(|(c, _)| crate::skymaps::wise_kelvin(c[0]))
+    }
+
+    /// The temperature (K) of the radio sky towards a local direction: the 408 MHz sky of Haslam with the radio sources
+    /// of NVSS and SUMSS on it (`skymaps`); None where the maps of `view` are not here.
+    pub fn radio_kelvin(&self, view: Option<&crate::skymaps::View>, d: V3) -> Option<f32> {
+        view?.sample(self.to_icrf.mulv(d)).map(|(c, _)| c[0].max(0.0))
+    }
+
+    /// The views of the detailed maps of the sky (`skymaps`) that a picture of the projection `proj` needs in the bands
+    /// `bands`: none when the Milky Way picture has no maps. The stars of `stars` are drawn by the game, not taken from the maps.
+    pub fn sky_views<'m>(&self, mw: Option<&'m MilkyWay>, stars: Option<&crate::stars::StarCatalog>, proj: &Projector, bands: &[crate::skymaps::SkyBand]) -> Vec<(crate::skymaps::SkyBand, crate::skymaps::View<'m>)> {
+        let Some(maps) = mw.and_then(|m| m.maps.as_deref()) else { return Vec::new() };
+        let dirs = crate::skymaps::grid(proj.w, proj.h, 24, |x, y| self.to_icrf.mulv(proj.dir(x, y)));
+        let footprint = 1.0 / proj.f.max(1e-9);
+        let mut out: Vec<(crate::skymaps::SkyBand, crate::skymaps::View<'m>)> = Vec::new();
+        for &b in bands {
+            if out.iter().all(|(o, _)| *o != b) {
+                out.push((b, maps.view(b, footprint, &dirs, stars.map_or(&[][..], |c| &c.stars))));
+            }
+        }
+        out
     }
 
     /// Adds stars, planets, Phobos, Deimos, the Sun and `extra` (the relay orbiters, which move too fast for the model)

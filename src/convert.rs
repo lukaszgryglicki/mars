@@ -539,8 +539,9 @@ fn convert_exr(path: &Path, policy: Policy, opts: &Options, log: &dyn Fn(&str)) 
     let meta = exr::meta::MetaData::read_from_file(path, false).map_err(|e| unsupported(format!("not read as an OpenEXR picture: {}", e)))?;
     let head = meta.headers.first().ok_or_else(|| unsupported("an OpenEXR file without a picture"))?;
     let (w, h) = (head.layer_size.width(), head.layer_size.height());
-    if w as u64 * h as u64 * 40 > opts.budget {
-        return Err(unsupported("a picture this big is not converted within the memory budget"));
+    let px = w as u64 * h as u64;
+    if px * 40 > opts.budget || px > EXR_ONE_TILE_PIXELS || px > opts.tile_pixels {
+        return convert_exr_tiled(path, policy, opts, log);
     }
     let layout = Layout { width: w, height: h, channels: 3, bits: 16, sample_format: 3, nodata: None, pixel_scale: None, tiepoint: None };
     one_tile_set(path, opts, |tile, work, threads| {
@@ -556,6 +557,295 @@ fn convert_exr(path: &Path, policy: Policy, opts: &Options, log: &dyn Fn(&str)) 
         let verified = exr_proof(path, tile, work, threads)?;
         Ok(Made { kind: Kind::Lossy, distance: policy.distance, effort: policy.effort, layout, verified, companions: Vec::new() })
     })
+}
+
+/// A floating point picture of more pixels than this is cut into tiles of 8 bit colour (`convert_exr_tiled`): the game
+/// samples such a picture while it runs, a window at a time, and could not decode it as a whole.
+pub const EXR_ONE_TILE_PIXELS: u64 = 1 << 28;
+
+/// The file of a set made from a floating point picture that says how its colours were stored (`Tone`).
+pub const TONE_FILE: &str = "tone.json";
+
+/// The share of the samples of a floating point picture that may be brighter than the white of its 8 bit set.
+const EXR_CLIPPED: f64 = 1e-4;
+
+/// How the colours of a floating point picture were stored as 8 bit samples: on a logarithmic scale with a soft foot,
+/// `s = 255 ln(1 + v / soft) / ln(1 + white / soft)`, which gives every sample the same share of the brightness from the
+/// faint sky up to the brightest knots (the white of the 64k Milky Way is 13 times the white of the game's picture, and
+/// its faint sky a thousandth of that: a gamma curve would leave the faint sky a handful of samples). `reference` is the
+/// brightness that the game's own reduction of such a picture (`stars::build_milkyway`, a box of the picture's pixels
+/// for each pixel of a 4096 wide map) takes for white, and `soft` the faint sky of that reduction (its 1st percentile).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tone {
+    pub white: f32,
+    pub reference: f32,
+    pub soft: f32,
+}
+
+impl Tone {
+    pub fn read(set: &Path) -> io::Result<Tone> {
+        let v: serde_json::Value = serde_json::from_slice(&fs::read(set.join(TONE_FILE))?).map_err(|e| bad(format!("{}: {}", TONE_FILE, e)))?;
+        let f = |k: &str| v.get(k).and_then(serde_json::Value::as_f64).filter(|x| x.is_finite() && *x > 0.0).ok_or_else(|| bad(format!("{}: no {}", TONE_FILE, k)));
+        let tone = Tone { white: f("white")? as f32, reference: f("reference")? as f32, soft: f("soft")? as f32 };
+        if tone.soft >= tone.white {
+            return Err(bad(format!("{}: the foot of the scale is above its white", TONE_FILE)));
+        }
+        Ok(tone)
+    }
+
+    fn json(&self) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({ "curve": "log", "white": self.white, "reference": self.reference, "soft": self.soft })).unwrap_or_default()
+    }
+
+    /// The 8 bit sample of a brightness: what is not a positive number is black.
+    pub fn sample(&self, v: f32) -> u8 {
+        if v > 0.0 {
+            (((v.min(self.white) / self.soft).ln_1p() / (self.white / self.soft).ln_1p()) * 255.0 + 0.5) as u8
+        } else {
+            0
+        }
+    }
+
+    /// The 8 bit sample of every 16 bit floating point value (by its bits).
+    fn lut(&self) -> Vec<u8> {
+        (0..=u16::MAX).map(|b| self.sample(half::f16::from_bits(b).to_f32())).collect()
+    }
+
+    /// The linear brightness of every sample, on the scale of the game's reduction (1 for its white).
+    pub fn linear(&self) -> [f32; 256] {
+        let top = (self.white as f64 / self.soft as f64).ln_1p();
+        std::array::from_fn(|s| (self.soft as f64 * (top * s as f64 / 255.0).exp_m1() / self.reference as f64) as f32)
+    }
+}
+
+/// What a first reading of a floating point picture finds.
+struct ExrStats {
+    /// The brightness of a channel that only `EXR_CLIPPED` of the samples go above.
+    white: f32,
+    /// What the game's reduction takes for white (`Tone::reference`) and its faint sky (`Tone::soft`).
+    reference: f32,
+    soft: f32,
+    /// The share of the samples above `white`.
+    clipped: f64,
+    /// The mean colour of every box of 4 x 4 pixels, when it was asked for.
+    quarter: Option<Vec<f32>>,
+}
+
+/// A picture of 16 bit floating point colour (OpenEXR) read a strip of rows at a time, through the table of its blocks,
+/// and given as 8 bit colour (`Tone`).
+struct ExrSource {
+    path: PathBuf,
+    layout: Layout,
+    /// Where the red, green and blue samples are among the channels of a line.
+    rgb: [usize; 3],
+    channels: usize,
+    lut: Vec<u8>,
+}
+
+fn exr_error(e: exr::error::Error) -> io::Error {
+    bad(format!("the OpenEXR picture cannot be read: {}", e))
+}
+
+impl ExrSource {
+    fn open(path: &Path, tone: Tone) -> io::Result<ExrSource> {
+        let meta = exr::meta::MetaData::read_from_file(path, false).map_err(|e| unsupported(format!("not read as an OpenEXR picture: {}", e)))?;
+        let [head] = meta.headers.as_slice() else { return Err(unsupported("an OpenEXR file of more than one layer: a set holds one picture")) };
+        if head.deep {
+            return Err(unsupported("a deep OpenEXR picture"));
+        }
+        let names: Vec<String> = head.channels.list.iter().map(|c| c.name.to_string()).collect();
+        let at = |n: &str| names.iter().position(|c| c == n).ok_or_else(|| unsupported(format!("an OpenEXR picture without a {} channel", n)));
+        let rgb = [at("R")?, at("G")?, at("B")?];
+        if head.channels.list.iter().any(|c| c.sample_type != exr::meta::attribute::SampleType::F16 || c.sampling != exr::math::Vec2(1, 1)) {
+            return Err(unsupported("a tiled conversion takes 16 bit floating point channels of full resolution only"));
+        }
+        let (width, height) = (head.layer_size.width(), head.layer_size.height());
+        let layout = Layout { width, height, channels: 3, bits: 8, sample_format: 1, nodata: None, pixel_scale: None, tiepoint: None };
+        Ok(ExrSource { path: path.to_path_buf(), layout, rgb, channels: names.len(), lut: tone.lut() })
+    }
+
+    /// The blocks of the picture whose rows meet `rows` (all of them for `None`), decompressed by several threads and
+    /// given to `each` one after the other: the first row of the block, its first column, its width, its height and
+    /// its samples (line after line, channel after channel, 16 bit floating point numbers).
+    fn blocks(&self, rows: Option<(usize, usize)>, mut each: impl FnMut(usize, usize, usize, usize, &[u8])) -> io::Result<()> {
+        use exr::block::reader::ChunksReader;
+        let file = BufReader::with_capacity(1 << 20, fs::File::open(&self.path)?);
+        let reader = exr::block::read(file, false).map_err(exr_error)?;
+        let chunks = reader
+            .filter_chunks(false, |_, _, b| rows.is_none_or(|(y0, n)| b.pixel_position.y() < y0 + n && b.pixel_position.y() + b.pixel_size.height() > y0))
+            .map_err(exr_error)?;
+        chunks
+            .decompress_parallel(false, |_, block| {
+                let (p, s) = (block.index.pixel_position, block.index.pixel_size);
+                each(p.y(), p.x(), s.width(), s.height(), &block.data);
+                Ok(())
+            })
+            .map_err(exr_error)
+    }
+
+    /// The bits of sample `x` of channel `c` of line `r` of a block `bw` wide.
+    fn bits(&self, data: &[u8], bw: usize, r: usize, c: usize, x: usize) -> u16 {
+        let at = ((r * self.channels + c) * bw + x) * 2;
+        u16::from_ne_bytes([data[at], data[at + 1]])
+    }
+
+    /// Reads the whole picture once: the white of its 8 bit set, the white of the game's reduction and (`quarter`) the
+    /// mean colour of every box of 4 x 4 pixels.
+    fn stats(&self, quarter: bool) -> io::Result<ExrStats> {
+        let (w, h) = (self.layout.width, self.layout.height);
+        let f32_of: Vec<f32> = (0..=u16::MAX).map(|b| half::f16::from_bits(b).to_f32()).map(|v| if v.is_finite() && v > 0.0 { v } else if v == f32::INFINITY { 65504.0 } else { 0.0 }).collect();
+        // the brightest channel of every pixel, counted by its 16 bit value (the values of positive numbers grow with
+        // their bits)
+        let mut hist = vec![0u64; 1 << 16];
+        let b = (w / 4096).max(1);
+        let (gw, gh) = (w / b, h / b);
+        let mut boxes = vec![0f32; gw * gh];
+        let (qw, qh) = (w / 4, h / 4);
+        let mut q = if quarter { vec![0f32; qw * qh * 3] } else { Vec::new() };
+        self.blocks(None, |y0, x0, bw, bh, data| {
+            for r in 0..bh {
+                let y = y0 + r;
+                for x in 0..bw {
+                    let v = [0, 1, 2].map(|c| f32_of[self.bits(data, bw, r, self.rgb[c], x) as usize]);
+                    let top = v[0].max(v[1]).max(v[2]);
+                    hist[half::f16::from_f32(top).to_bits() as usize] += 1;
+                    let (gx, gy) = ((x0 + x) / b, y / b);
+                    if gx < gw && gy < gh {
+                        boxes[gy * gw + gx] += (v[0] + v[1] + v[2]) / 3.0;
+                    }
+                    if quarter {
+                        let o = ((y / 4) * qw + (x0 + x) / 4) * 3;
+                        q[o] += v[0];
+                        q[o + 1] += v[1];
+                        q[o + 2] += v[2];
+                    }
+                }
+            }
+        })?;
+        let total: u64 = hist.iter().sum();
+        if total != w as u64 * h as u64 {
+            return Err(bad(format!("the OpenEXR picture gave {} of its {} pixels", total, w as u64 * h as u64)));
+        }
+        let (mut seen, mut white) = (0u64, 0.0f32);
+        let keep = ((1.0 - EXR_CLIPPED) * total as f64) as u64;
+        for (bits, n) in hist.iter().enumerate() {
+            seen += n;
+            if seen >= keep.max(1) {
+                white = half::f16::from_bits(bits as u16).to_f32();
+                break;
+            }
+        }
+        let white = white.max(1e-12);
+        let above = hist.iter().enumerate().filter(|(bits, _)| half::f16::from_bits(*bits as u16).to_f32() > white).map(|(_, n)| n).sum::<u64>();
+        // the reference white of `stars::build_milkyway`: the 99.9th percentile of the mean brightness of the boxes
+        let norm = 1.0 / (b * b) as f32;
+        let mut pick = |share: f64| {
+            let at = ((boxes.len() as f64 * share) as usize).min(boxes.len() - 1);
+            *boxes.select_nth_unstable_by(at, |a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)).1 * norm
+        };
+        let (reference, soft) = (pick(0.999).max(1e-12), pick(0.01).max(1e-12));
+        for v in q.iter_mut() {
+            *v /= 16.0;
+        }
+        Ok(ExrStats { white: white.max(reference), reference, soft: soft.min(white.max(reference) * 0.5), clipped: above as f64 / total as f64, quarter: quarter.then_some(q) })
+    }
+}
+
+impl Source for ExrSource {
+    fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    fn rows(&self, y0: usize, n: usize, out: &mut Vec<u8>) -> io::Result<()> {
+        let w = self.layout.width;
+        out.clear();
+        out.resize(n * w * 3, 0);
+        let mut filled = 0usize;
+        self.blocks(Some((y0, n)), |by, x0, bw, bh, data| {
+            for r in 0..bh {
+                let y = by + r;
+                if y < y0 || y >= y0 + n {
+                    continue;
+                }
+                let row = &mut out[((y - y0) * w + x0) * 3..((y - y0) * w + x0 + bw) * 3];
+                for (c, &ch) in self.rgb.iter().enumerate() {
+                    for x in 0..bw {
+                        row[x * 3 + c] = self.lut[self.bits(data, bw, r, ch, x) as usize];
+                    }
+                }
+                filled += bw;
+            }
+        })?;
+        if filled != n * w {
+            return Err(bad(format!("rows {} to {} of the OpenEXR picture are not all there", y0, y0 + n)));
+        }
+        Ok(())
+    }
+}
+
+/// Rows that are in memory already (the quarter-size copy of a floating point picture).
+struct MemSource {
+    layout: Layout,
+    data: Vec<u8>,
+}
+
+impl Source for MemSource {
+    fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    fn rows(&self, y0: usize, n: usize, out: &mut Vec<u8>) -> io::Result<()> {
+        let row = self.layout.width * self.layout.bytes_per_pixel();
+        out.clear();
+        out.extend_from_slice(self.data.get(y0 * row..(y0 + n) * row).ok_or_else(|| bad("read out of range"))?);
+        Ok(())
+    }
+}
+
+/// The name the quarter-size copy of a floating point picture is known by (the original it would have been converted
+/// from, which is never written): `milkyway_2020_64k_gal.exr` gives `milkyway_2020_64k_gal_quarter.png`.
+pub fn quarter_of(path: &Path) -> PathBuf {
+    let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    path.with_file_name(format!("{}_quarter.png", stem))
+}
+
+/// A floating point picture too big for a set of one tile (the 64k Milky Way: 2.1 gigapixels, 12.9 GB of samples) is
+/// read a strip of rows at a time and stored the usual way, cut into tiles that the game reads while it runs, as 8 bit
+/// colour on a logarithmic scale (`Tone`; a picture: lossy). A first reading finds the white (only `EXR_CLIPPED` of the
+/// samples are brighter) and the scale and the faint sky of the game's picture, and makes a copy of a
+/// quarter of the size (a box of 4 x 4 pixels for each of its pixels) for the views that do not need every pixel, kept
+/// as a set of its own (`quarter_of`) when the memory allows it.
+fn convert_exr_tiled(path: &Path, policy: Policy, opts: &Options, log: &dyn Fn(&str)) -> io::Result<Summary> {
+    let original = fs::metadata(path)?;
+    let started = Instant::now();
+    let probe = ExrSource::open(path, Tone { white: 1.0, reference: 1.0, soft: 0.01 })?;
+    let (w, h) = (probe.layout.width, probe.layout.height);
+    let quarter_bytes = (w / 4) as u64 * (h / 4) as u64 * 3 * 5;
+    let quarter = w % 4 == 0 && h % 4 == 0 && w >= 64 && h >= 64 && quarter_bytes + (1 << 30) <= opts.budget;
+    log(&format!("  {}x{} floating point picture: read once for its brightness{}", w, h, if quarter { " and for a copy of a quarter of its size" } else { "" }));
+    let stats = probe.stats(quarter)?;
+    let tone = Tone { white: stats.white, reference: stats.reference, soft: stats.soft };
+    log(&format!(
+        "  white {:.5} ({:.4} % of the samples are brighter); the game's picture takes {:.5} for white and its faint sky is {:.6}; {:.0} s",
+        tone.white,
+        stats.clipped * 100.0,
+        tone.reference,
+        tone.soft,
+        started.elapsed().as_secs_f64()
+    ));
+    let runtime = Policy { runtime: true, ..policy };
+    let companions = [(TONE_FILE, tone.json())];
+    if let Some(q) = stats.quarter {
+        let data: Vec<u8> = q.iter().map(|&v| tone.sample(v)).collect();
+        drop(q);
+        let qpath = quarter_of(path);
+        let source = MemSource { layout: Layout { width: w / 4, height: h / 4, ..probe.layout.clone() }, data };
+        log(&format!("  the copy of a quarter of the size, {}:", mosaic::set_path(&qpath).display()));
+        make_set(&qpath, &source, (source.data.len() as u64, None), runtime, opts, log, &companions)?;
+    }
+    let source = ExrSource { lut: tone.lut(), ..probe };
+    log("  the whole picture:");
+    make_set(path, &source, (original.len(), mosaic::mtime_ns(&original)), runtime, opts, log, &companions)
 }
 
 /// Width, height and number of components of a JPEG picture of 8 bit samples, read from its frame header.
@@ -722,6 +1012,10 @@ fn reverify(path: &Path, set: &Path, index: &Index, opts: &Options) -> io::Resul
     if !matches!(ext.as_str(), "exr" | "jpg" | "jpeg" | "fits" | "fit" | "fts") {
         return verify(set, &*open_source(path, opts.budget)?, index.kind);
     }
+    if ext == "exr" && index.layout.bits == 8 {
+        // a set cut into tiles of 8 bit colour (`convert_exr_tiled`)
+        return verify(set, &ExrSource::open(path, Tone::read(set)?)?, index.kind);
+    }
     let work = partial_dir(set).join("_work");
     let _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&work)?;
@@ -754,6 +1048,14 @@ fn convert_one(path: &Path, policy: Policy, opts: &Options, log: &dyn Fn(&str)) 
     if policy.kind == Kind::Lossless && source.expanded() {
         return Err(unsupported("the values of this PNG (a palette, a transparent colour or samples of fewer than 8 bits) would be replaced by the colours and the 8 bit samples that reading it gives"));
     }
+    make_set(path, &*source, (original.len(), mosaic::mtime_ns(&original)), policy, opts, log, &[])
+}
+
+/// Makes the set of `path` (`mosaic::set_path`) from the rows of `source` and proves it, tile by tile and then as a whole
+/// through the reader of the game. `original` is the size and the time of the last change of the file the set stands
+/// for; `companions` are files that go into the set besides its tiles.
+#[allow(clippy::too_many_arguments)]
+fn make_set(path: &Path, source: &dyn Source, original: (u64, Option<u64>), policy: Policy, opts: &Options, log: &dyn Fn(&str), companions: &[(&str, Vec<u8>)]) -> io::Result<Summary> {
     let l = source.layout().clone();
     if policy.kind == Kind::Lossy && l.bits != 8 {
         return Err(unsupported("a lossy conversion of 16 bit samples is not offered"));
@@ -798,7 +1100,7 @@ fn convert_one(path: &Path, policy: Policy, opts: &Options, log: &dyn Fn(&str)) 
     let tiles: Mutex<Vec<Option<Tile>>> = Mutex::new(vec![None; n * n]);
     let failure: Mutex<Option<io::Error>> = Mutex::new(None);
     let stop = AtomicBool::new(false);
-    let job = Job { source: &*source, plan: &plan, policy, effort, offset, nodata, work: &work, out: &out };
+    let job = Job { source, plan: &plan, policy, effort, offset, nodata, work: &work, out: &out };
     let mut band = Vec::new();
     let result = (|| -> io::Result<()> {
         for j in 0..n {
@@ -835,8 +1137,8 @@ fn convert_one(path: &Path, policy: Policy, opts: &Options, log: &dyn Fn(&str)) 
         let tiles: Vec<Tile> = tiles.into_inner().unwrap_or_else(|e| e.into_inner()).into_iter().collect::<Option<_>>().ok_or_else(|| bad("a tile is missing"))?;
         let mut index = Index {
             source: path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
-            source_bytes: original.len(),
-            source_mtime_ns: mosaic::mtime_ns(&original),
+            source_bytes: original.0,
+            source_mtime_ns: original.1,
             kind: policy.kind,
             distance: shown(policy.distance),
             effort,
@@ -850,9 +1152,12 @@ fn convert_one(path: &Path, policy: Policy, opts: &Options, log: &dyn Fn(&str)) 
             budget: opts.budget,
         };
         let _ = fs::remove_dir_all(&work);
+        for (name, content) in companions {
+            fs::write(out.join(name), content)?;
+        }
         index.write(&out)?;
         log(&format!("  made in {:.0} s; reading the whole set back and comparing it with the original", started.elapsed().as_secs_f64()));
-        let verified = verify(&out, &*source, policy.kind)?;
+        let verified = verify(&out, source, policy.kind)?;
         if policy.kind == Kind::Lossless && !verified.exact {
             return Err(bad("a lossless set does not read back as the original"));
         }
@@ -1709,6 +2014,141 @@ mod tests {
         let third = stars::Sky::open(&dir).unwrap().milkyway.expect("the picture is made from the set of the map");
         assert!(dir.join(stars::MILKYWAY_FILE).exists() && mean(&first, &third) < SKY_MAX_MEAN_ERROR, "mean error {}", mean(&first, &third));
         assert!(!dir.join("sky/_milkyway_decoded.exr").exists(), "no scratch file is left");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    /// The colour of pixel `x`, `y` of the floating point star maps of the tests below: a bright band with some structure,
+    /// a dark sky, and a bright star now and then.
+    fn sky_pixel(x: usize, y: usize) -> [f32; 3] {
+        let band = (-((y as f32 - 256.0) / 60.0).powi(2)).exp() * (1.0 + 0.4 * (x as f32 / 37.0).sin());
+        let star = if noise(x * 2048 + y) % 2000 == 0 { 4.0 } else { 0.0 };
+        [0.01 + band + star, 0.012 + 0.8 * band + star, 0.015 + 0.6 * band + star]
+    }
+
+    fn write_sky_exr(path: &Path, w: usize, h: usize, encoding: exr::image::Encoding) {
+        use exr::prelude::*;
+        let channels = SpecificChannels::rgb(|p: Vec2<usize>| {
+            let [r, g, b] = sky_pixel(p.x(), p.y());
+            (f16::from_f32(r), f16::from_f32(g), f16::from_f32(b))
+        });
+        Image::from_encoded_channels((w, h), encoding, channels).write().to_file(path).unwrap();
+    }
+
+    #[test]
+    fn the_log_scale_gives_the_faint_sky_and_the_brightest_knots_their_share_of_the_samples_and_reads_back() {
+        // the scale of the real 64k map: white 13 times the white of the game's picture, its faint sky a thousandth of it
+        let tone = Tone { white: 0.153, reference: 0.012, soft: 1.4e-5 };
+        let lin = tone.linear();
+        assert_eq!((tone.sample(0.0), tone.sample(-1.0), tone.sample(f32::NAN), tone.sample(tone.white), tone.sample(9.0)), (0, 0, 0, 255, 255));
+        assert!(lin[0] == 0.0 && (lin[255] - tone.white / tone.reference).abs() < 1e-4);
+        assert!(lin.windows(2).all(|p| p[1] > p[0]), "every sample is brighter than the one before");
+        // the faint sky, the middle of the sky and the white of the game's picture each have samples to spare
+        let (faint, middle, white) = (tone.sample(tone.soft), tone.sample(0.03 * tone.reference), tone.sample(tone.reference));
+        assert!((15..40).contains(&faint) && (70..140).contains(&middle) && (160..220).contains(&white), "{} {} {}", faint, middle, white);
+        // a sample stands for its brightness within half a step: some percent of the brightness above the foot
+        for v in [2e-5f32, 1e-4, 1e-3, 0.012, 0.1] {
+            let got = lin[tone.sample(v) as usize] * tone.reference;
+            assert!((got - v).abs() <= 0.03 * (v + tone.soft), "{} came back as {}", v, got);
+        }
+    }
+
+    #[test]
+    fn a_star_map_too_big_for_one_tile_is_read_a_strip_at_a_time_into_tiles_of_8_bit_colour_with_a_quarter_size_copy() {
+        if !tools() {
+            return;
+        }
+        let dir = folder("sky_tiled");
+        fs::create_dir_all(dir.join("sky")).unwrap();
+        let (w, h) = (1024usize, 512usize);
+        // as the 64k map is stored (zip, blocks of 16 lines) and in square blocks, which begin inside a line
+        let exr = dir.join("sky/map_64k_gal.exr");
+        write_sky_exr(&exr, w, h, exr::image::Encoding::SMALL_LOSSLESS);
+        let tiles = dir.join("sky/tiles.exr");
+        write_sky_exr(&tiles, w, h, exr::image::Encoding::FAST_LOSSLESS);
+        let tone = Tone { white: 2.0, reference: 1.0, soft: 0.01 };
+        let (a, b) = (ExrSource::open(&exr, tone).unwrap(), ExrSource::open(&tiles, tone).unwrap());
+        let (mut ra, mut rb) = (Vec::new(), Vec::new());
+        for (y0, n) in [(0, 16), (5, 37), (300, 212), (511, 1)] {
+            a.rows(y0, n, &mut ra).unwrap();
+            b.rows(y0, n, &mut rb).unwrap();
+            assert_eq!(ra.len(), n * w * 3);
+            assert!(ra == rb, "rows {} to {} read alike from both block layouts", y0, y0 + n);
+            let (x, y) = (700, y0 + n / 2);
+            let want = sky_pixel(x, y).map(|v| tone.sample(half::f16::from_f32(v).to_f32()));
+            let got = &ra[((y - y0) * w + x) * 3..][..3];
+            for c in 0..3 {
+                assert!((got[c] as i32 - want[c] as i32).abs() <= 1, "pixel {} {} channel {}: {} for {}", x, y, c, got[c], want[c]);
+            }
+        }
+        fs::remove_file(&tiles).unwrap();
+        // the memory allows a tile of the whole picture, but it has more pixels than a tile may hold: it is cut up
+        let keep = Options { keep_source: true, ..options(100_000) };
+        let out = run(&dir, &[], &keep, &quiet);
+        assert_eq!(out.len(), 1, "{:?}", out.iter().map(|o| &o.rel).collect::<Vec<_>>());
+        let s = summary(&out[0]);
+        assert!(s.kind == Kind::Lossy && s.depth >= 2 && !out[0].deleted && exr.exists(), "{:?}", s);
+        let (set, index) = mosaic::whole_set(&exr).expect("a whole set");
+        assert_eq!((index.layout.channels, index.layout.bits, index.layout.width), (3, 8, w));
+        let tone = Tone::read(&set).unwrap();
+        // the white: only a small share of the samples is brighter; the stars are more than that share, so it is one of
+        // theirs, above everything else
+        let tops: Vec<f32> = (0..h).flat_map(|y| (0..w).map(move |x| sky_pixel(x, y).into_iter().fold(0.0f32, f32::max))).collect();
+        let brighter = tops.iter().filter(|&&t| half::f16::from_f32(t).to_f32() > tone.white).count();
+        assert!(brighter as f64 <= EXR_CLIPPED * tops.len() as f64 + 1.0 && tone.white >= 4.0, "white {}, {} brighter", tone.white, brighter);
+        let lin = tone.linear();
+        let m = Mosaic::open(&set).unwrap();
+        let mut row = vec![0u8; w * 3];
+        for (x, y) in [(100usize, 256usize), (517, 250), (900, 30), (3, 500)] {
+            m.read_row(y, 0, w, &mut row).unwrap();
+            let want = sky_pixel(x, y);
+            for c in 0..3 {
+                // the game's scale: the original over the reference white
+                let got = lin[row[x * 3 + c] as usize];
+                let exp = want[c].min(tone.white) / tone.reference;
+                assert!((got - exp).abs() <= 0.08 * exp + 0.004 / tone.reference, "pixel {} {} channel {}: {} for {}", x, y, c, got, exp);
+            }
+        }
+        // the copy of a quarter of the size: the mean colour of every box of 4 x 4 pixels
+        let quarter = quarter_of(&exr);
+        assert!(!quarter.exists(), "only the set of the copy is written");
+        let (qset, qindex) = mosaic::whole_set(&quarter).expect("a whole set of the quarter-size copy");
+        assert_eq!((qindex.layout.width, qindex.layout.height, qindex.layout.channels), (w / 4, h / 4, 3));
+        assert_eq!(Tone::read(&qset).unwrap(), tone, "both are stored alike");
+        let q = Mosaic::open(&qset).unwrap();
+        let mut qrow = vec![0u8; w / 4 * 3];
+        for (qx, qy) in [(25usize, 64usize), (130, 60), (200, 10)] {
+            q.read_row(qy, 0, w / 4, &mut qrow).unwrap();
+            for c in 0..3 {
+                let mean = (0..16).map(|k| sky_pixel(qx * 4 + k % 4, qy * 4 + k / 4)[c] as f64).sum::<f64>() / 16.0;
+                let exp = (mean as f32).min(tone.white) / tone.reference;
+                let got = lin[qrow[qx * 3 + c] as usize];
+                assert!((got - exp).abs() <= 0.08 * exp + 0.004 / tone.reference, "box {} {} channel {}: {} for {}", qx, qy, c, got, exp);
+            }
+        }
+        // the next run reads the set back against the original once more, tile row by tile row, before it deletes it
+        let out = run(&dir, &[], &options(100_000), &quiet);
+        assert!(matches!(out[0].status, Status::Already) && out[0].deleted && !exr.exists(), "{:?}", out[0]);
+        assert!(mosaic::present(&exr) && mosaic::whole_set(&quarter).is_some());
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_damaged_star_map_set_is_not_taken_for_the_original_and_is_made_again() {
+        if !tools() {
+            return;
+        }
+        let dir = folder("sky_tiled_damaged");
+        fs::create_dir_all(dir.join("sky")).unwrap();
+        let exr = dir.join("sky/map.exr");
+        write_sky_exr(&exr, 512, 256, exr::image::Encoding::SMALL_LOSSLESS);
+        let keep = Options { keep_source: true, ..options(20_000) };
+        assert!(matches!(run(&dir, &[], &keep, &quiet)[0].status, Status::Converted(_)));
+        // another tone: the set no longer gives the original back as it was stored
+        let set = mosaic::set_path(&exr);
+        fs::write(set.join(TONE_FILE), Tone { white: 0.05, reference: 1.0, soft: 0.01 }.json()).unwrap();
+        let out = run(&dir, &[], &options(20_000), &quiet);
+        assert!(matches!(out[0].status, Status::Converted(_)) && out[0].deleted, "made again from the original: {:?}", out[0]);
+        assert!(Tone::read(&set).unwrap().white >= 4.0);
         fs::remove_dir_all(dir).ok();
     }
 

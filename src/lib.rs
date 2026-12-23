@@ -27,6 +27,7 @@ pub mod gl;
 pub mod gfx;
 pub mod gravity;
 pub mod ground;
+pub mod healpix;
 pub mod jxl;
 pub mod mappage;
 pub mod mapview;
@@ -53,6 +54,7 @@ pub mod screens;
 pub mod session;
 pub mod setup;
 pub mod sim;
+pub mod skymaps;
 pub mod sky;
 pub mod spk;
 pub mod stars;
@@ -93,7 +95,7 @@ pub fn run_cli() {
         std::process::exit(2);
     }
     let mut data = std::env::var("MARS_DATA").unwrap_or_else(|_| "data".to_string());
-    if matches!(args.first().map(|s| s.as_str()), Some("prepare-sky" | "ctx-import" | "ctx-fetch" | "prepare-overview" | "check-data" | "convert-data" | "terrain-map" | "render-test")) {
+    if matches!(args.first().map(|s| s.as_str()), Some("prepare-sky" | "ctx-import" | "ctx-fetch" | "prepare-overview" | "check-data" | "convert-data" | "sky-fetch" | "terrain-map" | "render-test")) {
         match take_data_option(&mut args) {
             Ok(d) => data = d,
             Err(e) => {
@@ -238,6 +240,7 @@ pub fn run_cli() {
             }
         }
         Some("convert-data") => std::process::exit(convert::command(&args[1..], std::path::Path::new(&data))),
+        Some("sky-fetch") => std::process::exit(skymaps::command(&args[1..], std::path::Path::new(&data))),
         Some("terrain-map") => dev::terrain_map(&args[1..], std::path::Path::new(&data)),
         Some("render-test") => dev::render_test(&args[1..], std::path::Path::new(&data)),
         _ => std::process::exit(cli::main(&args)),

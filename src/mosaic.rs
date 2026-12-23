@@ -807,5 +807,10 @@ mod tests {
         let mut v = index.to_json();
         v["pixel_scale"] = json!([1.0, 2.0]);
         assert!(Index::from_json(&v).is_err());
+        // through the text of index.json: the geo-reference of the USGS mosaic of Rhea (a corner 5e-11 m off zero)
+        let rhea = Layout { width: 11520, height: 5760, channels: 1, bits: 8, sample_format: 1, nodata: None, pixel_scale: Some([416.75190045277, 416.75190045277, 0.0]), tiepoint: Some([0.0, 0.0, 0.0, -5.29314563422167e-11, 1200245.473304, 0.0]) };
+        let index = Index { layout: rhea.clone(), ..index };
+        let text = serde_json::to_string(&index.to_json()).unwrap();
+        assert_eq!(Index::from_json(&serde_json::from_str(&text).unwrap()).unwrap().layout, rhea);
     }
 }

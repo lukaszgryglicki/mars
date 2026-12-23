@@ -68,6 +68,19 @@ OpenGL 1.x/2.1 compatibility; a plain software window is the fallback).
   equatorial one (400 km up) shows for at most about 19 minutes of every 129, and not at all beyond about 26 degrees of
   latitude; the polar one (see Two relay orbiters) is a slow point in the sky of the high latitudes for a good part of its 18.5 hour orbit. The night
   view needs a night: look at the sun elevation in the corner of the picture.
+* **The deep sky, in every band.** Zoomed in, the sky behind the stars is drawn from the most detailed map there is for the size
+  of a pixel, from the rover and from the orbiters: the 4k picture of the Milky Way for the wide views, then the NASA SVS Milky Way
+  at 79" and 19.8" a pixel (the 64k map), then the photographic plates of DSS2 (12.9" to 0.8") and Pan-STARRS (0.4" and 0.2", north
+  of -30 degrees) down to 0.01 degree of field. The near infrared camera sees 2MASS and the ultraviolet one GALEX (both to 0.8"); from
+  an orbiter the thermal camera sees the warm dust of the Milky Way at 12 micrometres (AllWISE W3, to 1.6"; from the ground the air
+  outshines it), and every radar hears the radio sky where no echo comes back: the 408 MHz sky of Haslam with the radio sources of
+  NVSS and SUMSS, faint green, brightest towards the centre of the Milky Way. Round a bright star that the game draws itself the
+  survey pictures (burnt out, with halos, rings and spikes) give way to the clean maps of the Milky Way. The coarse maps of the bands
+  come with the data (`marsrover sky-fetch`, part of `make data`, about 1.8 GB); the finer tiles are downloaded from the CDS HiPS
+  servers when a view needs them and kept as JPEG XL in `data/sky/hips`, the badge says `DATA: SKY <survey> O<order> <n> tiles`
+  meanwhile and F6 has a SKY line; offline (`MARS_OFFLINE=1`) the most detailed map that is here is used. The surveys are shown
+  as they were taken: DSS2 changes colour from plate to plate, and the empty sky of a thermal view, spread over a kelvin or so,
+  shows the 1.5 degree squares and the scan stripes of the WISE atlas.
 * **The bodies of the sky up close.** At the highest zoom (the field of view goes down to 0.01 degree, 36 arcseconds) a body is no longer
   a point of light: **Earth** (about 200 pixels across at 0.01 degree, a gibbous disc with its clouds, oceans and continents),
   Venus, Mercury, the Moon, Phobos, Deimos, **Jupiter** (its belts and spots, 340 pixels across at 0.02 degree), **Saturn with its rings**
@@ -111,7 +124,9 @@ OpenGL 1.x/2.1 compatibility; a plain software window is the fallback).
   the news comes back. The COMMANDS SENT table counts every command down twice: AT ROVER is when it gets to the rover, and
   BACK TO OP is when the first news of it is back with the operator, so you know when its effect will be live on your screens.
 * **Maps.** 2D maps (colour, infrared by day, infrared by night, elevation, slope) from the whole planet down to 30 m across,
-  the driven path, planned and sent routes, slope profile along the plan, click to add a waypoint.
+  the driven path, planned and sent routes, slope profile along the plan, click to add a waypoint. Each pixel comes from the finest
+  data there: a close map (up to 100 m a pixel) anywhere within 46 km of the rover's ground is drawn from the ground model as fine as
+  its pixels (the 5 m CTX imagery and the relief that the 3D view shows), at once from the coarser data and finer a moment later.
 * **A machine that can fail.** Maximum 25 km/h on a 52 kW RTG supply, speed limited by terrain, slope, loose
   sand and rock fields; it aborts steep climbs (recoverable), tries to avoid cliffs, and rarely falls (game over).
   The RTG fades with the half-life of plutonium-238, and it is all the power the rover has: the electronics (3.6 kW) and the
@@ -907,8 +922,8 @@ cannot and 2 for an unknown option; `--all` also wants every optional file and b
 It honours `--data DIR` and `MARS_DATA` like the game. A place whose 5 m tile is not here is played with the 232 m colour map, and
 with `MARS_OFFLINE=1` it is never fetched.
 
-What `make data` downloads, about 67 GB (63 GB the core set, which the rows down to the human hardware add up to, and 4 GB for the sky bodies at the
-highest zoom, which the game can do without), and what is kept of it (see the next section):
+What `make data` downloads, about 72 GB (66 GB the core set, which the rows down to the human hardware add up to, 4 GB for the sky bodies at the
+highest zoom and 2 GB of sky survey tiles, which the game can do without), and what is kept of it (see the next section):
 
 | Data | Download | Kept as | Use | Source and credit |
 |---|---|---|---|---|
@@ -918,9 +933,12 @@ highest zoom, which the game can do without), and what is kept of it (see the ne
 | NAIF SPICE: `de440s`, `mar099s`, leap seconds, constants | 0.1 GB | as it is (kernels) | positions of the planets, Phobos and Deimos, Earth | NASA/JPL NAIF |
 | AT-HYG v4.0 star catalogue | 0.2 GB | as it is (catalogue) | stars | astronexus/athyg (CC BY-SA 4.0), from Hipparcos, Yale BSC, Gliese |
 | Milky Way 2020, 16k | 0.4 GB | lossy JPEG XL, 38 MB | the Milky Way | NASA Scientific Visualization Studio, Gaia (ESA/DPAC), Hipparcos/Tycho |
+| Milky Way 2020, 64k in galactic coordinates | 3.2 GB | lossy JPEG XL, 1.2 GB, and a quarter-size set of 94 MB made from it | the Milky Way zoomed in (79" and 19.8" a pixel) | NASA Scientific Visualization Studio, Gaia (ESA/DPAC), Hipparcos/Tycho |
 | Human hardware on Mars and the real rover traverses | 4 MB | as it is (tables) | objects | azmth.space (CC BY 4.0), from NASA/JPL, HiRISE, NSSDCA, ESA, CNSA |
 | NAIF SPICE: `jup365`, `sat441` (the moons of Jupiter and of Saturn) | 1.8 GB | as it is (kernels) | Io, Europa, Ganymede, Callisto and Titan in the sky | NASA/JPL NAIF |
 | Pictures of the Sun, the planets and their larger moons (about 50 files, see below) | 2.5 GB | JPEG XL sets, 0.34 GB with the maps made from them (`bodies/maps`, 26 MB) | the faces of the bodies at the highest zoom, in the bands of the cameras | NASA, USGS Astrogeology, STScI/MAST, ESA, see [License](#license) |
+| Sky surveys to HiPS order 4 (2MASS, GALEX, AllWISE W3; Haslam 408 MHz to order 2; NVSS and SUMSS from order 2), `marsrover sky-fetch` | 1.8 GB, 20,477 tiles (3,552 of them outside a survey) | JPEG XL, lossless from the JPEG and PNG tiles | the near infrared, ultraviolet, thermal and radio sky | CDS HiPS, see [License](#license) |
+| Finer sky survey tiles (DSS2 to order 9, Pan-STARRS to 11, the others to 6 to 9) | on demand | JPEG XL, lossless from the tiles | the sky zoomed in, down to 0.2" a pixel | CDS HiPS, see [License](#license) |
 | Global CTX mosaic V01, 5 m | on demand | lossy JPEG XL chunks, about 300 MB a tile (140 to 580) | detail from orbit | Caltech Murray Lab; images by MRO CTX, Malin Space Science Systems, NASA/JPL; Earth and Space Science, doi:10.1029/2024EA003555 |
 
 The THEMIS night mosaic only reaches 60 degrees of latitude: further out the night infrared map shows no data and the
@@ -1159,7 +1177,7 @@ BSD-2-Clause, BSD-3-Clause, Zlib, 0BSD, Unlicense, Unicode-3.0; none is copyleft
 BSD-3-Clause) and `curl` are only run as separate programs. Distributing a built binary means observing those notices.
 
 **The data is not part of this repository and is not covered by the AGPL.** It is downloaded from the original publishers
-(`make data`, and the CTX tiles on demand), keeps their terms, and neither relicenses the code nor is relicensed by it.
+(`make data`, and the CTX tiles and the finer sky survey tiles on demand), keeps their terms, and neither relicenses the code nor is relicensed by it.
 The terms below were read from the publishers' pages when the data was chosen (December 2026); check the sources before
 you redistribute anything.
 
@@ -1169,7 +1187,16 @@ you redistribute anything.
 | Viking MDIM 2.1 colour mosaic, 232 m | public domain, no use constraints (USGS) | USGS Astrogeology Science Center; NASA/JPL; colourised by NASA Ames |
 | THEMIS infrared day v12 and night v14 mosaics, 100 m | public domain (USGS Astropedia); USGS asks to cite the authors | Edwards et al. (2011), doi:10.1029/2010JE003755; NASA/JPL-Caltech/Arizona State University |
 | NAIF SPICE kernels: `naif0012.tls`, `pck00011.tpc`, `de440s.bsp`, `mar099s.bsp` | free for anyone to download and use, commercial use included; unmodified kernels may be redistributed; acknowledgement encouraged ([NAIF rules](https://naif.jpl.nasa.gov/naif/rules.html)) | NASA/JPL NAIF |
-| Milky Way 2020 (NASA SVS 4851, `milkyway_2020_16k.exr`) | public domain (NASA SVS: its content is public domain unless noted) | NASA/Goddard Space Flight Center Scientific Visualization Studio; Ernie Wright (USRA); from Gaia DR2 (ESA/Gaia/DPAC), Hipparcos-2, Tycho-2, Yale BSC, UCAC3 |
+| Milky Way 2020 (NASA SVS 4851, `milkyway_2020_16k.exr`, `milkyway_2020_64k_gal.exr`) | public domain (NASA SVS: its content is public domain unless noted) | NASA/Goddard Space Flight Center Scientific Visualization Studio; Ernie Wright (USRA); from Gaia DR2 (ESA/Gaia/DPAC), Hipparcos-2, Tycho-2, Yale BSC, UCAC3 |
+| Sky survey tiles from the CDS HiPS servers (alasky.cds.unistra.fr; the game downloads them for its own use and does not redistribute them) | the HiPS are CNRS/Unistra ([Aladin HiPS terms](https://cds.unistra.fr/aladin-org/licences_aladin.html)), the images keep the terms of each survey | "This research has made use of the HiPS service of CDS, Strasbourg Astronomical Observatory, France" (Fernique et al. 2015, A&A 578, A114) |
+| DSS2 colour (STScI Digitized Sky Survey) | the plates are copyright of the California Institute of Technology (POSS-II) and of the UK STFC and the Anglo-Australian Observatory Board (UK Schmidt), distributed by agreement; MAST: free for scientific, educational and non-profit use, CC BY-NC-SA 4.0 ([DSS terms](https://archive.stsci.edu/dss/acknowledging.html)) | "The Digitized Sky Surveys were produced at the Space Telescope Science Institute under U.S. Government grant NAG W-2166. The images of these surveys are based on photographic data obtained using the Oschin Schmidt Telescope on Palomar Mountain and the UK Schmidt Telescope"; Lasker et al. 1996 |
+| Pan-STARRS1 DR1 (colour from z and g) | PS1 Science Consortium, public archive at MAST | Chambers et al. 2016, arXiv:1612.05560; the PS1 Surveys were made possible by the Institute for Astronomy, the University of Hawaii, the Pan-STARRS Project Office and its partners |
+| 2MASS colour (J, H, K) | public (IPAC/NASA) | "This publication makes use of data products from the Two Micron All Sky Survey, which is a joint project of the University of Massachusetts and the Infrared Processing and Analysis Center/California Institute of Technology, funded by NASA and the NSF"; Skrutskie et al. 2006 |
+| GALEX GR6/7 colour | public (STScI/MAST, NASA) | NASA GALEX; Bianchi et al. 2017 |
+| AllWISE W3 (12 micrometres) | public (IPAC/NASA) | "This publication makes use of data products from the Wide-field Infrared Survey Explorer, which is a joint project of the University of California, Los Angeles, and the Jet Propulsion Laboratory/California Institute of Technology, funded by NASA"; Wright et al. 2010 |
+| Haslam 408 MHz, reprocessed | public (NASA LAMBDA) | Haslam et al. 1982; Remazeilles et al. 2015, MNRAS 451, 4311 |
+| NVSS (1.4 GHz) | Associated Universities, Inc.; NRAO, a facility of the NSF operated under cooperative agreement by AUI | Condon et al. 1998, AJ 115, 1693 |
+| SUMSS (843 MHz) | (c) School of Physics, University of Sydney: publication and reproduction for scholarly, educational and private non-commercial use | Bock, Large and Sadler 1999; Mauch et al. 2003, MNRAS 342, 1117 |
 | AT-HYG v4.0 star catalogue | CC BY-SA 4.0 (share-alike) | astronexus/athyg; from Hipparcos and Tycho-2 (ESA), Gaia DR3 (ESA/Gaia/DPAC), Yale Bright Star Catalogue, Gliese-Jahreiss |
 | Global CTX mosaic V01, 5 m tiles (on demand) | no licence text found on the publisher's pages; the images are NASA MRO CTX data: cite and acknowledge, fetch one tile at a time | Dickson et al. (2024), *Earth and Space Science*, doi:10.1029/2024EA003555; Caltech Murray Lab; MRO CTX: Malin Space Science Systems, NASA/JPL |
 | Human objects and rover traverses (azmth.space) | CC BY 4.0 (every file carries its own `license` and `citation` fields) | "azmth.space Mars mission catalogue", https://azmth.space/mars/data; data from NASA/JPL-Caltech (MMGIS, PDS Imaging Node), Washington University Analyst's Notebook, CNSA / GRAS (Zhurong, CC BY 4.0) |

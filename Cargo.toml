@@ -22,7 +22,8 @@ flate2 = "1"
 exr = "1.7"
 half = "2"
 zip = { version = "3", default-features = false, features = ["deflate-flate2"] }
-serde_json = "1"
+# float_roundtrip: the numbers of index.json (the geo-reference of a raster) read back exactly as they were written
+serde_json = { version = "1", features = ["float_roundtrip"] }
 rayon = "1"
 
 [profile.dev]

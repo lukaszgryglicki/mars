@@ -607,6 +607,8 @@ struct Frame<'a> {
     vis: &'a [Visible],
     beta: f64,
     stars_on: bool,
+    /// The detailed maps of the sky behind the stars in the band of the picture (`skymaps`), when it needs them.
+    deep: Option<&'a crate::skymaps::View<'a>>,
     /// The elevations that the colours of the 3D elevation view are spread over.
     elev: (f32, f32),
 }
@@ -617,6 +619,17 @@ pub(crate) fn lum(c: Rgb) -> f32 {
 }
 
 #[inline]
+/// What the radar shows of the sky, where no echo comes back: the noise of the radio sky of temperature `kelvin` (from
+/// about 15 K far from the Milky Way to some hundreds towards its centre and on the strongest radio sources), faint green
+/// on a logarithmic scale; the darkest where it is not known (0).
+pub fn radio_sky(kelvin: f32) -> Rgb {
+    if kelvin <= 0.0 {
+        return [0.0, 0.02, 0.0];
+    }
+    let y = 0.03 + 0.37 * ((kelvin.log10() - 1.0) / 2.0).clamp(0.0, 1.0);
+    [0.2 * y, y, 0.35 * y]
+}
+
 pub(crate) fn tone(v: f32) -> f32 {
     let v = v.max(0.0);
     (v / (1.0 + v)).powf(1.0 / 2.2)
@@ -844,7 +857,7 @@ impl Frame<'_> {
         let mut l = self.sky_atm(dir);
         if self.stars_on && dir.z > -0.1 {
             if let Some(mw) = self.scene.milky {
-                let m = sky.milky_way(mw, dir);
+                let m = sky.milky_way_in(mw, self.deep, dir);
                 for c in 0..3 {
                     l[c] += m[c];
                 }
@@ -1008,7 +1021,8 @@ impl Frame<'_> {
                 None => [self.thermal_level(self.thermal_sky(dir)), 0.0, 0.0],
             },
             CamMode::Elevation3d | CamMode::Slope3d => self.active_body(idx).unwrap_or_else(|| analysis_sky(dir)),
-            CamMode::Radar | CamMode::Lidar => self.active_body(idx).unwrap_or([0.0, 0.0, -1.0]),
+            CamMode::Radar => self.active_body(idx).unwrap_or_else(|| [0.0, self.scene.sky.radio_kelvin(self.deep, dir).unwrap_or(0.0), -1.0]),
+            CamMode::Lidar => self.active_body(idx).unwrap_or([0.0, 0.0, -1.0]),
             _ => self.sky_pixel(dir, idx),
         }
     }
@@ -1042,7 +1056,7 @@ impl Frame<'_> {
                 let db = 10.0 * (v[0].max(1e-4) * sp).log10();
                 let y = ((db + 22.0) / 24.0).clamp(0.0, 1.0);
                 if v[2] < 0.0 {
-                    [0.0, 0.02, 0.0]
+                    radio_sky(v[1])
                 } else {
                     [y * 1.0, y * 0.78, y * 0.18]
                 }
@@ -1310,6 +1324,10 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
     // the multispectrum picture is three pictures of one scene in one: the near infrared is its red, the visible light its
     // green and the ultraviolet its blue
     let sets: Vec<Settings> = if set.mode == CamMode::Multispectrum { [CamMode::Nir, CamMode::Visible, CamMode::Uv].map(|mode| Settings { mode, ..*set }).to_vec() } else { vec![*set] };
+    // the sky behind the stars in the most detailed maps of the bands of the picture that its pixels need
+    // (the radar hears the radio sky by day as well; the air is too warm for the thermal camera to see the sky beyond it)
+    let sky_bands: Vec<crate::skymaps::SkyBand> = sets.iter().filter(|s| (night && scene.stars.is_some() && s.mode.is_light()) || s.mode == CamMode::Radar).filter_map(|s| crate::skymaps::band_of_mode(s.mode)).collect();
+    let views = sky.sky_views(scene.milky, scene.stars, &proj, &sky_bands);
     let frames: Vec<Frame> = sets
         .iter()
         .map(|s| Frame {
@@ -1326,6 +1344,7 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
             vis: &vis,
             beta: haze_beta(scene.env, s.mode),
             stars_on: night && scene.stars.is_some() && s.mode.is_light(),
+            deep: crate::skymaps::band_of_mode(s.mode).and_then(|b| views.iter().find(|(v, _)| *v == b)).map(|(_, v)| v),
             elev,
         })
         .collect();

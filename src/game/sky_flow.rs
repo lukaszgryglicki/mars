@@ -491,3 +491,190 @@ fn every_body_at_the_highest_magnification_shows_a_face_in_every_camera_from_the
         assert!(rows.iter().any(|r| r.1 == v && r.2 == "Sun"), "{:?} saw the Sun", v);
     }
 }
+
+/// How much a picture changes from a pixel to the next: the mean difference of each pixel from the four around it.
+fn fine_detail(img: &crate::render::Image) -> f64 {
+    let luma = |x: usize, y: usize| img.rgb[(y * img.w + x) * 3..][..3].iter().map(|&c| c as f64).sum::<f64>() / 3.0;
+    let mut sum = 0.0;
+    for y in 1..img.h - 1 {
+        for x in 1..img.w - 1 {
+            sum += (luma(x, y) - 0.25 * (luma(x - 1, y) + luma(x + 1, y) + luma(x, y - 1) + luma(x, y + 1))).abs();
+        }
+    }
+    sum / ((img.w - 2) * (img.h - 2)) as f64
+}
+
+/// The picture of the camera once the maps of the sky have read every tile it needs.
+fn settled_picture(g: &mut Game, maps: &crate::skymaps::SkyMaps) -> f64 {
+    for _ in 0..200 {
+        g.dirty = true;
+        assert!(g.render_camera(&prefs()));
+        if maps.settled() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    g.dirty = true;
+    assert!(g.render_camera(&prefs()));
+    fine_detail(g.picture.as_ref().unwrap())
+}
+
+#[test]
+fn a_close_look_at_the_night_sky_shows_the_detail_of_the_maps_of_the_milky_way_from_the_rover_and_from_an_orbiter() {
+    let Some(mut g) = game_viewing(giants_at_night()) else { return };
+    let Some(maps) = g.assets.sky.as_ref().and_then(|s| s.milkyway.as_ref()).and_then(|m| m.maps.clone()) else { return };
+    if !maps.has_milky_way().1 {
+        return;
+    }
+    // the 64k map is here; the surveys are not downloaded
+    maps.set_offline(true);
+    assert!(g.render_camera(&prefs()));
+    for vehicle in [Node::Rover, Node::Lmo] {
+        g.look_through(vehicle);
+        assert!(g.render_camera(&prefs()));
+        let deep = ["NGC 292 Small Magellanic Cloud", "Large Magellanic Cloud", "M31 Andromeda Galaxy", "NGC 3372 Carina Nebula"];
+        let names: Vec<&str> = g.sky_bodies().iter().map(|b| b.name).collect();
+        let target = *deep.iter().find(|n| names.contains(n)).unwrap_or_else(|| panic!("{:?} sees a galaxy or a nebula", vehicle));
+        let mut found = false;
+        for _ in 0..names.len() + 1 {
+            if g.point_at_body(1).is_some_and(|(n, _, _)| n == target) {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "K turns to {}", target);
+        g.cam.fov = 1.0;
+        maps.set_enabled(false);
+        let coarse = settled_picture(&mut g, &maps);
+        maps.set_enabled(true);
+        let fine = settled_picture(&mut g, &maps);
+        assert!(fine > 2.0 * coarse, "{:?} on {} at 1 degree: {} with the maps, {} with the 4k picture", vehicle, target, fine, coarse);
+    }
+}
+
+#[test]
+fn while_the_tiles_of_a_close_look_at_the_sky_download_the_badge_says_so() {
+    if std::process::Command::new("curl").arg("--version").output().is_err() {
+        return;
+    }
+    let Some(mut g) = game_viewing(giants_at_night()) else { return };
+    let Some(maps) = g.assets.sky.as_ref().and_then(|s| s.milkyway.as_ref()).and_then(|m| m.maps.clone()) else { return };
+    // a server that holds every tile back, and answers that it has stopped when the test ends (nothing is written)
+    let server = crate::skymaps::tests::Server::start();
+    server.open.store(false, std::sync::atomic::Ordering::Relaxed);
+    maps.serve_from(&server.base);
+    maps.set_offline(false);
+    assert!(g.render_camera(&prefs()));
+    assert_eq!(crate::pages::badge_of(&g), None, "a wide view needs no tile");
+    g.cam.mode = CamMode::Uv;
+    let target = "Large Magellanic Cloud";
+    assert!((0..400).any(|_| g.point_at_body(1).is_some_and(|(n, _, _)| n == target)), "K turns to {}", target);
+    g.cam.fov = 0.3;
+    let mut badge = None;
+    for _ in 0..200 {
+        g.dirty = true;
+        assert!(g.render_camera(&prefs()));
+        badge = crate::pages::badge_of(&g);
+        if badge.is_some() && !server.hits().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let (text, _) = badge.expect("the badge shows the download");
+    assert!(text.starts_with("DATA: SKY GALEX O") && text.contains(" tile"), "{}", text);
+    assert_eq!(g.sky_downloads().map(|a| a.tiles), text.split_whitespace().nth(4).and_then(|n| n.parse().ok()));
+    maps.set_offline(true);
+    assert_eq!(crate::pages::badge_of(&g), None, "offline nothing is coming");
+}
+
+/// The galactic latitude, and the distance from the centre of the Milky Way (degrees) of a direction of the sky of the
+/// vehicle on show.
+fn galactic_place(g: &Game, d: V3) -> (f64, f64) {
+    let model = if g.on_orbiter() { &g.orbit.sky.as_ref().expect("the orbiter's sky").model } else { &g.cond.as_ref().expect("the rover's sky").cond.model };
+    let gal = crate::healpix::galactic(model.to_icrf.mulv(d));
+    (gal.z.clamp(-1.0, 1.0).asin() / DEG, gal.x.clamp(-1.0, 1.0).acos() / DEG)
+}
+
+/// The mean brightness (0 to 255) of the picture on show.
+fn mean_luma(g: &Game) -> f64 {
+    let img = g.picture.as_ref().expect("a picture");
+    img.rgb.iter().map(|&c| c as f64).sum::<f64>() / img.rgb.len() as f64
+}
+
+#[test]
+fn the_thermal_camera_of_an_orbiter_sees_the_warm_dust_of_the_milky_way_and_every_radar_hears_the_radio_sky() {
+    use crate::skymaps::{SkyBand, TileKey, SURVEYS};
+    let Some(mut g) = game_viewing(giants_at_night()) else { return };
+    let Some(maps) = g.assets.sky.as_ref().and_then(|s| s.milkyway.as_ref()).and_then(|m| m.maps.clone()) else { return };
+    // the maps of the thermal and the radio sky that come with the data (`sky-fetch`)
+    let kept: Vec<TileKey> = crate::skymaps::kept_tiles()
+        .into_iter()
+        .filter(|&(s, _, _)| matches!(SURVEYS[s].band, SkyBand::Thermal | SkyBand::Radio))
+        .map(|(s, order, npix)| TileKey::Hips { survey: s as u8, order: order as u8, npix })
+        .collect();
+    let here = kept.iter().filter(|&&k| maps.tile_path(k).exists() || maps.tile_path(k).with_extension("none").exists()).count();
+    if here < kept.len() {
+        eprintln!("SKIP: {} of the {} tiles of the thermal and the radio sky are here (marsrover sky-fetch)", here, kept.len());
+        return;
+    }
+    maps.set_offline(true);
+    for vehicle in [Node::Lmo, Node::Rover] {
+        g.look_through(vehicle);
+        assert!(g.render_camera(&prefs()));
+        // the objects of Messier that the vehicle sees well clear of the ground: the one in the plane of the Milky Way
+        // nearest its centre (where the radio sky is the brightest), and the one farthest from the plane
+        let clear = if vehicle == Node::Rover { 20.0 } else { -12.0 };
+        let seen: Vec<(f64, f64, V3, &str)> = g
+            .sky_bodies()
+            .iter()
+            .filter(|b| b.name.strip_prefix('M').is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit())) && az_el(b.dir).1 / DEG > clear)
+            .map(|b| {
+                let (lat, centre) = galactic_place(&g, b.dir);
+                (lat.abs(), centre, b.dir, b.name)
+            })
+            .collect();
+        let plane = *seen.iter().filter(|s| s.0 < 15.0).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap_or_else(|| panic!("{:?} sees the Milky Way", vehicle));
+        let high = *seen.iter().max_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
+        eprintln!("{:?}: {} at b {:.0}, {:.0} from the centre; {} at b {:.0}", vehicle, plane.3, plane.0, plane.1, high.3, high.0);
+        assert!(high.0 > 45.0, "{:?} sees {} at b {:.0}", vehicle, high.3, high.0);
+        let (plane, high) = ((plane.0, plane.2, plane.3), (high.0, high.2, high.3));
+        g.cam.fov = 8.0;
+        g.cam.mode = CamMode::Radar;
+        let mut radio = |g: &mut Game, d: V3, on: bool| {
+            g.aim_at(d);
+            maps.set_enabled(on);
+            settled_picture(g, &maps);
+            mean_luma(g)
+        };
+        let (warm, cold) = (radio(&mut g, plane.1, true), radio(&mut g, high.1, true));
+        eprintln!("{:?}: radio sky {:.1} at {}, {:.1} at {}", vehicle, warm, plane.2, cold, high.2);
+        assert!(warm > 1.2 * cold, "{:?}: the radio sky at {} ({:.1}) is not brighter than at {} ({:.1})", vehicle, plane.2, warm, high.2, cold);
+        let (a, b) = (radio(&mut g, plane.1, false), radio(&mut g, high.1, false));
+        assert!((a - b).abs() < 0.5 && a < cold, "{:?}: without the maps the radar hears no sky ({:.1}, {:.1})", vehicle, a, b);
+        maps.set_enabled(true);
+        if vehicle == Node::Lmo {
+            // the dust of the Milky Way at 12 micrometres: warmer in its plane, and the picture shows its structure
+            let model = &g.orbit.sky.as_ref().unwrap().model;
+            let (p, h) = (model.to_icrf.mulv(plane.1), model.to_icrf.mulv(high.1));
+            let start = std::time::Instant::now();
+            let kelvin = loop {
+                let v = maps.view(SkyBand::Thermal, 0.01, &[p, h], &[]);
+                let t = (model.infrared_kelvin(Some(&v), plane.1), model.infrared_kelvin(Some(&v), high.1));
+                if let (Some(a), Some(b)) = t {
+                    break (a, b);
+                }
+                assert!(start.elapsed().as_secs() < 30, "the W3 tiles are read");
+                drop(v);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            assert!(kelvin.0 > kelvin.1 + 0.2 && kelvin.1 > 50.0 && kelvin.0 < 70.0, "{} K at {}, {} K at {}", kelvin.0, plane.2, kelvin.1, high.2);
+            g.cam.mode = CamMode::Thermal;
+            g.aim_at(plane.1);
+            maps.set_enabled(false);
+            let flat = settled_picture(&mut g, &maps);
+            maps.set_enabled(true);
+            let dust = settled_picture(&mut g, &maps);
+            assert!(dust > 2.0 * flat + 0.5, "the thermal sky at {}: {:.2} with the maps, {:.2} without", plane.2, dust, flat);
+        }
+    }
+}

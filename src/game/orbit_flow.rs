@@ -419,6 +419,89 @@ fn g_turns_the_camera_the_way_the_vehicle_goes_and_a_hand_sets_it_off_to_a_side(
     assert!(g.cam.forward.is_none(), "G again: the camera stays where it is");
 }
 
+/// The direction (east, north, up) of a bearing and an elevation, degrees.
+fn along(az: f64, el: f64) -> V3 {
+    let (az, el) = (az * DEG, el * DEG);
+    V3::new(az.sin() * el.cos(), az.cos() * el.cos(), el.sin())
+}
+
+/// The angle between the line of sight of the camera on show and a direction (east, north, up), degrees.
+fn off_axis(g: &Game, d: V3) -> f64 {
+    g.cam.frame().0.unit().dot(d.unit()).clamp(-1.0, 1.0).acos() / DEG
+}
+
+/// An orbiter's velocity over the ground below it at a moment, worked out from where it is half a second before and
+/// after, in its local east, north and up.
+fn orbiter_velocity(g: &Game, node: Node, t: f64) -> V3 {
+    let at = |t: f64| crate::orbiter::fix(&g.assets.astro, t, node).unwrap();
+    let f = at(t);
+    crate::astro::enu(f.lon, f.lat).local(at(t + 0.5).pos - at(t - 0.5).pos)
+}
+
+/// G aims the camera along the whole way the vehicle goes, the elevation too, from wherever it looked (the zenith after
+/// U, an orbiter's nadir): the rover's heading along the slope of the ground under it, as the operator sees it a light
+/// time late, and as it turns; an orbiter's velocity over the ground, MPO's climbing or sinking on its elliptic orbit. A
+/// hand's tilt stays on top of it, and each vehicle keeps its forward view when the operator turns to another and back.
+#[test]
+fn g_aims_the_camera_along_the_whole_way_the_vehicle_goes_not_only_its_bearing() {
+    let Some(mut g) = gale_game(morning()) else { return };
+    let rover_way = |g: &Game| {
+        let p = g.sim.view_pose();
+        along(p.heading as f64, p.pitch as f64)
+    };
+    assert!(camera_key(&mut g, Key::Char('u'), Mods::NONE));
+    assert_eq!(g.cam.el, CameraView::EL_MAX);
+    assert!(camera_key(&mut g, Key::Char('g'), Mods::NONE));
+    assert!(off_axis(&g, rover_way(&g)) < 1e-6, "from the zenith to the way the rover drives: {} off", off_axis(&g, rover_way(&g)));
+    assert!((g.cam.el - g.sim.view_pose().pitch as f64).abs() < 1e-9 && g.cam.el.abs() < 45.0, "along the slope: {}", g.cam.el);
+    g.cam.el += 5.0;
+    play(&mut g, 1.0);
+    assert!(off_axis(&g, rover_way(&g)) > 4.9 && g.cam.forward.is_some_and(|f| (f.offset_el - 5.0).abs() < 1e-9), "the hand's 5 degrees up stay");
+    g.cam.el -= 5.0;
+    play(&mut g, 0.5);
+    // the rover turns east to a place 40 m away; the camera turns with what the operator sees, a light time late
+    let p0 = g.sim.view_pose();
+    let east = (p0.lon + 40.0 / (M_PER_DEG * (p0.lat * DEG).cos()), p0.lat);
+    g.sim.send_drive(vec![east], 1.0).unwrap();
+    let mut seen_late = false;
+    for _ in 0..1440 {
+        g.update(5.0);
+        let (truth, seen) = (g.sim.truth_pose().heading as f64, g.sim.view_pose().heading as f64);
+        if wrap180(truth - p0.heading as f64).abs() > 45.0 && wrap180(seen - p0.heading as f64).abs() < 1.0 {
+            seen_late = true;
+            assert!(wrap180(g.cam.az - seen).abs() < 1e-6, "the camera follows the rover the operator sees, not the one that has turned already");
+        }
+        if wrap180(seen - p0.heading as f64).abs() > 45.0 {
+            break;
+        }
+    }
+    assert!(seen_late, "the turn reaches the operator a light time late");
+    assert!(wrap180(g.sim.view_pose().heading as f64 - p0.heading as f64).abs() > 45.0, "the rover turned");
+    assert!(off_axis(&g, rover_way(&g)) < 1e-6, "the camera turned with the rover: {} off", off_axis(&g, rover_way(&g)));
+    if overview_ready(&g) {
+        for node in crate::orbiter::ORBITERS {
+            g.look_through(node);
+            assert_eq!(g.cam.el, -90.0, "{:?} starts looking straight down", node);
+            assert!(camera_key(&mut g, Key::Char('g'), Mods::NONE));
+            let v = orbiter_velocity(&g, node, g.view_time());
+            assert!(off_axis(&g, v) < 0.01, "{:?}: from the nadir to the way it flies: {} off", node, off_axis(&g, v));
+            assert_eq!(g.cam.roll, 0.0, "the horizon level");
+        }
+        // MPO's elliptic orbit climbs and sinks: the camera follows its velocity, not the horizontal
+        let t0 = g.view_time();
+        let climb = |v: V3| v.z.atan2(v.x.hypot(v.y)) / DEG;
+        let c0 = climb(orbiter_velocity(&g, Node::Mpo, t0));
+        play(&mut g, 900.0);
+        let v = orbiter_velocity(&g, Node::Mpo, g.view_time());
+        assert!((climb(v) - c0).abs() > 0.05, "the climb changes: {} then {}", c0, climb(v));
+        assert!(off_axis(&g, v) < 0.01 && (g.cam.el - climb(v)).abs() < 0.01, "MPO's camera climbs with it: {} against {}", g.cam.el, climb(v));
+        // the rover's camera still looks forward when the operator turns back to it
+        g.look_through(Node::Rover);
+        play(&mut g, 0.5);
+        assert!(g.cam.forward.is_some() && off_axis(&g, rover_way(&g)) < 1e-6);
+    }
+}
+
 /// A moment of the relays in the dates list starts five minutes before its event as the operator sees it: five minutes
 /// into the game LMO shows the moment it comes closest to MPO.
 #[test]
@@ -431,4 +514,84 @@ fn the_closest_meeting_of_the_orbiters_from_the_dates_list_comes_five_minutes_in
     let now = g.view_time();
     let closest = (-120..=120).map(|k| now + k as f64).min_by(|a, b| apart(*a).total_cmp(&apart(*b))).unwrap();
     assert!((closest - now).abs() < 30.0 && apart(now) < 2960.0, "LMO shows {:.0} s from the meeting, {:.0} km apart", now - closest, apart(now));
+}
+
+/// The mean level of the pixels of the picture on show that `keep` takes (by their depth), and how many there are.
+fn picture_mean(g: &Game, keep: impl Fn(f32) -> bool) -> (f64, usize) {
+    let img = g.picture.as_ref().unwrap();
+    let ks: Vec<usize> = (0..img.depth.len()).filter(|&k| keep(img.depth[k])).collect();
+    let sum: f64 = ks.iter().map(|&k| img.rgb[3 * k..3 * k + 3].iter().map(|&v| v as f64).sum::<f64>()).sum();
+    (sum / (3 * ks.len()).max(1) as f64, ks.len())
+}
+
+/// The mean level of the pixels of space just over the limb (up to 6 rows above the ground) in the picture on show, and
+/// how many there are.
+fn limb_band(g: &Game) -> (f64, usize) {
+    let img = g.picture.as_ref().unwrap();
+    let ks: Vec<usize> = (0..img.depth.len()).filter(|&k| img.depth[k].is_infinite() && (1..=6).any(|d| img.depth.get(k + d * img.w).is_some_and(|z| z.is_finite()))).collect();
+    let sum: f64 = ks.iter().map(|&k| img.rgb[3 * k..3 * k + 3].iter().map(|&v| v as f64).sum::<f64>()).sum();
+    (sum / (3 * ks.len()).max(1) as f64, ks.len())
+}
+
+/// The setting without the air (only with `--allow-params-edit`): the daytime sky of the rover is as dark as space and the
+/// limb of Mars seen from LMO and MPO has no glow; the weather of the game is the same, and without the editing mode the
+/// setting does nothing.
+#[test]
+fn without_the_air_the_rover_sees_a_dark_sky_by_day_and_the_orbiters_no_glow_over_the_limb() {
+    let Some(mut g) = gale_game(morning()) else { return };
+    let air = Prefs { radio: 0.0, ..prefs() };
+    let clear = Prefs { params_edit: true, no_atmosphere: true, ..air.clone() };
+    let locked = Prefs { params_edit: false, ..clear.clone() };
+    assert!(clear.no_air() && !locked.no_air() && !air.no_air());
+    g.cam.mode = CamMode::Visible;
+    g.cam.el = 70.0;
+    let sky = |g: &mut Game, p: &Prefs| {
+        assert!(g.render_camera(p));
+        let env = &g.cond.as_ref().unwrap().cond.env;
+        let img = g.picture.as_ref().unwrap();
+        let stars = (0..img.depth.len()).filter(|&k| img.depth[k].is_infinite() && img.rgb[3 * k..3 * k + 3].iter().any(|&v| v > 60)).count();
+        (picture_mean(g, f32::is_infinite).0, env.tau, env.clouds.cover, stars)
+    };
+    let (with_air, tau, cover, _) = sky(&mut g, &air);
+    let (without, tau2, cover2, _) = sky(&mut g, &clear);
+    let (forced_off, ..) = sky(&mut g, &locked);
+    // exposed for the sky (two exposures), the stars show in the black sky by day as they do at night
+    g.cam.two_exposures = true;
+    let (.., stars) = sky(&mut g, &clear);
+    g.cam.two_exposures = false;
+    eprintln!("rover sky: {} with the air, {} without, {} without the editing mode; {} pixels of stars without the air", with_air, without, forced_off, stars);
+    // (the planets alone, without the catalogue's stars, are some 40 pixels)
+    assert!(stars >= 200, "the stars by day: {} pixels", stars);
+    assert!(with_air > 40.0 && without < 3.0, "the daytime sky {} with the air, {} without", with_air, without);
+    assert!((forced_off - with_air).abs() < 0.05 * with_air, "without the editing mode the air stays: {} against {}", forced_off, with_air);
+    assert_eq!((tau, cover), (tau2, cover2), "the weather of the game is the same");
+    if !overview_ready(&g) {
+        return;
+    }
+    for n in crate::orbiter::ORBITERS {
+        g.look_through(n);
+        g.cam.mode = CamMode::Visible;
+        assert!(g.render_camera(&air), "{:?} draws", n);
+        let fix = *g.orbiter_fix().expect("where it is");
+        // the limb a degree under the middle of the picture, towards the Sun
+        let dip = (crate::astro::MARS_A / fix.pos.norm() / 1000.0).acos() / DEG;
+        let e = crate::astro::enu(fix.lon, fix.lat);
+        g.cam.az = fix.sun.dot(e.e).atan2(fix.sun.dot(e.n)) / DEG;
+        g.cam.el = -dip + 1.0;
+        g.cam.fov = 20.0;
+        let glow = |g: &mut Game, p: &Prefs| {
+            assert!(g.render_camera(p));
+            let (space, k) = limb_band(g);
+            let (ground, _) = picture_mean(g, f32::is_finite);
+            (space, ground, k)
+        };
+        let (with_air, ground, k) = glow(&mut g, &air);
+        let (without, ground2, _) = glow(&mut g, &clear);
+        let (forced_off, ..) = glow(&mut g, &locked);
+        eprintln!("{:?} over the limb: {} with the air, {} without, {} without the editing mode; ground {} {}; {} pixels of space", n, with_air, without, forced_off, ground, ground2, k);
+        assert!(k > 300, "{:?}: space over the limb is in the picture", n);
+        assert!(without < 0.5 * with_air, "{:?}: the glow over the limb is gone: {} against {}", n, without, with_air);
+        assert!((forced_off - with_air).abs() < 0.05 * with_air, "{:?}: without the editing mode the air stays", n);
+        assert!((ground - ground2).abs() > 1.0, "{:?}: the haze over the ground is gone: {} against {}", n, ground2, ground);
+    }
 }

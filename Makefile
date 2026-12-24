@@ -28,9 +28,10 @@ selftest: release
 
 # Everything the game needs, from a fresh clone: downloads the planetary data (about 72 GB, 66 GB of it what the game cannot do well
 # without) into ./data (or $MARS_DATA) and stores every raster image as JPEG XL (lossy for the pictures, lossless for the measurements;
-# the original is deleted once its set is proven to give it back), which needs the game; then makes the maps of the bodies when they
-# are not there (as make bodies), downloads the 5 m CTX tiles of the 89 places of the New game list (81 tiles, about 1.8 GB each to
-# download, 0.3 GB each kept) and ends with check-data. Run it again at any time: it only fetches and makes what is missing.
+# the original is deleted once its set is proven to give it back), which needs the game; then makes the maps of the bodies that are
+# missing, incomplete or out of date (make_bodies.py --repair), downloads the 5 m CTX tiles of the 89 places of the New game list (81
+# tiles, about 1.8 GB each to download, 0.3 GB each kept) and ends with check-data --all, which fails it when anything is still
+# missing. Run it again at any time: it only fetches and makes what is missing.
 # make data ARGS="--list" shows what is there and what is missing; ARGS="--data DIR" picks the folder; ARGS="--no-convert" keeps the
 # rasters as they are downloaded; ARGS="dem sky" fetches only those files (without the maps and the tiles).
 data: release
@@ -51,9 +52,9 @@ convert: release
 check-data: release
 	./$(BINARY) check-data $(ARGS)
 
-# Whether the data is all there and sound: check-data --all (every file, the maps of the bodies, the 5 m tiles of every place of
-# the New game list) and --verify (every chunk of every 5 m tile on this computer decoded). Fails on anything missing or damaged
-# and says how to get it again.
+# Whether the data is all there and sound: check-data --all (every file, every map of the bodies that bodies.json names, every
+# sky survey tile that comes with the data, the 5 m tiles of every place of the New game list) and --verify (every chunk of every
+# 5 m tile on this computer decoded; nothing else is decoded). Fails on anything missing or damaged and says how to get it again.
 data-validation: release
 	./$(BINARY) check-data --all --verify
 

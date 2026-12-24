@@ -54,9 +54,9 @@ fn seg_name(hash: u64) -> String {
 /// The manual slots are 1..=MAX_SLOT. Slot 0 is the one autosave of the versions before every game had its own: it is
 /// still listed and loaded, never written.
 pub const MAX_SLOT: u32 = 20;
-/// The autosaves, one per game (`auto_slot`): the most recent games keep theirs.
+/// The autosaves, one per game (`auto_slot`): slots AUTO_FIRST and up, as many as there are games (no game ever takes
+/// another's).
 pub const AUTO_FIRST: u32 = 101;
-pub const AUTO_LAST: u32 = 199;
 
 /// Whether a slot is one that the player saves into (1..=MAX_SLOT).
 pub fn is_manual(slot: u32) -> bool {
@@ -65,7 +65,21 @@ pub fn is_manual(slot: u32) -> bool {
 
 /// Whether a slot holds an autosave: the old shared one (0) or that of a game.
 pub fn is_auto(slot: u32) -> bool {
-    slot == 0 || (AUTO_FIRST..=AUTO_LAST).contains(&slot)
+    slot == 0 || slot >= AUTO_FIRST
+}
+
+/// The slots that have a folder in the saves folder (`slot_dir`), manual or autosave, by number.
+fn slot_numbers(root: &Path) -> Vec<u32> {
+    let mut out: Vec<u32> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.strip_prefix("slot")?.parse::<u32>().ok())
+        .filter(|&n| (is_manual(n) || is_auto(n)) && slot_dir(root, n).is_dir())
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 const REASONS: [&str; 6] = ["SOLAR CONJUNCTION", "EARTH BELOW HORIZON, NO RELAY IN VIEW", "TERRAIN MASKS EARTH, NO RELAY IN VIEW", "NO SIGNAL", "EARTH TOO LOW, NO RELAY IN VIEW", crate::comms::BLINDED_REASON];
 
@@ -1437,7 +1451,7 @@ impl Snapshot {
         use rayon::prelude::*;
         let Snapshot { mut state, have, root, slot, label, game } = self;
         if !is_manual(slot) && !is_auto(slot) {
-            return Err(format!("slot {} does not exist (0..{}, {}..{})", slot, MAX_SLOT, AUTO_FIRST, AUTO_LAST));
+            return Err(format!("slot {} does not exist (0..{}, {} and up)", slot, MAX_SLOT, AUTO_FIRST));
         }
         let dir = slot_dir(&root, slot);
         std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
@@ -1566,7 +1580,7 @@ fn write_block(root: &Path, dir: &Path, hash: u64, raw: &[u8]) -> Result<u64, St
     if path.is_file() {
         return Ok(0);
     }
-    for slot in (0..=MAX_SLOT).chain(AUTO_FIRST..=AUTO_LAST) {
+    for slot in slot_numbers(root) {
         let other = slot_dir(root, slot).join(&name);
         if other != path && other.is_file() && std::fs::hard_link(&other, &path).is_ok() {
             return Ok(0);
@@ -1605,17 +1619,14 @@ fn read_block(dir: &Path, b: &SegRef) -> Res<Vec<Stamped<[f32; NCH]>>> {
     Ok(samples)
 }
 
-/// The autosave slot of the game named `game`: the one that holds it already, else a free one, else the one saved the
-/// longest ago (another game's: only the most recent games keep their autosave).
+/// The autosave slot of the game named `game`: the one that holds it already, else the first free one from AUTO_FIRST
+/// up (there is no last one: every game keeps its own autosave, another game's is never taken).
 pub fn auto_slot(root: &Path, game: &str) -> u32 {
     let autos: Vec<SlotInfo> = list_slots(root).into_iter().filter(|s| s.slot >= AUTO_FIRST).collect();
     if let Some(s) = autos.iter().find(|s| s.game == game) {
         return s.slot;
     }
-    if let Some(free) = (AUTO_FIRST..=AUTO_LAST).find(|n| !autos.iter().any(|s| s.slot == *n)) {
-        return free;
-    }
-    autos.iter().min_by(|a, b| a.saved.cmp(&b.saved)).map_or(AUTO_FIRST, |s| s.slot)
+    (AUTO_FIRST..=u32::MAX).find(|n| !autos.iter().any(|s| s.slot == *n)).unwrap_or(u32::MAX)
 }
 
 static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1757,10 +1768,10 @@ pub fn delete_slot(root: &Path, slot: u32) -> Result<(), String> {
     failed.map_or(Ok(()), Err)
 }
 
-/// The saved games: the manual slots and the autosaves (0 and AUTO_FIRST..=AUTO_LAST), by slot.
+/// The saved games: the manual slots and the autosaves (0 and AUTO_FIRST and up), by slot.
 pub fn list_slots(root: &Path) -> Vec<SlotInfo> {
     let mut out = Vec::new();
-    for slot in (0..=MAX_SLOT).chain(AUTO_FIRST..=AUTO_LAST) {
+    for slot in slot_numbers(root) {
         let dir = slot_dir(root, slot);
         if !dir.join("state.bin").exists() {
             continue;
@@ -1817,10 +1828,10 @@ mod tests {
         d
     }
 
-    /// A game finds its own autosave by its name; a new game takes a free autosave slot, and when all are taken the one
-    /// saved the longest ago. Manual saves and the old shared autosave (slot 0) are no game's autosave.
+    /// A game finds its own autosave by its name; a new game takes a free autosave slot, past the 99 of the older
+    /// versions too, and never another game's. Manual saves and the old shared autosave (slot 0) are no game's autosave.
     #[test]
-    fn every_game_has_its_own_autosave_slot_and_the_oldest_goes_when_all_are_taken() {
+    fn every_game_has_its_own_autosave_slot_and_none_is_ever_taken_by_another_game() {
         let dir = temp_dir("auto_slots");
         let put = |slot: u32, game: &str, saved: &str| {
             let d = slot_dir(&dir, slot);
@@ -1834,16 +1845,52 @@ mod tests {
         put(1, "b", "2026-12-02 10:00:00");
         assert_eq!((auto_slot(&dir, "a"), auto_slot(&dir, "b")), (AUTO_FIRST, AUTO_FIRST + 1));
         put(AUTO_FIRST + 1, "b", "2026-12-02 11:00:00");
-        for (k, slot) in (AUTO_FIRST + 2..=AUTO_LAST).enumerate() {
+        let last = AUTO_FIRST + 198;
+        for (k, slot) in (AUTO_FIRST + 2..=last).enumerate() {
             put(slot, &format!("g{}", k), &format!("2026-12-{:02} 1{}:00:00", 3 + k % 20, k % 10));
         }
         assert_eq!(auto_slot(&dir, "g5"), AUTO_FIRST + 7, "its own");
-        assert_eq!(auto_slot(&dir, "new"), AUTO_FIRST, "all taken: the one saved the longest ago");
+        assert_eq!(auto_slot(&dir, "g196"), last, "its own, past the old last slot 199");
+        assert_eq!(auto_slot(&dir, "new"), last + 1, "all taken: the next one, never the oldest game's");
+        std::fs::remove_dir_all(slot_dir(&dir, AUTO_FIRST + 50)).unwrap();
+        assert_eq!(auto_slot(&dir, "new"), AUTO_FIRST + 50, "a deleted autosave's slot is free again");
         let listed = list_slots(&dir);
-        assert_eq!(listed.len(), 2 + (AUTO_LAST - AUTO_FIRST + 1) as usize, "slots 0, 1 and every autosave");
-        assert_eq!(listed.iter().find(|s| s.slot == AUTO_LAST).map(|s| s.game.as_str()), Some(format!("g{}", AUTO_LAST - AUTO_FIRST - 2).as_str()));
+        assert_eq!(listed.len(), 2 + 198, "slots 0, 1 and every autosave");
+        assert_eq!(listed.iter().find(|s| s.slot == last).map(|s| s.game.as_str()), Some("g196"));
         assert!(is_manual(1) && is_manual(MAX_SLOT) && !is_manual(0) && !is_manual(AUTO_FIRST));
-        assert!(is_auto(0) && is_auto(AUTO_FIRST) && is_auto(AUTO_LAST) && !is_auto(MAX_SLOT + 1) && !is_auto(AUTO_LAST + 1));
+        assert!(is_auto(0) && is_auto(AUTO_FIRST) && is_auto(last + 1000) && !is_auto(MAX_SLOT + 1) && !is_auto(AUTO_FIRST - 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The autosaves of 100 and of 101 games written by the saves of the game: each game keeps its own, the first game's
+    /// still loads, and a game resumed from a manual save of it goes on in its own autosave, not in a new one.
+    #[test]
+    fn a_hundred_and_one_games_keep_their_own_autosaves() {
+        let Some(a) = astro() else { return };
+        let state = flat_sim(&a, 77.0, 0.0, unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0), Chaos::new(1.0, 3)).state();
+        let dir = temp_dir("hundred_games");
+        let name = |k: usize| format!("game {:03}", k);
+        let autos = || list_slots(&dir).into_iter().filter(|s| is_auto(s.slot)).map(|s| (s.slot, s.game)).collect::<Vec<_>>();
+        for k in 0..101 {
+            let slot = auto_slot(&dir, &name(k));
+            save_state_of(&state, &dir, slot, &name(k), &name(k)).unwrap();
+            if k == 99 || k == 100 {
+                let expect: Vec<(u32, String)> = (0..=k).map(|j| (AUTO_FIRST + j as u32, name(j))).collect();
+                assert_eq!(autos(), expect, "after {} games every one has its own autosave", k + 1);
+            }
+        }
+        let oldest = auto_slot(&dir, &name(0));
+        assert_eq!(oldest, AUTO_FIRST);
+        assert_eq!(load_slot(&dir, oldest).unwrap().odometer, state.odometer, "the first game still loads");
+        // the first game saved by hand, then resumed from that slot (the game of a slot is in its summary)
+        save_state_of(&state, &dir, 1, "by hand", &name(0)).unwrap();
+        let game = list_slots(&dir).into_iter().find(|s| s.slot == 1).map(|s| s.game).unwrap();
+        let mut later = state.clone();
+        later.odometer += 4321.0;
+        save_state_of(&later, &dir, auto_slot(&dir, &game), &game, &game).unwrap();
+        assert_eq!(autos().len(), 101, "no new autosave");
+        assert_eq!(load_slot(&dir, AUTO_FIRST).unwrap().odometer, later.odometer, "the resumed game is in its own autosave");
+        assert_eq!(load_slot(&dir, AUTO_FIRST + 1).unwrap().odometer, state.odometer, "the next game's is as it was");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

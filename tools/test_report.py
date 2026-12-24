@@ -8,8 +8,12 @@ prints a line that begins with SKIP or skipped and passes without checking anyth
 program runs cargo test, reads what the tests printed and reports the passes that did check something apart from the ones
 that were skipped for a missing prerequisite, and apart from the tests that are ignored (#[ignore]: they are not run).
 
-  --strict   exit with status 1 when any test was skipped: the gate for a computer that has the whole data set and the
-             tools (make test-real-data); without it a skip is reported but is not a failure (make test)
+  --strict   exit with status 1 when any test was skipped or filtered out: the gate for a computer that has the whole data
+             set and the tools (make test-real-data), which runs every test; without it a skip is reported but is not a
+             failure (make test)
+
+A test that ends early for a missing prerequisite has to say so with its SKIP line; one that finds its data there but
+damaged fails. A pass with no such line is counted as having run its checks.
   -j N       cargo's number of jobs (default 4)
 """
 import collections
@@ -64,12 +68,15 @@ def summary(passed, failed, ignored, filtered, skipped):
     return "\n".join(out)
 
 
-def exit_code(cargo_code, strict, skipped):
-    """What the program exits with: cargo's own failure first, then, with --strict, any skipped test."""
+def exit_code(cargo_code, strict, skipped, filtered=0):
+    """What the program exits with: cargo's own failure first, then, with --strict, any skipped or filtered-out test."""
     if cargo_code != 0:
         return cargo_code
     if strict and skipped:
         print("--strict: %d tests were skipped, so this is not the real-data gate that passed" % len(skipped), file=sys.stderr)
+        return 1
+    if strict and filtered:
+        print("--strict: %d tests were filtered out, so this is not the real-data gate that passed" % filtered, file=sys.stderr)
         return 1
     return 0
 
@@ -104,7 +111,7 @@ def main():
         code = p.wait()
     totals = read(lines)
     print(summary(*totals))
-    return exit_code(code, strict, totals[4])
+    return exit_code(code, strict, totals[4], totals[3])
 
 
 if __name__ == "__main__":

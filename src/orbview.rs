@@ -282,8 +282,10 @@ impl<'a> Ground<'a> {
         found.or_else(|| self.overview.and_then(|o| o.colour(lon, lat)).map(viking_albedo)).unwrap_or(DEFAULT_ALBEDO)
     }
 
-    /// The brightness (0..1, as the map layers show it) of the daytime or the night-time infrared mosaic, 0 without data.
-    fn infrared(&self, src: Src, night: bool, lon: f64, lat: f64) -> f32 {
+    /// The brightness (0..1, as the map layers show it) of the daytime or the night-time infrared mosaic for a pixel `fp_m`
+    /// wide, 0 without data: from the finest of its own sources that has data there for pixels of that size (the windows of
+    /// the rover's ground and of the place looked at, then the whole-planet map), whatever the relief is made from.
+    fn infrared(&self, fp_m: f64, night: bool, lon: f64, lat: f64) -> f32 {
         let pick = |r: &Region, near: bool| -> Option<f32> {
             let l = match (night, near) {
                 (true, true) => r.night_near.as_ref(),
@@ -291,14 +293,14 @@ impl<'a> Ground<'a> {
                 (false, true) => r.day_near.as_ref(),
                 (false, false) => r.day_far.as_ref(),
             }?;
-            Some(l.sample(0, lon, lat)).filter(|v| v.is_finite())
+            Some(l.sample(0, lon, lat)).filter(|v| v.is_finite() && l.contains(lon, lat))
         };
-        let v = match src {
-            Src::Near(r) => pick(r, true),
-            Src::Far(r) => pick(r, false),
-            _ => None,
-        }
-        .or_else(|| self.overview.and_then(|o| o.infrared(night, lon, lat)));
+        let regions = || self.regions.iter().copied().chain(self.terrain.map(|t| &t.gen.region));
+        let v = (fp_m <= 600.0)
+            .then(|| regions().find_map(|r| pick(r, true)))
+            .flatten()
+            .or_else(|| (fp_m <= 2500.0).then(|| regions().find_map(|r| pick(r, false))).flatten())
+            .or_else(|| self.overview.and_then(|o| o.infrared(night, lon, lat)));
         v.map_or(0.0, |v| ((v - 30.0) / 205.0).clamp(0.0, 1.0).powf(0.9))
     }
 
@@ -333,18 +335,34 @@ impl<'a> Ground<'a> {
         if fp_m > GEN_FP_M {
             return None;
         }
-        let gen = *self.gens.iter().find(|g| within_near(g, lon, lat))?;
+        // the rover's own ground model first, so that every camera shows its ground alike
+        let gen = self.terrain.map(|t| &*t.gen).into_iter().chain(self.gens.iter().copied()).find(|g| within_near(g, lon, lat))?;
         let sm = sm.get_or_insert_with(|| gen.ctx.sampler());
         let (x, y) = gen.world.to_xy(lon, lat);
         let cell = fp_m.max(0.05);
         let c = gen.cell(x, y, cell, sm);
+        let shade = gen.detail(x, y, cell, cell, 0.0, sm).shade;
         // the slope over the size of the pixel, turned from the grid of the model to east and north
         let d = cell.max(0.1);
         let hx = (gen.cell(x + d, y, cell, sm).h - gen.cell(x - d, y, cell, sm).h) as f64 / (2.0 * d);
         let hy = (gen.cell(x, y + d, cell, sm).h - gen.cell(x, y - d, cell, sm).h) as f64 / (2.0 * d);
         let (s, k) = gen.world.convergence(x, y).sin_cos();
         let (ge, gn) = (-hx * k - hy * s, hx * s - hy * k);
-        Some(Close { alb: c.rgb.map(dec_albedo), ti: c.ti as f32 * 4.0, n: V3::new(ge, gn, 1.0).unit() })
+        Some(Close { alb: c.rgb.map(|v| dec_albedo(v) * shade), ti: c.ti as f32 * 4.0, n: V3::new(ge, gn, 1.0).unit() })
+    }
+
+    /// What a pixel `fp_m` wide shows of the rover's 3D ground at a hit (normal `n` east, north, up) beyond its cells there: a
+    /// factor of the brightness and the normal with the relief that the cells leave out, as the rover's camera draws them
+    /// (`Generator::detail`).
+    fn terrain_detail(t: &'a Terrain, lon: f64, lat: f64, fp_m: f64, n: V3, sm: &mut Option<Sampler<'a>>) -> (f32, V3) {
+        let (x, y) = t.gen.world.to_xy(lon, lat);
+        let Some(cell) = t.levels.iter().find(|l| l.covers(x, y)).map(|l| l.cell) else { return (1.0, n) };
+        let sm = sm.get_or_insert_with(|| t.gen.ctx.sampler());
+        let nz = n.z.max(1e-3);
+        let sub = t.gen.detail(x, y, cell, fp_m, n.x.hypot(n.y) / nz, sm);
+        let (s, k) = t.gen.world.convergence(x, y).sin_cos();
+        let (ge, gn) = (-sub.gx * k - sub.gy * s, sub.gx * s - sub.gy * k);
+        (sub.shade, V3::new(n.x / nz + ge, n.y / nz + gn, 1.0).unit())
     }
 }
 
@@ -618,7 +636,10 @@ impl<'a> OrbitScene<'a> {
             l[c] = alb[c] / std::f32::consts::PI * (direct as f32 * sun_col[c] + diffuse as f32 * sky_col[c]);
         }
         // the air between the ground and space: it dims the ground the more the more slanting the view, and glows where the Sun
-        // lights it
+        // lights it (none in a view without air, `SkyModel::without_air`)
+        if self.sky.clear {
+            return l;
+        }
         let mu_v = (-d.dot(g.up)).max(0.05);
         let t_dust = (-tau * look.dust * 0.6 / mu_v).exp() as f32;
         let t_gas = (-GAS_TAU * look.gas as f64 / mu_v).exp() as f32;
@@ -704,7 +725,7 @@ impl<'a> OrbitScene<'a> {
         };
         let w = self.weather.at(g.lon, g.lat);
         let u = (self.fix.pos + d * g.t_km).unit();
-        let dens = self.cloud_density(u, w[1]);
+        let dens = if self.sky.clear { 0.0 } else { self.cloud_density(u, w[1]) };
         let e = 1.0 - (-(w[2] * dens) as f64 * 0.5).exp() as f32;
         lerp(t, 175.0, e).max(self.thermal.t_frost)
     }
@@ -739,11 +760,17 @@ impl<'a> OrbitScene<'a> {
                 }
                 None => {
                     let mut alb0 = self.ground.albedo(src, g.lon, g.lat);
-                    // a close look past the windows of the ground models: the 5 m imagery where its tile is here
-                    if !matches!(src, Src::Terrain(_)) {
-                        if let Some(d) = self.ground.imagery_detail(g.lon, g.lat, g.fp_m, sm) {
-                            alb0 = alb0.map(|a| a * d);
-                        }
+                    if let Src::Terrain(t) = src {
+                        // the rover's 3D ground: its cells, and what a pixel finer than them shows (the 5 m imagery and
+                        // the detail below it), as the rover's camera has it
+                        let (shade, n) = Ground::terrain_detail(t, g.lon, g.lat, g.fp_m, V3::new(g.n_local[0] as f64, g.n_local[1] as f64, g.n_local[2] as f64), sm);
+                        let e = enu(g.lon, g.lat);
+                        g.n_local = [n.x as f32, n.y as f32, n.z as f32];
+                        g.n_bf = (e.e * n.x + e.n * n.y + e.u * n.z).unit();
+                        alb0 = alb0.map(|a| a * shade);
+                    } else if let Some(d) = self.ground.imagery_detail(g.lon, g.lat, g.fp_m, sm) {
+                        // a close look past the windows of the ground models: the 5 m imagery where its tile is here
+                        alb0 = alb0.map(|a| a * d);
                     }
                     (alb0, Ground::inertia(src, g.lon, g.lat, alb0))
                 }
@@ -754,7 +781,7 @@ impl<'a> OrbitScene<'a> {
             let depth = (g.t_km * 1000.0) as f32;
             let v = match mode {
                 CamMode::Thermal => [temp, 0.0, 0.0],
-                CamMode::ThermalTriple => [temp, self.ground.infrared(src, false, g.lon, g.lat), self.ground.infrared(src, true, g.lon, g.lat)],
+                CamMode::ThermalTriple => [temp, self.ground.infrared(g.fp_m, false, g.lon, g.lat), self.ground.infrared(g.fp_m, true, g.lon, g.lat)],
                 CamMode::Radar => {
                     let cos_i = (-g.n_bf.dot(d)).max(0.02) as f32;
                     let rock = ((ti - 300.0) / 400.0).clamp(0.0, 1.0) * 0.6;
@@ -771,8 +798,8 @@ impl<'a> OrbitScene<'a> {
             return Px { v, ground: true, trans: 0.0, depth, seen, h: g.h_m as f32, n: g.n_local, lit };
         }
         let (glow, trans, tau) = match c.limb {
-            Some((z, lon, lat, up)) => self.limb_glow(z, lon, lat, up, look),
-            None => ([0.0; 3], 1.0, 0.0),
+            Some((z, lon, lat, up)) if !self.sky.clear => self.limb_glow(z, lon, lat, up, look),
+            _ => ([0.0; 3], 1.0, 0.0),
         };
         let v = match mode {
             // cold space, and the air over the limb a little warmer
@@ -1271,6 +1298,100 @@ mod tests {
     const FLAT: Ground = Ground { overview: None, regions: Vec::new(), terrain: None, gens: Vec::new() };
 
     #[test]
+    fn the_infrared_mosaics_of_a_place_stay_in_a_close_look_wherever_the_relief_comes_from() {
+        let themis = |lon: f64, lat: f64| {
+            let mut region = Region::flat(lon, lat, 0.0);
+            region.day_near = Some(Region::flat(lon, lat, 220.0).dem_near);
+            region.night_near = Some(Region::flat(lon, lat, 180.0).dem_near);
+            region
+        };
+        let n = crate::overview::NX * crate::overview::NY;
+        let overview = Overview::from_parts(vec![0; n], None, Some(vec![40; n]), Some(vec![50; n]));
+        let (day, night) = (((220.0f32 - 30.0) / 205.0).powf(0.9), ((180.0f32 - 30.0) / 205.0).powf(0.9));
+        let (day_far, night_far) = (((40.0f32 - 30.0) / 205.0).powf(0.9), ((50.0f32 - 30.0) / 205.0).powf(0.9));
+        // near the rover, its own window holds the mosaics; elsewhere the window of the place looked at
+        let mut rover = Terrain::from_fn(1.0, 1.0, |_, _| 0.0);
+        rover.gen = std::sync::Arc::new(Generator::new(crate::terrain::World::new(1.0, 1.0), themis(1.0, 1.0), rover.gen.ctx.clone(), Chaos::deterministic()));
+        let patch = themis(30.0, -5.0);
+        for overview in [Some(&overview), None] {
+            let ground = Ground { overview, regions: vec![&patch], terrain: Some(&rover), gens: vec![&rover.gen] };
+            for (lon, lat) in [(1.0, 1.0), (30.0, -5.0)] {
+                // across the size of pixel at which the relief turns to the rover's 3D ground and back
+                for fp in [26.0, 24.0, 26.0, 2.0, 400.0] {
+                    let near_rover = matches!(ground.pick(lon, lat, fp), Src::Terrain(_));
+                    assert_eq!(near_rover, fp < 25.0 && lon == 1.0);
+                    assert!((ground.infrared(fp, false, lon, lat) - day).abs() < 1e-4, "{} m at {} {}", fp, lon, lat);
+                    assert!((ground.infrared(fp, true, lon, lat) - night).abs() < 1e-4, "{} m at {} {}", fp, lon, lat);
+                }
+            }
+            // farther than the windows: the planet's map, or nothing without it
+            let (d, n) = if overview.is_some() { (day_far, night_far) } else { (0.0, 0.0) };
+            for fp in [24.0, 26.0, 3000.0] {
+                assert!((ground.infrared(fp, false, 60.0, 20.0) - d).abs() < 1e-4 && (ground.infrared(fp, true, 60.0, 20.0) - n).abs() < 1e-4);
+            }
+        }
+        // pixels too coarse for the regional mosaics take the planet's map
+        let ground = Ground { overview: Some(&overview), regions: vec![&patch], terrain: Some(&rover), gens: vec![&rover.gen] };
+        assert!((ground.infrared(3000.0, false, 30.0, -5.0) - day_far).abs() < 1e-4);
+    }
+
+    /// A picture straight down from `alt_km` over the place 20 km north of the rover of `terrain`, `fp` m a pixel `w` wide.
+    fn look_down(terrain: &Terrain, alt_km: f64, fp: f64, w: usize) -> Image {
+        let (lon, lat) = terrain.gen.world.to_lonlat(0.0, 20_000.0);
+        let fix = fix_at(lon, lat, alt_km);
+        let e = enu(lon, lat);
+        let sky = crate::sky::tests::model(60.0, 0.0);
+        let sun = (e.u * 0.8 + e.e * 0.6).unit();
+        let weather = Weather { unix: 0.0, sun_bf: sun, ls_deg: 90.0, sun_au: 1.52, cells: vec![[0.0; 4]; WNX * WNY], mean_tau: 0.0 };
+        let thermal = ThermalTable::new(90.0, 1.52, 0.0);
+        let scene = OrbitScene {
+            fix: &Fix { sun, ..fix },
+            enu: e,
+            sky: &sky,
+            stars: None,
+            milky: None,
+            bodies: None,
+            crafts: Vec::new(),
+            ground: Ground { overview: None, regions: vec![&terrain.gen.region], terrain: Some(terrain), gens: vec![&terrain.gen] },
+            weather: &weather,
+            thermal: &thermal,
+            seed: 7,
+        };
+        let cam = OrbitCam { yaw: 0.0, pitch: -90.0 * DEG, fov: w as f64 * fp / (alt_km * 1000.0), roll: 0.0 };
+        let h = w * 336 / 640;
+        render(&scene, &cam, &Settings { w, h, mode: CamMode::Visible, gain: 1.0, frame: 1, speckle: 0.0, max_range: 0.0, two_exposures: false })
+    }
+
+    #[test]
+    fn an_orbiter_close_look_at_the_rover_s_ground_shows_the_5_m_imagery_on_both_sides_of_25_m() {
+        if !crate::jxl::tools_available() {
+            eprintln!("SKIP: cjxl/djxl missing");
+            return;
+        }
+        // stripes 10 m wide for pixels of a few metres, 100 m wide for pixels of 25 m, and the same stripes shifted
+        let stripes = |period: usize, shift: usize| move |x: usize| if ((x + shift) / period) % 2 == 0 { 60 } else { 200 };
+        for (period, fps) in [(2, vec![2.5, 0.8]), (20, vec![26.0, 24.0, 26.0])] {
+            let (a, a_dir) = crate::render::tests::striped_ground("orbit_ctx_a", &[20_000.0], &stripes(period, 0));
+            let (b, b_dir) = crate::render::tests::striped_ground("orbit_ctx_b", &[20_000.0], &stripes(period, period));
+            // the low orbiter and the high one, pictures 640 and 2048 pixels wide
+            for (alt_km, w) in [(250.0, 640), (400.0, 2048), (400.0, 640)] {
+                for &fp in &fps {
+                    let t0 = std::time::Instant::now();
+                    let (pa, pb) = (look_down(&a, alt_km, fp, w), look_down(&b, alt_km, fp, w));
+                    let row = |p: &Image| (0..w).map(|i| p.rgb[(p.h / 2 * w + i) * 3 + 1] as f32).collect::<Vec<f32>>();
+                    let (ra, rb) = (row(&pa), row(&pb));
+                    let mean = ra.iter().sum::<f32>() / w as f32;
+                    let apart = ra.iter().zip(&rb).map(|(p, q)| (p - q).abs()).sum::<f32>() / w as f32;
+                    eprintln!("{} km, {} m pixels, {} wide: pictures {} apart about {} ({:?} for two)", alt_km, fp, w, apart, mean, t0.elapsed());
+                    assert!(mean > 10.0 && apart > 0.15 * mean, "{} km, {} m pixels, {} wide: the imagery is lost ({} apart about {})", alt_km, fp, w, apart, mean);
+                }
+            }
+            std::fs::remove_dir_all(a_dir).ok();
+            std::fs::remove_dir_all(b_dir).ok();
+        }
+    }
+
+    #[test]
     fn the_other_orbiter_is_in_view_lit_or_not_unless_mars_is_between_and_the_rover_while_the_orbiter_is_above_its_horizon() {
         let me = fix_at(0.0, 0.0, 400.0);
         let e = enu(0.0, 0.0);
@@ -1414,11 +1535,13 @@ mod tests {
 
     fn real() -> Option<Real> {
         let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data");
-        let Ok(overview) = Overview::load(&crate::overview::path(&data)) else {
+        let file = crate::overview::path(&data);
+        if !file.exists() {
             eprintln!("SKIP: the global map cache is not on this computer");
             return None;
-        };
-        let assets = Assets::open(&data).ok()?;
+        }
+        let overview = Overview::load(&file).unwrap_or_else(|e| panic!("the global map cache {} does not open: {}", file.display(), e));
+        let assets = crate::session::test_assets(&data)?;
         Some(Real { assets, overview })
     }
 

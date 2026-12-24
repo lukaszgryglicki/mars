@@ -1158,6 +1158,8 @@ struct TileMeta {
     h: usize,
     /// Whether the tile has its quarter-size copy (`M4_DONE`).
     m4: bool,
+    /// When the mark of that copy was written: another program that makes the copy (or makes it again) changes it.
+    m4_at: Option<std::time::SystemTime>,
 }
 
 const OV_KEY: u16 = u16::MAX;
@@ -1174,7 +1176,7 @@ const FRESH_FORGET_M: f64 = 2_000.0;
 /// A tile that is ready is taken in by the running game when the rover is within this distance of it; one that is
 /// farther away cannot change the ground the rover sees or drives on, and waits until the rover is near (a tile that
 /// something else finished, such as a download of presets running beside the game, is no reason to build the ground again).
-const TAKE_IN_RANGE_M: f64 = 30_000.0;
+pub const TAKE_IN_RANGE_M: f64 = 30_000.0;
 
 /// A tile that the running game took in after it began, and where the rover was then.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1506,11 +1508,19 @@ impl CtxStore {
     }
 
     /// Makes the samplers look again at the tiles that were found missing and have appeared since without this
-    /// program making them (another program imported them): the store notices its own imports by itself.
+    /// program making them (another program imported them), and at the tiles whose quarter-size copy another program has
+    /// made (or made again) since they were looked at (`ctx-fetch` gives one to an old tile): the store notices its own
+    /// imports and copies by itself.
     pub fn notice_arrivals(&self) {
         let seen: Vec<TileId> = self.missing.lock().map(|m| m.iter().copied().collect()).unwrap_or_default();
         for t in seen {
             if self.tile_dir(t).join("ov.jxl").is_file() {
+                self.forget(t);
+            }
+        }
+        let known: Vec<(TileId, Option<std::time::SystemTime>)> = self.meta.lock().map(|m| m.iter().filter_map(|(t, v)| v.map(|v| (*t, v.m4_at))).collect()).unwrap_or_default();
+        for (t, at) in known {
+            if m4_stamp(&self.tile_dir(t)) != at {
                 self.forget(t);
             }
         }
@@ -2042,6 +2052,7 @@ impl CtxStore {
                 w: (nc as usize - 1) * CHUNK + last.w,
                 h: (nr as usize - 1) * CHUNK + last.h,
                 m4: self.tile_dir(t).join(M4_DONE).is_file(),
+                m4_at: m4_stamp(&self.tile_dir(t)),
             })
         } else {
             None
@@ -2092,6 +2103,11 @@ impl CtxStore {
     }
 }
 
+/// When the mark of the quarter-size copy of the tile in `dir` was written; None without one.
+fn m4_stamp(dir: &Path) -> Option<std::time::SystemTime> {
+    fs::metadata(dir.join(M4_DONE)).ok().filter(|m| m.is_file()).and_then(|m| m.modified().ok())
+}
+
 /// Where a position lies in its tile: the fractions of the tile from its west edge and from its north edge. A tile owns its
 /// south edge as well (a latitude that is a multiple of 4 degrees belongs to the tile that begins at it, as its last row),
 /// so the fraction from the north reaches 1; the east edge belongs to the next tile.
@@ -2131,6 +2147,17 @@ pub struct Sampler<'a> {
     tile: Option<(TileId, bool, Option<TileMeta>, (u64, u64))>,
     /// The chunk used last (None when it could not be decoded) and the store's epoch and recoveries when it was loaded.
     chunk: Option<((TileId, u16, u16), Option<Arc<Chunk>>, (u64, u64))>,
+    /// The chunk used before it: a picture that reads the imagery at two sizes (its pixels and the overview) alternates
+    /// between two chunks, which then need not be looked up in the store (shared by every thread) each time.
+    spare: Option<((TileId, u16, u16), Option<Arc<Chunk>>, (u64, u64))>,
+}
+
+/// Which pixels a sampler reads: the tile's own, its quarter-size copy, or that copy made of the tile's own pixels.
+#[derive(Clone, Copy, PartialEq)]
+enum Level {
+    Tile,
+    Quarter,
+    QuarterOfTile,
 }
 
 /// The store a sampler reads from: borrowed for short-lived (per-thread) use, shared for samplers kept in long-lived objects.
@@ -2151,22 +2178,22 @@ impl std::ops::Deref for StoreRef<'_> {
 
 impl CtxStore {
     pub fn sampler(&self) -> Sampler<'_> {
-        Sampler { store: StoreRef::Borrowed(self), set: None, tile: None, chunk: None }
+        Sampler { store: StoreRef::Borrowed(self), set: None, tile: None, chunk: None, spare: None }
     }
 
     /// A sampler that keeps the store alive itself.
     pub fn sampler_shared(self: &Arc<Self>) -> Sampler<'static> {
-        Sampler { store: StoreRef::Shared(self.clone()), set: None, tile: None, chunk: None }
+        Sampler { store: StoreRef::Shared(self.clone()), set: None, tile: None, chunk: None, spare: None }
     }
 
     /// A sampler that reads the tiles of `set` only: a tile that has arrived since is not there for it.
     pub fn sampler_in(&self, set: &Arc<TileSet>) -> Sampler<'_> {
-        Sampler { store: StoreRef::Borrowed(self), set: Some(set.clone()), tile: None, chunk: None }
+        Sampler { store: StoreRef::Borrowed(self), set: Some(set.clone()), tile: None, chunk: None, spare: None }
     }
 
     /// `sampler_in` that keeps the store alive itself.
     pub fn sampler_shared_in(self: &Arc<Self>, set: &Arc<TileSet>) -> Sampler<'static> {
-        Sampler { store: StoreRef::Shared(self.clone()), set: Some(set.clone()), tile: None, chunk: None }
+        Sampler { store: StoreRef::Shared(self.clone()), set: Some(set.clone()), tile: None, chunk: None, spare: None }
     }
 }
 
@@ -2198,7 +2225,10 @@ impl Sampler<'_> {
     fn chunk_of(&mut self, t: TileId, r: u16, c: u16) -> Option<&Arc<Chunk>> {
         let (k, epoch) = ((t, r, c), self.gained());
         if !matches!(&self.chunk, Some((ck, _, at)) if *ck == k && *at == epoch) {
-            self.chunk = Some((k, self.store.load(t, r, c), epoch));
+            std::mem::swap(&mut self.chunk, &mut self.spare);
+            if !matches!(&self.chunk, Some((ck, _, at)) if *ck == k && *at == epoch) {
+                self.chunk = Some((k, self.store.load(t, r, c), epoch));
+            }
         }
         self.chunk.as_ref()?.1.as_ref()
     }
@@ -2209,7 +2239,8 @@ impl Sampler<'_> {
     }
 
     /// Brightness (3..255) at a position; bilinear at full resolution for footprints under 20 m (averaged over
-    /// the footprint), bilinear on the 80 m overview above that. None without data.
+    /// the footprint), bilinear on the 20 m quarter-size copy up to 80 m, on the 80 m overview above that. None without
+    /// data.
     pub fn sample(&mut self, lon: f64, lat: f64, footprint_m: f64) -> Option<f32> {
         let t = TileId::containing(lon, lat)?;
         let (ready, meta) = self.tile_state(t);
@@ -2218,20 +2249,50 @@ impl Sampler<'_> {
         }
         let (fx, fy) = tile_fractions(t, lon, lat)?;
         if footprint_m >= 20.0 {
-            // the quarter-size copy (20 m) for pixels finer than the overview's (80 m), where the tile has it
-            if let Some(m) = meta.filter(|m| m.m4 && footprint_m < OV_FACTOR as f64 * PIXEL_M) {
-                if let Some(v) = self.bilinear(t, m, M4_FACTOR, fx, fy, footprint_m) {
+            // the quarter-size copy (20 m) for pixels finer than the overview's (80 m); a tile made before the copies, or
+            // whose copy cannot be read, gives the same means of 4 x 4 of its own pixels until it has one
+            if let Some(m) = meta.filter(|_| footprint_m < OV_FACTOR as f64 * PIXEL_M) {
+                let (x4, y4) = (((fx * m.w as f64) as usize / M4_FACTOR).min(m.w.div_ceil(M4_FACTOR) - 1), ((fy * m.h as f64) as usize / M4_FACTOR).min(m.h.div_ceil(M4_FACTOR) - 1));
+                let level = if m.m4 && self.chunk_of(t, M4_BASE + (y4 / CHUNK) as u16, (x4 / CHUNK) as u16).is_some() { Level::Quarter } else { Level::QuarterOfTile };
+                if let Some(v) = self.bilinear(t, m, level, fx, fy, footprint_m) {
                     return Some(v);
                 }
             }
             return overview_value(self.chunk_of(t, OV_KEY, 0)?, fx, fy, meta);
         }
-        self.bilinear(t, meta?, 1, fx, fy, footprint_m)
+        self.bilinear(t, meta?, Level::Tile, fx, fy, footprint_m)
     }
 
-    /// Bilinear brightness at the tile fractions (`fx`, `fy`) of the tile (`factor` 1) or of its quarter-size copy
-    /// (`M4_FACTOR`), averaged over the footprint (up to 4 x 4 of its pixels); None without data.
-    fn bilinear(&mut self, t: TileId, meta: TileMeta, factor: usize, fx: f64, fy: f64, footprint_m: f64) -> Option<f32> {
+    /// The size (m) of the pixels of the imagery at a position, at its finest (that of its tile); None without data.
+    pub fn pixel_m(&mut self, lon: f64, lat: f64) -> Option<f64> {
+        let t = TileId::containing(lon, lat)?;
+        let (ready, meta) = self.tile_state(t);
+        let m = meta.filter(|_| ready)?;
+        Some(4.0 * M_PER_DEG / m.w.max(m.h).max(1) as f64)
+    }
+
+    /// A pixel of the quarter-size copy made from the tile's own chunks as `Quarter` makes it: the mean of the pixels with
+    /// data of its 4 x 4 pixels of the tile (they lie in one chunk).
+    fn quarter_pixel(&mut self, t: TileId, meta: TileMeta, x4: usize, y4: usize) -> Option<u8> {
+        let (x0, y0) = (x4 * M4_FACTOR, y4 * M4_FACTOR);
+        let ch = self.chunk_of(t, (y0 / CHUNK) as u16, (x0 / CHUNK) as u16)?;
+        let (mut sum, mut cnt) = (0u32, 0u32);
+        for y in y0..(y0 + M4_FACTOR).min(meta.h) {
+            for x in x0..(x0 + M4_FACTOR).min(meta.w) {
+                let v = *ch.data.get((y % CHUNK) * ch.w + (x % CHUNK))?;
+                if v != 0 {
+                    sum += v as u32;
+                    cnt += 1;
+                }
+            }
+        }
+        sum.checked_div(cnt).map(|v| v as u8).filter(|&v| v > 2)
+    }
+
+    /// Bilinear brightness at the tile fractions (`fx`, `fy`) of the tile or of its quarter-size copy (`level`),
+    /// averaged over the footprint (up to 4 x 4 of its pixels); None without data.
+    fn bilinear(&mut self, t: TileId, meta: TileMeta, level: Level, fx: f64, fy: f64, footprint_m: f64) -> Option<f32> {
+        let factor = if level == Level::Tile { 1 } else { M4_FACTOR };
         let (w, h) = (meta.w.div_ceil(factor), meta.h.div_ceil(factor));
         let (sx, sy) = (meta.w as f64 / factor as f64, meta.h as f64 / factor as f64);
         let base = if factor == 1 { 0 } else { M4_BASE };
@@ -2248,7 +2309,8 @@ impl Sampler<'_> {
                 let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
                 let mut vals = [(0.0f32, 0.0f32); 4];
                 for (i, (xx, yy, w)) in [(x0, y0, (1.0 - tx) * (1.0 - ty)), (x1, y0, tx * (1.0 - ty)), (x0, y1, (1.0 - tx) * ty), (x1, y1, tx * ty)].into_iter().enumerate() {
-                    if let Some(v) = self.pixel(t, (base + (yy / CHUNK) as u16, (xx / CHUNK) as u16), xx, yy) {
+                    let v = if level == Level::QuarterOfTile { self.quarter_pixel(t, meta, xx, yy) } else { self.pixel(t, (base + (yy / CHUNK) as u16, (xx / CHUNK) as u16), xx, yy) };
+                    if let Some(v) = v {
                         vals[i] = (v as f32, w);
                     }
                 }
@@ -2637,7 +2699,8 @@ mod tests {
         // the overview's pixels are as wide as a dark and a bright stripe together, and it takes over at its 80 m
         let blurred = |v: f32| (v - 70.0).abs() > 15.0 && (v - 170.0).abs() > 15.0;
         assert!(read(&store, 80.0).iter().all(|&(a, b)| blurred(a) && blurred(b)), "{:?}", read(&store, 80.0));
-        // a tile of an earlier version, without the copy: the overview for 20 to 80 m too, as before
+        // a tile of an earlier version, without the copy: the same means of 4 x 4 of its own pixels for 20 to 80 m (the
+        // direct sampler averages over the footprint)
         for e in fs::read_dir(store.tile_dir(wide)).unwrap() {
             let p = e.unwrap().path();
             let name = p.file_name().unwrap().to_string_lossy().to_string();
@@ -2647,12 +2710,12 @@ mod tests {
         }
         let old = CtxStore::new(&dir);
         assert!(!old.has_quarter(wide));
-        assert!(read(&old, 40.0).iter().all(|&(a, _)| blurred(a)), "{:?}", read(&old, 40.0));
+        assert!(sharp(&old, 40.0, true), "{:?}", read(&old, 40.0));
         assert_eq!(verify_tile(&old.tile_dir(wide), 2), Ok((4 * CHUNK + 160, 64)), "a tile without the copy is whole");
         // which `add_quarter` gives it, from its own chunks; the samplers of the store read it at once
         let mut sm = old.sampler();
         let (lon, lat) = at(6.0);
-        assert!(blurred(sm.sample(lon, lat, 40.0).unwrap()));
+        assert!((sm.sample(lon, lat, 40.0).unwrap() - 70.0).abs() < 10.0);
         assert!(old.add_quarter(wide, &Progress::new()).unwrap());
         assert!(old.has_quarter(wide) && !old.add_quarter(wide, &Progress::new()).unwrap(), "made once");
         assert!((sm.sample(lon, lat, 40.0).unwrap() - 70.0).abs() < 10.0);
@@ -2666,6 +2729,83 @@ mod tests {
         fs::remove_file(old.tile_dir(wide).join("m4_0_1.jxl")).unwrap();
         let e = verify_tile(&old.tile_dir(wide), 2).unwrap_err();
         assert!(e.contains("m4_0_1 of the quarter-size copy does not decode"), "{}", e);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A tile made before the quarter-size copies, or whose copy cannot be read, gives the pixels of 20 to 80 m as the
+    /// copy would, from its own 5 m chunks, not the 80 m overview; a copy that another program makes while the store is
+    /// open (`ctx-fetch` beside the game), or makes again, is read once the store notices it.
+    #[test]
+    fn a_tile_without_a_readable_quarter_size_copy_gives_its_means_from_its_own_chunks_and_a_copy_made_meanwhile_is_noticed() {
+        if !jxl::tools_available() {
+            eprintln!("skipped: cjxl/djxl missing");
+            return;
+        }
+        let dir = scratch("quarter_later");
+        let t = TileId { lon0: 12, lat0: 16 };
+        // stripes 12 pixels (60 m) wide, dark and bright
+        let (w, h) = (600usize, 64usize);
+        let px: Vec<u8> = (0..w * h).map(|i| if (i % w / 12) % 2 == 0 { 70 } else { 170 }).collect();
+        let tif = dir.join("_work").join("stripes.tif");
+        fs::write(&tif, crate::tiff::tests::make_tiff(w, h, 8, 1, &px)).unwrap();
+        let part = dir.join("ctx").join(format!("{}.partial", t.name()));
+        convert_tiff(&tif, &part, &dir.join("_work"), &ConvertParams::default(), &Progress::new()).unwrap();
+        let tile = dir.join("ctx").join(t.name());
+        fs::rename(&part, &tile).unwrap();
+        // the tile as an earlier version made it: without the copy
+        for e in fs::read_dir(&tile).unwrap() {
+            let p = e.unwrap().path();
+            let name = p.file_name().unwrap().to_string_lossy().to_string();
+            if name.starts_with("m4_") || name == M4_DONE {
+                fs::remove_file(p).unwrap();
+            }
+        }
+        // the middles of a dark, a bright and a dark stripe
+        let read = |sm: &mut Sampler, fp: f64| [6.0, 18.0, 30.0].map(|x| sm.sample(12.0 + 4.0 * x / w as f64, 18.0, fp).unwrap());
+        let sharp = |v: [f32; 3]| v.iter().zip([70.0, 170.0, 70.0]).all(|(a, b)| (a - b).abs() < 10.0);
+        let blurred = |v: [f32; 3]| v.iter().all(|a| (a - 70.0).abs() > 15.0 && (a - 170.0).abs() > 15.0);
+        let quarter_read = |store: &CtxStore| store.cache.lock().unwrap().map.keys().any(|k| k.0 == t && k.1 >= M4_BASE && k.1 != OV_KEY);
+        let live = CtxStore::new(&dir);
+        let mut sm = live.sampler();
+        let mut before = Vec::new();
+        for fp in [19.99, 20.0, 40.0, 79.0] {
+            let v = read(&mut sm, fp);
+            assert!(sharp(v), "{} m without the copy: {:?}", fp, v);
+            before.push(v);
+        }
+        assert!(blurred(read(&mut sm, 80.0)), "the overview from its 80 m on: {:?}", read(&mut sm, 80.0));
+        assert!(!quarter_read(&live));
+        // another program makes the copy while this one runs: noticed, read, and the pixels stay as they were
+        assert!(CtxStore::new(&dir).add_quarter(t, &Progress::new()).unwrap());
+        let epoch = live.epoch();
+        live.notice_arrivals();
+        assert!(live.epoch() > epoch, "the copy is noticed");
+        for (fp, was) in [19.99, 20.0, 40.0, 79.0].into_iter().zip(&before) {
+            let v = read(&mut sm, fp);
+            assert!(v.iter().zip(was).all(|(a, b)| (a - b).abs() < 3.0), "{} m: {:?} from the copy, {:?} from the chunks", fp, v, was);
+        }
+        assert!(quarter_read(&live), "from the copy now");
+        let epoch = live.epoch();
+        live.notice_arrivals();
+        assert_eq!(live.epoch(), epoch, "nothing new");
+        // the copy made again (here a flat grey, to tell it apart), with a new mark: noticed as well
+        std::thread::sleep(Duration::from_millis(50));
+        let (pgm, jx) = (dir.join("_work").join("grey.pgm"), dir.join("_work").join("grey.jxl"));
+        jxl::write_pgm(&pgm, w.div_ceil(4), h.div_ceil(4), &vec![120u8; w.div_ceil(4) * h.div_ceil(4)]).unwrap();
+        assert!(jxl::spawn_encode(&pgm, &jx, 0.0, 1, 1, std::process::Stdio::null()).unwrap().wait().unwrap().success());
+        fs::rename(&jx, tile.join("m4_0_0.jxl")).unwrap();
+        let mark = fs::read(tile.join(M4_DONE)).unwrap();
+        fs::write(tile.join(M4_DONE), mark).unwrap();
+        live.notice_arrivals();
+        assert!(read(&mut sm, 40.0).iter().all(|v| (v - 120.0).abs() < 2.0), "{:?}", read(&mut sm, 40.0));
+        // a copy that cannot be read: the means of the tile's own chunks again
+        fs::write(tile.join("m4_0_0.jxl"), b"not a picture").unwrap();
+        let other = CtxStore::new(&dir);
+        let mut sm = other.sampler();
+        for (fp, was) in [20.0, 40.0, 79.0].into_iter().zip(&before[1..]) {
+            let v = read(&mut sm, fp);
+            assert!(v.iter().zip(was).all(|(a, b)| (a - b).abs() < 1e-3), "{} m with an unreadable copy: {:?}", fp, v);
+        }
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -2872,7 +3012,7 @@ mod tests {
     fn the_overview_is_scaled_by_the_real_size_of_the_tile() {
         // four overview pixels for a tile 61 pixels wide: the last one covers only 13 of them
         let ov = Chunk { w: 4, h: 1, data: vec![10, 20, 30, 40] };
-        let tile = Some(TileMeta { w: 61, h: 16, m4: false });
+        let tile = Some(TileMeta { w: 61, h: 16, m4: false, m4_at: None });
         // tile pixel 40 is the centre of overview pixel 2 (pixels 32..48)
         let v = overview_value(&ov, 40.0 / 61.0, 0.5, tile).unwrap();
         assert!((v - 30.0).abs() < 1e-3, "{}", v);

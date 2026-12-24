@@ -535,7 +535,19 @@ pub const ROW_LOAD: usize = 14;
 pub const FIRST_UNIT_ROW: usize = 15;
 /// A row for every quantity that has units (`units::Quantity::ALL`).
 pub const SETTING_ROWS: usize = FIRST_UNIT_ROW + crate::units::NQ;
+/// The views of the rover and the orbiters without the air (`Prefs::no_air`): a row after the max slope that only a game
+/// started with `--allow-params-edit` shows (`setting_rows`).
+pub const ROW_NO_AIR: usize = SETTING_ROWS;
 const ROW_H: i32 = 16;
+
+/// The rows of the settings in the order they are shown: the row without the air only with `--allow-params-edit`.
+pub fn setting_rows(prefs: &Prefs) -> Vec<usize> {
+    let mut rows: Vec<usize> = (0..SETTING_ROWS).collect();
+    if prefs.params_edit {
+        rows.insert(ROW_SLOPE + 1, ROW_NO_AIR);
+    }
+    rows
+}
 
 /// What a click or a key on a locked parameter says.
 pub const LOCKED_TEXT: &str = "the random level, the radio level and the max slope are locked: start the game with --allow-params-edit to change them";
@@ -591,6 +603,7 @@ pub fn setting_text(prefs: &Prefs, random: f32, slope: f64, row: usize) -> (Stri
         ROW_RANDOM => ("Random level (0 fixed, 2 most)".to_string(), level_text(random, Chaos::level_name(random))),
         ROW_RADIO => ("Radio level (0 ideal, 2 rescue)".to_string(), level_text(prefs.radio, radio::name(prefs.radio))),
         ROW_SLOPE => ("Max slope (4 hard, 60 extreme)".to_string(), format!("{}\u{b0}  {}", crate::setup::slope_text(slope), crate::setup::slope_name(slope))),
+        ROW_NO_AIR => ("Atmosphere in the views".to_string(), if prefs.no_air() { "off  (NO ATMOSPHERE)" } else { "on" }.to_string()),
         ROW_SCANLINES => ("Scan lines".to_string(), if prefs.scanlines { "on" } else { "off" }.to_string()),
         ROW_RESOLUTION => ("Camera resolution".to_string(), camera_resolution_text(prefs.quality)),
         ROW_VOLUME => ("Sound volume".to_string(), if prefs.no_sound { prefs.sound_text().to_string() } else { prefs.volume_text() }),
@@ -651,8 +664,11 @@ pub fn settings(d: &mut Draw, g: &mut Game) {
     let c = &mut *d.c;
     let boxr = Rect::new(4, CONTENT_Y + 4, 480, 508);
     panel(c, boxr, "SETTINGS");
-    for row in 0..SETTING_ROWS {
-        let y = boxr.y + 12 + row as i32 * ROW_H + if row >= FIRST_UNIT_ROW { 10 } else { 0 };
+    let rows = setting_rows(d.prefs);
+    // with the extra row of the editing mode there is no room for the gap before the units
+    let gap = if rows.len() > SETTING_ROWS { 0 } else { 10 };
+    for (i, &row) in rows.iter().enumerate() {
+        let y = boxr.y + 12 + i as i32 * ROW_H + if (FIRST_UNIT_ROW..SETTING_ROWS).contains(&row) { gap } else { 0 };
         let r = Rect::new(boxr.x + 4, y - 3, boxr.w - 8, ROW_H - 1);
         if row == g.set_sel {
             c.fill_rect(r.x, r.y, r.w, r.h, pal::PANEL2);
@@ -708,6 +724,7 @@ pub fn change_setting(prefs: &mut Prefs, row: usize, dir: i32, pace: Pace) {
         ROW_SOUND => prefs.muted = !prefs.muted,
         ROW_WINDOW => prefs.size = step(prefs.size, WINDOW_SIZES.len() as u8),
         ROW_FULLSCREEN => prefs.fullscreen = if dir == 0 { !prefs.fullscreen } else { dir > 0 },
+        ROW_NO_AIR => prefs.no_atmosphere = prefs.params_edit && !prefs.no_atmosphere,
         ROW_RANDOM | ROW_SLOPE | ROW_SAVE | ROW_LOAD => {}
         n => {
             if let Some(q) = Q::ALL.get(n - FIRST_UNIT_ROW) {
@@ -752,9 +769,11 @@ pub fn click_step(button: u8) -> i32 {
 }
 
 pub fn settings_key(g: &mut Game, prefs: &mut Prefs, k: Key, m: Mods) -> bool {
+    let rows = setting_rows(prefs);
+    let at = rows.iter().position(|r| *r == g.set_sel).unwrap_or(0);
     match k {
-        Key::Up => g.set_sel = (g.set_sel + SETTING_ROWS - 1) % SETTING_ROWS,
-        Key::Down => g.set_sel = (g.set_sel + 1) % SETTING_ROWS,
+        Key::Up => g.set_sel = rows[(at + rows.len() - 1) % rows.len()],
+        Key::Down => g.set_sel = rows[(at + 1) % rows.len()],
         _ => match setting_step(k) {
             Some(dir) => {
                 let row = g.set_sel;
@@ -944,6 +963,33 @@ mod tests {
         // all rows fit in the panel (the units are set off by a gap), each in a row of its own
         let last = 12 + (SETTING_ROWS as i32 - 1) * ROW_H + 10;
         assert!(last + ROW_H <= 508, "the last row ends at {} of 508", last + ROW_H);
+    }
+
+    #[test]
+    fn the_row_without_the_air_is_only_in_the_editing_mode_after_the_max_slope_and_turns_on_only_there() {
+        let mut p = Prefs::default();
+        assert_eq!(setting_rows(&p), (0..SETTING_ROWS).collect::<Vec<_>>(), "no row without --allow-params-edit");
+        for dir in [0, 1, -1] {
+            change_setting(&mut p, ROW_NO_AIR, dir);
+            assert!(!p.no_atmosphere && !p.no_air(), "nothing turns it on without the switch: {}", dir);
+        }
+        p.params_edit = true;
+        let rows = setting_rows(&p);
+        assert_eq!(rows.len(), SETTING_ROWS + 1);
+        assert_eq!(rows[ROW_SLOPE + 1], ROW_NO_AIR, "after the max slope");
+        assert_eq!(setting_text(&p, 1.0, ROW_NO_AIR), ("Atmosphere in the views".to_string(), "on".to_string()));
+        for (dir, on) in [(0, true), (1, false), (-1, true), (click_step(3), false)] {
+            change_setting(&mut p, ROW_NO_AIR, dir);
+            assert_eq!(p.no_air(), on, "{}", dir);
+        }
+        change_setting(&mut p, ROW_NO_AIR, 0);
+        assert_eq!(setting_text(&p, 1.0, ROW_NO_AIR).1, "off  (NO ATMOSPHERE)");
+        assert!(!locked(&p, ROW_NO_AIR) && !has_number_buttons(&p, ROW_NO_AIR) && save_row(ROW_NO_AIR).is_none());
+        // the extra row takes the place of the gap before the units: all of them fit
+        assert!(12 + rows.len() as i32 * ROW_H <= 508, "the last row ends at {} of 508", 12 + rows.len() as i32 * ROW_H);
+        p.params_edit = false;
+        assert!(!p.no_air(), "off without the switch whatever the flag says");
+        assert_eq!(setting_text(&p, 1.0, ROW_NO_AIR).1, "on");
     }
 
     #[test]

@@ -64,6 +64,13 @@ pub fn policy(rel: &str) -> Policy {
     if matches!(extension(Path::new(&name)).as_str(), "jpg" | "jpeg" | "fits" | "fit" | "fts") {
         // a JPEG file is not decoded and a FITS image is numbers: both are stored without any change
         DATA
+    } else if rel.starts_with("bodies/maps/") && name.contains("_native_") {
+        // the native maps of the bodies are read in tiles while the game runs (the relief is numbers, the rest pictures)
+        if name.ends_with("_elev.png") {
+            DATA_RUNTIME
+        } else {
+            Policy { runtime: true, ..PICTURE }
+        }
     } else if name.contains("lola_albedo") || name.starts_with("gibs_viirs_bt_") || name.ends_with("_tday.png") || name.ends_with("_tnight.png") || name.starts_with("dem_") || name.ends_with("_elev.png") {
         // measurements wherever they lie: the albedo of the Moon, the brightness temperatures of Earth, the maps of
         // the temperatures of the bodies, the elevation models of the bodies and the maps of their relief
@@ -832,22 +839,16 @@ fn quarter_revision(set: &Path) -> Option<(u64, Option<u64>)> {
 }
 
 /// Whether the set `qset` is the quarter-size copy of the picture `parent` (its file name) as its set `parent_set` (the
-/// folder and its index; None when there is none) is now: made from the same revision of it. A copy made before the
-/// copies named the revision was made in the same run as the set of the picture: it is a quarter of its size and has its
-/// tone. An update of the picture stopped half way leaves the two of different revisions: the copy is not used then.
+/// folder and its index; None when there is none) is now: made from the same revision of it. An update of the picture
+/// stopped half way leaves the two of different revisions: the copy is not used then. Nor is a copy made before the
+/// copies named the revision, beside the set: its size and tone may be those of another revision of the picture
+/// (`convert-data` makes it again from the set, `rebuild_quarter`).
 pub fn quarter_fits(qset: &Path, parent: &str, parent_set: Option<(&Path, &Index)>) -> bool {
     if quarter_parent(qset).as_deref() != Some(parent) {
         return false;
     }
-    let Some((pdir, pindex)) = parent_set else { return true };
-    match quarter_revision(qset) {
-        Some(rev) => rev == (pindex.source_bytes, pindex.source_mtime_ns),
-        None => {
-            let quarter_size = Index::read(qset).is_ok_and(|q| q.layout.width * 4 == pindex.layout.width && q.layout.height * 4 == pindex.layout.height);
-            let tone = |d: &Path| fs::read(d.join(TONE_FILE)).ok();
-            quarter_size && tone(qset).is_some() && tone(qset) == tone(pdir)
-        }
-    }
+    let Some((_, pindex)) = parent_set else { return true };
+    quarter_revision(qset) == Some((pindex.source_bytes, pindex.source_mtime_ns))
 }
 
 /// The file whose quarter-size copy the set `set` is, if it is one: it says so (`QUARTER_FILE`), or it was made before the
@@ -941,6 +942,45 @@ fn convert_exr_tiled(path: &Path, policy: Policy, opts: &Options, log: &dyn Fn(&
         fs::remove_dir_all(&qset)?;
     }
     Ok(summary)
+}
+
+/// Makes the quarter-size copy of the floating point picture `ppath` (whose original is gone, or is the file its set
+/// `pdir` was made from) again from that set, for a copy made before the copies named the revision of their picture: it
+/// may be of another revision. Each pixel is the mean brightness of a box of 4 x 4 pixels of the set (its samples made
+/// brightnesses again by its `Tone`), as the conversion makes it from the original, and the copy names the revision of
+/// the set.
+fn rebuild_quarter(ppath: &Path, pdir: &Path, pindex: &Index, opts: &Options, log: &dyn Fn(&str)) -> io::Result<Summary> {
+    let tone_bytes = fs::read(pdir.join(TONE_FILE))?;
+    let tone = Tone::read(pdir)?;
+    let l = &pindex.layout;
+    let (qw, qh) = (l.width / 4, l.height / 4);
+    if l.channels != 3 || l.bits != 8 || l.width % 4 != 0 || l.height % 4 != 0 || (qw * qh) as u64 * 3 * 5 + (1 << 30) > opts.budget {
+        return Err(unsupported("the set is not a picture whose quarter-size copy is made, or the memory does not allow it"));
+    }
+    let mosaic = Mosaic::open(pdir)?;
+    let lut = tone.linear();
+    let mut data = vec![0u8; qw * qh * 3];
+    let (mut row, mut sum) = (vec![0u8; l.width * 3], vec![0f32; qw * 3]);
+    for (qy, out) in data.chunks_exact_mut(qw * 3).enumerate() {
+        sum.fill(0.0);
+        for y in qy * 4..qy * 4 + 4 {
+            mosaic.read_row(y, 0, l.width, &mut row)?;
+            for (x, px) in row.chunks_exact(3).enumerate() {
+                for c in 0..3 {
+                    sum[x / 4 * 3 + c] += lut[px[c] as usize];
+                }
+            }
+        }
+        for (o, s) in out.iter_mut().zip(&sum) {
+            *o = tone.sample(s / 16.0 * tone.reference);
+        }
+    }
+    drop(mosaic);
+    let parent = ppath.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let mark = serde_json::json!({ "of": parent, "bytes": pindex.source_bytes, "mtime_ns": pindex.source_mtime_ns });
+    let source = MemSource { layout: Layout { width: qw, height: qh, ..l.clone() }, data };
+    let policy = Policy { runtime: true, kind: pindex.kind, distance: pindex.distance as f32, effort: pindex.effort };
+    make_set(&quarter_of(ppath), &source, (source.data.len() as u64, None), policy, opts, log, &[(TONE_FILE, tone_bytes), (QUARTER_FILE, serde_json::to_vec(&mark).unwrap_or_default())])
 }
 
 /// Width, height and number of components of a JPEG picture of 8 bit samples, read from its frame header.
@@ -1446,6 +1486,27 @@ pub fn run(data: &Path, only: &[String], opts: &Options, log: &dyn Fn(&str)) -> 
         }
         outcomes.push(Outcome { rel, status, deleted });
     }
+    // a quarter-size copy made before the copies named the revision of their picture is not used (`quarter_fits`): it is
+    // made again from the set of its picture, whose original is usually gone
+    for rel in sets(data) {
+        let qset = data.join(&rel);
+        let Some(parent) = quarter_parent(&qset).filter(|_| quarter_revision(&qset).is_none()) else { continue };
+        let ppath = qset.with_file_name(&parent);
+        let prel = Path::new(&rel).with_file_name(&parent).to_string_lossy().to_string();
+        if !(only.is_empty() || only.iter().any(|o| rel.contains(o.as_str()) || prel.contains(o.as_str()))) || mosaic::set_path(&quarter_of(&ppath)) != qset {
+            continue;
+        }
+        let Some((pdir, pindex)) = mosaic::whole_set(&ppath).filter(|(d, _)| d.join(TONE_FILE).is_file()) else { continue };
+        log(&format!("{}: made before the copies named the revision of their picture; made again from the set of {}", rel, prel));
+        let status = match quarter_conflict(&quarter_of(&ppath), &parent).map_or_else(|| rebuild_quarter(&ppath, &pdir, &pindex, opts, log), |why| Err(bad(why))) {
+            Ok(s) => Status::Converted(s),
+            Err(e) => {
+                log(&format!("  FAILED: {} (the copy is not used)", e));
+                Status::Failed(e.to_string())
+            }
+        };
+        outcomes.push(Outcome { rel, status, deleted: false });
+    }
     outcomes
 }
 
@@ -1722,6 +1783,9 @@ mod tests {
         // what the game samples while it runs is cut small for fast reading, the pictures of the bodies are not
         assert!(policy(DEM_FILE).runtime && policy(THEMIS_DAY_FILE).runtime && policy(MDIM_FILE).runtime);
         assert!(!policy("bodies/maps/mars_nir.png").runtime && !policy("sky/milkyway_4k.png").runtime);
+        // the native maps of the bodies are read in tiles while the game runs: the relief exactly, the pictures as pictures
+        assert!(policy("bodies/maps/earth_native_vis.png").runtime && policy("bodies/maps/earth_native_vis.png").kind == Kind::Lossy);
+        assert!(policy("bodies/maps/ceres_native_elev.png").runtime && policy("bodies/maps/ceres_native_elev.png").kind == Kind::Lossless);
         // the colour mosaic is held finer than a texture of a body, the sky finer still
         assert!(policy(MDIM_FILE).distance < policy("bodies/x.tif").distance && policy("sky/a.png").distance < policy(MDIM_FILE).distance);
     }

@@ -2,12 +2,14 @@
 //! of the NAIF planetary constants kernel, leading terms) and the maps of their surfaces in the bands of the cameras.
 //! `globe.rs` paints them; `tools/make_bodies.py` makes the maps.
 
+use crate::chaos::Chaos;
 use crate::mosaic;
 use crate::util::*;
 use std::collections::HashMap;
 use std::f64::consts::FRAC_PI_2;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -370,6 +372,16 @@ impl Map {
         self.lookup_uv(lon / TAU + 0.5, 0.5 - lat / std::f64::consts::PI, lod, true)
     }
 
+    /// A texel of the full map, decoded (`x`, `y` inside it).
+    fn texel0(&self, x: usize, y: usize) -> [f32; 3] {
+        self.texel(&self.levels[0], x as i64, y as i64, false)
+    }
+
+    /// The bytes the map holds with its halved copies.
+    fn bytes(&self) -> usize {
+        self.levels.iter().map(|l| l.data.len() + 2 * l.wide.len()).sum()
+    }
+
     /// How many halvings of the map make a texel as big as a pixel, when `texels` texels of the full map lie in one.
     pub fn lod_for(texels: f64) -> f32 {
         texels.max(1.0).log2() as f32
@@ -379,7 +391,14 @@ impl Map {
 enum Slot {
     Loading,
     Ready(Arc<Map>),
-    Failed,
+    /// The map could not be read; with when its file (or its JPEG XL set) was last changed then, `None` when it was not there:
+    /// it is read again once that changes (`make data` made it since).
+    Failed(Option<std::time::SystemTime>),
+}
+
+/// When the file of a map, or the JPEG XL set that stands for it, was last changed; `None` when neither is there.
+fn changed(dir: &Path, file: &str) -> Option<std::time::SystemTime> {
+    std::fs::metadata(mosaic::stamp_file(&dir.join(file))).and_then(|m| m.modified()).ok()
 }
 
 /// The maps of the bodies that are on this computer, read when a body is first seen as a disc (in a thread, so that the
@@ -394,6 +413,11 @@ pub struct Library {
     slots: Arc<Mutex<HashMap<(Body, Band, bool), Slot>>>,
     /// The finer copies are left alone (for the tests that compare the pictures with and without them).
     coarse: std::sync::atomic::AtomicBool,
+    /// The copies at the full size of their data (`"native"` in `bodies.json`), read a tile at a time when a disc is larger
+    /// still than the finer copy.
+    native: HashMap<(Body, Band), Arc<Native>>,
+    /// How random the game is: the detail that `globe.rs` makes up below the finest map follows it.
+    chaos: Mutex<Chaos>,
 }
 
 fn number(v: &serde_json::Value) -> Option<f32> {
@@ -406,6 +430,7 @@ impl Library {
         let dir = data.join("bodies").join("maps");
         let mut meta = HashMap::new();
         let mut fine = HashMap::new();
+        let mut native = HashMap::new();
         let listed = std::fs::read(dir.join("bodies.json")).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
         if let Some(bodies) = listed.as_ref().and_then(|v| v.get("bodies")).and_then(|b| b.as_object()) {
             for body in Body::ALL {
@@ -424,6 +449,10 @@ impl Library {
                     if let Some(f) = e.get("fine").and_then(|f| f.as_str()) {
                         fine.insert((body, band), f.to_string());
                     }
+                    if let Some(f) = e.get("native").and_then(|f| f.as_str()) {
+                        let measured = e.get("native_measured").and_then(|m| m.as_u64()).map(|m| m as usize);
+                        native.insert((body, band), Arc::new(Native::new(dir.join(f), measured)));
+                    }
                     meta.insert(
                         (body, band),
                         Meta { file: file.to_string(), rmax: get("rmax", 1.0), kmin: get("kmin", 0.0), kmax: get("kmax", 1.0), mean, k: e.get("k").and_then(number), real: e.get("real").and_then(|r| r.as_bool()).unwrap_or(false) },
@@ -431,7 +460,7 @@ impl Library {
                 }
             }
         }
-        Library { dir, meta, fine, slots: Arc::new(Mutex::new(HashMap::new())), coarse: Default::default() }
+        Library { dir, meta, fine, slots: Arc::new(Mutex::new(HashMap::new())), coarse: Default::default(), native, chaos: Mutex::new(Chaos::default()) }
     }
 
     /// A library of maps that are made at once, for the tests.
@@ -443,7 +472,7 @@ impl Library {
             meta.insert((body, band), m);
             slots.insert((body, band, false), Slot::Ready(Arc::new(map)));
         }
-        Library { dir: PathBuf::new(), meta, fine: HashMap::new(), slots: Arc::new(Mutex::new(slots)), coarse: Default::default() }
+        Library { dir: PathBuf::new(), meta, fine: HashMap::new(), slots: Arc::new(Mutex::new(slots)), coarse: Default::default(), native: HashMap::new(), chaos: Mutex::new(Chaos::default()) }
     }
 
     /// Whether the map has a finer copy.
@@ -505,8 +534,9 @@ impl Library {
             let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
             match slots.get(&key) {
                 Some(Slot::Ready(m)) => return Some(m.clone()),
-                Some(Slot::Loading) | Some(Slot::Failed) => return None,
-                None => {
+                Some(Slot::Loading) => return None,
+                Some(Slot::Failed(when)) if *when == changed(&self.dir, &meta.file) => return None,
+                _ => {
                     slots.insert(key, Slot::Loading);
                 }
             }
@@ -514,18 +544,19 @@ impl Library {
         let (slots, dir) = (self.slots.clone(), self.dir.clone());
         let what = if fine { "fine map" } else { "map" };
         let spawned = std::thread::Builder::new().name(format!("map-{}-{}{}", body.key(), band.key(), if fine { "-fine" } else { "" })).spawn(move || {
+            let when = changed(&dir, &meta.file);
             let loaded = load(&dir, &meta, band);
             let slot = match loaded {
                 Ok(m) => Slot::Ready(Arc::new(m)),
                 Err(e) => {
                     eprintln!("note: the {} {} of {} cannot be read ({}): {}", band.key(), what, body.name(), e, if fine { "the coarser map stands in" } else { "it is drawn in its mean colour" });
-                    Slot::Failed
+                    Slot::Failed(when)
                 }
             };
             slots.lock().unwrap_or_else(|e| e.into_inner()).insert(key, slot);
         });
         if spawned.is_err() {
-            self.slots.lock().unwrap_or_else(|e| e.into_inner()).insert(key, Slot::Failed);
+            self.slots.lock().unwrap_or_else(|e| e.into_inner()).insert(key, Slot::Failed(None));
         }
         None
     }
@@ -540,6 +571,331 @@ impl Library {
         let m = Arc::new(load(&self.dir, meta, band)?);
         slots.insert((body, band, false), Slot::Ready(m.clone()));
         Ok(m)
+    }
+
+    /// The library with a copy at the full size of a map's data, for the tests.
+    #[cfg(test)]
+    pub fn with_native(mut self, body: Body, band: Band, original: &Path, measured: Option<usize>) -> Library {
+        self.native.insert((body, band), Arc::new(Native::new(original.to_path_buf(), measured)));
+        self
+    }
+
+    /// Whether the map has a copy at the full size of its data.
+    pub fn has_native(&self, body: Body, band: Band) -> bool {
+        self.native.contains_key(&(body, band))
+    }
+
+    /// How random the game is (the detail below the maps follows it).
+    pub fn set_chaos(&self, chaos: Chaos) {
+        *self.chaos.lock().unwrap_or_else(|e| e.into_inner()) = chaos;
+    }
+
+    pub fn chaos(&self) -> Chaos {
+        *self.chaos.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The surface of a body in a band for a disc whose circumference is `need` pixels: the map `map_for` gives and, when the
+    /// disc is larger than that map and the map has a copy at the full size of its data, the tiles of that copy that are read
+    /// (the ones the picture asks for and that are not read yet are read in the background when the surface is dropped; the
+    /// map stands in for them until then).
+    pub fn surface(&self, body: Body, band: Band, need: f64) -> Option<Surface> {
+        let map = self.map_for(body, band, need)?;
+        let w = map.size().0;
+        let lod = Map::lod_for(w as f64 / need);
+        let native = match self.native.get(&(body, band)) {
+            Some(n) if (w as f64) < need && !self.coarse.load(Ordering::Relaxed) => {
+                let meta = self.meta.get(&(body, band))?.clone();
+                n.view(&meta, band, need).filter(|v| v.grid.w > w)
+            }
+            _ => None,
+        };
+        Some(Surface { map, lod, native })
+    }
+}
+
+/// What a picture paints of one body in one band (`Library::surface`).
+pub struct Surface {
+    map: Arc<Map>,
+    lod: f32,
+    native: Option<NativeView>,
+}
+
+impl Surface {
+    /// The surface at a longitude (east) and a latitude, radians, and the size (radians) of the texels of the data it was
+    /// read from: below that size the data say nothing.
+    pub fn sample(&self, lon: f64, lat: f64) -> ([f32; 3], f64) {
+        if let Some(v) = self.native.as_ref().and_then(|n| n.lookup(lon, lat)) {
+            return v;
+        }
+        (self.map.lookup(lon, lat, self.lod), TAU / self.map.size().0 as f64)
+    }
+
+    pub fn lookup(&self, lon: f64, lat: f64) -> [f32; 3] {
+        self.sample(lon, lat).0
+    }
+
+    /// The size (radians) of a texel at the level of detail that is drawn.
+    pub fn step(&self) -> f64 {
+        match &self.native {
+            Some(n) => TAU / n.grid.w as f64 * 2f64.powf(n.lod as f64),
+            None => TAU / self.map.size().0 as f64 * 2f64.powf(self.lod as f64),
+        }
+    }
+
+    /// Whether a copy at the full size of the data is drawn (where its tiles are read).
+    pub fn native(&self) -> bool {
+        self.native.is_some()
+    }
+}
+
+/// What the decoded tiles of a copy at the full size of a map's data may take of the memory together.
+const NATIVE_CACHE: usize = 384 << 20;
+/// The most tiles that wait to be read: a view that moved on has no use for the older ones.
+const NATIVE_QUEUE: usize = 64;
+
+struct Grid {
+    w: usize,
+    h: usize,
+    n: usize,
+    bx: Vec<usize>,
+    by: Vec<usize>,
+}
+
+impl Grid {
+    fn tile_of(&self, x: usize, y: usize) -> (usize, usize) {
+        (self.bx.partition_point(|&b| b <= x.min(self.w - 1)) - 1, self.by.partition_point(|&b| b <= y.min(self.h - 1)) - 1)
+    }
+}
+
+#[derive(Default)]
+struct NativeState {
+    reader: Option<Arc<mosaic::Mosaic>>,
+    grid: Option<Arc<Grid>>,
+    failed: bool,
+    /// The decoded tiles (each a map of its own, with its halved copies) and when each was last used.
+    tiles: HashMap<usize, (Arc<Map>, u64)>,
+    bytes: usize,
+    tick: u64,
+    /// The tiles to read, the latest asked for last (it is read first).
+    queue: Vec<usize>,
+    worker: bool,
+}
+
+/// A copy of a map at the full size of its data: a set of tiles (`mosaic::Mosaic`), never read whole; a background thread
+/// decodes the tiles that the pictures ask for and keeps the ones used last within `NATIVE_CACHE`.
+struct Native {
+    original: PathBuf,
+    /// The width of the finest detail measured everywhere on it, when it is less than its size (a copy of the Earth whose
+    /// gaps are filled at a finer size than the rest has).
+    measured: Option<usize>,
+    budget: usize,
+    state: Mutex<NativeState>,
+}
+
+impl Native {
+    fn new(original: PathBuf, measured: Option<usize>) -> Native {
+        Native { original, measured, budget: crate::memcap::scaled(NATIVE_CACHE), state: Mutex::new(NativeState::default()) }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, NativeState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The tiles read so far, for a disc `need` pixels round; the first ask opens the set in the background.
+    fn view(self: &Arc<Self>, meta: &Meta, band: Band, need: f64) -> Option<NativeView> {
+        let st = self.state();
+        if st.failed {
+            return None;
+        }
+        let Some(grid) = st.grid.clone() else {
+            drop(st);
+            self.ask(&[], &[], meta, band);
+            return None;
+        };
+        let tiles = (0..grid.n * grid.n).map(|k| st.tiles.get(&k).map(|t| t.0.clone())).collect();
+        drop(st);
+        let touched = (0..grid.n * grid.n).map(|_| AtomicBool::new(false)).collect();
+        let texel = TAU / self.measured.unwrap_or(grid.w).min(grid.w) as f64;
+        Some(NativeView { native: self.clone(), meta: meta.clone(), band, lod: Map::lod_for(grid.w as f64 / need), texel, grid, tiles, touched })
+    }
+
+    /// Marks the tiles `used` as used now and queues the tiles `wanted` that are not read yet (starting the reader when it is
+    /// not running).
+    fn ask(self: &Arc<Self>, wanted: &[usize], used: &[usize], meta: &Meta, band: Band) {
+        let mut st = self.state();
+        if st.failed {
+            return;
+        }
+        for k in used {
+            st.tick += 1;
+            let tick = st.tick;
+            if let Some(t) = st.tiles.get_mut(k) {
+                t.1 = tick;
+            }
+        }
+        for &k in wanted {
+            if !st.tiles.contains_key(&k) {
+                st.queue.retain(|&q| q != k);
+                st.queue.push(k);
+            }
+        }
+        let over = st.queue.len().saturating_sub(NATIVE_QUEUE);
+        st.queue.drain(..over);
+        if st.worker || (st.grid.is_some() && st.queue.is_empty()) {
+            return;
+        }
+        st.worker = true;
+        drop(st);
+        let (me, meta) = (self.clone(), meta.clone());
+        let spawned = std::thread::Builder::new().name("map-native".into()).spawn(move || me.work(&meta, band));
+        if spawned.is_err() {
+            self.state().worker = false;
+        }
+    }
+
+    /// The reader: opens the set, then decodes the queued tiles one by one until none is left.
+    fn work(&self, meta: &Meta, band: Band) {
+        let fail = |e: String| {
+            eprintln!("note: the copy at the full size of the data {} cannot be read ({}): the finer copy stands in", self.original.display(), e);
+            let mut st = self.state();
+            st.failed = true;
+            st.worker = false;
+            st.queue.clear();
+        };
+        if self.state().reader.is_none() {
+            // a copy that is not a set of tiles would have to be decoded whole: it is not used
+            let Some((set, _)) = mosaic::whole_set(&self.original) else { return fail("it is not a whole JPEG XL set".into()) };
+            match mosaic::Mosaic::open(&set) {
+                Ok(m) => {
+                    let (bx, by) = m.grid();
+                    let grid = Grid { w: m.layout().width, h: m.layout().height, n: bx.len() - 1, bx: bx.to_vec(), by: by.to_vec() };
+                    let mut st = self.state();
+                    st.grid = Some(Arc::new(grid));
+                    st.reader = Some(Arc::new(m));
+                }
+                Err(e) => return fail(e.to_string()),
+            }
+        }
+        loop {
+            let (reader, grid, k) = {
+                let mut st = self.state();
+                let Some(k) = st.queue.pop() else {
+                    st.worker = false;
+                    return;
+                };
+                if st.tiles.contains_key(&k) {
+                    continue;
+                }
+                (st.reader.clone().expect("the set is open"), st.grid.clone().expect("the set is open"), k)
+            };
+            let map = match reader.read_tile(k).and_then(|data| tile_map(&grid, reader.layout(), k, data, meta, band)) {
+                Ok(m) => Arc::new(m),
+                Err(e) => return fail(e.to_string()),
+            };
+            let mut st = self.state();
+            st.tick += 1;
+            let (tick, size) = (st.tick, map.bytes());
+            st.tiles.insert(k, (map, tick));
+            st.bytes += size;
+            while st.bytes > self.budget && st.tiles.len() > 1 {
+                let Some(oldest) = st.tiles.iter().filter(|(&t, _)| t != k).min_by_key(|(_, e)| e.1).map(|(&t, _)| t) else { break };
+                if let Some((gone, _)) = st.tiles.remove(&oldest) {
+                    st.bytes -= gone.bytes();
+                }
+            }
+        }
+    }
+}
+
+/// Tile `k` of a copy at the full size of a map's data as a map of its own (in the scale of the map).
+fn tile_map(grid: &Grid, l: &mosaic::Layout, k: usize, data: Vec<u8>, meta: &Meta, band: Band) -> io::Result<Map> {
+    let (i, j) = (k % grid.n, k / grid.n);
+    let (w, h) = (grid.bx[i + 1] - grid.bx[i], grid.by[j + 1] - grid.by[j]);
+    let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m.to_string());
+    if band == Band::Elev {
+        if l.bits != 16 || l.channels != 1 {
+            return Err(bad("a relief map has one channel of 16 bit samples"));
+        }
+        return Ok(Map::new_wide(w, h, data.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect(), meta.kmax - meta.kmin, meta.kmin));
+    }
+    if l.bits != 8 {
+        return Err(bad("the map has not 8 bit samples"));
+    }
+    let (data, ch) = match l.channels {
+        1 | 3 => (data, l.channels),
+        2 => (data.chunks_exact(2).map(|p| p[0]).collect(), 1),
+        4 => (data.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect(), 3),
+        _ => return Err(bad("the map has a strange number of channels")),
+    };
+    Ok(if band.linear() { Map::new(w, h, ch, data, false, meta.kmax - meta.kmin, meta.kmin) } else { Map::new(w, h, ch, data, true, meta.rmax, 0.0) })
+}
+
+/// The tiles of a copy at the full size of a map's data that were read when a picture began, and the ones it looked for.
+struct NativeView {
+    native: Arc<Native>,
+    meta: Meta,
+    band: Band,
+    grid: Arc<Grid>,
+    tiles: Vec<Option<Arc<Map>>>,
+    touched: Vec<AtomicBool>,
+    lod: f32,
+    texel: f64,
+}
+
+impl NativeView {
+    /// A texel of the full size, from whichever tile has it (`None` when that tile is not read).
+    fn texel_at(&self, x: i64, y: i64) -> Option<[f32; 3]> {
+        let g = &self.grid;
+        let (x, y) = (x.rem_euclid(g.w as i64) as usize, y.clamp(0, g.h as i64 - 1) as usize);
+        let (i, j) = g.tile_of(x, y);
+        let k = j * g.n + i;
+        self.touched[k].store(true, Ordering::Relaxed);
+        self.tiles[k].as_ref().map(|t| t.texel0(x - g.bx[i], y - g.by[j]))
+    }
+
+    fn lookup(&self, lon: f64, lat: f64) -> Option<([f32; 3], f64)> {
+        let g = &self.grid;
+        let u = (lon / TAU + 0.5).rem_euclid(1.0);
+        let v = (0.5 - lat / std::f64::consts::PI).clamp(0.0, 1.0);
+        let (x, y) = (u * g.w as f64, v * g.h as f64);
+        let (i, j) = g.tile_of(x as usize, y as usize);
+        let k = j * g.n + i;
+        self.touched[k].store(true, Ordering::Relaxed);
+        let tile = self.tiles[k].as_ref()?;
+        let (tw, th) = tile.size();
+        let (lu, lv) = ((x - g.bx[i] as f64) / tw as f64, (y - g.by[j] as f64) / th as f64);
+        if self.lod >= 1.0 {
+            return Some((tile.lookup_uv(lu, lv, self.lod, false), self.texel));
+        }
+        // the full size: the four texels around the point, across the edges of the tiles (and round the map)
+        let (fx, fy) = (x - 0.5, y - 0.5);
+        let (x0, y0) = (fx.floor(), fy.floor());
+        let (tx, ty) = ((fx - x0) as f32, (fy - y0) as f32);
+        let (x0, y0) = (x0 as i64, y0 as i64);
+        let own = |dx: i64, dy: i64| tile.texel0((x0 + dx - g.bx[i] as i64).clamp(0, tw as i64 - 1) as usize, (y0 + dy - g.by[j] as i64).clamp(0, th as i64 - 1) as usize);
+        let at = |dx: i64, dy: i64| self.texel_at(x0 + dx, y0 + dy).unwrap_or_else(|| own(dx, dy));
+        let (a, b, c, d) = (at(0, 0), at(1, 0), at(0, 1), at(1, 1));
+        let mut out = [0.0f32; 3];
+        for n in 0..3 {
+            out[n] = (a[n] * (1.0 - tx) + b[n] * tx) * (1.0 - ty) + (c[n] * (1.0 - tx) + d[n] * tx) * ty;
+        }
+        if self.lod > 1e-3 {
+            let half = tile.lookup_uv(lu, lv, 1.0, false);
+            for n in 0..3 {
+                out[n] += (half[n] - out[n]) * self.lod;
+            }
+        }
+        Some((out, self.texel))
+    }
+}
+
+impl Drop for NativeView {
+    fn drop(&mut self) {
+        let touched: Vec<usize> = (0..self.touched.len()).filter(|&k| self.touched[k].load(Ordering::Relaxed)).collect();
+        let (used, wanted): (Vec<usize>, Vec<usize>) = touched.into_iter().partition(|&k| self.tiles[k].is_some());
+        if !used.is_empty() || !wanted.is_empty() {
+            self.native.ask(&wanted, &used, &self.meta, self.band);
+        }
     }
 }
 
@@ -771,11 +1127,179 @@ mod tests {
         let _ = ready(|| lib.map(Body::Moon, Band::Vis));
         assert!(lib.map_for(Body::Moon, Band::Vis, 1e6).is_some());
         let t0 = std::time::Instant::now();
-        while !matches!(lib.slots.lock().unwrap().get(&(Body::Moon, Band::Vis, true)), Some(Slot::Failed)) {
+        while !matches!(lib.slots.lock().unwrap().get(&(Body::Moon, Band::Vis, true)), Some(Slot::Failed(_))) {
             assert!(t0.elapsed().as_secs() < 20);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(lib.map_for(Body::Moon, Band::Vis, 1e6).unwrap().size(), (8, 4));
+        // and is read once it is there (made by `make data` while the game runs)
+        crate::util::write_png(&maps.join("moon_fine_vis.png"), 32, 16, 1, &[100u8; 512]).unwrap();
+        assert_eq!(ready(|| lib.map_for(Body::Moon, Band::Vis, 1e6).filter(|m| m.size().0 == 32)).size(), (32, 16));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder of the tests in `data/_work`, empty.
+    fn work(name: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/_work").join(format!("bodies_{}_{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bodies/maps")).unwrap();
+        dir
+    }
+
+    fn write_png16(path: &Path, w: usize, h: usize, v: impl Fn(usize, usize) -> u16) {
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(path).unwrap()), w as u32, h as u32);
+        enc.set_color(png::ColorType::Grayscale);
+        enc.set_depth(png::BitDepth::Sixteen);
+        let data: Vec<u8> = (0..w * h).flat_map(|i| v(i % w, i / w).to_be_bytes()).collect();
+        enc.write_header().unwrap().write_image_data(&data).unwrap();
+    }
+
+    /// A relief of the Moon of 8 by 4 pixels, all 1000 m, with a copy at the full size of its data of 64 by 32 whose texel
+    /// (x, y) is `x + 64 y` m, stored as a set of tiles (`png` keeps it a PNG).
+    fn native_relief(name: &str, png: bool) -> PathBuf {
+        let dir = work(name);
+        let maps = dir.join("bodies/maps");
+        write_png16(&maps.join("moon_elev.png"), 8, 4, |_, _| 1000);
+        write_png16(&maps.join("moon_native_elev.png"), 64, 32, |x, y| (x + 64 * y) as u16);
+        std::fs::write(maps.join("bodies.json"), r#"{"bodies":{"moon":{"elev":{"file":"moon_elev.png","native":"moon_native_elev.png","mean":0.0,"kmin":0.0,"kmax":65535.0,"real":true}}}}"#).unwrap();
+        if !png {
+            let opts = crate::convert::Options { budget: mosaic::DEFAULT_BUDGET, jobs: 2, keep_source: false, tile_pixels: 300 };
+            crate::convert::run(&dir, &["moon_native".to_string()], &opts, &|_| {});
+            assert!(mosaic::whole_set(&maps.join("moon_native_elev.png")).is_some(), "the copy is a set");
+        }
+        dir
+    }
+
+    /// The point at the centre of texel (x, y) of a map `w` by `h`.
+    fn centre(x: f64, y: f64, w: f64, h: f64) -> (f64, f64) {
+        (((x + 0.5) / w - 0.5) * TAU, (0.5 - (y + 0.5) / h) * std::f64::consts::PI)
+    }
+
+    /// Waits (at most 20 s) for `done`.
+    fn until(mut done: impl FnMut() -> bool) {
+        let t0 = std::time::Instant::now();
+        while !done() {
+            assert!(t0.elapsed().as_secs() < 20, "it did not happen");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn the_copy_at_the_full_size_of_the_data_is_read_a_tile_at_a_time_in_the_background_and_the_map_stands_in_until_then() {
+        if !crate::jxl::tools_available() {
+            eprintln!("skipped: cjxl/djxl missing");
+            return;
+        }
+        let dir = native_relief("native", false);
+        let lib = Library::open(&dir);
+        assert!(lib.has_native(Body::Moon, Band::Elev));
+        let native = lib.native.get(&(Body::Moon, Band::Elev)).unwrap().clone();
+        // a disc the map is fine enough for: the copy is not even opened
+        let _ = ready(|| lib.map_for(Body::Moon, Band::Elev, 8.0));
+        let s = lib.surface(Body::Moon, Band::Elev, 8.0).unwrap();
+        assert!(!s.native() && s.lookup(0.3, 0.2)[0] == 1000.0);
+        drop(s);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(native.state().grid.is_none() && !native.state().worker, "the copy was opened for a small disc");
+        // a larger disc: the map until the tiles the picture looked at are read, then exactly the texels of the copy
+        let (lon, lat) = centre(5.0, 3.0, 64.0, 32.0);
+        let mut first = true;
+        until(|| {
+            let s = lib.surface(Body::Moon, Band::Elev, 64.0).unwrap();
+            let (v, texel) = s.sample(lon, lat);
+            if v[0] == 1000.0 {
+                assert!(texel == TAU / 8.0, "the map stands in with its own texels");
+                first = false;
+                return false;
+            }
+            assert!(s.native() && (v[0] - (5.0 + 64.0 * 3.0)).abs() < 1e-2 && (texel - TAU / 64.0).abs() < 1e-12, "{:?} {}", v, texel);
+            true
+        });
+        assert!(!first, "the map stood in while the copy was read");
+        let st = native.state();
+        let g = st.grid.clone().unwrap();
+        assert!(g.n >= 2 && (g.w, g.h) == (64, 32), "the copy is in tiles");
+        assert_eq!(st.tiles.keys().copied().collect::<Vec<_>>(), vec![0], "only the tile the picture looked at is read");
+        drop(st);
+        // between two tiles the texels of both are blended, once both are read
+        let x = g.bx[1] as f64 - 0.5;
+        let (lon, lat) = (((x + 0.5) / 64.0 - 0.5) * TAU, centre(0.0, 3.0, 64.0, 32.0).1);
+        let want = x + 64.0 * 3.0;
+        until(|| (lib.surface(Body::Moon, Band::Elev, 64.0).unwrap().lookup(lon, lat)[0] - want as f32).abs() < 1e-2);
+        // every texel of the copy is reached
+        until(|| {
+            let s = lib.surface(Body::Moon, Band::Elev, 64.0).unwrap();
+            (0..32).all(|y| (0..64).all(|x| {
+                let (lon, lat) = centre(x as f64, y as f64, 64.0, 32.0);
+                (s.lookup(lon, lat)[0] - (x + 64 * y) as f32).abs() < 1e-2
+            }))
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_tiles_of_the_copy_at_the_full_size_of_the_data_keep_within_their_memory_and_the_last_used_stay() {
+        if !crate::jxl::tools_available() {
+            eprintln!("skipped: cjxl/djxl missing");
+            return;
+        }
+        let dir = native_relief("native_lru", false);
+        let mut lib = Library::open(&dir);
+        let tile = 64 * 32 * 2 / 4;
+        Arc::get_mut(lib.native.get_mut(&(Body::Moon, Band::Elev)).unwrap()).unwrap().budget = 2 * tile + tile / 2;
+        let native = lib.native.get(&(Body::Moon, Band::Elev)).unwrap().clone();
+        let _ = ready(|| lib.map_for(Body::Moon, Band::Elev, 64.0));
+        until(|| native.state().grid.is_some() || lib.surface(Body::Moon, Band::Elev, 64.0).is_some_and(|s| s.native()));
+        let g = native.state().grid.clone().unwrap();
+        // every tile once, in order; the one used last is kept, the bytes within the budget
+        for k in 0..g.n * g.n {
+            let (x, y) = (g.bx[k % g.n], g.by[k / g.n]);
+            let (lon, lat) = centre(x as f64, y as f64, 64.0, 32.0);
+            until(|| (lib.surface(Body::Moon, Band::Elev, 64.0).unwrap().lookup(lon, lat)[0] - (x + 64 * y) as f32).abs() < 1e-2);
+            let st = native.state();
+            assert!(st.tiles.contains_key(&k) && st.bytes <= native.budget.max(st.tiles.get(&k).unwrap().0.bytes()), "{} bytes", st.bytes);
+            assert_eq!(st.bytes, st.tiles.values().map(|t| t.0.bytes()).sum::<usize>());
+        }
+        let st = native.state();
+        assert!(st.tiles.len() < g.n * g.n, "{} of {} tiles kept", st.tiles.len(), g.n * g.n);
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_copy_at_the_full_size_of_the_data_that_is_not_a_set_of_tiles_is_never_decoded_whole_and_the_map_stays() {
+        let dir = native_relief("native_png", true);
+        let lib = Library::open(&dir);
+        let native = lib.native.get(&(Body::Moon, Band::Elev)).unwrap().clone();
+        let _ = ready(|| lib.map_for(Body::Moon, Band::Elev, 64.0));
+        until(|| {
+            let _ = lib.surface(Body::Moon, Band::Elev, 64.0);
+            native.state().failed
+        });
+        let s = lib.surface(Body::Moon, Band::Elev, 64.0).unwrap();
+        assert!(!s.native() && s.lookup(0.1, 0.1)[0] == 1000.0 && native.state().tiles.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_copy_at_the_full_size_of_the_data_no_larger_than_the_finer_copy_is_never_used() {
+        if !crate::jxl::tools_available() {
+            eprintln!("skipped: cjxl/djxl missing");
+            return;
+        }
+        let dir = native_relief("native_small", false);
+        let maps = dir.join("bodies/maps");
+        write_png16(&maps.join("moon_fine_elev.png"), 64, 32, |_, _| 2000);
+        std::fs::write(maps.join("bodies.json"), r#"{"bodies":{"moon":{"elev":{"file":"moon_elev.png","fine":"moon_fine_elev.png","native":"moon_native_elev.png","mean":0.0,"kmin":0.0,"kmax":65535.0,"real":true}}}}"#).unwrap();
+        let lib = Library::open(&dir);
+        let _ = ready(|| lib.map_for(Body::Moon, Band::Elev, 128.0).filter(|m| m.size().0 == 64));
+        let t0 = std::time::Instant::now();
+        while t0.elapsed().as_secs() < 3 {
+            let s = lib.surface(Body::Moon, Band::Elev, 128.0).unwrap();
+            assert!(!s.native() && s.lookup(0.3, 0.2)[0] == 2000.0, "the copy no finer than the finer map was used");
+            drop(s);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -794,6 +1318,8 @@ mod tests {
             (Body::Venus, &[Band::TDay, Band::TNight], "venus/akatsuki_lir_20160115_104625.nc", 1440),
             (Body::Earth, &[Band::Vis, Band::Uv], "earth/gibs_viirs_truecolor_20210621_16k_q0.jxlset", 16384),
             (Body::Earth, &[Band::Nir], "earth/gibs_viirs_swir_nir_red_20210621_16k_q0.jxlset", 16384),
+            // where VIIRS saw no ground the Blue Marble fills in, at its own size
+            (Body::Earth, &[Band::Vis, Band::Nir], "earth/bmng_topo_bathy_200403_21600x10800.jxlset", 21600),
             (Body::Earth, &[Band::TDay], "earth/gibs_viirs_bt_i5_day_20210621_16k_q0.jxlset", 16384),
             (Body::Earth, &[Band::TNight], "earth/gibs_viirs_bt_i5_night_20210621_16k_q0.jxlset", 16384),
             (Body::Earth, &[Band::Elev], "earth/dem_etopo_2022_60s.tif", 21600),
@@ -850,8 +1376,8 @@ mod tests {
 
     /// Every map of real data is as fine as the largest disc of its body in the sky of Mars needs, at the narrowest view of the
     /// cameras (one arc second) over their widest picture (2048 pixels), or as the data it is made of are (no pixel of the data
-    /// is left out where the disc needs it): the map itself or its finer copy, which the disc takes when the map is too
-    /// coarse for it. The largest discs are those of 2025 to 2041 (every 4 days; the orbiters are as far as the ground from all
+    /// is left out where the disc needs it): the map itself, its finer copy or its copy at the full size of its data, which
+    /// the disc takes when the map is too coarse for it (a source that fills the gaps of another counts as a source). The largest discs are those of 2025 to 2041 (every 4 days; the orbiters are as far as the ground from all
     /// but the moons of Mars, whose maps are their whole data); the Sun's map is the picture of its disc, as wide as it.
     #[test]
     fn every_map_is_as_fine_as_the_largest_disc_of_its_body_or_its_data_allow() {
@@ -898,17 +1424,22 @@ mod tests {
             t += 4.0 * 86_400.0;
         }
         let px_per_rad = crate::game::RESOLUTIONS.iter().map(|r| r.0).max().unwrap() as f64 / crate::game::CameraView::FOV_MIN.to_radians();
-        let mut report = Vec::new();
+        let (mut report, mut short) = (Vec::new(), Vec::new());
         for (body, band, whole) in have {
             let Some(m) = lib.meta(body, band) else { continue };
             let a = *largest.get(&body).unwrap_or_else(|| panic!("{} is in the sky", body.name()));
             let need = if body == Body::Sun { 2.0 * crate::globe::SUN_PICTURE_REACH * a } else { std::f64::consts::TAU * a } * px_per_rad;
-            let finest = width_of(&lib.dir, &m.file).max(lib.fine.get(&(body, band)).map_or(0, |f| width_of(&lib.dir, f)));
+            let finest = width_of(&lib.dir, &m.file)
+                .max(lib.fine.get(&(body, band)).map_or(0, |f| width_of(&lib.dir, f)))
+                .max(lib.native.get(&(body, band)).map_or(0, |n| width_of(&lib.dir, &n.original.to_string_lossy())));
             let want = need.min(whole as f64);
             report.push(format!("{} {}: need {:.0}, data {}, map {}", body.name(), band.key(), need, whole, finest));
-            assert!(finest as f64 >= 0.97 * want, "the {} map of {} is {} pixels round: its largest disc needs {:.0}, its data have {}", band.key(), body.name(), finest, need, whole);
+            if (finest as f64) < 0.97 * want {
+                short.push(format!("the {} map of {} is {} pixels round: its largest disc needs {:.0}, its data have {}", band.key(), body.name(), finest, need, whole));
+            }
         }
         eprintln!("{}", report.join("\n"));
+        assert!(short.is_empty(), "{}", short.join("\n"));
     }
 
 }

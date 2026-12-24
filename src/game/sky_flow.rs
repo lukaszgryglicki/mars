@@ -577,8 +577,12 @@ fn settled_picture(g: &mut Game, maps: &crate::skymaps::SkyMaps) -> f64 {
 #[test]
 fn a_close_look_at_the_night_sky_shows_the_detail_of_the_maps_of_the_milky_way_from_the_rover_and_from_an_orbiter() {
     let Some(mut g) = game_viewing(giants_at_night()) else { return };
-    let Some(maps) = g.assets.sky.as_ref().and_then(|s| s.milkyway.as_ref()).and_then(|m| m.maps.clone()) else { return };
+    let Some(maps) = g.assets.sky.as_ref().and_then(|s| s.milkyway.as_ref()).and_then(|m| m.maps.clone()) else {
+        eprintln!("SKIP: the maps of the sky are not on this computer");
+        return;
+    };
     if !maps.has_milky_way().1 {
+        eprintln!("SKIP: the 64k Milky Way is not on this computer");
         return;
     }
     // the 64k map is here; the surveys are not downloaded
@@ -613,7 +617,10 @@ fn while_the_tiles_of_a_close_look_at_the_sky_download_the_badge_says_so() {
         return;
     }
     let Some(mut g) = game_viewing(giants_at_night()) else { return };
-    let Some(maps) = g.assets.sky.as_ref().and_then(|s| s.milkyway.as_ref()).and_then(|m| m.maps.clone()) else { return };
+    let Some(maps) = g.assets.sky.as_ref().and_then(|s| s.milkyway.as_ref()).and_then(|m| m.maps.clone()) else {
+        eprintln!("SKIP: the maps of the sky are not on this computer");
+        return;
+    };
     // a server that holds every tile back, and answers that it has stopped when the test ends (nothing is written)
     let server = crate::skymaps::tests::Server::start();
     server.open.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -660,7 +667,10 @@ fn mean_luma(g: &Game) -> f64 {
 fn the_thermal_camera_of_an_orbiter_sees_the_warm_dust_of_the_milky_way_and_every_radar_hears_the_radio_sky() {
     use crate::skymaps::{SkyBand, TileKey, SURVEYS};
     let Some(mut g) = game_viewing(giants_at_night()) else { return };
-    let Some(maps) = g.assets.sky.as_ref().and_then(|s| s.milkyway.as_ref()).and_then(|m| m.maps.clone()) else { return };
+    let Some(maps) = g.assets.sky.as_ref().and_then(|s| s.milkyway.as_ref()).and_then(|m| m.maps.clone()) else {
+        eprintln!("SKIP: the maps of the sky are not on this computer");
+        return;
+    };
     // the maps of the thermal and the radio sky that come with the data (`sky-fetch`)
     let kept: Vec<TileKey> = crate::skymaps::kept_tiles()
         .into_iter()

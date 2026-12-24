@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Make the maps of the Sun, the planets and their larger moons that the game draws at the highest zoom of its cameras.
 
-usage: tools/make_bodies.py [--data DIR] [--no-fine] [body ...]     (bodies: sun mercury venus earth moon phobos deimos jupiter io europa
+usage: tools/make_bodies.py [--data DIR] [--no-fine] [--no-native] [--repair] [body ...] (bodies: sun mercury venus earth moon phobos deimos jupiter io europa
                                                           ganymede callisto saturn titan uranus neptune ceres vesta pluto charon
                                                           mimas enceladus tethys dione rhea iapetus phoebe ariel umbriel titania
                                                           oberon miranda triton; default all)
@@ -14,6 +14,10 @@ brightness temperature by day and by night (tday, tnight). A reflectance map hol
 
 The Earth, Mercury and the Moon also get finer copies of their maps (<body>_fine_<band>.png, named as "fine" in bodies.json, in
 the scale of the map; FINE says how fine), which the game reads only when a disc is larger than its map (--no-fine: none).
+The Earth's visible and near infrared maps also get a copy at the full size of their data (<body>_native_<band>.png, "native"
+in bodies.json; NATIVE), which the game reads a tile at a time for a disc larger than the finer copy (--no-native: none).
+bodies.json stamps each body whose maps are all made ("built": the recipe they were made by); --repair (what `make data` runs)
+makes only the bodies whose maps are missing, incomplete or out of date, from the pictures in DIR/bodies.
 
 Besides, where the data are downloaded: the radar band (radar: Magellan's mosaic of Venus, Cassini's SAR of Titan, LRO Mini-RF's
 mosaic of the Moon, and for the Earth one derived from its relief; no radar has mapped the giant planets, which give no echo), the relief (elev: a 16 bit map of heights in metres between kmin and kmax, stored lossless;
@@ -39,6 +43,8 @@ What is measured and what is derived (the README says it too):
            tinted to the body's colour, scaled to its geometric albedo; what was never seen takes the nearest seen ground; nir, uv derived
 """
 import argparse
+import hashlib
+import inspect
 import json
 import os
 import shutil
@@ -284,15 +290,19 @@ class Writer:
         self.meta.setdefault(body, {})["elev"] = {"file": name, "kmin": kmin, "kmax": kmax, "mean": float(h.mean()), "real": real, "note": note}
         print("  %-8s %-5s %5dx%-5d %.0f..%.0f m %s" % (body, "elev", h.shape[1], h.shape[0], kmin, kmax, "real" if real else "derived"))
 
-    def save_meta(self):
+    def save_meta(self, built=None):
+        """Writes bodies.json with the maps made so far over those it had; `built`: the bodies whose maps are all made now, with
+        their stamps (see `stamp`). An unreadable bodies.json is written anew."""
         path = os.path.join(self.out, "bodies.json")
-        old = {}
-        if os.path.exists(path):
-            with open(path) as f:
-                old = json.load(f).get("bodies", {})
-        old.update(self.meta)
-        with open(path, "w") as f:
-            json.dump({"version": 1, "gamma": GAMMA, "bodies": old}, f, indent=1, sort_keys=True)
+        old = read_meta(self.out)
+        bodies = old.get("bodies") if isinstance(old.get("bodies"), dict) else {}
+        stamps = old.get("built") if isinstance(old.get("built"), dict) else {}
+        bodies.update(self.meta)
+        stamps.update(built or {})
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"version": 1, "gamma": GAMMA, "bodies": bodies, "built": stamps}, f, indent=1, sort_keys=True)
+        os.replace(tmp, path)
         print("wrote", path)
 
 
@@ -370,6 +380,36 @@ class FineWriter:
         Image.fromarray(v8, "RGB" if v8.ndim == 3 else "L").save(os.path.join(self.out, name), optimize=True)
         self.entry(body, band)["fine"] = name
         print("  %-8s %-5s %5dx%-5d fine copy" % (body, band, shape[1], shape[0]))
+
+
+class NativeWriter(FineWriter):
+    """Writes the copies of the maps that `base` wrote at the full size of their data: <body>_native_<band>.png, in the scale of
+    the map (what is brighter is cut, so that the map and its finer copy keep theirs), which bodies.json names as its "native"
+    (src/bodies.rs reads it a tile at a time, only for a disc larger than the map and its finer copy). `measured`: how many
+    pixels round the detail is measured everywhere on it when that is less than its size ("native_measured": the game makes up
+    what is finer than that, as it does below any map)."""
+
+    def reflectance(self, body, band, refl, note, real, k=None, measured=None):
+        e = self.entry(body, band)
+        refl = np.maximum(np.asarray(refl, np.float32), 0.0)
+        v = np.clip(refl / e["rmax"], 0, 1) ** (1.0 / GAMMA)
+        name = "%s_native_%s.png" % (body, band)
+        Image.fromarray((v * 255.0 + 0.5).astype(np.uint8), "RGB" if refl.ndim == 3 else "L").save(os.path.join(self.out, name), optimize=True)
+        e["native"], e["native_note"] = name, note
+        if measured is not None and measured < refl.shape[1]:
+            e["native_measured"] = int(measured)
+        else:
+            e.pop("native_measured", None)
+        print("  %-8s %-5s %5dx%-5d copy at the full size of the data" % (body, band, refl.shape[1], refl.shape[0]))
+
+    def pattern(self, body, band, *_):
+        raise ValueError("only reflectance maps have a copy at the full size of their data (the %s map of %s)" % (band, body))
+
+    def kelvin(self, body, band, *_):
+        self.pattern(body, band)
+
+    def relief(self, body, *_, **__):
+        self.pattern(body, "elev")
 
 
 def scale_to_mean(refl, target):
@@ -706,9 +746,11 @@ def joined(quarters, read):
     return np.concatenate([np.concatenate(q[:2], axis=1), np.concatenate(q[2:], axis=1)], axis=0)
 
 
-def make_earth(D, w, W=4096, fine=False):
+def make_earth(D, w, W=4096, fine=False, native=False):
     """The maps of the Earth, W pixels round; `fine`: the finer copies from the 16k quarters of the GIBS layers and of the relief
-    at every pixel of ETOPO (the radar derived from the relief only has its map)."""
+    at every pixel of ETOPO (the radar derived from the relief only has its map); `native` (with `fine` and a NativeWriter):
+    the visible and near infrared copies at the size of the Blue Marble (21600), which fills in the gaps of VIIRS at every
+    pixel of it (VIIRS itself is resampled from its 16384 and said to be measured that fine only)."""
     src = os.path.join(D, "bodies/earth")
     H = W // 2
     f = W / 4096.0
@@ -738,6 +780,11 @@ def make_earth(D, w, W=4096, fine=False):
     vis = tc * wt[..., None] + bm * (1 - wt[..., None])
     nir_bm = lum(bm) ** 1.0
     nir = nr[..., 1] * wt + nir_bm * (1 - wt)
+    if native:
+        note = "VIIRS resampled from 16384 pixels round (not measured finer), the Blue Marble at every one of its pixels where it fills in"
+        w.reflectance("earth", "vis", vis, note, True, measured=16384)
+        w.reflectance("earth", "nir", nir, note, True, measured=16384)
+        return
     w.reflectance("earth", "vis", vis, "Suomi NPP VIIRS true colour 2021-06-21 (NASA GIBS), Blue Marble where it is dark", True)
     w.reflectance("earth", "nir", nir, "Suomi NPP VIIRS 0.865 um (NASA GIBS), Blue Marble where it is dark", True)
     white = np.clip((vis.min(axis=2) - 0.28) / 0.45, 0, 1)
@@ -1182,6 +1229,15 @@ FINE = {
 }
 
 
+# The copies of the maps at the full size of their data (NativeWriter), for the discs that outgrow the finer copies and whose
+# data are finer still: only the Earth (300,000 pixels round at one arc second), whose Blue Marble fills the gaps of VIIRS at
+# 21600 pixels round. The other bodies whose data are finer than their finer copies (Titan's SAR 46080, Vesta 26704, Europa
+# 19631, Ceres' relief 21600, Vesta's 17280) never have a disc that needs more than the finer copy (6,200 to 9,400 pixels).
+NATIVE = {
+    "earth": lambda D, w: make_earth(D, w, W=21600, fine=True, native=True),
+}
+
+
 RAW = (".tif", ".tiff", ".nc", ".img")
 GDAL_HINT = "install the GDAL command-line tools with NetCDF support (Debian/Ubuntu: apt install gdal-bin; Fedora: dnf install gdal; FreeBSD: pkg install gdal; macOS: brew install gdal)"
 
@@ -1207,11 +1263,75 @@ def gdal_problem(data, names):
     return None
 
 
+# The version of what the converter makes: raise it when a change to the shared code above changes the maps, so that --repair
+# makes them all again (a change to the maker of one body is noticed by itself, see `recipe`).
+BUILD = 2
+
+
+def read_meta(out_dir):
+    """bodies.json of the folder of the maps as a dict; an empty one when it is missing, not JSON or not an object."""
+    try:
+        with open(os.path.join(out_dir, "bodies.json")) as f:
+            meta = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return meta if isinstance(meta, dict) else {}
+
+
+def recipe(name, fine, native=False):
+    """What the maps of a body are made by: BUILD and the source of its maker (with that of its finer copies when `fine`, and of
+    its copies at the full size of the data when `native`) and of its entries in SMALL and RELIEF. Another recipe than the one
+    its maps were made by makes them out of date."""
+    h = hashlib.sha256(str(BUILD).encode())
+    for f in [MAKERS[name]] + ([FINE[name]] if fine and name in FINE else []) + ([NATIVE[name]] if native and name in NATIVE else []):
+        h.update(inspect.getsource(f).encode())
+    h.update(repr((SMALL.get(name), RELIEF.get(name))).encode())
+    return h.hexdigest()[:16]
+
+
+def stamp(name, fine, native=False):
+    """The stamp bodies.json keeps (under "built") for a body whose maps, and finer copies when `fine` and copies at the full
+    size of the data when `native`, are all made."""
+    return {"recipe": recipe(name, fine, native), "fine": bool(fine), "native": bool(native)}
+
+
+def expected(fine=True, native=True):
+    """The bodies whose maps the converter makes, and whether each gets finer copies (FINE; none with --no-fine) and copies at
+    the full size of the data (NATIVE, made with the finer copies; none with --no-fine or --no-native)."""
+    return {n: (fine and n in FINE, fine and native and n in NATIVE) for n in BODIES}
+
+
+def stale(out_dir, fine=True, native=True):
+    """The bodies (of BODIES, in its order) whose maps in `out_dir` are missing, incomplete or out of date: no entry or no stamp
+    in bodies.json (an older or an interrupted conversion), another recipe, finer copies or copies at the full size of the data
+    that are wanted and were not made (--no-fine, --no-native), or a file that an entry names (a map, its finer copy or its copy
+    at the full size) that is not there as the PNG file or its JPEG XL set."""
+    meta = read_meta(out_dir)
+    bodies = meta.get("bodies") if isinstance(meta.get("bodies"), dict) else {}
+    stamps = meta.get("built") if isinstance(meta.get("built"), dict) else {}
+    todo = []
+    for name, (want_fine, want_native) in expected(fine, native).items():
+        entry, made = bodies.get(name), stamps.get(name)
+        ok = isinstance(entry, dict) and entry and isinstance(made, dict) and made.get("fine") in (True, False)
+        ok = ok and made.get("native", False) in (True, False)
+        ok = ok and made.get("recipe") == recipe(name, made["fine"], made.get("native", False))
+        ok = ok and (made["fine"] or not want_fine) and (made.get("native", False) or not want_native)
+        maps = entry.values() if ok else []
+        ok = ok and all(isinstance(m, dict) and isinstance(m.get("file"), str) for m in maps)
+        files = [m[k] for m in maps if ok for k in ("file", "fine", "native") if k in m]
+        ok = ok and all(isinstance(f, str) and f and os.path.basename(f) == f and jxlset.present(os.path.join(out_dir, f)) for f in files)
+        if not ok:
+            todo.append(name)
+    return todo
+
+
 def main():
     global WORK
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--data", default=DATA)
     ap.add_argument("--no-fine", action="store_true", help="make only the maps, not their finer copies (%s)" % ", ".join(sorted(FINE)))
+    ap.add_argument("--no-native", action="store_true", help="make no copies at the full size of the data (%s)" % ", ".join(sorted(NATIVE)))
+    ap.add_argument("--repair", action="store_true", help="make only the bodies whose maps are missing, incomplete or out of date")
     ap.add_argument("bodies", nargs="*")
     args = ap.parse_args()
     WORK = os.path.join(os.path.abspath(args.data), "_work")
@@ -1219,6 +1339,10 @@ def main():
     bad = [n for n in names if n not in MAKERS]
     if bad:
         sys.exit("unknown body: %s (one of %s)" % (", ".join(bad), " ".join(BODIES)))
+    if args.repair:
+        todo = stale(os.path.join(args.data, "bodies", "maps"), fine=not args.no_fine, native=not args.no_native)
+        names = [n for n in names if n in todo]
+        print("the maps of the bodies are all made and up to date" if not names else "to make (missing, incomplete or out of date): " + " ".join(names))
     problem = gdal_problem(args.data, names)
     if problem:
         sys.exit(problem)
@@ -1226,9 +1350,13 @@ def main():
     for n in names:
         print(n)
         MAKERS[n](args.data, w)
-        if n in FINE and not args.no_fine:
+        fine = n in FINE and not args.no_fine
+        if fine:
             FINE[n](args.data, FineWriter(w))
-        w.save_meta()
+        native = fine and n in NATIVE and not args.no_native
+        if native:
+            NATIVE[n](args.data, NativeWriter(w))
+        w.save_meta({n: stamp(n, fine, native)})
     # the maps are pictures like any other raster: stored as JPEG XL (lossy; the temperature maps lossless), the PNG deleted
     stored = jxlset.convert_data(os.path.abspath(args.data), "bodies/maps/")
     if stored is None:

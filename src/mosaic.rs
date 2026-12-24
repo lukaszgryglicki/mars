@@ -638,6 +638,20 @@ impl Mosaic {
         Ok(())
     }
 
+    /// Where the tiles start along the columns and along the rows (each list ends with the size of the picture): tile `k` is
+    /// column `k % n` and row `k / n` of them, `n` tiles a side.
+    pub fn grid(&self) -> (&[usize], &[usize]) {
+        (&self.bx, &self.by)
+    }
+
+    /// The samples of tile `k` alone, as `read_row` gives them, decoded now and not kept (for a reader that keeps its own).
+    pub fn read_tile(&self, k: usize) -> io::Result<Vec<u8>> {
+        if k >= self.side() * self.side() {
+            return Err(bad("no such tile"));
+        }
+        self.decode(k)
+    }
+
     /// The whole picture (for the small ones).
     pub fn read_all(&self) -> io::Result<Vec<u8>> {
         let l = &self.index.layout;

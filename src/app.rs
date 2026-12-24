@@ -1675,7 +1675,7 @@ impl App {
             return;
         };
         if let Some(b) = g.sim.blackout().cloned() {
-            screens::blackout(&mut self.canvas, &b, g.sim.earth_time(), g.sim.view_time(), self.frame);
+            screens::blackout(&mut self.canvas, &b, g.sim.earth_time(), g.sim.view_time(), self.frame, crate::radio::noise(self.prefs.radio));
             system_pad(&mut self.canvas, &mut self.ui, &self.prefs, None);
             if self.modal == Modal::Pause {
                 self.ui.clear();
@@ -1725,15 +1725,17 @@ mod tests {
     use crate::setup::{F_LEVEL, F_RADIO};
     use crate::ui::Key::*;
 
-    /// An app on the real data, or `None` when the data set is not downloaded.
+    /// An app on the real data, or `None` (and a line that says so) when the data set is not downloaded; data that is there
+    /// but does not open fails the test.
     pub fn app() -> Option<(App, tempdir::Dir)> {
         let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data");
-        if !data.join("spice/de440s.bsp").exists() || !data.join("overview/overview_v1.bin").exists() {
-            eprintln!("SKIP: data set not complete");
+        if !data.join("overview/overview_v1.bin").exists() {
+            eprintln!("SKIP: data set not complete (no global map cache)");
             return None;
         }
+        let assets = Arc::new(crate::session::test_assets(&data)?);
         let dir = tempdir::Dir::new("app");
-        let mut app = App::new(&data, dir.path().to_path_buf()).ok()?;
+        let mut app = App::with_assets(assets, dir.path().to_path_buf());
         // F12 in a test must not write into the project's own ./shots
         app.shots_dir = dir.path().join("shots");
         Some((app, dir))
@@ -3543,6 +3545,75 @@ mod tests {
         press(&mut a, Char('e'));
         assert_eq!(a.modal, Modal::None);
         assert!(a.game().unwrap().toast_text().is_some_and(|t| t.contains("E types a value")), "{:?}", a.game().unwrap().toast_text());
+    }
+
+    /// The texts that `a` draws now.
+    fn drawn_texts(a: &mut App) -> Vec<String> {
+        a.canvas.marks = Some(Vec::new());
+        a.draw();
+        a.canvas.marks.take().unwrap().into_iter().filter_map(|m| m.text).collect()
+    }
+
+    /// The setting that takes the air out of the views: no row and always off without `--allow-params-edit`, even when the
+    /// flag was left on; with it a row after the max slope, off at first, that keys and clicks turn on and off, a mark on the
+    /// pictures of every vehicle while it is on, and never written into the preferences.
+    #[test]
+    fn the_views_without_the_air_are_a_setting_only_with_allow_params_edit_and_never_kept() {
+        let Some((mut a, _dir)) = gale_app("1") else { return };
+        open_page(&mut a, 8);
+        let shows_row = |a: &mut App| {
+            let texts = drawn_texts(a);
+            (texts.iter().any(|t| t.contains("Atmosphere in the views")), a.ui.hits.iter().any(|h| h.act == Act::Row(LIST_SET, ROW_NO_AIR)))
+        };
+        assert_eq!(shows_row(&mut a), (false, false), "no row without the switch");
+        a.game_mut().unwrap().set_sel = ROW_SLOPE;
+        press(&mut a, Down);
+        assert_eq!(a.game().unwrap().set_sel, ROW_SCANLINES, "Down passes from the max slope to the scan lines");
+        press(&mut a, Up);
+        assert_eq!(a.game().unwrap().set_sel, ROW_SLOPE);
+        // a flag left on (as by a run with the switch) does nothing without it
+        a.prefs.no_atmosphere = true;
+        assert!(!a.prefs.no_air());
+        change_setting(&mut a.prefs, ROW_NO_AIR, 0, crate::ui::Pace::Normal);
+        assert!(!a.prefs.no_air() && !a.prefs.params_edit);
+        a.prefs.no_atmosphere = false;
+
+        a.prefs.params_edit = true;
+        assert_eq!(shows_row(&mut a), (true, true), "the row with the switch");
+        assert!(!a.prefs.no_air(), "off at first");
+        a.game_mut().unwrap().set_sel = ROW_SLOPE;
+        press(&mut a, Down);
+        assert_eq!(a.game().unwrap().set_sel, ROW_NO_AIR, "the row comes after the max slope");
+        press(&mut a, Enter);
+        assert!(a.prefs.no_air(), "Enter turns it on");
+        assert!(drawn_texts(&mut a).iter().any(|t| t.contains("off  (NO ATMOSPHERE)")));
+        press(&mut a, Right);
+        assert!(!a.prefs.no_air(), "and a key off again");
+        click_row(&mut a, LIST_SET, ROW_NO_AIR, 1);
+        assert!(a.prefs.no_air(), "a click on");
+        press(&mut a, Down);
+        assert_eq!(a.game().unwrap().set_sel, ROW_SCANLINES);
+        let mut all = faults(&mut a, "settings with the row of the air");
+        for vehicle in 0..3 {
+            open_page(&mut a, 1);
+            let texts = drawn_texts(&mut a);
+            assert!(texts.iter().any(|t| t.starts_with("NO ATMOSPHERE")), "{:?}: the picture says it: {:?}", a.game().unwrap().vehicle, texts);
+            let what = format!("{:?} F1 without the air", a.game().unwrap().vehicle);
+            all.extend(faults(&mut a, &what));
+            if vehicle < 2 {
+                press(&mut a, Char('o'));
+            }
+        }
+        assert!(all.is_empty(), "{} faults:\n{}", all.len(), all.join("\n"));
+        // never kept: the preferences file does not have it and a run without the switch has it off
+        assert!(!a.prefs.to_text().contains("atmos") && !a.prefs.to_text().contains("air"), "{}", a.prefs.to_text());
+        let next_run = Prefs::from_text(&a.prefs.to_text());
+        assert!(!next_run.no_atmosphere && !next_run.no_air());
+        let with_switch = Prefs { params_edit: true, ..Prefs::from_text(&a.prefs.to_text()) };
+        assert!(!with_switch.no_air(), "a new run with the switch starts with the air too");
+        a.prefs.params_edit = false;
+        open_page(&mut a, 1);
+        assert!(!drawn_texts(&mut a).iter().any(|t| t.starts_with("NO ATMOSPHERE")), "no mark without the switch");
     }
 
     /// The faults of the layout of what `a` draws now (`gfx::layout_faults`), each with the name of the screen.

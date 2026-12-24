@@ -525,7 +525,7 @@ mod tests {
             eprintln!("skipped: SPICE kernels not downloaded");
             return None;
         }
-        Astro::open(&dir).ok()
+        Some(Astro::open(&dir).unwrap_or_else(|e| panic!("the SPICE kernels in {} do not open: {}", dir.display(), e)))
     }
 
     fn et(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> f64 {

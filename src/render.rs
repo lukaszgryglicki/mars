@@ -4,6 +4,7 @@
 //! slope maps. Sky, clouds, stars, Phobos and Deimos come from `sky`, human-made objects from their part lists.
 
 use crate::bodies::{Band, Library};
+use crate::ctx::Sampler;
 use crate::env::{thermal_solve, Env, ThermalParams};
 use crate::globe;
 use crate::mapview::{local_elevation_colour, slope_colour};
@@ -25,6 +26,9 @@ pub fn sag(d: f64) -> f64 {
 }
 
 const MAX_GBUF_PIXELS: usize = 900_000;
+/// How many ground samples per pixel of the picture the buffer may hold beyond `MAX_GBUF_PIXELS`: enough for a sample per
+/// pixel in every view up to the largest picture.
+const GBUF_PER_PIXEL: usize = 2;
 const SUN_PENUMBRA: f64 = 0.009;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -364,13 +368,37 @@ struct GPix {
 
 const SKY_PIX: GPix = GPix { depth: -1.0, n: [0.0, 0.0, 1.0], shadow: 1.0, alb: [0.0; 3], ti: 0.0, rough: 0.0, rock: 0.0, h: 0.0 };
 
+/// The ground buffer: rows a fixed angle `da` apart in elevation, grouped into bands that each have columns of their own
+/// azimuths, so that near the zenith and the nadir the columns are no closer together on the sky than the rows. Each column
+/// holds only the rows that the picture needs at its azimuth.
 struct GGeo {
-    a_lo: f64,
     e_hi: f64,
+    /// The angle between two rows, and the most there is between two columns: the size of a sample on the sky.
+    da: f64,
+    gh: usize,
+    bands: Vec<GBand>,
+    band_of_row: Vec<u32>,
+    cols: Vec<GCol>,
+    /// The samples of all the columns.
+    cells: usize,
+}
+
+/// The columns of a band of rows.
+struct GBand {
+    a_lo: f64,
     da: f64,
     gw: usize,
-    gh: usize,
     full: bool,
+    /// Its first column in `GGeo::cols`.
+    col0: usize,
+}
+
+/// The rows `r0..r1` of a column, stored from `off` on in the buffer.
+#[derive(Clone, Copy)]
+struct GCol {
+    r0: usize,
+    r1: usize,
+    off: usize,
 }
 
 fn wrap_pi(a: f64) -> f64 {
@@ -381,23 +409,37 @@ fn wrap_pi(a: f64) -> f64 {
 impl GGeo {
     fn new(p: &Projector, yaw: f64) -> GGeo {
         let (w, h) = (p.w as f64, p.h as f64);
+        // the outline of the picture, a point about every two pixels, in order around it
+        let (nx, ny) = (((w / 2.0).ceil() as usize).max(24), ((h / 2.0).ceil() as usize).max(24));
+        let mut outline = Vec::with_capacity(2 * (nx + ny));
+        for i in 0..nx {
+            outline.push((i as f64 / nx as f64 * w, 0.0));
+        }
+        for i in 0..ny {
+            outline.push((w, i as f64 / ny as f64 * h));
+        }
+        for i in 0..nx {
+            outline.push((w - i as f64 / nx as f64 * w, h));
+        }
+        for i in 0..ny {
+            outline.push((0.0, h - i as f64 / ny as f64 * h));
+        }
         let (mut a_min, mut a_max, mut e_min, mut e_max) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
-        let n = 24;
-        for i in 0..=n {
-            let t = i as f64 / n as f64;
-            for (x, y) in [(t * w, 0.0), (t * w, h), (0.0, t * h), (w, t * h)] {
+        let pts: Vec<(f64, f64)> = outline
+            .iter()
+            .map(|&(x, y)| {
                 let d = p.dir(x, y);
-                let a = wrap_pi(d.x.atan2(d.y) - yaw);
-                let e = d.z.clamp(-1.0, 1.0).asin();
+                let (a, e) = (wrap_pi(d.x.atan2(d.y) - yaw), d.z.clamp(-1.0, 1.0).asin());
                 a_min = a_min.min(a);
                 a_max = a_max.max(a);
                 e_min = e_min.min(e);
                 e_max = e_max.max(e);
-            }
-        }
-        let inside = |d: V3| p.project(d).is_some_and(|(x, y)| x >= 0.0 && x <= w && y >= 0.0 && y <= h);
-        let zenith = inside(V3::new(0.0, 0.0, 1.0));
-        let nadir = inside(V3::new(0.0, 0.0, -1.0));
+                (a, e)
+            })
+            .collect();
+        let within = |d: V3, m: f64| p.project(d).is_some_and(|(x, y)| x >= -m && x <= w + m && y >= -m && y <= h + m);
+        let (up, down) = (V3::new(0.0, 0.0, 1.0), V3::new(0.0, 0.0, -1.0));
+        let (zenith, nadir) = (within(up, 0.0), within(down, 0.0));
         if zenith {
             e_max = std::f64::consts::FRAC_PI_2;
         }
@@ -405,19 +447,143 @@ impl GGeo {
             e_min = -std::f64::consts::FRAC_PI_2;
         }
         let full = zenith || nadir || a_max - a_min > 3.0;
+        // a pole on or just beyond the edge: every column reaches it
+        let poles = (within(up, 8.0), within(down, 8.0));
+        let cap = MAX_GBUF_PIXELS.max(GBUF_PER_PIXEL * p.w * p.h);
         let mut da = 0.9 / p.f;
-        let margin = |da: f64| 3.0 * da;
         loop {
-            let (a_lo, a_hi) = if full { (-std::f64::consts::PI, std::f64::consts::PI) } else { (a_min - margin(da), a_max + margin(da)) };
-            let e_hi = (e_max + margin(da)).min(std::f64::consts::FRAC_PI_2);
-            let e_lo = (e_min - margin(da)).max(-std::f64::consts::FRAC_PI_2);
-            let gw = ((a_hi - a_lo) / da).ceil() as usize;
-            let gh = ((e_hi - e_lo) / da).ceil() as usize;
-            if gw * gh <= MAX_GBUF_PIXELS {
-                return GGeo { a_lo, e_hi, da, gw: gw.max(2), gh: gh.max(2), full };
+            let g = GGeo::layout(&pts, da, (a_min, a_max), (e_min, e_max), full, poles);
+            if g.cells <= cap {
+                return g;
             }
             da *= 1.12;
         }
+    }
+
+    /// The buffer with rows `da` apart for the picture of the outline `pts` (azimuth, elevation).
+    fn layout(pts: &[(f64, f64)], da: f64, (a_min, a_max): (f64, f64), (e_min, e_max): (f64, f64), full: bool, (zenith, nadir): (bool, bool)) -> GGeo {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let margin = 3.0 * da;
+        let e_hi = (e_max + margin).min(FRAC_PI_2);
+        let e_lo = (e_min - margin).max(-FRAC_PI_2);
+        let gh = (((e_hi - e_lo) / da).ceil() as usize).max(2);
+        // how wide a row is on the sky: the cosine of its elevation nearest the horizon
+        let width = |r: usize| {
+            let (top, bottom) = (e_hi - r as f64 * da, e_hi - (r + 1) as f64 * da);
+            let e = if top >= 0.0 && bottom <= 0.0 { 0.0 } else { top.abs().min(bottom.abs()).min(FRAC_PI_2) };
+            e.cos().max(0.25 * da)
+        };
+        let widest = (0..gh).map(width).fold(0.0, f64::max);
+        // rows within a factor of the square root of 2 in width share their columns
+        let octave = |r: usize| (2.0 * (widest / width(r)).log2()).floor() as i32;
+        let mut bands = Vec::new();
+        let mut band_of_row = Vec::with_capacity(gh);
+        let mut r = 0;
+        while r < gh {
+            let k = octave(r);
+            let mut end = r;
+            let mut wide = 0.0f64;
+            while end < gh && octave(end) == k {
+                wide = wide.max(width(end));
+                band_of_row.push(bands.len() as u32);
+                end += 1;
+            }
+            let step = da / wide;
+            let (a_lo, step, gw) = if full {
+                let gw = ((TAU / step).ceil() as usize).max(3);
+                (-PI, TAU / gw as f64, gw)
+            } else {
+                let a_lo = a_min - 3.0 * step;
+                (a_lo, step, (((a_max + 3.0 * step - a_lo) / step).ceil() as usize).max(2))
+            };
+            bands.push((r, end, GBand { a_lo, da: step, gw, full, col0: 0 }));
+            r = end;
+        }
+        // the elevations each column needs: those of the outline within a column and a half of it, and the poles
+        let mut col0 = 0;
+        for (_, _, b) in &mut bands {
+            b.col0 = col0;
+            col0 += b.gw;
+        }
+        let mut lo = vec![if nadir { -FRAC_PI_2 } else { f64::MAX }; col0];
+        let mut hi = vec![if zenith { FRAC_PI_2 } else if nadir { -FRAC_PI_2 } else { f64::MIN }; col0];
+        if zenith && !nadir {
+            lo.fill(FRAC_PI_2);
+        }
+        for (i, &(a1, e1)) in pts.iter().enumerate() {
+            let (a2, e2) = pts[(i + 1) % pts.len()];
+            let turn = wrap_pi(a2 - a1);
+            let (s_lo, s_hi) = (a1 + turn.min(0.0), a1 + turn.max(0.0));
+            let (el_lo, el_hi) = (e1.min(e2), e1.max(e2));
+            for (_, _, b) in &bands {
+                let j0 = ((s_lo - 1.5 * b.da - b.a_lo) / b.da - 0.5).ceil() as i64;
+                let j1 = ((s_hi + 1.5 * b.da - b.a_lo) / b.da - 0.5).floor() as i64;
+                for j in j0..=j1.min(j0 + b.gw as i64 - 1) {
+                    let j = if b.full { j.rem_euclid(b.gw as i64) } else { j };
+                    if j < 0 || j >= b.gw as i64 {
+                        continue;
+                    }
+                    let k = b.col0 + j as usize;
+                    lo[k] = lo[k].min(el_lo);
+                    hi[k] = hi[k].max(el_hi);
+                }
+            }
+        }
+        let mut cols = Vec::with_capacity(col0);
+        let mut off = 0;
+        for (br0, br1, b) in &bands {
+            for k in b.col0..b.col0 + b.gw {
+                let (r0, r1) = if lo[k] > hi[k] {
+                    (*br0, *br0)
+                } else {
+                    let r0 = (((e_hi - hi[k] - margin) / da - 0.5).ceil().max(0.0) as usize).clamp(*br0, *br1);
+                    let r1 = ((((e_hi - lo[k] + margin) / da - 0.5).floor() + 1.0).max(0.0) as usize).clamp(r0, *br1);
+                    (r0, r1)
+                };
+                cols.push(GCol { r0, r1, off });
+                off += r1 - r0;
+            }
+        }
+        GGeo { e_hi, da, gh, bands: bands.into_iter().map(|(_, _, b)| b).collect(), band_of_row, cols, cells: off }
+    }
+
+    /// The band of the row `y`.
+    fn band(&self, y: usize) -> &GBand {
+        &self.bands[self.band_of_row[y] as usize]
+    }
+
+    /// Where the sample of the column `x` of the band `b` in the row `y` is in the buffer, if it has one.
+    fn cell(&self, b: &GBand, x: i64, y: usize) -> Option<usize> {
+        let x = if b.full { x.rem_euclid(b.gw as i64) } else { x };
+        if x < 0 || x >= b.gw as i64 {
+            return None;
+        }
+        let c = self.cols[b.col0 + x as usize];
+        (c.r0..c.r1).contains(&y).then(|| c.off + y - c.r0)
+    }
+
+    /// The four samples around the azimuth `az` (from the camera's) and the elevation `el`, two in each of the rows above
+    /// and below it, and their bilinear weights.
+    fn corners(&self, az: f64, el: f64) -> ([Option<usize>; 4], [f32; 4]) {
+        let fy = (self.e_hi - el) / self.da - 0.5;
+        let y0 = fy.floor();
+        let ty = (fy - y0) as f32;
+        // each of the two rows has the columns of its band
+        let mut w = [0.0f32; 4];
+        let mut cells = [None; 4];
+        for (r, (y, wy)) in [(y0 as i64, 1.0 - ty), (y0 as i64 + 1, ty)].into_iter().enumerate() {
+            // above and below the buffer the nearest row stands in
+            let y = y.clamp(0, self.gh as i64 - 1) as usize;
+            let b = self.band(y);
+            let fx = (az - b.a_lo) / b.da - 0.5;
+            let x0 = fx.floor();
+            let tx = (fx - x0) as f32;
+            w[2 * r] = (1.0 - tx) * wy;
+            w[2 * r + 1] = tx * wy;
+            cells[2 * r] = self.cell(b, x0 as i64, y);
+            cells[2 * r + 1] = self.cell(b, x0 as i64 + 1, y);
+        }
+        (cells, w)
     }
 
     /// Whether the sky is what a direction looks at in the ground grid `g` made for a camera that looks towards `yaw` (the
@@ -425,16 +591,18 @@ impl GGeo {
     fn sees_sky(&self, g: &[GPix], yaw: f64, dir: V3) -> bool {
         let az = wrap_pi(dir.x.atan2(dir.y) - yaw);
         let el = dir.z.clamp(-1.0, 1.0).asin();
-        let x = ((az - self.a_lo) / self.da - 0.5).round() as i64;
         // above and below the grid the nearest row stands in (see `Frame::lookup`)
-        let y = (((self.e_hi - el) / self.da - 0.5).round() as i64).clamp(0, self.gh as i64 - 1);
-        let x = if self.full { x.rem_euclid(self.gw as i64) } else { x };
-        x < 0 || x >= self.gw as i64 || g[x as usize * self.gh + y as usize].depth < 0.0
+        let y = (((self.e_hi - el) / self.da - 0.5).round() as i64).clamp(0, self.gh as i64 - 1) as usize;
+        let b = self.band(y);
+        let x = ((az - b.a_lo) / b.da - 0.5).round() as i64;
+        self.cell(b, x, y).is_none_or(|k| g[k].depth < 0.0)
     }
 }
 
 struct March<'a> {
     tv: TView<'a>,
+    /// The ground model of the terrain, for what a pixel finer than its cells shows (`Generator::detail`).
+    gen: &'a Generator,
     cam: Camera,
     sun_up: bool,
     /// A 3D view of a map layer: the ground is as smooth as the map, without the pebbles that the pixels could resolve.
@@ -447,18 +615,20 @@ struct March<'a> {
 }
 
 impl March<'_> {
-    fn column(&self, az: f64, col: &mut [GPix]) {
+    /// Marches the column at the azimuth `az` that holds the rows from `r0` on.
+    fn column(&self, az: f64, r0: usize, col: &mut [GPix], sm: &mut Sampler) {
         let g = self.geo;
         let (sa, ca) = az.sin_cos();
         let (cx, cy, eye) = (self.cam.x, self.cam.y, self.cam.z);
-        let mut r_top = g.gh as i64;
+        let (r_lo, r_hi) = (r0 as i64, (r0 + col.len()) as i64);
+        let mut r_top = r_hi;
         let mut d = 0.3f64;
         let mut prev: Option<(f64, f64, f64)> = None;
-        while d < self.max_range && r_top > 0 {
+        while d < self.max_range && r_top > r_lo {
             let (x, y) = (cx + sa * d, cy + ca * d);
             let h = self.tv.height(x, y, d) as f64;
             let el = (h - eye - sag(d)).atan2(d);
-            let r_new = (((g.e_hi - el) / g.da - 0.5).ceil() as i64).clamp(0, g.gh as i64);
+            let r_new = (((g.e_hi - el) / g.da - 0.5).ceil() as i64).clamp(r_lo, r_hi);
             if r_new < r_top {
                 for r in r_new..r_top {
                     let elr = g.e_hi - (r as f64 + 0.5) * g.da;
@@ -470,7 +640,7 @@ impl March<'_> {
                         }
                         None => (d, h),
                     };
-                    col[r as usize] = self.shade(sa, ca, dr, hr);
+                    col[(r - r_lo) as usize] = self.shade(sa, ca, dr, hr, sm);
                 }
                 r_top = r_new;
             }
@@ -485,7 +655,7 @@ impl March<'_> {
     }
 
     /// Surface attributes at ground distance `d` along an azimuth.
-    fn shade(&self, sa: f64, ca: f64, d: f64, h_seg: f64) -> GPix {
+    fn shade(&self, sa: f64, ca: f64, d: f64, h_seg: f64, sm: &mut Sampler) -> GPix {
         let (x, y) = (self.cam.x + sa * d, self.cam.y + ca * d);
         let (gx0, gy0) = (x, y);
         let (s, cell) = self.tv.sample(x, y, d);
@@ -494,12 +664,23 @@ impl March<'_> {
         let hy = (self.tv.height(x, y + e, d) - self.tv.height(x, y - e, d)) as f64 / (2.0 * e);
         let (mut gx, mut gy) = (hx, hy);
         let mut alb = s.albedo;
-        // sub-cell pebbles and grain, faded out where a pixel cannot resolve them
         let px_m = (d * self.geo.da).max(1e-4);
+        // the imagery and the detail below it that the pixel resolves and the cells (the ground the rover drives on) do not
+        if !self.plain {
+            let sub = self.gen.detail(gx0, gy0, cell, px_m, hx.hypot(hy), sm);
+            for a in alb.iter_mut() {
+                *a *= sub.shade;
+            }
+            gx += sub.gx;
+            gy += sub.gy;
+        }
+        // sub-cell pebbles and grain, faded out where a pixel cannot resolve them
         // the noise is anchored in 3D so steep faces do not smear into vertical streaks
         let (x, y) = (x + 1.3 * h_seg, y + 0.9 * h_seg);
         if px_m < 0.25 && !self.plain {
-            let strength = 0.35 + 0.5 * (s.rock + s.rough / 255.0).min(1.0);
+            // stronger the higher the randomness level, as the rest of the detail below the data
+            let gain = self.gen.detail_gain();
+            let strength = (0.35 + 0.5 * (s.rock + s.rough / 255.0).min(1.0)) * gain.sqrt();
             let mut dv = 0.0f32;
             for (i, lam) in [0.035f64, 0.11, 0.35].into_iter().enumerate() {
                 let fade = smoothstep(0.8, 2.5, (lam / px_m) as f32);
@@ -514,10 +695,10 @@ impl March<'_> {
                 let amp = (strength * fade) as f64 * 0.32;
                 gx += amp * ((vx - v0) / 0.25) as f64;
                 gy += amp * ((vy - v0) / 0.25) as f64;
-                dv += 0.22 * fade * (v0 - 0.5);
+                dv += 0.22 * gain * fade * (v0 - 0.5);
             }
             for a in alb.iter_mut() {
-                *a *= 1.0 + dv;
+                *a *= (1.0 + dv).max(0.2);
             }
         }
         let inv = 1.0 / (gx * gx + gy * gy + 1.0).sqrt();
@@ -762,30 +943,14 @@ fn elevation_range(g: &[GPix]) -> (f32, f32) {
 impl Frame<'_> {
     /// Nearest-cell attributes blended by the bilinear weights; coverage tells how much of the pixel is ground.
     fn lookup(&self, dir: V3) -> (Option<Hit>, f32) {
-        let g = self.geo;
         let az = wrap_pi(dir.x.atan2(dir.y) - self.cam.yaw);
         let el = dir.z.clamp(-1.0, 1.0).asin();
-        let fx = (az - g.a_lo) / g.da - 0.5;
-        let fy = (g.e_hi - el) / g.da - 0.5;
-        let (x0, y0) = (fx.floor(), fy.floor());
-        let (tx, ty) = ((fx - x0) as f32, (fy - y0) as f32);
-        let (x0, y0) = (x0 as i64, y0 as i64);
-        let idx = |x: i64, y: i64| -> Option<usize> {
-            let x = if g.full { x.rem_euclid(g.gw as i64) } else { x };
-            if x < 0 || x >= g.gw as i64 {
-                return None;
-            }
-            // above and below the buffer the nearest row stands in
-            let y = y.clamp(0, g.gh as i64 - 1);
-            Some(x as usize * g.gh + y as usize)
-        };
-        let w = [(1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty];
-        let pts = [(x0, y0), (x0 + 1, y0), (x0, y0 + 1), (x0 + 1, y0 + 1)];
+        let (cells, w) = self.geo.corners(az, el);
         let mut px = [None; 4];
         let mut best = (0.0f32, usize::MAX);
         let mut cover = 0.0f32;
-        for (i, (x, y)) in pts.iter().enumerate() {
-            if let Some(k) = idx(*x, *y) {
+        for (i, cell) in cells.iter().enumerate() {
+            if let Some(k) = *cell {
                 let p = &self.g[k];
                 if p.depth >= 0.0 {
                     px[i] = Some(p);
@@ -1257,6 +1422,7 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
     let analysis = set.mode.is_analysis();
     let march = March {
         tv: TView { lv: &scene.terrain.levels },
+        gen: &scene.terrain.gen,
         cam: *cam,
         // the 3D views of the map layers have a light of their own, and no shadows
         sun_up: sky.sun.z > 0.0 && sky.e_dir_n > 0.0 && !analysis,
@@ -1267,11 +1433,19 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
         max_range: set.max_range,
         geo: &geo,
     };
-    let mut g = vec![SKY_PIX; geo.gw * geo.gh];
-    g.par_chunks_mut(geo.gh).enumerate().for_each(|(j, col)| {
-        let az = cam.yaw + geo.a_lo + (j as f64 + 0.5) * geo.da;
-        march.column(az, col);
-    });
+    let mut g = vec![SKY_PIX; geo.cells];
+    let mut columns = Vec::with_capacity(geo.cols.len());
+    let mut rest = &mut g[..];
+    for b in &geo.bands {
+        for (j, c) in geo.cols[b.col0..b.col0 + b.gw].iter().enumerate() {
+            let (col, tail) = std::mem::take(&mut rest).split_at_mut(c.r1 - c.r0);
+            rest = tail;
+            if !col.is_empty() {
+                columns.push((cam.yaw + b.a_lo + (j as f64 + 0.5) * b.da, c.r0, col));
+            }
+        }
+    }
+    columns.into_par_iter().for_each_init(|| scene.terrain.gen.sampler(), |sm, (az, r0, col)| march.column(az, r0, col, sm));
     let elev = if set.mode == CamMode::Elevation3d { elevation_range(&g) } else { (0.0, 1.0) };
     let ground_seen = g.iter().step_by(5).filter(|p| p.depth >= 0.0).nth(1).is_some();
 
@@ -1318,7 +1492,8 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
 
     // stars, planets, moons and the Sun
     let mut bodies = vec![[0.0f32; 3]; if set.mode.is_light() { w * h } else { 0 }];
-    let night = sky.sun_el < (-3.0f32).to_radians();
+    // (a sky without air is as dark as the night: `SkyModel::without_air`)
+    let night = sky.sun_el < (-3.0f32).to_radians() || sky.clear;
     if set.mode.is_light() {
         let cap = if set.mode == CamMode::LowLight { 9.0 } else { 7.8 };
         sky.draw_bodies_with(&mut bodies, &proj, if night || sky.lux_total < 400.0 { scene.stars } else { None }, set.gain, cap, &resolved);
@@ -1378,7 +1553,7 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
             abodies: &abodies,
             t_range,
             vis: &vis,
-            beta: haze_beta(scene.env, s.mode),
+            beta: if sky.clear { 0.0 } else { haze_beta(scene.env, s.mode) },
             stars_on: night && scene.stars.is_some() && s.mode.is_light(),
             deep: crate::skymaps::band_of_mode(s.mode).and_then(|b| views.iter().find(|(v, _)| *v == b)).map(|(_, v)| v),
             elev,
@@ -1565,6 +1740,110 @@ pub fn albedo_to_srgb(a: [f32; 3]) -> [u8; 3] {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A flat ground round (2, 2) whose levels for the given distances are filled from a 5 m imagery tile of columns of
+    /// `stripe` (the rows are all alike), with the store the tile is in.
+    pub(crate) fn striped_ground(name: &str, distances: &[f64], stripe: &dyn Fn(usize) -> u8) -> (Terrain, std::path::PathBuf) {
+        use crate::{chaos::Chaos, ctx::CtxStore, ctx::TileId, region::Region};
+        use std::sync::Arc;
+        let data = crate::ctx::fixtures::scratch(name);
+        let store = Arc::new(CtxStore::new(&data));
+        let width = (4.0 * M_PER_DEG / 5.0).round() as usize;
+        crate::ctx::fixtures::install(&store, &data, TileId { lon0: 0, lat0: 0 }, width, 64, &|x, _| stripe(x));
+        let gen = Arc::new(Generator::new(World::new(2.0, 2.0), Region::flat(2.0, 2.0, 0.0), store, Chaos::deterministic()));
+        let mut terrain = Terrain::from_fn(2.0, 2.0, |_, _| 0.0);
+        terrain.gen = gen.clone();
+        let mut levels: Vec<usize> = distances.iter().flat_map(|&d| [Terrain::level_for_distance(d), (Terrain::level_for_distance(d) + 1).min(LEVELS - 1)]).collect();
+        levels.sort();
+        levels.dedup();
+        let cells: Vec<(usize, Vec<Cell>)> = levels
+            .into_par_iter()
+            .map(|level| {
+                let lv = &terrain.levels[level];
+                let mut sm = gen.sampler();
+                let mut cells = lv.cells.clone();
+                for j in 0..N {
+                    for i in 0..N {
+                        let (ix, iy) = (lv.ix0 + i as i64, lv.iy0 + j as i64);
+                        let k = (iy.rem_euclid(N as i64) as usize) * N + ix.rem_euclid(N as i64) as usize;
+                        let mut c = gen.cell((ix as f64 + 0.5) * lv.cell, (iy as f64 + 0.5) * lv.cell, lv.cell, &mut sm);
+                        c.h = 0.0;
+                        cells[k] = c;
+                    }
+                }
+                (level, cells)
+            })
+            .collect();
+        for (level, c) in cells {
+            terrain.levels[level].cells = c;
+        }
+        (terrain, data)
+    }
+
+    /// Stripes of 10 m: two 5 m columns dark, two bright.
+    fn stripes(x: usize) -> u8 {
+        if (x / 2) % 2 == 0 {
+            60
+        } else {
+            200
+        }
+    }
+
+    #[test]
+    fn a_zoomed_in_rover_camera_shows_the_5_m_imagery_however_far_the_ground_is() {
+        if !crate::jxl::tools_available() {
+            eprintln!("SKIP: cjxl/djxl missing");
+            return;
+        }
+        let distances = [300.0, 2_000.0, 20_000.0];
+        let (terrain, data) = striped_ground("zoom_ctx", &distances, &stripes);
+        let gen = &terrain.gen;
+        let tv = TView { lv: &terrain.levels };
+        let mut sm = gen.sampler();
+        let range = |v: &[f32]| v.iter().copied().fold(f32::NEG_INFINITY, f32::max) - v.iter().copied().fold(f32::INFINITY, f32::min);
+        for d in distances {
+            // what the camera draws at a point (the cells of the level of the distance, and what a pixel of 3 cm shows
+            // beyond them) follows the stripes of the imagery as the imagery itself does
+            let (mut native, mut seen) = (Vec::new(), Vec::new());
+            for i in 0..80 {
+                let x = i as f64 - 40.0;
+                let (lon, lat) = gen.world.to_lonlat(x, d);
+                native.push(sm.sample(lon, lat, 0.5).unwrap());
+                let (s, cell) = tv.sample(x, d, x.hypot(d));
+                seen.push(s.albedo[0] * gen.detail(x, d, cell, 0.034, 0.0, &mut sm).shade);
+            }
+            let mean = seen.iter().sum::<f32>() / seen.len() as f32;
+            eprintln!("{} m: native range {}, drawn range {} about {}", d, range(&native), range(&seen), mean);
+            assert!(range(&native) > 100.0);
+            assert!(range(&seen) > 0.8 * mean, "{} m: the stripes are lost ({} about {})", d, range(&seen), mean);
+        }
+        // and the pictures of the far ground show them, whatever their size: the stripes the other way round change them
+        let (other, other_data) = striped_ground("zoom_ctx_other", &[20_000.0], &|x| stripes(x + 2));
+        let sky = crate::sky::tests::model(30.0, 0.0);
+        let env = Env { tau: 0.0, ..Env::default() };
+        let thermal = ThermalLut::new(2.0, 0.0, 1.52, 0.0, 600.0, 0.0, 230.0, None);
+        let d = 20_000.0;
+        let cam = Camera { x: 0.0, y: 0.0, z: 152.0, yaw: 0.0, pitch: (-152.0 - sag(d)).atan2(d), fov: 0.2 * DEG };
+        for (w, h) in [(640, 336), (2048, 1075)] {
+            let settings = Settings { w, h, mode: CamMode::Visible, gain: auto_gain(&sky, CamMode::Visible), frame: 1, speckle: 0.0, max_range: 60_000.0, two_exposures: false };
+            let centre = |terrain: &Terrain| {
+                let scene = Scene { terrain, sky: &sky, stars: None, milky: None, objects: &[], env: &env, thermal: &thermal, cloud_shift: (0.0, 0.0), crafts: vec![], bodies: None };
+                let t0 = std::time::Instant::now();
+                let picture = render(&scene, &cam, &settings);
+                let row = h / 2;
+                assert!(picture.depth[row * w + w / 2].is_finite());
+                let green: Vec<f32> = (0..w).map(|i| picture.rgb[(row * w + i) * 3 + 1] as f32).collect();
+                eprintln!("{}x{}: centre row green range {} in {:?}", w, h, range(&green), t0.elapsed());
+                green
+            };
+            let (a, b) = (centre(&terrain), centre(&other));
+            let apart = a.iter().zip(&b).map(|(p, q)| (p - q).abs()).sum::<f32>() / w as f32;
+            let mean = a.iter().sum::<f32>() / w as f32;
+            assert!(apart > 0.25 * mean, "{}x{}: the stripes are lost (pictures {} apart, about {})", w, h, apart, mean);
+        }
+        std::fs::remove_dir_all(other_data).ok();
+        std::fs::remove_dir_all(data).ok();
+    }
 
     #[test]
     fn the_radar_speckle_is_other_in_every_frame_and_none_at_strength_0() {
@@ -1805,6 +2084,38 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn without_the_air_the_fog_and_the_dust_leave_the_ground_as_clear_as_on_a_clear_day_and_the_sky_black() {
+        let mut clear_day = Lookout::new(|_, y| (y * 0.02).sin() as f32 * 4.0);
+        let mut foggy = Lookout::new(|_, y| (y * 0.02).sin() as f32 * 4.0);
+        foggy.env.tau = 3.0;
+        foggy.env.clouds = crate::env::Clouds { cover: 1.0, tau: 2.0, base_m: 150.0, kind: crate::env::CloudKind::Fog, wind_ms: 0.0, wind_dir_deg: 0.0 };
+        // one exposure for all the pictures, that of the ground in the clear air
+        let gain = auto_gain(&clear_day.sky, CamMode::Visible);
+        let shoot = |l: &Lookout| {
+            let scene = Scene { terrain: &l.terrain, sky: &l.sky, stars: None, milky: None, objects: &[], env: &l.env, thermal: &l.thermal, cloud_shift: (0.0, 0.0), crafts: vec![], bodies: None };
+            let cam = Camera { x: 0.0, y: 0.0, z: l.terrain.height(0.0, 0.0) as f64 + 30.0, yaw: 0.0, pitch: -5.0 * DEG, fov: 60.0 * DEG };
+            render(&scene, &cam, &Settings { w: 640, h: 336, mode: CamMode::Visible, gain, frame: 1, speckle: 1.0, max_range: 80_000.0, two_exposures: false })
+        };
+        let (day, fog) = (shoot(&clear_day), shoot(&foggy));
+        let far: Vec<usize> = (0..day.depth.len()).filter(|&k| day.depth[k].is_finite() && day.depth[k] > 100.0).collect();
+        let veiled = far.iter().filter(|&&k| day.rgb[3 * k..3 * k + 3] != fog.rgb[3 * k..3 * k + 3]).count();
+        assert!(far.len() > 5_000 && veiled * 10 > far.len() * 9, "with the air the fog and the dust veil the far ground: {} of {}", veiled, far.len());
+        for l in [&mut foggy, &mut clear_day] {
+            l.sky = l.sky.without_air();
+        }
+        let (day2, fog2) = (shoot(&clear_day), shoot(&foggy));
+        assert!(changed(&day2, &fog2).is_empty(), "without the air the fog and the dust change nothing");
+        let sky: Vec<usize> = (0..day2.depth.len()).filter(|&k| day2.depth[k].is_infinite()).collect();
+        assert!(sky.len() > 10_000 && sky.iter().all(|&k| day2.rgb[3 * k..3 * k + 3] == [0, 0, 0]), "a black sky by day");
+        assert!(sky.iter().all(|&k| day.rgb[3 * k..3 * k + 3] != [0, 0, 0]), "the sky glows with the air");
+        // the light on the ground is the one the weather lets through: the ground at the feet of the camera is as bright
+        let level = |img: &Image, k: usize| img.rgb[3 * k..3 * k + 3].iter().map(|&v| v as i32).sum::<i32>();
+        let feet = (day.h - 2) * day.w + day.w / 2;
+        assert!(level(&day, feet) > 60 && level(&day, feet) < 700, "the ground is exposed: {}", level(&day, feet));
+        assert!((level(&day, feet) - level(&day2, feet)).abs() <= 6, "the ground near by {} with the air, {} without", level(&day, feet), level(&day2, feet));
+    }
+
+    #[test]
     fn a_body_that_the_ground_hides_does_not_set_the_exposure_or_the_thermal_range_of_the_picture() {
         use crate::bodies::{Body, Map, Meta};
         // the Sun is 30 degrees up in the east of the fixture; a rise of 80 m, 100 m east of the camera, is 38 degrees up
@@ -1881,6 +2192,157 @@ pub(crate) mod tests {
             let free = open.photograph(None, mode, aim);
             let shown = open.photograph(Some(&sun), mode, aim);
             assert!(changed(&shown, &free).len() > 1000, "{:?}: the Sun in the open sky changes the picture", mode);
+        }
+    }
+
+    /// The sizes of the picture, the pitches and the fields of view (degrees) that the ground buffer is checked at.
+    fn ground_samples() -> impl Iterator<Item = ((usize, usize), f64, f64)> {
+        [(640, 336), (2048, 1075)].into_iter().flat_map(|(w, h)| [0.0, -45.0, -90.0, 60.0, 90.0].into_iter().flat_map(move |pitch| [70.0, 0.2, 1.0 / 3600.0].into_iter().map(move |fov| ((w, h), pitch, fov))))
+    }
+
+    #[test]
+    fn the_ground_buffer_has_a_sample_for_every_pixel_and_one_at_least_every_pixel_at_any_resolution_and_angle() {
+        let yaw = 0.3;
+        for ((w, h), pitch, fov) in ground_samples() {
+            let p = Projector::new(yaw, pitch * DEG, fov * DEG, w, h);
+            let g = GGeo::new(&p, yaw);
+            assert!(g.cells <= 2 * w * h, "{w}x{h} {pitch} {fov}: {} samples is not much more than one a pixel", g.cells);
+            let on_picture = |a: f64, e: f64| {
+                let d = V3::new(e.cos() * (a + yaw).sin(), e.cos() * (a + yaw).cos(), e.sin());
+                p.project(d).unwrap()
+            };
+            let apart = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1);
+            let mut widest: f64 = 0.0;
+            for j in (0..=40).map(|k| (k as f64 / 40.0 * h as f64).clamp(0.5, h as f64 - 0.5)) {
+                for i in (0..=40).map(|k| (k as f64 / 40.0 * w as f64).clamp(0.5, w as f64 - 0.5)) {
+                    let d = p.dir(i, j);
+                    let (az, el) = (wrap_pi(d.x.atan2(d.y) - yaw), d.z.clamp(-1.0, 1.0).asin());
+                    let (cells, _) = g.corners(az, el);
+                    assert!(cells.iter().all(Option::is_some), "{w}x{h} {pitch} {fov}: the pixel {i} {j} is missing a sample");
+                    // the middle of the picture, where the pixels are as large as the focal length makes them
+                    if (i - p.cx).abs() > w as f64 / 6.0 || (j - p.cy).abs() > h as f64 / 6.0 {
+                        continue;
+                    }
+                    let y0 = ((g.e_hi - el) / g.da - 0.5).floor();
+                    let (e0, e1) = (g.e_hi - (y0 + 0.5) * g.da, g.e_hi - (y0 + 1.5) * g.da);
+                    let b = g.band(y0 as usize);
+                    let x0 = ((az - b.a_lo) / b.da - 0.5).floor();
+                    let (a0, a1) = (b.a_lo + (x0 + 0.5) * b.da, b.a_lo + (x0 + 1.5) * b.da);
+                    widest = widest.max(apart(on_picture(a0, e0), on_picture(a1, e0))).max(apart(on_picture(az, e0), on_picture(az, e1)));
+                }
+            }
+            assert!(widest <= 1.0, "{w}x{h} {pitch} {fov}: the samples are {widest:.3} pixels apart");
+        }
+    }
+
+    /// `world` with the colour of its ground cells in stripes `width` metres wide, bright and dark by turns, across
+    /// the east (`along_x`) or the north.
+    fn striped(world: &mut Lookout, width: f64, along_x: bool) {
+        for lv in &mut world.terrain.levels {
+            for (k, c) in lv.cells.iter_mut().enumerate() {
+                let (i, j) = ((k % N) as i64, (k / N) as i64);
+                let (ix, iy) = (lv.ix0 + (i - lv.ix0).rem_euclid(N as i64), lv.iy0 + (j - lv.iy0).rem_euclid(N as i64));
+                let at = if along_x { ix } else { iy } as f64 * lv.cell + 0.5 * lv.cell;
+                c.rgb = if (at / width).floor().rem_euclid(2.0) == 0.0 { [200; 3] } else { [40; 3] };
+            }
+        }
+    }
+
+    /// A picture `w` by `h` in `mode` from `eye` metres above the ground at the origin, looking north `pitch` degrees up,
+    /// `fov` degrees wide.
+    fn shot(world: &Lookout, mode: CamMode, eye: f64, pitch: f64, fov: f64, (w, h): (usize, usize)) -> (Image, Projector) {
+        let scene = Scene { terrain: &world.terrain, sky: &world.sky, stars: None, milky: None, objects: &[], env: &world.env, thermal: &world.thermal, cloud_shift: (0.0, 0.0), crafts: vec![], bodies: None };
+        let cam = Camera { x: 0.0, y: 0.0, z: world.terrain.height(0.0, 0.0) as f64 + eye, yaw: 0.0, pitch: pitch * DEG, fov: fov * DEG };
+        let set = Settings { w, h, mode, gain: auto_gain(&world.sky, mode), frame: 1, speckle: 0.0, max_range: 80_000.0, two_exposures: false };
+        (render(&scene, &cam, &set), Projector::new(0.0, pitch * DEG, fov * DEG, w, h))
+    }
+
+    /// The contrast between the pixels that look at the middle of a bright stripe and those that look at the middle of a
+    /// dark one, of the pixels for which `stripe` gives where on the ground (in stripes, 0 to 2 a bright and a dark one) the
+    /// middle of the pixel looks.
+    fn stripe_contrast(img: &Image, proj: &Projector, stripe: impl Fn(V3) -> Option<f64>) -> f64 {
+        let (mut sum, mut n) = ([0.0f64; 2], [0usize; 2]);
+        for j in 0..img.h {
+            for i in 0..img.w {
+                let Some(s) = stripe(proj.dir(i as f64 + 0.5, j as f64 + 0.5)) else { continue };
+                let (k, t) = ((s.rem_euclid(2.0) >= 1.0) as usize, s.rem_euclid(1.0));
+                if (0.25..=0.75).contains(&t) {
+                    let px = &img.rgb[3 * (j * img.w + i)..3 * (j * img.w + i) + 3];
+                    sum[k] += px.iter().map(|&v| v as f64).sum::<f64>();
+                    n[k] += 1;
+                }
+            }
+        }
+        assert!(n[0] > 200 && n[1] > 200, "{n:?} pixels see the middle of a stripe");
+        let (bright, dark) = (sum[0] / n[0] as f64, sum[1] / n[1] as f64);
+        (bright - dark) / (bright + dark)
+    }
+
+    #[test]
+    fn stripes_a_few_pixels_wide_on_the_ground_straight_below_reach_the_picture_at_640_and_2048_pixels() {
+        let mut world = Lookout::new(|_, _| 0.0);
+        striped(&mut world, 0.5, true);
+        for size in [(640, 336), (2048, 1075)] {
+            let f = size.0 as f64 / 2.0 / (35.0 * DEG).tan();
+            // from this high a stripe is 2.5 pixels wide; only near the middle is the ground as detailed as the stripes
+            let eye = 0.5 * f / 2.5;
+            let (img, proj) = shot(&world, CamMode::Visible, eye, -90.0, 70.0, size);
+            let contrast = stripe_contrast(&img, &proj, |d| {
+                let t = eye / -d.z;
+                (d.x.hypot(d.y) * t < 12.0).then(|| d.x * t / 0.5)
+            });
+            assert!(contrast > 0.47, "{size:?}: the stripes straight below have a contrast of {contrast:.3}");
+        }
+    }
+
+    #[test]
+    fn stripes_a_pixel_and_a_half_high_on_the_ground_ahead_reach_the_picture_at_640_and_2048_pixels() {
+        let mut world = Lookout::new(|_, _| 0.0);
+        striped(&mut world, CELL0, false);
+        for size in [(640, 336), (2048, 1075)] {
+            let f = size.0 as f64 / 2.0 / (35.0 * DEG).tan();
+            // so low that 12 m ahead a stripe of the finest ground cells is a pixel and a half high
+            let eye = 1.5 * 144.0 / (f * CELL0);
+            // looking down at 12 m ahead, which leaves the stripes 6 m ahead (four times higher) in the picture
+            let (img, proj) = shot(&world, CamMode::Visible, eye, -(eye / 12.0).atan() / DEG, 70.0, size);
+            let at = |near: f64, far: f64| {
+                move |d: V3| {
+                    let t = eye / -d.z;
+                    (d.z < 0.0 && (near..far).contains(&(d.y * t)) && (d.x * t).abs() < 3.0).then(|| d.y * t / CELL0)
+                }
+            };
+            let (near, far) = (stripe_contrast(&img, &proj, at(5.5, 6.5)), stripe_contrast(&img, &proj, at(11.0, 13.0)));
+            assert!(far > 0.5 * near, "{size:?}: the stripes 12 m ahead have a contrast of {far:.3}, those 6 m ahead {near:.3}");
+        }
+    }
+
+    #[test]
+    fn the_pebbles_on_ground_seen_from_above_at_an_angle_are_as_sharp_in_a_large_picture_as_in_a_small_one_as_detailed() {
+        let world = Lookout::new(|_, _| 0.0);
+        // the small picture is the middle of the large one, with pixels as large: a buffer small enough to be sampled finely
+        for ((w, h), (sw, sh)) in [((640, 336), (200, 100)), ((2048, 1075), (640, 337))] {
+            let f = w as f64 / 2.0 / (35.0 * DEG).tan();
+            // from this high the finest pebbles 14 m ahead and below are 2 or 3 pixels across
+            let eye = f / 100.0;
+            let (large, _) = shot(&world, CamMode::Visible, eye, -45.0, 70.0, (w, h));
+            let (small, _) = shot(&world, CamMode::Visible, eye, -45.0, 2.0 * (sw as f64 / 2.0 / f).atan() / DEG, (sw, sh));
+            let (dx, dy) = ((w - sw) / 2, (h - sh) / 2);
+            let (mut diff, mut detail, mut mean) = (0.0f64, 0.0f64, 0.0f64);
+            let level = |img: &Image, i: usize, j: usize| img.rgb[3 * (j * img.w + i)..3 * (j * img.w + i) + 3].iter().map(|&v| v as f64).sum::<f64>();
+            for j in 0..sh {
+                for i in 0..sw {
+                    mean += level(&small, i, j) / (sw * sh) as f64;
+                }
+            }
+            for j in 0..sh {
+                for i in 0..sw {
+                    let (a, b) = (level(&small, i, j), level(&large, i + dx, j + dy));
+                    diff += (a - b) * (a - b);
+                    detail += (a - mean) * (a - mean);
+                }
+            }
+            let off = (diff / detail).sqrt();
+            assert!(off < 0.17, "{w}x{h}: the middle of the picture is {off:.3} of its detail off");
         }
     }
 }

@@ -51,15 +51,25 @@ class WholeRun(unittest.TestCase):
     def steps(self):
         return ["make_bodies" if c[1].endswith("make_bodies.py") else " ".join(c[1:2] + c[-1:]) for c in self.calls]
 
-    def test_a_whole_run_makes_the_maps_of_the_bodies_once_fetches_the_places_and_checks(self):
+    def test_a_whole_run_repairs_the_maps_of_the_bodies_fetches_the_places_and_checks_everything(self):
         self.assertEqual(self.main(), 0)
         self.assertEqual(self.steps(), ["make_bodies", "ctx-fetch all-places", "check-data " + self.dir.name])
-        self.assertEqual(self.calls[0][-2:], ["--data", self.dir.name])
-        # the maps are there: the next run only fills in the tiles that are missing
+        self.assertEqual(self.calls[0][-3:], ["--data", self.dir.name, "--repair"])
+        self.assertEqual(self.calls[-1][1:3], ["check-data", "--all"])
+        # a bodies.json (of an older or an interrupted conversion) does not stand for the maps: the converter says what is missing
         os.makedirs(os.path.join(self.dir.name, "bodies", "maps"))
         open(os.path.join(self.dir.name, "bodies", "maps", "bodies.json"), "w").close()
         self.assertEqual(self.main(), 0)
-        self.assertEqual(self.steps(), ["ctx-fetch all-places", "check-data " + self.dir.name])
+        self.assertEqual(self.steps(), ["make_bodies", "ctx-fetch all-places", "check-data " + self.dir.name])
+
+    def test_data_that_the_check_finds_incomplete_fails_the_run(self):
+        self.code["check-data"] = 1
+        self.assertEqual(self.main(), 1)
+        self.assertEqual(self.steps()[-1], "check-data " + self.dir.name)
+        # without a build of the game there is nothing to check with, and the places come when played
+        fetch_data.jxlset.marsrover = lambda: None
+        self.assertEqual(self.main(), 0)
+        self.assertEqual(self.steps(), ["make_bodies"])
 
     def test_a_failed_step_fails_the_run_and_a_partial_run_does_neither(self):
         self.code["ctx-fetch"] = 1
@@ -73,10 +83,22 @@ class WholeRun(unittest.TestCase):
         self.assertEqual(self.main("--no-convert"), 0)
         self.assertEqual(self.calls, [])
 
+    def test_a_quarter_size_copy_that_names_no_set_is_made_again_and_a_named_one_is_left_alone(self):
+        quarter = os.path.join(self.dir.name, "sky", "milkyway_2020_64k_gal_quarter.jxlset")
+        os.makedirs(quarter)
+        self.assertEqual(self.main(), 0)
+        self.assertEqual(self.steps()[0], "convert-data sky/milkyway_2020_64k_gal_quarter.jxlset")
+        self.assertEqual(self.calls[0][2:4], ["--data", self.dir.name])
+        self.code["convert-data"] = 1
+        self.assertEqual(self.main(), 1)
+        self.assertIn("ctx-fetch all-places", self.steps(), "the rest of the run goes on")
+        self.code = {}
+        open(os.path.join(quarter, "quarter_of.json"), "w").close()
+        self.assertEqual(self.main(), 0)
+        self.assertEqual(self.steps(), ["make_bodies", "ctx-fetch all-places", "check-data " + self.dir.name])
+
     def test_without_the_game_or_the_libjxl_tools_the_places_come_when_played(self):
         fetch_data.jxlset.tools_available = lambda: False
-        os.makedirs(os.path.join(self.dir.name, "bodies", "maps"))
-        open(os.path.join(self.dir.name, "bodies", "maps", "bodies.json"), "w").close()
         self.assertEqual(self.main(), 0)
         self.assertNotIn("ctx-fetch all-places", self.steps())
 

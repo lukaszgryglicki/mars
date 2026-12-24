@@ -293,6 +293,46 @@ pub fn load_blocking(assets: Arc<Assets>, req: Request) -> Result<Loaded, String
     run(&assets, req, &job)
 }
 
+/// For tests on the real data: the opened assets of `data`, or `None` and a `SKIP` line when what every game needs (the
+/// SPICE kernels, the elevation model) is not downloaded. Data that is there but does not open (damaged, half converted)
+/// fails the test: a test may end early only with a line that says it was skipped.
+#[cfg(test)]
+pub(crate) fn test_assets(data: &Path) -> Option<Assets> {
+    match open_test_assets(data) {
+        Ok(a) => Some(a),
+        Err(what) => {
+            eprintln!("SKIP: {} is not on this computer ({})", what, GET_THE_DATA);
+            None
+        }
+    }
+}
+
+/// `test_assets` without its `SKIP` line: what is missing, or the opened assets (a panic when they do not open).
+#[cfg(test)]
+fn open_test_assets(data: &Path) -> Result<Assets, String> {
+    if let Some(what) = test_data_missing(data) {
+        return Err(what);
+    }
+    match Assets::open(data) {
+        Ok(a) => Ok(a),
+        Err(e) => panic!("the data in {} is there but does not open: {}", data.display(), e),
+    }
+}
+
+/// What `test_assets` needs and is not downloaded at all (a file that is there, however broken, is not "missing").
+#[cfg(test)]
+fn test_data_missing(data: &Path) -> Option<String> {
+    let spice = data.join("spice");
+    if let Some(k) = ["de440s.bsp", "mar099s.bsp"].iter().find(|k| !spice.join(k).exists()) {
+        return Some(format!("the SPICE kernel {}", k));
+    }
+    let dem = data.join(crate::geo::DEM_FILE);
+    if !dem.exists() && !crate::mosaic::set_path(&dem).exists() {
+        return Some(format!("the elevation model {}", crate::geo::DEM_FILE));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,10 +380,7 @@ mod tests {
     #[test]
     fn a_game_loads_from_the_real_data_when_it_is_present() {
         let data = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data");
-        let Ok(assets) = Assets::open(&data) else {
-            eprintln!("SKIP: game data not present");
-            return;
-        };
+        let Some(assets) = test_assets(&data) else { return };
         let assets = Arc::new(assets);
         let spec = StartSpec { lon: 137.4417, lat: -4.5895, unix: crate::clock::unix_from_ymdhms(2021, 3, 10, 12, 0, 0.0), heading_deg: 0.0, max_slope_deg: crate::rover::SLOPE_DEFAULT_DEG, mast_m: 0.0 };
         let t0 = std::time::Instant::now();
@@ -353,5 +390,60 @@ mod tests {
         let p = loaded.sim.view_pose();
         assert!((p.lon - 137.4417).abs() < 1e-3);
         assert!(p.alt < -3000.0 && p.alt > -6000.0, "Gale crater floor: {}", p.alt);
+    }
+
+    /// A scratch data folder with empty `spice` and `dem` folders.
+    fn bare(name: &str) -> PathBuf {
+        let data = std::env::temp_dir().join(format!("marsrover_test_assets_{}_{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(data.join("spice")).unwrap();
+        std::fs::create_dir_all(data.join("dem")).unwrap();
+        data
+    }
+
+    /// The message of the panic of `f`, which has to panic.
+    fn panic_of<T>(f: impl FnOnce() -> T + std::panic::UnwindSafe) -> String {
+        let e = std::panic::catch_unwind(f).err().expect("it panics");
+        e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_test_on_the_real_data_is_skipped_only_when_the_kernels_or_the_elevation_model_are_not_downloaded() {
+        let data = bare("missing");
+        assert_eq!(test_data_missing(&data).as_deref(), Some("the SPICE kernel de440s.bsp"));
+        // (without the SKIP line, which would count this test as skipped)
+        assert_eq!(open_test_assets(&data).err().as_deref(), Some("the SPICE kernel de440s.bsp"));
+        for k in ["de440s.bsp", "mar099s.bsp"] {
+            std::fs::write(data.join("spice").join(k), b"not a kernel").unwrap();
+        }
+        assert_eq!(test_data_missing(&data), Some(format!("the elevation model {}", crate::geo::DEM_FILE)));
+        assert_eq!(open_test_assets(&data).err(), Some(format!("the elevation model {}", crate::geo::DEM_FILE)));
+        // an elevation model that is there, as the original or as its converted set (whole or half made), is not missing
+        let dem = data.join(crate::geo::DEM_FILE);
+        std::fs::create_dir_all(crate::mosaic::set_path(&dem)).unwrap();
+        assert_eq!(test_data_missing(&data), None);
+        std::fs::remove_dir(crate::mosaic::set_path(&dem)).unwrap();
+        std::fs::write(&dem, b"not a tiff").unwrap();
+        assert_eq!(test_data_missing(&data), None);
+        // and what is there but does not open fails the test instead of skipping it
+        let msg = panic_of(|| test_assets(&data));
+        assert!(msg.contains("is there but does not open") && msg.contains("planetary ephemeris"), "{}", msg);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn a_half_converted_elevation_model_fails_a_test_on_the_real_data_instead_of_skipping_it() {
+        let spice = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data").join("spice");
+        if !spice.join("de440s.bsp").exists() || !spice.join("mar099s.bsp").exists() {
+            eprintln!("SKIP: SPICE kernels not downloaded");
+            return;
+        }
+        let data = bare("half");
+        std::fs::remove_dir(data.join("spice")).unwrap();
+        std::os::unix::fs::symlink(&spice, data.join("spice")).unwrap();
+        std::fs::create_dir_all(crate::mosaic::set_path(&data.join(crate::geo::DEM_FILE))).unwrap();
+        let msg = panic_of(|| test_assets(&data));
+        assert!(msg.contains("is there but does not open") && msg.contains("elevation model"), "{}", msg);
+        let _ = std::fs::remove_dir_all(&data);
     }
 }

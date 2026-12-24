@@ -441,7 +441,7 @@ mod tests {
             eprintln!("skipped: SPICE kernels not downloaded");
             return None;
         }
-        Ephemeris::open(&[&a, &b]).ok()
+        Some(Ephemeris::open(&[&a, &b]).unwrap_or_else(|e| panic!("the SPICE kernels in {} do not open: {}", dir.display(), e)))
     }
 
     #[test]

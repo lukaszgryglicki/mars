@@ -1827,3 +1827,88 @@ fn a_chunk_that_could_not_be_read_comes_into_the_ground_once_it_can_away_from_th
     assert_eq!(ground_around(&g, NEAR), before, "nothing changed under the rover");
     assert!(g.sim.game_over().is_none());
 }
+
+#[test]
+fn a_rover_that_zooms_onto_distant_ground_without_its_5_m_imagery_downloads_that_tile_and_its_still_camera_shows_it_when_it_is_here() {
+    let (lon, lat) = (3.8, 1.0);
+    let Some(fx) = Fx::at("flow_rover_view", lon, lat) else { return };
+    let here = TileId::containing(lon, lat).unwrap();
+    fx.have(here, &checker(70, 190, 3));
+    let spec = StartSpec { lon, lat, unix: fx.start, heading_deg: 90.0, max_slope_deg: 45.0, mast_m: 150.0 };
+    let loaded = session::load_blocking(fx.assets.clone(), Request::New { spec, chaos: Chaos::deterministic() }).unwrap();
+    let mut g = Game::new(fx.assets.clone(), loaded);
+    // ground 20 km to the east, in the next tile: beyond the 8 km the rover's drive asks for
+    let (tlon, tlat) = destination(lon, lat, 90.0, 20_000.0);
+    let wanted = TileId::containing(tlon, tlat).unwrap();
+    assert_ne!(wanted, here);
+    let n = fx.serve(wanted, &checker(60, 200, 4));
+    fx.server.set(wanted, Mode::Gate { after: n / 2 });
+    g.aim_at(g.target_dir(Target::Ground { lon: tlon, lat: tlat, h_m: 3000.0 }).unwrap().0);
+    g.cam.fov = CameraView::FOV_MIN;
+    let prefs = Prefs { quality: 1, radio: 0.0, ..Prefs::default() };
+    assert!(g.render_camera(&prefs));
+    let Ok(Target::Ground { lon: hlon, lat: hlat, .. }) = g.under_cross() else { panic!("the cross is on the ground") };
+    assert_eq!(TileId::containing(hlon, hlat), Some(wanted), "the tile is in view, not behind a ridge");
+    assert!(dist_bearing(lon, lat, hlon, hlat).0 > 8_000.0);
+    let say = g.toast_text().unwrap_or("").to_string();
+    assert!(say.contains(&wanted.name()) && say.contains("rover's camera"), "{:?}", say);
+    let job = fx.ctx().job(wanted).expect("the tile in view is asked for");
+    wait_for("the download is on its way", 60, &|| fx.server.gets(wanted) > 0);
+    assert!(g.downloads().iter().any(|(t, _)| *t == wanted), "the system page lists it");
+    // while it comes the picture goes on with the ground it had, and the next pictures ask for nothing more
+    let pose = |g: &Game| {
+        let p = g.sim.truth_pose();
+        [p.lon, p.lat, p.alt as f64, p.heading as f64, p.pitch as f64, p.roll as f64]
+    };
+    let first = pose(&g);
+    let before = g.picture.as_ref().unwrap().rgb.clone();
+    for _ in 0..12 {
+        g.update(0.5);
+        assert!(g.render_camera(&prefs));
+    }
+    assert!(!g.terrain.gen.tiles.contains(wanted));
+    assert_eq!(fx.server.gets(wanted), 1, "asked for once");
+    assert!(Arc::ptr_eq(&job, &fx.ctx().job(wanted).unwrap()));
+    // it arrives: the camera that stood still all the while shows it, and the rover has not moved
+    fx.server.open(wanted);
+    assert!(
+        play_until(&mut g, 0.5, 180, |g| {
+            assert!(g.render_camera(&prefs));
+            g.terrain.gen.tiles.contains(wanted)
+        }),
+        "the tile arrives and is worked in: {:?}",
+        job.label()
+    );
+    assert!(g.render_camera(&prefs));
+    assert_ne!(g.picture.as_ref().unwrap().rgb, before, "the picture shows the new imagery");
+    assert_eq!(pose(&g), first, "the rover stands where it stood");
+    assert_eq!(fx.server.gets(wanted), 1);
+}
+
+#[test]
+fn a_rover_view_asks_only_for_the_tiles_its_pixels_need_and_the_game_can_take_in() {
+    // 59 km south of the tiles of 4 degrees north, 12 km west of those of 4 degrees east
+    let (lon, lat) = (3.8, 3.0);
+    let Some(fx) = Fx::at("flow_rover_view_bounds", lon, lat) else { return };
+    let here = TileId::containing(lon, lat).unwrap();
+    fx.have(here, &checker(70, 190, 3));
+    fx.ctx().set_offline(true);
+    let mut g = fx.game(lon, lat, 0.0);
+    let (north, east) = (TileId { lon0: 0, lat0: 4 }, TileId { lon0: 4, lat0: 0 });
+    assert_eq!(here, TileId { lon0: 0, lat0: 0 });
+    // a picture whose every pixel sees the ground `d` metres away, `w` pixels wide over 60 degrees, looking to `az`
+    let look = |g: &mut Game, az: f64, d: f32, w: usize| {
+        let h = w * 3 / 4;
+        g.sky_shot = Some(SkyShot { az, el: -1.0, fov: 60.0, roll: 0.0, bodies: Vec::new(), eye: Eye::Rover { lon, lat, z: 3000.0 } });
+        g.picture = Some(Image { w, h, rgb: vec![0; w * h * 3], depth: vec![d; w * h], mode: g.cam.mode, range: None, body_ranges: Vec::new() });
+        g.want_view_imagery();
+    };
+    // pixels of some 70 m on the tile to the north: finer than the global maps, but the tile is too far to be taken in
+    look(&mut g, -25.0, 70_000.0, 1024);
+    // pixels of some 200 m on the tile to the east: the global maps give as much
+    look(&mut g, 90.0, 30_000.0, 160);
+    assert!(g.prefetch.is_empty(), "{:?}", g.prefetch.keys().collect::<Vec<_>>());
+    // pixels of some 50 m on it: asked for (offline, said so)
+    look(&mut g, 90.0, 30_000.0, 640);
+    assert!(g.prefetch.contains_key(&east) && !g.prefetch.contains_key(&north), "{:?}", g.prefetch.keys().collect::<Vec<_>>());
+}

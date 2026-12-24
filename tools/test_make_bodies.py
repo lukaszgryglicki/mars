@@ -5,6 +5,7 @@
 
 The converter needs cv2, numpy, Pillow and SciPy (optional for the game itself); without them these tests are skipped.
 """
+import json
 import os
 import signal
 import struct
@@ -247,6 +248,41 @@ class FineCopies(unittest.TestCase):
             with self.assertRaises(ValueError):
                 fine.pattern("sun", "uv", pat, "no picture", True)
 
+    def test_a_copy_at_the_full_size_of_the_data_is_in_the_scale_of_its_map_and_says_how_fine_it_is_measured(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = make_bodies.Writer(d)
+            w.reflectance("earth", "vis", np.full((4, 8, 3), 0.5, np.float32), "map", True)
+            w.reflectance("earth", "nir", np.full((4, 8), 0.5, np.float32), "map", True)
+            native = make_bodies.NativeWriter(w)
+            # a brighter spot is cut at the scale of the map, which stays as it was
+            refl = np.full((20, 40, 3), 0.25, np.float32)
+            refl[0, 0] = 2.0
+            native.reflectance("earth", "vis", refl, "resampled", True, measured=32)
+            e = w.meta["earth"]["vis"]
+            self.assertEqual((e["file"], e["native"], e["native_measured"], e["native_note"], e["rmax"]), ("earth_vis.png", "earth_native_vis.png", 32, "resampled", 0.51))
+            self.assertNotIn("fine", e)
+            v = self.read(d, "earth_native_vis.png")
+            self.assertEqual((v.shape, int(v[0, 0, 0])), ((20, 40, 3), 255))
+            self.assertAlmostEqual(float((v[5, 5, 0] / 255.0) ** 2.2 * e["rmax"]), 0.25, places=2)
+            self.assertEqual(int(self.read(d, "earth_vis.png")[0, 0, 0]), int(255 * (0.5 / 0.51) ** (1 / 2.2) + 0.5))
+            # measured at every pixel: nothing to say
+            native.reflectance("earth", "nir", np.full((20, 40), 0.25, np.float32), "measured", True)
+            self.assertNotIn("native_measured", w.meta["earth"]["nir"])
+            for bad in (lambda: native.relief("earth", np.zeros((4, 8)), "x"), lambda: native.kelvin("earth", "tday", None, 0, 1, "x"), lambda: native.reflectance("mars", "vis", refl, "x", True)):
+                with self.assertRaises(ValueError):
+                    bad()
+
+    def test_the_earth_has_its_copies_at_the_full_size_of_the_blue_marble_and_no_other_body_needs_one(self):
+        self.assertEqual(sorted(make_bodies.NATIVE), ["earth"])
+        made = []
+        old = make_bodies.make_earth
+        make_bodies.make_earth = lambda D, w, **kw: made.append(kw)
+        try:
+            make_bodies.NATIVE["earth"]("D", None)
+        finally:
+            make_bodies.make_earth = old
+        self.assertEqual(made, [{"W": 21600, "fine": True, "native": True}])
+
     def test_the_finer_copies_cover_the_bodies_whose_discs_outgrow_their_maps_and_a_small_body_takes_its_size(self):
         for name in ("sun", "io", "europa", "ganymede", "callisto", "titan", "ceres", "vesta", "tethys", "dione", "rhea", "iapetus"):
             self.assertIn(name, make_bodies.FINE)
@@ -320,6 +356,151 @@ class GdalCheck(unittest.TestCase):
             os.chmod(os.path.join(bin_dir, tool), 0o755)
         os.environ["PATH"] = bin_dir
         self.assertIn("no NetCDF driver", make_bodies.gdal_problem(self.dir.name, ["venus"]))
+
+
+def make_rock(D, w):
+    w.reflectance("rock", "vis", np.full((4, 8, 3), 0.3, np.float32), "rock", True)
+    w.reflectance("rock", "nir", np.full((4, 8), 0.4, np.float32), "rock", False)
+
+
+def make_rock_fine(D, w):
+    w.reflectance("rock", "vis", np.full((8, 16, 3), 0.3, np.float32), "rock", True)
+
+
+def make_rock_native(D, w):
+    w.reflectance("rock", "vis", np.full((16, 32, 3), 0.3, np.float32), "rock", True, measured=16)
+
+
+def make_ice(D, w):
+    if os.path.exists(os.path.join(D, "no-ice")):
+        raise IOError("the picture of ice is not there")
+    w.reflectance("ice", "vis", np.full((4, 8), 0.9, np.float32), "ice", True)
+
+
+def make_ice_again(D, w):
+    w.reflectance("ice", "vis", np.full((4, 8), 0.8, np.float32), "ice, another way", True)
+
+
+@unittest.skipIf(make_bodies is None, "prerequisite missing: %s" % MISSING)
+class Repair(unittest.TestCase):
+    """bodies.json says which bodies have all their maps, and by what recipe they were made; --repair (what `make data` runs)
+    makes only the bodies whose maps are missing, incomplete or out of date."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.out = os.path.join(self.dir.name, "bodies", "maps")
+        self.made = []
+        saved = {k: getattr(make_bodies, k) for k in ("BODIES", "MAKERS", "FINE", "NATIVE", "BUILD", "WORK")}
+        saved_convert, saved_argv = make_bodies.jxlset.convert_data, sys.argv
+        self.addCleanup(lambda: [setattr(make_bodies, k, v) for k, v in saved.items()])
+        self.addCleanup(setattr, make_bodies.jxlset, "convert_data", saved_convert)
+        self.addCleanup(setattr, sys, "argv", saved_argv)
+        make_bodies.jxlset.convert_data = lambda data, *patterns: None
+        make_bodies.BODIES = ["rock", "ice"]
+        make_bodies.MAKERS = {"rock": self.logged(make_rock), "ice": self.logged(make_ice)}
+        make_bodies.FINE = {"rock": make_rock_fine}
+        make_bodies.NATIVE = {}
+
+    def logged(self, maker):
+        def log(D, w):
+            self.made.append(maker.__name__)
+            maker(D, w)
+        log.__wrapped__ = maker  # inspect.getsource reads the maker itself
+        return log
+
+    def run_main(self, *args):
+        self.made.clear()
+        sys.argv = ["make_bodies.py", "--data", self.dir.name, *args]
+        make_bodies.main()
+        return self.made
+
+    def meta(self):
+        with open(os.path.join(self.out, "bodies.json")) as f:
+            return json.load(f)
+
+    def test_a_body_that_fails_leaves_the_bodies_before_it_and_the_repair_makes_only_the_rest(self):
+        open(os.path.join(self.dir.name, "no-ice"), "w").close()
+        with self.assertRaises(IOError):
+            self.run_main()
+        # bodies.json was written after the first body: it does not stand for the second
+        self.assertEqual(sorted(self.meta()["bodies"]), ["rock"])
+        self.assertEqual(make_bodies.stale(self.out), ["ice"])
+        os.remove(os.path.join(self.dir.name, "no-ice"))
+        self.assertEqual(self.run_main("--repair"), ["make_ice"])
+        self.assertEqual(make_bodies.stale(self.out), [])
+        self.assertEqual(self.run_main("--repair"), [])
+        self.assertEqual(self.meta()["bodies"]["rock"]["vis"]["fine"], "rock_fine_vis.png")
+
+    def test_an_older_conversion_without_stamps_or_without_the_finer_copies_is_made_again(self):
+        self.assertEqual(self.run_main("--no-fine"), ["make_rock", "make_ice"])
+        self.assertEqual(make_bodies.stale(self.out, fine=False), [])
+        self.assertEqual(make_bodies.stale(self.out), ["rock"], "the finer copies are wanted now")
+        self.assertEqual(self.run_main("--repair"), ["make_rock"])
+        self.assertEqual(self.meta()["bodies"]["rock"]["vis"]["fine"], "rock_fine_vis.png")
+        # the bodies.json of the converter before the stamps: every body
+        meta = self.meta()
+        del meta["built"]
+        with open(os.path.join(self.out, "bodies.json"), "w") as f:
+            json.dump(meta, f)
+        self.assertEqual(make_bodies.stale(self.out), ["rock", "ice"])
+        self.assertEqual(self.run_main("--repair"), ["make_rock", "make_ice"])
+        self.assertEqual(make_bodies.stale(self.out), [])
+
+    def test_a_copy_at_the_full_size_of_the_data_is_made_with_the_finer_copies_and_one_that_is_not_there_is_made_again(self):
+        make_bodies.NATIVE = {"rock": make_rock_native}
+        self.assertEqual(self.run_main("--no-native"), ["make_rock", "make_ice"])
+        self.assertEqual(make_bodies.stale(self.out, native=False), [])
+        self.assertEqual(make_bodies.stale(self.out), ["rock"], "the copy at the full size is wanted now")
+        self.assertEqual(self.run_main("--repair", "--no-native"), [])
+        self.assertEqual(self.run_main("--repair"), ["make_rock"])
+        self.assertEqual(self.meta()["bodies"]["rock"]["vis"]["native"], "rock_native_vis.png")
+        self.assertEqual(self.meta()["built"]["rock"]["native"], True)
+        self.assertEqual(make_bodies.stale(self.out), [])
+        os.remove(os.path.join(self.out, "rock_native_vis.png"))
+        self.assertEqual(make_bodies.stale(self.out), ["rock"])
+        self.assertEqual(self.run_main("--repair"), ["make_rock"])
+        self.assertEqual(make_bodies.stale(self.out), [])
+        # a new maker of the copies makes them again
+        make_bodies.NATIVE = {"rock": lambda D, w: make_rock_native(D, w)}
+        self.assertEqual(make_bodies.stale(self.out), ["rock"])
+
+    def test_a_map_or_a_finer_copy_that_is_gone_has_its_body_made_again(self):
+        self.run_main()
+        os.remove(os.path.join(self.out, "rock_fine_vis.png"))
+        self.assertEqual(make_bodies.stale(self.out), ["rock"])
+        self.assertEqual(self.run_main("--repair"), ["make_rock"])
+        os.remove(os.path.join(self.out, "ice_vis.png"))
+        open(os.path.join(self.out, "rock_nir.png"), "w").close()
+        self.assertEqual(make_bodies.stale(self.out), ["rock", "ice"], "an empty file is not a map")
+        self.run_main("--repair")
+        self.assertEqual(make_bodies.stale(self.out), [])
+
+    def test_a_new_maker_or_build_makes_its_bodies_again(self):
+        self.run_main()
+        make_bodies.MAKERS["ice"] = self.logged(make_ice_again)
+        self.assertEqual(make_bodies.stale(self.out), ["ice"])
+        self.assertEqual(self.run_main("--repair"), ["make_ice_again"])
+        make_bodies.BUILD += 1
+        self.assertEqual(make_bodies.stale(self.out), ["rock", "ice"])
+
+    def test_an_empty_or_unreadable_bodies_json_or_entries_of_another_shape_are_made_again(self):
+        self.run_main()
+        good = self.meta()
+        os.makedirs(self.out, exist_ok=True)
+        broken = ["", "{\"bodies\": ", "[]", json.dumps({"bodies": []}), json.dumps(dict(good, built=[])),
+                  json.dumps(dict(good, bodies=dict(good["bodies"], ice={}))),
+                  json.dumps(dict(good, bodies=dict(good["bodies"], ice={"vis": "ice_vis.png"}))),
+                  json.dumps(dict(good, bodies=dict(good["bodies"], ice={"vis": {"file": "../maps/ice_vis.png"}}))),
+                  json.dumps(dict(good, built=dict(good["built"], ice={"recipe": good["built"]["ice"]["recipe"]})))]
+        for text in broken:
+            with open(os.path.join(self.out, "bodies.json"), "w") as f:
+                f.write(text)
+            todo = make_bodies.stale(self.out)
+            self.assertIn("ice", todo, text)
+            self.run_main("--repair")
+            self.assertEqual(make_bodies.stale(self.out), [], text)
+            self.assertEqual(self.meta()["bodies"]["ice"]["vis"]["file"], "ice_vis.png")
 
 
 if __name__ == "__main__":

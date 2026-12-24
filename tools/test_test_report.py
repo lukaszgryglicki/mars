@@ -76,6 +76,11 @@ class ReadTheOutputOfCargoTest(unittest.TestCase):
         self.assertEqual(test_report.exit_code(101, False, {}), 101, "a failed test is a failure whatever else")
         self.assertEqual(test_report.exit_code(101, True, {"a": "x"}), 101)
 
+    def test_the_real_data_gate_is_never_green_over_a_filtered_run(self):
+        self.assertEqual(test_report.exit_code(0, True, {}, 0), 0)
+        self.assertEqual(test_report.exit_code(0, True, {}, 3), 1, "a filter leaves tests out of the gate")
+        self.assertEqual(test_report.exit_code(0, False, {}, 3), 0, "make test FILTER=... is an ordinary run")
+
 
 if __name__ == "__main__":
     unittest.main()

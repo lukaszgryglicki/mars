@@ -356,7 +356,8 @@ pub fn camera(d: &mut Draw, g: &mut Game) {
         _ => {
             let (w, h) = (200usize, 110usize);
             let mut rgb = vec![0u8; w * h * 3];
-            fx::static_screen(&mut rgb, w, h, d.frame, if lost { 0.7 } else { 0.35 });
+            // the static of the noise of the radio level: none at level 0
+            fx::static_screen(&mut rgb, w, h, d.frame, if lost { 0.7 } else { 0.35 } * noise);
             d.c.blit_rgb_scaled(pic.x, pic.y, pic.w, pic.h, w, h, &rgb);
             if !lost {
                 big(d.c, pic.x + pic.w / 2, pic.y + pic.h / 2 - 10, "WAITING FOR PICTURE", pal::TEXT, 2, Align::Center);
@@ -470,13 +471,20 @@ fn camera_overlay(d: &mut Draw, g: &mut Game, reading: &Option<Reading>, pic: Re
         c.text_shadow(pic.x + 22, pic.y + 50, &text, if q < 0.2 { pal::RED } else { pal::AMBER }, &SMALL);
     }
     let mut line = pic.y + 63;
+    if d.prefs.no_air() {
+        c.text_shadow(pic.x + 22, line, "NO ATMOSPHERE: THE VIEW LEAVES OUT THE AIR (SETTINGS)", pal::AMBER, &SMALL);
+        line += 13;
+    }
     if g.auto.on {
         let status = if g.following().is_some() { "WAITS WHILE THE CAMERA FOLLOWS ITS TARGET".to_string() } else { g.auto.status() };
         c.text_shadow(pic.x + 22, line, &format!("AUTO CAMERA: {}", status), pal::CYAN, &SMALL);
         line += 13;
     }
     if let Some(f) = g.cam.forward {
-        let side = if f.offset.abs() < 0.05 { String::new() } else { format!(", {:.1}\u{b0} {}", f.offset.abs(), if f.offset > 0.0 { "RIGHT" } else { "LEFT" }) };
+        let mut side = if f.offset.abs() < 0.05 { String::new() } else { format!(", {:.1}\u{b0} {}", f.offset.abs(), if f.offset > 0.0 { "RIGHT" } else { "LEFT" }) };
+        if f.offset_el.abs() >= 0.05 {
+            side += &format!(", {:.1}\u{b0} {}", f.offset_el.abs(), if f.offset_el > 0.0 { "UP" } else { "DOWN" });
+        }
         c.text_shadow(pic.x + 22, line, &format!("FORWARD: LOOKS THE WAY {} GOES{}  (G STOPS)", if g.on_orbiter() { g.vehicle.short() } else { "THE ROVER" }, side), pal::CYAN, &SMALL);
         line += 13;
     }

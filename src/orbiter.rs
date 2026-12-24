@@ -81,6 +81,19 @@ pub struct Fix {
     pub sun: V3,
 }
 
+/// Which way an orbiter flies at Unix time `unix`: its velocity over the ground below it (body-fixed, so the turning of
+/// Mars is taken out) as a compass bearing and an elevation, degrees, in the frame of its camera: the local horizontal at
+/// the orbiter, square to the line from the centre of Mars (`astro::enu` at the `Fix`'s longitude and latitude). The
+/// elevation is the climb of the orbit, above 0 on the way out from the planet.
+pub fn flight_dir(astro: &Astro, unix: f64, node: Node) -> Option<(f64, f64)> {
+    let et = et_from_unix(unix);
+    let pos = orbiter_bf(&astro.frame(et), node)?;
+    let ground = orbiter_bf(&astro.frame(et + 0.5), node)? - orbiter_bf(&astro.frame(et - 0.5), node)?;
+    let up = pos.unit();
+    let l = crate::astro::enu(up.y.atan2(up.x) / DEG, up.z.clamp(-1.0, 1.0).asin() / DEG).local(ground);
+    Some((wrap360(l.x.atan2(l.y) / DEG), l.z.atan2(l.x.hypot(l.y)) / DEG))
+}
+
 /// Where an orbiter is at Unix time `unix`.
 pub fn fix(astro: &Astro, unix: f64, node: Node) -> Option<Fix> {
     let et = et_from_unix(unix);

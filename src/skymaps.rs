@@ -152,8 +152,9 @@ pub fn wise_kelvin(counts: f32) -> f32 {
 }
 
 /// The directions of a picture of `w` x `h` pixels that a view needs to know which tiles it spans (`SkyMaps::view`):
-/// every `step` pixels and along the edges, the middle first. `dir` gives the direction of a pixel position.
-pub fn grid(w: usize, h: usize, step: usize, dir: impl Fn(f64, f64) -> V3) -> Vec<V3> {
+/// every `step` pixels and along the edges, the middle first. `dir` gives the direction of a pixel position (and what
+/// else is wanted of it).
+pub fn grid<T>(w: usize, h: usize, step: usize, dir: impl Fn(f64, f64) -> T) -> Vec<T> {
     let at = |n: usize| -> Vec<f64> {
         let mut v: Vec<f64> = (0..n).step_by(step.max(1)).map(|i| i as f64 + 0.5).collect();
         v.push(n as f64 - 0.5);
@@ -520,25 +521,47 @@ impl SkyMaps {
     /// directions `dirs` (its middle first): asks for the tiles it needs and holds those that are there. `stars` are the
     /// stars the game draws itself (brightest first): the maps' pictures of them are left out (`Spots`).
     pub fn view(&self, band: SkyBand, footprint: f64, dirs: &[V3], stars: &[crate::stars::Star]) -> View<'_> {
+        self.view_of(band, footprint, None, dirs, stars)
+    }
+
+    /// `view` of a picture whose pixels span `footprints[i]` radians round the direction `dirs[i]` (a wide picture's
+    /// pixels span less sky towards its edges): each direction asks for the map that its own pixels need.
+    pub fn view_local(&self, band: SkyBand, footprints: &[f64], dirs: &[V3], stars: &[crate::stars::Star]) -> View<'_> {
+        self.view_of(band, footprints.iter().copied().fold(f64::INFINITY, f64::min), Some(footprints), dirs, stars)
+    }
+
+    /// `view` and `view_local`: `footprint` is the finest pixel of the picture, `local` those of its directions.
+    fn view_of(&self, band: SkyBand, footprint: f64, local: Option<&[f64]>, dirs: &[V3], stars: &[crate::stars::Star]) -> View<'_> {
         let levels = self.chain(band);
-        // the 4k picture is detailed enough for a view this wide
-        let wide = band == SkyBand::Visible && footprint >= MW4K_PIXEL * (1.0 - 1e-9);
+        // the 4k picture is detailed enough for pixels this wide
+        let wide = |f: f64| band == SkyBand::Visible && f >= MW4K_PIXEL * (1.0 - 1e-9);
         let own = levels.iter().filter(|l| !l.stand_in).count();
-        let top = if own == 0 || wide { None } else { Some(levels.iter().position(|l| !l.stand_in && l.pixel <= footprint * (1.0 + 1e-9)).unwrap_or(levels.len() - 1)) };
+        let top = if own == 0 || wide(footprint) { None } else { Some(levels.iter().position(|l| !l.stand_in && l.pixel <= footprint * (1.0 + 1e-9)).unwrap_or(levels.len() - 1)) };
         let Some(top) = top.filter(|_| self.enabled.load(Ordering::Relaxed)) else { return View { maps: self, levels: Vec::new(), tiles: HashMap::new(), spots: Spots::default() } };
         let finest = levels[top].pixel;
         // a stand-in finer than the map the picture needs would be no stand-in but more detail than the band has
-        let levels: Vec<Level> = levels.into_iter().take(top + 1).filter(|l| !l.stand_in || l.pixel >= finest).collect();
+        // where some of the picture shows the game's 4k picture, no coarser map takes its place elsewhere
+        let mixed = local.is_some_and(|l| l.iter().any(|&f| wide(f)));
+        let levels: Vec<Level> = levels.into_iter().take(top + 1).filter(|l| (!l.stand_in || l.pixel >= finest) && !(mixed && wide(l.pixel))).collect();
+        // the most detailed level each direction needs (none where the 4k picture is enough)
+        let tops: Vec<Option<usize>> = dirs
+            .iter()
+            .enumerate()
+            .map(|(i, _)| {
+                let f = local.map_or(footprint, |l| l[i]);
+                (!wide(f)).then(|| levels.iter().position(|l| !l.stand_in && l.pixel <= f * (1.0 + 1e-9)).unwrap_or(levels.len() - 1))
+            })
+            .collect();
         let mut wants: Vec<Want> = Vec::new();
         let mut seen: HashMap<TileKey, usize> = HashMap::new();
-        self.plan(&levels, dirs, &mut wants, &mut seen);
+        self.plan(&levels, dirs, &tops, &mut wants, &mut seen);
         let tiles = self.snapshot(&seen);
         let mut view = View { maps: self, levels, tiles, spots: Spots::default() };
         if matches!(band, SkyBand::Visible | SkyBand::Nir | SkyBand::Uv) {
             let (spots, rims) = view.spots_of(stars, footprint, dirs);
             if !spots.is_empty() {
                 // the sky round the stars is wanted too
-                self.plan(&view.levels, &rims, &mut wants, &mut seen);
+                self.plan(&view.levels, &rims, &vec![Some(view.levels.len() - 1); rims.len()], &mut wants, &mut seen);
                 view.tiles = self.snapshot(&seen);
                 view.spots = view.fill(spots);
             }
@@ -552,8 +575,9 @@ impl SkyMaps {
         view
     }
 
-    /// Adds the tiles of `levels` that the directions `dirs` need to `wants` (`seen` maps a tile to its place there).
-    fn plan(&self, levels: &[Level], dirs: &[V3], wants: &mut Vec<Want>, seen: &mut HashMap<TileKey, usize>) {
+    /// Adds the tiles of `levels` that the directions `dirs` need to `wants` (`seen` maps a tile to its place there): those
+    /// of the levels up to `tops[i]` for `dirs[i]` (none for None).
+    fn plan(&self, levels: &[Level], dirs: &[V3], tops: &[Option<usize>], wants: &mut Vec<Want>, seen: &mut HashMap<TileKey, usize>) {
         // where the finest level has no tile (a survey that does not cover that part of the sky), the finest one below it
         // that may have one is downloaded instead
         let mut absent = self.absent.lock().unwrap_or_else(|e| e.into_inner());
@@ -563,8 +587,11 @@ impl SkyMaps {
         // a game that may not go online only reads what is here (a tile wanted for download would keep the workers from
         // the tiles that are)
         let online = !self.offline.load(Ordering::Relaxed);
-        for level in levels.iter().rev() {
+        for (n, level) in levels.iter().enumerate().rev() {
             for (i, &d) in dirs.iter().enumerate() {
+                if tops[i].is_none_or(|t| n > t) {
+                    continue;
+                }
                 let mut here = false;
                 for &src in &level.srcs {
                     let Some((key, _, _)) = self.locate(src, d) else { continue };
@@ -759,6 +786,8 @@ fn worker(maps: Weak<SkyMaps>) {
         };
         let Some(w) = want else { continue };
         let got = m.load(w);
+        #[cfg(test)]
+        tests::gate(&m.data, w.key);
         let mut q = m.queue.lock().unwrap_or_else(|e| e.into_inner());
         match got {
             Loaded::Tile(t) => m.keep(w.key, t),
@@ -769,9 +798,10 @@ fn worker(maps: Weak<SkyMaps>) {
                 q.failed.insert(w.key, Instant::now());
             }
             Loaded::NotHere => {
-                // nothing to do until a view may download it: it leaves the list of what is wanted
+                // nothing to do until a view may download it: it leaves the list of what is wanted, unless a view that came
+                // while it was looked for may download it (that request was not the one answered)
                 for list in q.wanted.values_mut() {
-                    list.retain(|x| x.key != w.key);
+                    list.retain(|x| x.key != w.key || (x.fetch && !w.fetch));
                 }
             }
         }

@@ -134,12 +134,15 @@ pub struct CameraView {
     pub forward: Option<Forward>,
 }
 
-/// The forward view of a camera: how far a hand has turned it from the way the vehicle goes (degrees, clockwise) and the
-/// bearing the view gave the camera last (a camera that is not there now was turned by a hand since).
+/// The forward view of a camera: how far a hand has turned it from the way the vehicle goes (degrees, clockwise, and
+/// degrees up) and the bearing and elevation the view gave the camera last (a camera that is not there now was turned by
+/// a hand since).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Forward {
     pub offset: f64,
     pub set_az: f64,
+    pub offset_el: f64,
+    pub set_el: f64,
 }
 
 impl CameraView {
@@ -445,6 +448,8 @@ pub struct Game {
 impl Game {
     pub fn new(assets: Arc<Assets>, loaded: Loaded) -> Game {
         let Loaded { sim, terrain, tiles } = loaded;
+        // the detail of the bodies of the sky below their maps follows the randomness of the game
+        assets.bodies.set_chaos(sim.chaos);
         let mast_m = sim.truth_mast().1;
         let heading = sim.view_pose().heading as f64;
         let seed = sim.chaos.seed ^ 0xA070_CA3D;
@@ -554,15 +559,26 @@ impl Game {
 
     /// The way the vehicle on show goes (compass degrees): the rover's heading, an orbiter's ground track.
     pub fn travel_heading(&self) -> f64 {
-        match crate::orbiter::fix(&self.assets.astro, self.view_time(), self.vehicle) {
-            Some(f) if self.on_orbiter() => f.heading_deg,
-            _ => self.sim.view_pose().heading as f64,
+        self.travel_dir().0
+    }
+
+    /// The way the vehicle on show goes at its view time, as the bearing and the elevation of its camera (degrees): the
+    /// rover's heading, tilted up or down as the ground under it slopes along it (`Pose::pitch`; a rover that stands still
+    /// looks the same way, the way it would drive off); an orbiter's velocity over the ground below it, which climbs or
+    /// sinks against its local horizontal as an elliptic orbit goes out or in (`orbiter::flight_dir`).
+    pub fn travel_dir(&self) -> (f64, f64) {
+        match crate::orbiter::flight_dir(&self.assets.astro, self.view_time(), self.vehicle) {
+            Some(d) if self.on_orbiter() => d,
+            _ => {
+                let pose = self.sim.view_pose();
+                (pose.heading as f64, pose.pitch as f64)
+            }
         }
     }
 
-    /// G: the camera looks the way the vehicle goes and turns with it (the rover's heading, an orbiter's ground track; from
-    /// straight above, an orbiter's picture has the way it flies at the top), or stays where it is. It ends the following of
-    /// a target and the auto camera, as they end it.
+    /// G: the camera looks the way the vehicle goes and turns with it (`travel_dir`: the bearing and the elevation, with
+    /// the horizon level in the picture), or stays where it is. It ends the following of a target and the auto camera, as
+    /// they end it.
     pub fn toggle_forward(&mut self) {
         if self.cam.forward.take().is_some() {
             self.say("forward view off: the camera stays where it is (G looks forward again)");
@@ -570,16 +586,17 @@ impl Game {
         }
         self.stop_tracking();
         self.auto.set_on(false);
-        let az = wrap360(self.travel_heading());
-        self.cam.az = az;
-        self.cam.forward = Some(Forward { offset: 0.0, set_az: az });
+        let (az, el) = self.travel_dir();
+        let (az, el) = (wrap360(az), el.clamp(self.cam.el_min, CameraView::EL_MAX));
+        (self.cam.az, self.cam.el, self.cam.roll) = (az, el, 0.0);
+        self.cam.forward = Some(Forward { offset: 0.0, set_az: az, offset_el: 0.0, set_el: el });
         self.dirty = true;
         let who = if self.on_orbiter() { format!("{} flies", self.vehicle.short()) } else { "the rover drives".to_string() };
         self.say(&format!("forward view: the camera looks the way {} and turns with it (arrows or a drag turn it off to a side or up and down, it keeps that; G stops it)", who));
     }
 
-    /// Keeps the camera of the forward view (`toggle_forward`) turned the way the vehicle goes, off to the side that a hand
-    /// has turned it since. Following a target or the auto camera end it.
+    /// Keeps the camera of the forward view (`toggle_forward`) turned the way the vehicle goes, off to the side and up or
+    /// down by what a hand has turned it since. Following a target or the auto camera end it.
     fn drive_forward(&mut self) {
         let Some(f) = self.cam.forward else { return };
         if self.following().is_some() || self.auto.on {
@@ -587,12 +604,15 @@ impl Game {
             return;
         }
         let offset = wrap180(f.offset + wrap180(self.cam.az - f.set_az));
-        let az = wrap360(self.travel_heading() + offset);
-        if wrap180(az - self.cam.az).abs() > self.cam.fov / 320.0 {
+        let offset_el = f.offset_el + (self.cam.el - f.set_el);
+        let (way, climb) = self.travel_dir();
+        let az = wrap360(way + offset);
+        let el = (climb + offset_el).clamp(self.cam.el_min, CameraView::EL_MAX);
+        if wrap180(az - self.cam.az).abs().max((el - self.cam.el).abs()) > self.cam.fov / 320.0 {
             self.dirty = true;
         }
-        self.cam.az = az;
-        self.cam.forward = Some(Forward { offset, set_az: az });
+        (self.cam.az, self.cam.el) = (az, el);
+        self.cam.forward = Some(Forward { offset, set_az: az, offset_el, set_el: el });
     }
 
     /// Lets the auto camera move the camera of the vehicle on show, when it is on and there is something to see (not in a
@@ -1011,6 +1031,7 @@ impl Game {
             return;
         }
         self.sim.chaos = chaos;
+        self.assets.bodies.set_chaos(chaos);
         self.cond = None;
         self.reading = None;
         self.refresh_terrain = true;
@@ -1144,11 +1165,13 @@ impl Game {
         self.cloud_t = tv;
         let sky = self.assets.sky.as_ref();
         let crafts = crafts_in_sky(&self.assets.astro, &cc.cond, tv, &pose, self.eye_m());
-        let bodies = cc.cond.model.bodies(&crafts);
-        let scene = Scene { terrain: &self.terrain, sky: &cc.cond.model, stars: sky.map(|s| &s.catalog), milky: sky.and_then(|s| s.milkyway.as_ref()), objects: &insts, env: &cc.cond.env, thermal: &cc.lut, cloud_shift: self.cloud_shift, crafts, bodies: Some(&*self.assets.bodies) };
+        let clear = prefs.no_air().then(|| cc.cond.model.without_air());
+        let model = clear.as_ref().unwrap_or(&cc.cond.model);
+        let bodies = model.bodies(&crafts);
+        let scene = Scene { terrain: &self.terrain, sky: model, stars: sky.map(|s| &s.catalog), milky: sky.and_then(|s| s.milkyway.as_ref()), objects: &insts, env: &cc.cond.env, thermal: &cc.lut, cloud_shift: self.cloud_shift, crafts, bodies: Some(&*self.assets.bodies) };
         let cam = Camera { x, y, z: self.terrain.height(x, y) as f64 + self.eye_m(), yaw: self.cam.az * DEG, pitch: self.cam.el * DEG, fov: self.cam.fov * DEG };
         self.frame = self.frame.wrapping_add(1);
-        let set = Settings { w, h, mode: self.cam.mode, gain: auto_gain(&cc.cond.model, self.cam.mode), frame: self.frame, speckle: crate::radio::noise(prefs.radio), max_range: CAMERA_RANGE_M, two_exposures: self.cam.two_exposures };
+        let set = Settings { w, h, mode: self.cam.mode, gain: auto_gain(model, self.cam.mode), frame: self.frame, speckle: crate::radio::noise(prefs.radio), max_range: CAMERA_RANGE_M, two_exposures: self.cam.two_exposures };
         let t0 = std::time::Instant::now();
         let img = render(&scene, &cam, &set);
         let ms = t0.elapsed().as_secs_f32() * 1000.0;
@@ -1158,6 +1181,7 @@ impl Game {
         self.picture_at = self.real_t;
         self.dirty = false;
         self.adapt_resolution(prefs);
+        self.want_view_imagery();
         true
     }
 
@@ -1532,15 +1556,15 @@ mod tests {
 
     pub(super) fn gale_game(unix: f64) -> Option<Game> {
         let data = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data");
-        let assets = Arc::new(Assets::open(&data).ok()?);
+        let assets = Arc::new(session::test_assets(&data)?);
         let (lon, lat) = (137.4417, -4.5895);
-        if !assets.geo.ctx.is_ready(crate::ctx::TileId::containing(lon, lat)?) {
+        if !assets.geo.ctx.is_ready(crate::ctx::TileId::containing(lon, lat).unwrap()) {
             eprintln!("SKIP: the Gale CTX tile is not on this computer");
             return None;
         }
         assets.geo.ctx.set_offline(true);
         let spec = crate::sim::StartSpec { lon, lat, unix, heading_deg: 0.0, max_slope_deg: crate::rover::SLOPE_DEFAULT_DEG, mast_m: 0.0 };
-        let loaded = session::load_blocking(assets.clone(), session::Request::New { spec, chaos: Chaos::deterministic() }).ok()?;
+        let loaded = session::load_blocking(assets.clone(), session::Request::New { spec, chaos: Chaos::deterministic() }).unwrap_or_else(|e| panic!("the game at Gale does not load: {}", e));
         Some(Game::new(assets, loaded))
     }
 
@@ -1554,6 +1578,7 @@ mod tests {
         assert!(!g.refresh_terrain && !g.dirty, "the same level changes nothing");
         g.set_random_level(1.5);
         assert_eq!((g.sim.chaos.level(), g.sim.chaos.seed), (1.5, seed), "the level is new and the seed is the game's");
+        assert!(g.assets.bodies.chaos() == g.sim.chaos, "the bodies are given their made-up detail at the new level");
         let saved = g.sim.state();
         assert_eq!((saved.level, saved.seed), (1.5, seed), "a saved game keeps the new level");
         assert!(g.refresh_terrain && g.dirty);

@@ -3,6 +3,7 @@
 //! camera sees the same disc as a temperature.
 
 use crate::bodies::{Band, Body, Library, Map};
+use crate::chaos::Chaos;
 use crate::sky::{Projector, Rgb};
 use crate::util::*;
 use rayon::prelude::*;
@@ -204,11 +205,11 @@ pub fn paint(g: &Globe, buf: &mut [Rgb], proj: &Projector, look: &Look) {
     let scaled = |v: V3| V3::new(v.x / axes[0], v.y / axes[1], v.z / axes[2]);
     let vs = scaled(vb);
     let aa = vs.dot(vs);
-    let map = look.lib.map_for(g.body, look.band, TAU * r_px);
+    let map = look.lib.surface(g.body, look.band, TAU * r_px);
     let mean = look.lib.mean(g.body, look.band);
     let k = look.lib.meta(g.body, look.band).and_then(|m| m.k).unwrap_or(MINNAERT_K);
     let airless = g.body.airless();
-    let lod = map.as_ref().map_or(0.0, |m| Map::lod_for(m.size().0 as f64 / (TAU * r_px)));
+    let fine = Fine::new(g.body, look.lib.chaos(), r_px);
     let sun_light = (g.lux / PI * look.extinction) as f32 * if look.band == Band::Uv { UV_SUN } else { 1.0 };
     let ring_tint = if look.band == Band::Vis { RING_TINT } else { [0.9, 0.9, 0.9] };
 
@@ -234,7 +235,11 @@ pub fn paint(g: &Globe, buf: &mut [Rgb], proj: &Projector, look: &Look) {
                 let mut rgb = [0.0f32; 3];
                 if mu0 > 0.0 {
                     let rho = match &map {
-                        Some(map) => map.lookup(n_body.y.atan2(n_body.x), n_body.z.atan2(n_body.x.hypot(n_body.y)), lod),
+                        Some(map) => {
+                            let (rho, texel) = map.sample(n_body.y.atan2(n_body.x), n_body.z.atan2(n_body.x.hypot(n_body.y)));
+                            let f = 1.0 + fine.amplitude(rho) * fine.at(n_body, texel, mu, 0.5).0;
+                            rho.map(|c| c * f.max(0.0))
+                        }
                         None => mean,
                     };
                     let mut l = sun_light * shading(airless, k, mu0, mu) as f32;
@@ -323,7 +328,7 @@ pub fn paint_sun(g: &Globe, buf: &mut [Rgb], proj: &Projector, look: &Look, l0: 
     let map = look.lib.map_for(Body::Sun, look.band, 2.0 * SUN_PICTURE_REACH * r_px);
     let u = if look.band == Band::Uv { 0.0 } else { SUN_LIMB };
     // the ultraviolet picture (1700 A) is of a higher layer, where the granulation is fainter
-    let grain = if look.band == Band::Uv { 0.5 } else { 1.0 };
+    let grain = (if look.band == Band::Uv { 0.5 } else { 1.0 }) * sun_gain(&look.lib.chaos());
     let lod = map.as_ref().map_or(0.0, |m| Map::lod_for(m.size().0 as f64 / (2.0 * SUN_PICTURE_REACH * r_px).max(1.0)));
     let l0 = l0 / (1.0 - u / 3.0);
     buf.par_chunks_mut(proj.w).enumerate().skip(y0).take(y1 - y0).for_each(|(j, row)| {
@@ -421,6 +426,9 @@ pub fn paint_thermal(g: &Globe, buf: &mut [[f32; 3]], proj: &Projector, lib: &Li
         let m = lib.mean(g.body, Band::Vis);
         (0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2]).max(1e-3)
     };
+    // the made-up detail below the finest of the maps of the body (none for a body without maps)
+    let fine = Fine::new(g.body, lib.chaos(), r_px);
+    let texel = day_map.as_ref().or(vis.as_ref()).cloned().or_else(|| lib.map(g.body, Band::Vis)).map(|m| TAU / m.size().0 as f64);
     buf.par_chunks_mut(proj.w).enumerate().skip(y0).take(y1 - y0).for_each(|(j, row)| {
         for (i, px) in row.iter_mut().enumerate().take(x1).skip(x0) {
             let p = proj.dir(i as f64 + 0.5, j as f64 + 0.5);
@@ -463,6 +471,11 @@ pub fn paint_thermal(g: &Globe, buf: &mut [[f32; 3]], proj: &Projector, lib: &Li
                 let cool = if g.body == Body::Venus { 20.0 } else { 0.08 * warm };
                 day -= cool * (1.0 - mu);
                 night -= cool * (1.0 - mu);
+            }
+            if let Some(texel) = texel {
+                let f = 1.0 + THERMAL_DETAIL * fine.gain() * fine.at(n_body, texel, n_body.dot(vb.unit()), 0.5).0;
+                day *= f;
+                night *= f;
             }
             let t = lerp(night, day, lit);
             *px = [t, day, night];
@@ -534,6 +547,7 @@ fn paint_sun_thermal(g: &Globe, buf: &mut [[f32; 3]], proj: &Projector, lib: &Li
     let (right, up, ang) = sun_frame(g);
     let map = lib.map_for(Body::Sun, Band::Vis, 2.0 * SUN_PICTURE_REACH * r_px);
     let lod = map.as_ref().map_or(0.0, |m| Map::lod_for(m.size().0 as f64 / (2.0 * SUN_PICTURE_REACH * r_px).max(1.0)));
+    let grain = sun_gain(&lib.chaos());
     buf.par_chunks_mut(proj.w).enumerate().skip(y0).take(y1 - y0).for_each(|(j, row)| {
         for (i, px) in row.iter_mut().enumerate().take(x1).skip(x0) {
             let p = proj.dir(i as f64 + 0.5, j as f64 + 0.5);
@@ -546,7 +560,7 @@ fn paint_sun_thermal(g: &Globe, buf: &mut [[f32; 3]], proj: &Projector, lib: &Li
             let mu = (1.0 - rho * rho).sqrt();
             let pattern = map.as_ref().map_or(1.0, |m| m.lookup_uv(0.5 + x / (2.0 * SUN_PICTURE_REACH), 0.5 - y / (2.0 * SUN_PICTURE_REACH), lod, false)[0] as f64);
             // the granules differ by a few per cent of their temperature at most: a third of their contrast in the visible light
-            let pattern = pattern * granulation(x, y, mu, r_px, 0.35);
+            let pattern = pattern * granulation(x, y, mu, r_px, 0.35 * grain);
             let i_rel = (1.0 - SUN_LIMB_IR * (1.0 - mu)) / (1.0 - SUN_LIMB_IR / 3.0) * pattern;
             let t = t_eff * i_rel.max(0.01).powf(0.25) as f32;
             *px = [t, t, t];
@@ -658,16 +672,17 @@ pub fn paint_active(g: &Globe, buf: &mut [[f32; 3]], proj: &Projector, lib: &Lib
     let scaled = |v: V3| V3::new(v.x / axes[0], v.y / axes[1], v.z / axes[2]);
     let vs = scaled(vb);
     let aa = vs.dot(vs);
-    let elev = lib.map_for(g.body, Band::Elev, TAU * r_px);
+    let elev = lib.surface(g.body, Band::Elev, TAU * r_px);
     let (kmin, kmax) = lib.meta(g.body, Band::Elev).map_or((0.0, 1.0), |m| (m.kmin, m.kmax));
-    let radar = if kind == Active::Radar { lib.map_for(g.body, Band::Radar, TAU * r_px) } else { None };
+    let radar = if kind == Active::Radar { lib.surface(g.body, Band::Radar, TAU * r_px) } else { None };
     let radar_mean = lib.meta(g.body, Band::Radar).map_or(1.0, |m| { let v = m.mean; (0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2]).max(1e-4) });
     let albedo = radar_albedo(g.body);
     let r_mean_m = (axes[0] + axes[1] + axes[2]) / 3.0 * 1000.0;
-    let lod_of = |m: &Map| Map::lod_for(m.size().0 as f64 / (TAU * r_px));
-    let (lod_e, lod_r) = (elev.as_ref().map_or(0.0, |m| lod_of(m)), radar.as_ref().map_or(0.0, |m| lod_of(m)));
     // one texel of the relief map at the level that is drawn, and never less than a pixel
-    let step = elev.as_ref().map_or(0.0, |m| TAU / m.size().0 as f64 * 2f64.powf(lod_e as f64)).max(1.0 / r_px.max(1.0));
+    let step = elev.as_ref().map_or(0.0, |m| m.step()).max(1.0 / r_px.max(1.0));
+    let fine = Fine::new(g.body, lib.chaos(), r_px);
+    // the made-up relief: some hundredths of its size high (slopes of a few degrees)
+    let relief_fine = RELIEF_DETAIL * fine.gain() as f64 * r_mean_m;
     let light = (-g.dir + (proj.up - proj.right) * 0.9).unit();
     buf.par_chunks_mut(proj.w).enumerate().skip(y0).take(y1 - y0).for_each(|(j, row)| {
         for (i, px) in row.iter_mut().enumerate().take(x1).skip(x0) {
@@ -684,24 +699,36 @@ pub fn paint_active(g: &Globe, buf: &mut [[f32; 3]], proj: &Projector, lib: &Lib
                 let n_body = V3::new(x.x / (axes[0] * axes[0]), x.y / (axes[1] * axes[1]), x.z / (axes[2] * axes[2])).unit();
                 let (lon, lat) = (n_body.y.atan2(n_body.x), n_body.z.atan2(n_body.x.hypot(n_body.y)));
                 // the relief: the height, and the slope east and north from the neighbouring texels
+                let east = V3::new(-lon.sin(), lon.cos(), 0.0);
+                let north = V3::new(-lat.sin() * lon.cos(), -lat.sin() * lon.sin(), lat.cos());
+                let mu = n_body.dot(vb.unit()).max(0.0);
                 let (h, ge, gn) = match &elev {
                     Some(e) => {
-                        let at = |lo: f64, la: f64| e.lookup(lo, la.clamp(-FRAC_PI_2, FRAC_PI_2), lod_e)[0] as f64;
+                        let at = |lo: f64, la: f64| e.lookup(lo, la.clamp(-FRAC_PI_2, FRAC_PI_2))[0] as f64;
                         let cl = lat.cos().max(0.05);
                         let ge = (at(lon + step / cl, lat) - at(lon - step / cl, lat)) / (2.0 * step * r_mean_m);
                         let gn = (at(lon, lat + step) - at(lon, lat - step)) / (2.0 * step * r_mean_m);
-                        (at(lon, lat), ge, gn)
+                        let (h, texel) = e.sample(lon, lat);
+                        let (mut h, mut ge, mut gn) = (h[0] as f64, ge, gn);
+                        // the made-up relief and its slopes east and north
+                        let (d, grad) = fine.at(n_body, texel, mu, 1.0);
+                        let k = relief_fine * texel;
+                        h += k * d as f64;
+                        ge += k * grad.dot(east) / r_mean_m;
+                        gn += k * grad.dot(north) / r_mean_m;
+                        (h, ge, gn)
                     }
                     None => (0.5 * (kmin + kmax) as f64, 0.0, 0.0),
                 };
-                let east = V3::new(-lon.sin(), lon.cos(), 0.0);
-                let north = V3::new(-lat.sin() * lon.cos(), -lat.sin() * lon.sin(), lat.cos());
                 let bumped = |k: f64| mt.mulv((n_body - east * (ge * k) - north * (gn * k)).unit());
                 let v = match kind {
                     Active::Radar => {
                         let c = bumped(1.0).dot(-g.dir);
                         let r = match &radar {
-                            Some(map) => lum(map.lookup(lon, lat, lod_r)) / radar_mean,
+                            Some(map) => {
+                                let (c, texel) = map.sample(lon, lat);
+                                lum(c) / radar_mean * (1.0 + RADAR_DETAIL * fine.gain() * fine.at(n_body, texel, mu, 0.5).0).max(0.0)
+                            }
                             None => 1.0,
                         };
                         if albedo <= 0.0 {
@@ -750,6 +777,185 @@ fn relief_colour(kind: Active, t: f32, slope: f32, shade: f32) -> [f32; 3] {
 
 fn lum(c: [f32; 3]) -> f32 {
     0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+// ---------------------------------------------------------------------------------------------
+// the detail below the maps
+
+/// What the detail that a body is given below its finest map is like: craters and rough ground, clouds, a smooth haze, the
+/// eddies of the belts of a giant planet (drawn out along the circles of latitude).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Grain {
+    Solid,
+    Clouds,
+    Haze,
+    Belts,
+}
+
+impl Grain {
+    pub(crate) fn of(body: Body) -> Grain {
+        match body {
+            Body::Earth => Grain::Clouds,
+            Body::Venus | Body::Titan => Grain::Haze,
+            Body::Jupiter | Body::Saturn | Body::Uranus | Body::Neptune => Grain::Belts,
+            _ => Grain::Solid,
+        }
+    }
+}
+
+/// The generator of the detail of the bodies (`Chaos::feature_seed`).
+const DETAIL_TAG: u32 = 0x00B0_D1E5;
+/// The most sizes of the detail, from a texel of the data down to two pixels (each half the one before).
+const DETAIL_OCTAVES: usize = 10;
+/// How much the detail changes the temperature of a body (a fraction of it: some tenths of a kelvin, which the readouts of the
+/// thermal maps hardly feel) and its radar echo, at the default level.
+const THERMAL_DETAIL: f32 = 0.002;
+const RADAR_DETAIL: f32 = 0.25;
+/// How high the made-up relief is, in its own size (a few degrees of slope).
+const RELIEF_DETAIL: f64 = 0.05;
+
+/// How strong the made-up detail is at a randomness level: as it is up to the default level, twice that at 1.95 and five
+/// times at 2 (the extreme mode).
+pub(crate) fn detail_gain(chaos: &Chaos) -> f32 {
+    chaos.boost() * (1.0 + 1.5 * chaos.extreme())
+}
+
+/// The contrast of the granulation of the Sun at a randomness level: as the detail of the bodies, at most twice its own.
+fn sun_gain(chaos: &Chaos) -> f64 {
+    detail_gain(chaos).min(2.0) as f64
+}
+
+/// The detail of a body in a picture: where its data are coarser than the pixels, what they do not say is made up, the same
+/// at the same place of the body every time (in its own axes), from the seed of the game as the level of randomness says,
+/// and stronger at the higher levels.
+pub(crate) struct Fine {
+    grain: Grain,
+    seed: u32,
+    gain: f32,
+    /// A pixel of the picture at the middle of the disc (radians of the body).
+    pixel: f64,
+}
+
+impl Fine {
+    pub(crate) fn new(body: Body, chaos: Chaos, r_px: f64) -> Fine {
+        Fine { grain: Grain::of(body), seed: hash_u32(chaos.feature_seed(body as i64, DETAIL_TAG) ^ (body as u32 + 1).wrapping_mul(0x9E37_79B9)), gain: detail_gain(&chaos), pixel: 1.0 / r_px.max(1e-9) }
+    }
+
+    pub(crate) fn gain(&self) -> f32 {
+        self.gain
+    }
+
+    /// The detail at the point `n` of the body (a unit vector in its axes) whose data are `texel` radians a texel, seen at
+    /// `mu` (the cosine of the angle from the line of sight), and how fast it changes along the surface (a radian of it):
+    /// `detail`.
+    pub(crate) fn at(&self, n: V3, texel: f64, mu: f64, hurst: f32) -> (f32, V3) {
+        detail(n, texel, self.pixel / mu.max(0.1), self.grain, self.seed, hurst)
+    }
+
+    /// How much the detail changes a reflectance `rho` (the clouds of the Earth more than its ground and its sea).
+    pub(crate) fn amplitude(&self, rho: [f32; 3]) -> f32 {
+        self.gain
+            * match self.grain {
+                Grain::Solid => 0.12,
+                Grain::Clouds => 0.04 + 0.16 * smoothstep(0.15, 0.5, lum(rho)),
+                Grain::Haze => 0.03,
+                Grain::Belts => 0.08,
+            }
+    }
+}
+
+/// The made-up detail at `p` (a point of a body in its own axes, in its radii) where the data are `texel` radians a texel and
+/// a pixel of the picture `pixel` radians, and its gradient (per radius): about -1 to 1 with a mean of 0, nothing where a
+/// texel is no larger than a pixel, all of it where it is four pixels and more. It has parts of the sizes from a texel down
+/// to two pixels (and to a 512th of a texel at most), the smaller ones `hurst` = 0.5 a little weaker (rough ground), 1 as
+/// much weaker as they are smaller (a relief of even slopes).
+pub(crate) fn detail(p: V3, texel: f64, pixel: f64, grain: Grain, seed: u32, hurst: f32) -> (f32, V3) {
+    let fade = smoothstep(1.0, 4.0, (texel / pixel) as f32);
+    if fade <= 0.0 {
+        return (0.0, V3::new(0.0, 0.0, 0.0));
+    }
+    let finest = 2.0 * pixel;
+    let (mut sum, mut grad, mut norm, mut wl, mut weight) = (0.0f32, V3::new(0.0, 0.0, 0.0), 0.0f32, texel, 1.0f32);
+    let fall = 0.5f32.powf(hurst);
+    // the sizes halve from a texel, the same at every zoom: a part smaller than two pixels would flicker, it fades out
+    for o in 0..DETAIL_OCTAVES {
+        let a = weight * smoothstep(0.5, 1.0, (wl / finest) as f32);
+        if a <= 0.0 {
+            break;
+        }
+        let (f, s) = (1.0 / wl, seed.wrapping_add(o as u32 * 0x9E37));
+        // the value and its gradient in the cells of the part (`stretch` draws the belts out along the latitudes)
+        let stretch = if grain == Grain::Belts { V3::new(0.3, 0.3, 1.5) } else { V3::new(1.0, 1.0, 1.0) };
+        let q = V3::new(p.x * f * stretch.x, p.y * f * stretch.y, p.z * f * stretch.z);
+        let (n, dn) = noise3(q, s);
+        let (mut v, mut dv) = (2.0 * n - 1.0, dn * 2.0);
+        if grain == Grain::Solid {
+            let (c, dc) = crater(q, s);
+            (v, dv) = (0.6 * v + c, dv * 0.6 + dc);
+        }
+        sum += a * v;
+        grad = grad + V3::new(dv.x * stretch.x, dv.y * stretch.y, dv.z * stretch.z) * (a as f64 * f);
+        norm += a;
+        wl *= 0.5;
+        weight *= fall;
+    }
+    let k = fade / norm.max(1e-6);
+    (k * sum, grad * k as f64)
+}
+
+/// A lattice point of a field in 0..1 (one mixing of its three coordinates).
+fn lattice(x: i64, y: i64, z: i64, seed: u32) -> f32 {
+    let h = hash_u32((x as u32).wrapping_mul(0x8DA6_B343) ^ (y as u32).wrapping_mul(0xD816_3841) ^ (z as u32).wrapping_mul(0xCB1A_B31F) ^ seed);
+    (h >> 8) as f32 / 16_777_216.0
+}
+
+/// Smooth value noise in 0..1 in three dimensions, and its gradient.
+fn noise3(q: V3, seed: u32) -> (f32, V3) {
+    let (fx, fy, fz) = (q.x.floor(), q.y.floor(), q.z.floor());
+    let (ix, iy, iz) = (fx as i64, fy as i64, fz as i64);
+    let (tx, ty, tz) = ((q.x - fx) as f32, (q.y - fy) as f32, (q.z - fz) as f32);
+    let s = |t: f32| t * t * (3.0 - 2.0 * t);
+    let ds = |t: f32| 6.0 * t * (1.0 - t);
+    let (ux, uy, uz) = (s(tx), s(ty), s(tz));
+    let c = |x: i64, y: i64, z: i64| lattice(ix + x, iy + y, iz + z, seed);
+    let (c000, c100, c010, c110, c001, c101, c011, c111) = (c(0, 0, 0), c(1, 0, 0), c(0, 1, 0), c(1, 1, 0), c(0, 0, 1), c(1, 0, 1), c(0, 1, 1), c(1, 1, 1));
+    let (k1, k2, k3) = (c100 - c000, c010 - c000, c001 - c000);
+    let (k4, k5, k6) = (c000 - c100 - c010 + c110, c000 - c010 - c001 + c011, c000 - c100 - c001 + c101);
+    let k7 = -c000 + c100 + c010 - c110 + c001 - c101 - c011 + c111;
+    let v = c000 + k1 * ux + k2 * uy + k3 * uz + k4 * ux * uy + k5 * uy * uz + k6 * uz * ux + k7 * ux * uy * uz;
+    let d = V3::new(
+        (ds(tx) * (k1 + k4 * uy + k6 * uz + k7 * uy * uz)) as f64,
+        (ds(ty) * (k2 + k5 * uz + k4 * ux + k7 * uz * ux)) as f64,
+        (ds(tz) * (k3 + k6 * ux + k5 * uy + k7 * ux * uy)) as f64,
+    );
+    (v, d)
+}
+
+/// A crater in seven of ten cells of a lattice (`q` in its cells), and its gradient: a dark bowl with a faint bright rim, whose
+/// shape has a mean of 0 over its cell, so that craters never darken or brighten a body as a whole.
+fn crater(q: V3, seed: u32) -> (f32, V3) {
+    let none = (0.0, V3::new(0.0, 0.0, 0.0));
+    let (cx, cy, cz) = (q.x.floor(), q.y.floor(), q.z.floor());
+    let h = hash_u32((cx as i64 as u32).wrapping_mul(0x8DA6_B343) ^ (cy as i64 as u32).wrapping_mul(0xD816_3841) ^ (cz as i64 as u32).wrapping_mul(0xCB1A_B31F) ^ seed ^ 0xC7A7_E125);
+    if h % 10 >= 7 {
+        return none;
+    }
+    let r = 0.15 + 0.17 * ((h >> 8) & 255) as f64 / 255.0;
+    let j = |salt: u32| (hash_u32(h ^ salt) >> 8) as f64 / 16_777_216.0;
+    // the crater with its rim (1.25 radii) lies inside its cell
+    let m = 1.25 * r;
+    let c = V3::new(cx + m + (1.0 - 2.0 * m) * j(1), cy + m + (1.0 - 2.0 * m) * j(2), cz + m + (1.0 - 2.0 * m) * j(3));
+    let (e, b) = (q - c, 1.25 * 1.25);
+    let d = e.norm() / r;
+    if d >= 1.25 {
+        return none;
+    }
+    // (a d^2 - 1)(1 - d^2 / b)^2 with a = 3 / b integrates to 0 over the ball
+    let (a, t) = (3.0 / b, 1.0 - d * d / b);
+    let v = (a * d * d - 1.0) * t * t;
+    // its derivative in d is 2 a d t^2 - 4 (a d^2 - 1) t d / b, and d grows along e by 1 / r a unit
+    let dv = 2.0 * a * d * t * t - 4.0 * (a * d * d - 1.0) * t * d / b;
+    (v as f32, e * (dv / (d * r * r).max(1e-12)))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1295,5 +1501,174 @@ mod tests {
         paint_thermal(&venus, &mut t, &proj, &lib);
         let (west, east) = (t[50 * 200 + 100 - (0.4 * r) as usize][0], t[50 * 200 + 100 + (0.4 * r) as usize][0]);
         assert!((west - 200.0).abs() < 2.0 && (east - 300.0).abs() < 2.0, "{} {}", west, east);
+    }
+
+    /// Points spread over a sphere (a spiral), in its radii.
+    fn spread(n: usize) -> Vec<V3> {
+        (0..n)
+            .map(|i| {
+                let z = 1.0 - (2.0 * i as f64 + 1.0) / n as f64;
+                let a = i as f64 * 2.399_963;
+                let r = (1.0 - z * z).sqrt();
+                V3::new(r * a.cos(), r * a.sin(), z)
+            })
+            .collect()
+    }
+
+    fn mean_rms(v: &[f32]) -> (f32, f32) {
+        let m = v.iter().sum::<f32>() / v.len() as f32;
+        (m, (v.iter().map(|x| (x - m) * (x - m)).sum::<f32>() / v.len() as f32).sqrt())
+    }
+
+    #[test]
+    fn the_detail_below_the_maps_is_made_only_where_a_texel_is_larger_than_a_pixel_and_changes_smoothly_with_the_zoom() {
+        let pts = spread(20_000);
+        let texel = TAU / 1024.0;
+        let at = |pixel: f64, grain: Grain| pts.iter().map(|&p| detail(p, texel, pixel, grain, 7, 0.5).0).collect::<Vec<_>>();
+        // a texel no larger than a pixel: the data say it all
+        assert!(at(texel, Grain::Solid).iter().chain(at(2.0 * texel, Grain::Clouds).iter()).all(|&v| v == 0.0));
+        for grain in [Grain::Solid, Grain::Clouds, Grain::Haze, Grain::Belts] {
+            // a texel of a hundred pixels: detail of a mean of 0, the same at the same place every time
+            let (m, rms) = mean_rms(&at(texel / 100.0, grain));
+            assert!(m.abs() < 0.02 && (0.08..0.6).contains(&rms), "{:?}: mean {} rms {}", grain, m, rms);
+            assert_eq!(at(texel / 100.0, grain), at(texel / 100.0, grain));
+            // it fades in as the texels grow from one pixel to four
+            let (half, full) = (mean_rms(&at(texel / 2.0, grain)).1, mean_rms(&at(texel / 4.0, grain)).1);
+            assert!(half > 0.0 && half < 0.7 * full, "{:?}: {} at 2 pixels a texel, {} at 4", grain, half, full);
+        }
+        // zooming in adds finer parts without moving the coarser ones: the detail never jumps from one zoom to the next
+        let mut pixel = texel;
+        while pixel > texel / 1000.0 {
+            let (a, b) = (at(pixel, Grain::Solid), at(pixel / 1.03, Grain::Solid));
+            let jump = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+            assert!(jump < 0.12, "a jump of {} at {:.1} pixels a texel", jump, texel / pixel);
+            pixel /= 1.03;
+        }
+        // the gradient (which tilts the made-up relief) is that of the detail
+        for grain in [Grain::Solid, Grain::Belts] {
+            for &p in pts.iter().step_by(97) {
+                let (pixel, h) = (texel / 100.0, texel * 1e-4);
+                let (_, g) = detail(p, texel, pixel, grain, 7, 1.0);
+                let num = |d: V3| (detail(p + d * h, texel, pixel, grain, 7, 1.0).0 - detail(p - d * h, texel, pixel, grain, 7, 1.0).0) as f64 / (2.0 * h);
+                let want = V3::new(num(V3::new(1.0, 0.0, 0.0)), num(V3::new(0.0, 1.0, 0.0)), num(V3::new(0.0, 0.0, 1.0)));
+                assert!((g - want).norm() < 0.02 * want.norm() + 0.5 / texel, "{:?}: {:?} against {:?}", grain, g, want);
+            }
+        }
+        // the eddies of a giant planet are drawn out along the circles of latitude
+        let step = texel / 50.0;
+        let along = |d: V3| pts.iter().filter(|p| p.z.abs() < 0.3).map(|&p| (detail(p + d, texel, texel / 100.0, Grain::Belts, 7, 0.5).0 - detail(p, texel, texel / 100.0, Grain::Belts, 7, 0.5).0).abs()).sum::<f32>();
+        assert!(along(V3::new(0.0, 0.0, step)) > 2.0 * along(V3::new(-step * 0.7, step * 0.7, 0.0)));
+        // rough ground has more of its detail in the small parts than a relief of even slopes
+        let fine_share = |hurst: f32| {
+            let (pixel, d) = (texel / 200.0, V3::new(0.0, 0.0, texel / 50.0));
+            let v: Vec<f32> = pts.iter().map(|&p| detail(p, texel, pixel, Grain::Solid, 7, hurst).0).collect();
+            let near = pts.iter().zip(&v).map(|(&p, &x)| (detail(p + d, texel, pixel, Grain::Solid, 7, hurst).0 - x).powi(2)).sum::<f32>();
+            near / v.iter().map(|x| x * x).sum::<f32>()
+        };
+        assert!(fine_share(0.5) > 1.5 * fine_share(1.0), "{} {}", fine_share(0.5), fine_share(1.0));
+    }
+
+    #[test]
+    fn the_detail_below_the_maps_follows_the_randomness_level_and_its_seed() {
+        let gain = |level: f32| detail_gain(&Chaos::new(level, 5));
+        assert_eq!((gain(0.0), gain(1.0)), (1.0, 1.0));
+        assert!((gain(2.0) - 5.0).abs() < 1e-6 && gain(1.5) == 1.5);
+        let seed = |level: f32, s: u64| Fine::new(Body::Moon, Chaos::new(level, s), 100.0).seed;
+        // the fixed world at level 0, another body of the same game another pattern, another game another pattern
+        assert_eq!(seed(0.0, 1), seed(0.0, 2));
+        assert_ne!(seed(1.0, 1), seed(1.0, 2));
+        assert_eq!(seed(1.0, 1), seed(1.0, 1));
+        assert_ne!(Fine::new(Body::Moon, Chaos::new(1.0, 1), 100.0).seed, Fine::new(Body::Ceres, Chaos::new(1.0, 1), 100.0).seed);
+        // the granulation of the Sun is stronger too, at most twice
+        assert!(sun_gain(&Chaos::new(1.0, 1)) == 1.0 && sun_gain(&Chaos::new(2.0, 1)) == 2.0);
+        // the clouds of the Earth change more than its dark sea
+        let earth = Fine::new(Body::Earth, Chaos::default(), 100.0);
+        assert!(earth.amplitude([0.8; 3]) > 3.0 * earth.amplitude([0.05; 3]));
+    }
+
+    /// The lit disc of the Moon, 300 pixels round, from a map of one grey of `w` texels round, at a randomness level.
+    fn grey_moon(w: usize, level: f32) -> Vec<f32> {
+        let proj = view(0.02);
+        let mut g = globe(Body::Moon, &proj, 48.0, -proj.fwd);
+        g.sun = -proj.fwd;
+        let lib = Library::from_maps(vec![(Body::Moon, Band::Vis, meta(1.0, 0.5), Map::new(w, w / 2, 1, vec![160; w * w / 2], true, 1.0, 0.0))]);
+        lib.set_chaos(Chaos::new(level, 3));
+        let mut buf = vec![[0.0f32; 3]; 200 * 100];
+        paint(&g, &mut buf, &proj, &Look { lib: &lib, band: Band::Vis, extinction: 1.0 });
+        // the middle of the disc, where every pixel is covered
+        (0..100 * 200).filter(|i| ((i % 200) as f64 - 100.0).hypot((i / 200) as f64 - 50.0) < 30.0).map(|i| lum(buf[i])).collect()
+    }
+
+    #[test]
+    fn a_disc_larger_than_its_map_is_given_detail_as_strong_as_the_level_says_that_keeps_its_light_and_a_fine_map_none() {
+        // a map of 32 texels round on a disc of 300 pixels: the detail; one of 1024 texels: the map alone, at any level
+        let (flat, _) = mean_rms(&grey_moon(1024, 1.0));
+        assert_eq!(grey_moon(1024, 1.0), grey_moon(1024, 2.0), "the detail is made where the map is fine enough");
+        let (m1, r1) = mean_rms(&grey_moon(32, 1.0));
+        let (m2, r2) = mean_rms(&grey_moon(32, 2.0));
+        let (_, r0) = mean_rms(&grey_moon(1024, 2.0));
+        assert!((m1 - flat).abs() < 0.02 * flat && (m2 - flat).abs() < 0.06 * flat, "the mean {} and {} of {}", m1, m2, flat);
+        assert!(r1 > 3.0 * r0 + 0.01 * flat && r2 > 3.0 * r1, "rms {} with the map alone, {} at the default level, {} at the extreme", r0, r1, r2);
+    }
+
+    #[test]
+    fn the_made_up_relief_of_a_disc_larger_than_its_map_slopes_east_and_west_as_much_as_north_and_south() {
+        let proj = view(0.02);
+        let g = globe(Body::Moon, &proj, 48.0, -proj.fwd);
+        let r = g.px_radius(&proj);
+        // flat ground in a map of 64 texels round (the detail) and in one of 1024 (none)
+        let radar = |w: usize| {
+            let m = Map::new_wide(w, w / 2, vec![0; w * w / 2], 0.0, 0.0);
+            let lib = Library::from_maps(vec![(Body::Moon, Band::Elev, Meta { kmin: 0.0, kmax: 0.0, ..meta(1.0, 0.5) }, m)]);
+            let mut buf = vec![[0.0f32; 3]; 200 * 100];
+            paint_active(&g, &mut buf, &proj, &lib, Active::Radar);
+            buf
+        };
+        let (rough, smooth) = (radar(64), radar(1024));
+        // the radar hears more or less from a slope that faces towards or away from the middle of the disc: the slopes east and
+        // west at its sides, north and south above and below it
+        let change = |dx: f64, dy: f64| {
+            let (x, y) = (100.0 + dx * r, 50.0 + dy * r);
+            let v: Vec<f32> = (0..200 * 100).filter(|i| ((i % 200) as f64 - x).hypot((i / 200) as f64 - y) < 6.0).map(|i| rough[i][0] / smooth[i][0] - 1.0).collect();
+            mean_rms(&v).1
+        };
+        let rms = [change(-0.7, 0.0), change(0.7, 0.0), change(0.0, -0.7), change(0.0, 0.7)];
+        let (lo, hi) = (rms.iter().copied().fold(f32::MAX, f32::min), rms.iter().copied().fold(0.0f32, f32::max));
+        assert!(hi > 0.005 && lo > 0.3 * hi, "{:?}", rms);
+    }
+
+    /// How long the painting of a disc that fills a picture of 2048 by 1536 pixels at one arc second takes, with a map 100 times
+    /// coarser than the pixels (all the detail made up), printed.
+    #[test]
+    fn the_detail_of_a_disc_at_the_narrowest_view_is_painted_in_a_frame() {
+        let proj = Projector::new(std::f64::consts::PI, 30f64.to_radians(), (1.0f64 / 3600.0).to_radians(), 2048, 1536);
+        let g = globe(Body::Moon, &proj, 30_000.0, -proj.fwd);
+        let map = || Map::new(1024, 512, 3, vec![120; 1024 * 512 * 3], true, 1.0, 0.0);
+        let lib = Library::from_maps(vec![(Body::Moon, Band::Vis, meta(1.0, 0.3), map()), (Body::Moon, Band::Radar, meta(1.0, 0.3), map()), (Body::Moon, Band::Elev, meta(1.0, 0.5), Map::new_wide(1024, 512, vec![30_000; 1024 * 512], 1.0, 0.0))]);
+        let mut buf = vec![[0.0f32; 3]; 2048 * 1536];
+        let mut times = Vec::new();
+        for level in [1.0, 2.0] {
+            lib.set_chaos(Chaos::new(level, 9));
+            let t0 = std::time::Instant::now();
+            paint(&g, &mut buf, &proj, &Look { lib: &lib, band: Band::Vis, extinction: 1.0 });
+            let t1 = std::time::Instant::now();
+            paint_active(&g, &mut buf, &proj, &lib, Active::Radar);
+            let t2 = std::time::Instant::now();
+            paint_thermal(&g, &mut buf, &proj, &lib);
+            times.push(format!("level {}: lit {:.0} ms, radar {:.0} ms, thermal {:.0} ms", level, (t1 - t0).as_secs_f64() * 1e3, (t2 - t1).as_secs_f64() * 1e3, t2.elapsed().as_secs_f64() * 1e3));
+        }
+        // the same without maps (so without detail), and the detail alone, in one thread
+        let bare = Library::from_maps(vec![]);
+        let t0 = std::time::Instant::now();
+        paint(&g, &mut buf, &proj, &Look { lib: &bare, band: Band::Vis, extinction: 1.0 });
+        let t1 = std::time::Instant::now();
+        paint_active(&g, &mut buf, &proj, &bare, Active::Radar);
+        times.push(format!("no maps: lit {:.0} ms, radar {:.0} ms", (t1 - t0).as_secs_f64() * 1e3, t1.elapsed().as_secs_f64() * 1e3));
+        let t0 = std::time::Instant::now();
+        let n = 1_000_000;
+        let sum: f32 = spread(n).into_iter().map(|p| detail(p, TAU / 1024.0, 1.0 / 30_000.0, Grain::Solid, 1, 0.5).0).sum();
+        times.push(format!("detail alone: {:.0} ns a pixel ({})", t0.elapsed().as_secs_f64() * 1e9 / n as f64, sum));
+        eprintln!("{}", times.join("\n"));
+        assert!(buf.iter().all(|p| p[0].is_finite()));
     }
 }

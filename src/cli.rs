@@ -44,8 +44,9 @@ USAGE
   marsrover check-data [--all] [--verify]
                                    say which data files and tools are there, what the game does without the missing ones and
                                    how much is still to download; exit status 1 when the game cannot start (--all: when
-                                   anything at all is missing); --verify also decodes every chunk of every 5 m tile on this
-                                   computer and says which are damaged (exit status 1 then)
+                                   anything at all is missing: every map that bodies.json names, every sky survey tile that
+                                   comes with the data ...); --verify also decodes every chunk of every 5 m tile on this
+                                   computer and says which are damaged (exit status 1 then); it decodes nothing else
   marsrover saves [--delete-all]   list the saved games of the saves folder (the autosave of every game, slots 1 to 20);
                                    --delete-all deletes them all (the preferences stay)
   marsrover help
@@ -696,7 +697,9 @@ fn orbiter_scenario(app: &mut App, out: &std::path::Path, rep: &mut Report) -> R
     {
         let g = app.game().ok_or("no game")?;
         let f = g.orbiter_fix().ok_or("MPO has no place")?;
-        rep.check(f.alt_m > 15e6 && g.sky_bodies().len() > 100, "MPO sees the whole disc from high orbit and K has the sky");
+        // the selftest starts at the best date after now: MPO may be anywhere on its orbit, 3356 to 23591 km up
+        let k = g.sky_bodies().len();
+        rep.check(f.alt_m > 3.0e6 && f.alt_m < 24.0e6 && k > 100, &format!("MPO sees the whole disc from its high orbit ({:.0} km) and K has the sky ({} bodies)", f.alt_m / 1000.0, k));
     }
     if let Some(g) = app.game_mut() {
         g.page = Page::Sensors;
@@ -862,7 +865,7 @@ mod tests {
     fn the_saves_command_lists_and_deletes_every_saved_game_but_not_the_preferences() {
         let dir = std::env::temp_dir().join(format!("marsrover_saves_cmd_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        for (slot, game) in [(0, ""), (1, "a"), (crate::save::AUTO_FIRST, "a"), (crate::save::AUTO_LAST, "b")] {
+        for (slot, game) in [(0, ""), (1, "a"), (crate::save::AUTO_FIRST, "a"), (crate::save::AUTO_FIRST + 150, "b")] {
             let d = crate::save::slot_dir(&dir, slot);
             std::fs::create_dir_all(&d).unwrap();
             std::fs::write(d.join("state.bin"), b"x").unwrap();

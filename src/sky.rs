@@ -120,6 +120,18 @@ impl Projector {
         Some((self.cx + k * a, self.cy - k * b))
     }
 
+    /// The smallest angle (radians) that a pixel at the position (px, py) spans, across or along the line from the middle
+    /// of the picture: `1 / f` in the middle, less towards the edges, where the lens (and the pinhole) squeezes more sky
+    /// into a pixel.
+    pub fn footprint(&self, px: f64, py: f64) -> f64 {
+        let r = (px - self.cx).hypot(py - self.cy);
+        let st = (r * self.s / self.f).atan();
+        let theta = st / self.s;
+        let along = st.cos().powi(2) / self.f;
+        let across = if r < 1e-9 { 1.0 / self.f } else { theta.sin() / r };
+        along.min(across)
+    }
+
     /// The angle from the axis to the corners of the picture, the widest the picture reaches.
     pub fn corner_angle(&self) -> f64 {
         let r = (self.w as f64 * 0.5).hypot(self.h as f64 * 0.5);
@@ -193,6 +205,7 @@ pub use crate::comms::{RELAY2_NAME, RELAY_NAME, ROVER_NAME};
 /// Display level (linear, before the tone curve) that the sky opposite the Sun is exposed to at most.
 const SKY_DISPLAY_LEVEL: f32 = 0.45;
 
+#[derive(Clone)]
 pub struct SkyModel {
     /// Unit vector towards the Sun (east, north, up).
     pub sun: V3,
@@ -225,6 +238,8 @@ pub struct SkyModel {
     ambient_lux: f32,
     /// Sun elevation at cloud height (radians), to light high clouds after sunset.
     cloud_sun_el: f32,
+    /// The views see no air (`without_air`): no haze, glow or clouds in the pictures of the rover and the orbiters.
+    pub clear: bool,
 }
 
 fn shape(e: f32) -> f32 {
@@ -396,6 +411,7 @@ impl SkyModel {
             aur_amp,
             ambient_lux,
             cloud_sun_el: (sky.sun_el + dip) as f32,
+            clear: false,
         }
     }
 
@@ -434,7 +450,16 @@ impl SkyModel {
             aur_amp: 0.0,
             ambient_lux: 0.0,
             cloud_sun_el: el,
+            clear: false,
         }
+    }
+
+    /// The same sky for views that see no air (the setting of `--allow-params-edit`, `Prefs::no_air`): the sky glow that
+    /// hides the stars by day, the dimming of the bodies of the sky by the dust and the clouds are gone, and the pictures
+    /// leave out the haze over distant ground and the glow over the limb (`clear`). The light that reaches the ground is the
+    /// one the weather lets through, as it is with the air: the ground is lit as before.
+    pub fn without_air(&self) -> SkyModel {
+        SkyModel { tau: 0.0, ambient_lux: 0.0, aur_amp: 0.0, clouds: Clouds::default(), clear: true, ..self.clone() }
     }
 
     /// Mean level of a surface-referred scene: what an auto-exposure meter would see (cd/m^2).
@@ -536,12 +561,12 @@ impl SkyModel {
     /// `bands`: none when the Milky Way picture has no maps. The stars of `stars` are drawn by the game, not taken from the maps.
     pub fn sky_views<'m>(&self, mw: Option<&'m MilkyWay>, stars: Option<&crate::stars::StarCatalog>, proj: &Projector, bands: &[crate::skymaps::SkyBand]) -> Vec<(crate::skymaps::SkyBand, crate::skymaps::View<'m>)> {
         let Some(maps) = mw.and_then(|m| m.maps.as_deref()) else { return Vec::new() };
-        let dirs = crate::skymaps::grid(proj.w, proj.h, 24, |x, y| self.to_icrf.mulv(proj.dir(x, y)));
-        let footprint = 1.0 / proj.f.max(1e-9);
+        // a wide picture's pixels span less sky towards its edges: each direction asks for the map its own pixels need
+        let (dirs, footprints): (Vec<V3>, Vec<f64>) = crate::skymaps::grid(proj.w, proj.h, 24, |x, y| (self.to_icrf.mulv(proj.dir(x, y)), proj.footprint(x, y).max(1e-12))).into_iter().unzip();
         let mut out: Vec<(crate::skymaps::SkyBand, crate::skymaps::View<'m>)> = Vec::new();
         for &b in bands {
             if out.iter().all(|(o, _)| *o != b) {
-                out.push((b, maps.view(b, footprint, &dirs, stars.map_or(&[][..], |c| &c.stars))));
+                out.push((b, maps.view_local(b, &footprints, &dirs, stars.map_or(&[][..], |c| &c.stars))));
             }
         }
         out
@@ -1040,6 +1065,35 @@ pub(crate) mod tests {
         let mut env = sample_env(&site, &sk, &Surface::default(), &Chaos::deterministic());
         env.tau = tau;
         SkyModel::new(&site, &sk, &env, sn, &enu, 7)
+    }
+
+    /// The sky that a pixel spans, the least of across and along the line from the middle of the picture, as the
+    /// directions to its neighbours give it: the most in the middle, less towards the corners, of a pinhole up to 110
+    /// degrees wide and of the lens up to 180.
+    #[test]
+    fn a_pixel_of_a_wide_picture_spans_less_sky_towards_its_corners() {
+        let (w, h) = (2048, 1075);
+        for fov in [60.0, 110.0, 120.0, 121.0, 150.0, 180.0] {
+            let p = Projector::new(0.2, 0.1, f64::to_radians(fov), w, h);
+            let (cx, cy) = (w as f64 * 0.5, h as f64 * 0.5);
+            let angle = |a: V3, b: V3| a.dot(b).clamp(-1.0, 1.0).acos();
+            let mut last = f64::INFINITY;
+            for (x, y) in [(cx + 0.5, cy + 0.5), (cx + 300.5, cy + 0.5), (cx + 0.5, 0.5), (w as f64 - 0.5, cy + 0.5), (w as f64 - 0.5, h as f64 - 0.5), (0.5, 0.5)] {
+                let (dx, dy) = (x - cx, y - cy);
+                let r = dx.hypot(dy);
+                let (ux, uy) = (dx / r, dy / r);
+                let e = 1e-3;
+                let along = angle(p.dir(x - ux * e, y - uy * e), p.dir(x + ux * e, y + uy * e)) / (2.0 * e);
+                let across = angle(p.dir(x + uy * e, y - ux * e), p.dir(x - uy * e, y + ux * e)) / (2.0 * e);
+                let got = p.footprint(x, y);
+                assert!((got / along.min(across) - 1.0).abs() < 1e-3, "{} degrees at ({}, {}): {} for {} along and {} across", fov, x, y, got, along, across);
+                if r > 1.0 && x < w as f64 - 1.0 && y < h as f64 - 1.0 {
+                    assert!(got <= last, "{} degrees: less sky the farther out", fov);
+                    last = got;
+                }
+            }
+            assert!((p.footprint(cx, cy) * p.f - 1.0).abs() < 1e-9);
+        }
     }
 
     fn lum(c: Rgb) -> f32 {

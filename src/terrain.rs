@@ -2,7 +2,8 @@
 //! real rasters (DEM, Viking colour, THEMIS, CTX) and extended below their resolution by seeded procedural detail
 //! (fractal relief, dunes and ripples, craters, boulders). The terrain is a pure function of position and `Chaos`.
 //! Procedural detail is keyed on the metres of the `World` frame, which stays fixed for a game; the map windows
-//! (`Region`) are re-centred on the rover as it drives, without changing the ground.
+//! (`Region`) are re-centred on the rover as it drives, without changing the ground. The brightness below the finest
+//! imagery of a place is keyed on the body itself, so that every ground model and every camera shows it alike.
 
 use crate::chaos::Chaos;
 use crate::ctx::{CtxStore, Sampler, TileId, TileSet};
@@ -130,6 +131,66 @@ const ROCK_CLASSES: usize = 7;
 const CRATER_CLASSES: usize = 8;
 const OCTAVES: usize = 12;
 
+/// The octaves (wavelength m, amplitude) of procedural brightness below the finest imagery of a place
+/// (`Generator::fine_albedo`).
+const FINE_ALBEDO: [(f64, f32); 4] = [(24.0, 0.07), (12.0, 0.07), (6.0, 0.07), (3.0, 0.07)];
+/// The pixels (m) of the colour that stands in where no 5 m imagery is (the Viking mosaic of the windows).
+const BASE_IMAGE_M: f64 = 200.0;
+
+/// How much of an octave of wavelength `lam` a ground of cells (or pixels) `res_m` wide shows: all of it from two cells a wave.
+fn resolved(lam: f64, res_m: f64) -> f32 {
+    sstep(1.0, 2.0, lam / res_m) as f32
+}
+
+/// How much of an octave of wavelength `lam` lies below imagery of pixels `native_m` wide: all of it from one pixel a wave down,
+/// none from two pixels a wave up.
+fn below_data(lam: f64, native_m: f64) -> f32 {
+    sstep(2.0 * native_m, native_m, lam) as f32
+}
+
+/// `vnoise` and its derivatives along x and y.
+fn vnoise_grad(x: f64, y: f64, seed: u32) -> (f32, f32, f32) {
+    let (xi, yi) = (x.floor(), y.floor());
+    let (fx, fy) = ((x - xi) as f32, (y - yi) as f32);
+    let (ix, iy) = (xi as i64, yi as i64);
+    let ux = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0);
+    let uy = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0);
+    let dux = 30.0 * fx * fx * (fx - 1.0) * (fx - 1.0);
+    let duy = 30.0 * fy * fy * (fy - 1.0) * (fy - 1.0);
+    let (a, b) = (hash2f(ix, iy, seed), hash2f(ix + 1, iy, seed));
+    let (c, d) = (hash2f(ix, iy + 1, seed), hash2f(ix + 1, iy + 1, seed));
+    let (lo, hi) = (lerp(a, b, ux), lerp(c, d, ux));
+    (lerp(lo, hi, uy), dux * lerp(b - a, d - c, uy), duy * (hi - lo))
+}
+
+/// The unit vector of a place of the body (lon, lat in degrees), for `body_noise`.
+fn body_point(lon: f64, lat: f64) -> [f64; 3] {
+    let (so, co) = (lon * DEG).sin_cos();
+    let (sa, ca) = (lat * DEG).sin_cos();
+    [ca * co, ca * so, sa]
+}
+
+/// Value noise in [0, 1] at a place of the body (`body_point`), in waves of `lam` metres: the same wherever it is computed
+/// from.
+fn body_noise(p: [f64; 3], lam: f64, seed: u32) -> f32 {
+    let k = R_MARS / lam;
+    let (x, y, z) = (k * p[0], k * p[1], k * p[2]);
+    let zi = z.floor();
+    let fz = (z - zi) as f32;
+    let uz = fz * fz * fz * (fz * (fz * 6.0 - 15.0) + 10.0);
+    let layer = |iz: i64| vnoise(x, y, seed ^ hash_u32(iz as u32 ^ ((iz >> 32) as u32).wrapping_mul(0x9E37_79B1)));
+    lerp(layer(zi as i64), layer(zi as i64 + 1), uz)
+}
+
+/// What a pixel finer than the cells of the ground adds to them (`Generator::detail`): a factor of the brightness, and the
+/// slope (rise over run, along x and y of the `World` frame) of the relief between the two sizes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SubCell {
+    pub shade: f32,
+    pub gx: f64,
+    pub gy: f64,
+}
+
 /// Procedural terrain function: map data in, detailed cells out.
 pub struct Generator {
     pub world: World,
@@ -203,6 +264,32 @@ impl Generator {
             lam *= 0.5;
         }
         h
+    }
+
+    /// The slope (along x, y) of the octaves of `fractal` that a ground of cells `cell` leaves out and a pixel `px` wide
+    /// shows, faded out where a pixel cannot resolve them.
+    fn fractal_slope(&self, x: f64, y: f64, cell: f64, px: f64, rf: f32) -> (f64, f64) {
+        let (mut gx, mut gy) = (0.0f64, 0.0f64);
+        let mut lam = 400.0f64;
+        for o in 0..OCTAVES {
+            if lam < 2.2 * cell {
+                let k = sstep(2.2 * px, 4.4 * px, lam);
+                if k <= 0.0 {
+                    break;
+                }
+                // the octave turned as `fractal` turns it (`rot`)
+                let (s, c) = (0.7 * o as f64 + 0.3).sin_cos();
+                let (u, v) = (x * c - y * s, x * s + y * c);
+                let seed = self.seed_fbm.wrapping_add(o as u32 * 7919);
+                let (_, du, dv) = vnoise_grad(u / lam, v / lam, seed);
+                let (du, dv) = (du as f64 / lam, dv as f64 / lam);
+                let amp = 2.0 * (self.amp[o] * rf) as f64 * k;
+                gx += amp * (du * c + dv * s);
+                gy += amp * (dv * c - du * s);
+            }
+            lam *= 0.5;
+        }
+        (gx, gy)
     }
 
     /// Wind-formed ripples and dunes where the ground is sandy.
@@ -324,6 +411,114 @@ impl Generator {
         }
     }
 
+    /// How strong the procedural detail below the finest data of a place is at the randomness level of the game: 1 up to
+    /// the default level, growing to 2 towards level 2 and 4 in the extreme mode (`Chaos::extreme`).
+    pub fn detail_gain(&self) -> f32 {
+        self.chaos.boost() * (1.0 + self.chaos.extreme())
+    }
+
+    /// How much the relief of `fractal` is made larger at a place of the given slope (of the elevation model).
+    fn relief_factor(&self, x: f64, y: f64, slope: f64) -> f32 {
+        let wild = self.wildness(x, y);
+        (0.55 + 1.7 * sstep(0.02, 0.22, slope)) as f32 * (0.75 + 0.5 * self.chaos.noise(x / 3000.0, y / 3000.0, 0x5502)) * (1.0 + 1.2 * wild)
+    }
+
+    /// The brightness of the 5 m imagery over `footprint` m against that over 90 m at a place, as the ground takes it, and how
+    /// much the imagery counts there: 0 without it (the procedural patchiness stands in), less than 1 for a tile that arrived
+    /// while the game ran (see `TileSet`).
+    fn imagery(&self, x: f64, y: f64, lon: f64, lat: f64, footprint: f64, sm: &mut Sampler) -> (f32, f32) {
+        let patch = 1.0 + 0.5 * (self.chaos.noise(x / 55.0, y / 55.0, 0x5500) - 0.5);
+        match (sm.sample(lon, lat, footprint), sm.sample(lon, lat, 90.0)) {
+            (Some(v), Some(ov)) => {
+                let d = (v / ov.max(8.0)).clamp(0.45, 2.1);
+                // imagery that arrived while the game ran fades in with the distance from where the rover was then
+                let w = if self.tiles.fresh().is_empty() { 1.0 } else { TileId::containing(lon, lat).map_or(1.0, |t| self.tiles.weight(t, lon, lat)) };
+                if w < 1.0 {
+                    (lerp(patch, d, w), w)
+                } else {
+                    (d, 1.0)
+                }
+            }
+            _ => (patch, 0.0),
+        }
+    }
+
+    /// The two octaves (1.7 m and 0.45 m) of the grain of the brightness that the cells finer than 8 m have.
+    fn grain(&self, x: f64, y: f64) -> (f32, f32) {
+        (0.3 * (vnoise(x / 1.7, y / 1.7, self.seed_misc ^ 91) - 0.5), 0.2 * (vnoise(x / 0.45, y / 0.45, self.seed_misc ^ 92) - 0.5))
+    }
+
+    /// The procedural brightness of the octaves of `FINE_ALBEDO`, each with the weight `w(wavelength)`, as a factor: what lies
+    /// below the finest imagery of a place, as much as a cell or a pixel shows of it.
+    fn fine_albedo(&self, lon: f64, lat: f64, w: impl Fn(f64) -> f32) -> f32 {
+        let mut s = 0.0f32;
+        let p = body_point(lon, lat);
+        for (o, &(lam, a)) in FINE_ALBEDO.iter().enumerate() {
+            let k = w(lam);
+            if k > 0.0 {
+                s += a * k * (2.0 * body_noise(p, lam, self.seed_misc ^ (0x6100 + o as u32)) - 1.0);
+            }
+        }
+        (self.detail_gain() * s).exp()
+    }
+
+    /// How much of an octave of wavelength `lam` lies below the imagery of a place where the 5 m imagery of pixels `native_m`
+    /// counts `seen` (0 where only the colour mosaic is).
+    fn below_imagery(lam: f64, native_m: f64, seen: f32) -> f32 {
+        lerp(below_data(lam, BASE_IMAGE_M), below_data(lam, native_m), seen)
+    }
+
+    /// What a pixel `px_m` wide shows at (x, y) of a ground drawn from cells `cell_m` wide (`cell` there) beyond the cells: the
+    /// 5 m imagery over the pixel against that over the cell, the procedural brightness below the finest imagery of the place
+    /// (stronger the higher the randomness level, `detail_gain`), and the relief between the two sizes (`slope` that of the
+    /// ground there) that the cells leave out. It only changes what the ground looks like, never the cells (the ground the
+    /// rover drives on, its classes and its temperature); only the tiles of this ground count, as they count in it, so that
+    /// imagery that arrived while the game ran is seen as the cells take it in (`TileSet`).
+    pub fn detail(&self, x: f64, y: f64, cell_m: f64, px_m: f64, slope: f64, sm: &mut Sampler) -> SubCell {
+        let mut out = SubCell { shade: 1.0, gx: 0.0, gy: 0.0 };
+        if px_m.is_nan() || cell_m.is_nan() {
+            return out;
+        }
+        let finer = px_m < cell_m;
+        if !finer && px_m >= FINE_ALBEDO[0].0 {
+            return out;
+        }
+        let (lon, lat) = self.world.to_lonlat(x, y);
+        let (mut seen, mut native) = (0.0f32, BASE_IMAGE_M);
+        if let Some(t) = TileId::containing(lon, lat).filter(|t| self.tiles.contains(*t)) {
+            if let Some(m) = sm.pixel_m(lon, lat) {
+                seen = self.tiles.weight(t, lon, lat);
+                native = m;
+                // cells as fine as the pixels of the imagery hold all it has
+                if finer && cell_m > m && seen > 0.0 {
+                    // `imagery` over the pixel against that over the cell
+                    if let (Some(v), Some(vc), Some(ov)) = (sm.sample(lon, lat, px_m.max(0.5)), sm.sample(lon, lat, cell_m), sm.sample(lon, lat, 90.0)) {
+                        let d = |v: f32| (v / ov.max(8.0)).clamp(0.45, 2.1);
+                        out.shade = if seen < 1.0 {
+                            let patch = 1.0 + 0.5 * (self.chaos.noise(x / 55.0, y / 55.0, 0x5500) - 0.5);
+                            lerp(patch, d(v), seen) / lerp(patch, d(vc), seen)
+                        } else {
+                            d(v) / d(vc)
+                        };
+                    }
+                }
+            }
+        }
+        out.shade *= self.fine_albedo(lon, lat, |lam| resolved(lam, px_m) * Generator::below_imagery(lam, native, seen));
+        // the grain: the cells finer than 8 m hold it as the default level has it
+        let gain = self.detail_gain();
+        if cell_m >= 8.0 || gain != 1.0 {
+            let (g1, g2) = self.grain(x, y);
+            let (g1, g2) = (g1 * resolved(1.7, px_m), g2 * resolved(0.45, px_m));
+            let want = (1.0 + gain * (g1 + g2)).max(0.2);
+            out.shade *= if cell_m >= 8.0 { want } else { want / (1.0 + g1 + g2) };
+        }
+        if finer {
+            (out.gx, out.gy) = self.fractal_slope(x, y, cell_m, px_m, self.relief_factor(x, y, slope));
+        }
+        out
+    }
+
     /// Everything about the ground at one place; `cell_m` is the size of the cell being filled.
     pub fn cell(&self, x: f64, y: f64, cell_m: f64, sm: &mut Sampler) -> Cell {
         let (lon, lat) = self.world.to_lonlat(x, y);
@@ -358,21 +553,13 @@ impl Generator {
 
         // brightness detail from CTX (5 m) where the tile is present, else procedural patchiness
         let footprint = cell_m.max(0.5);
-        let patch = 1.0 + 0.5 * (self.chaos.noise(x / 55.0, y / 55.0, 0x5500) - 0.5);
-        let detail = match (sm.sample(lon, lat, footprint), sm.sample(lon, lat, 90.0)) {
-            (Some(v), Some(ov)) => {
-                let d = (v / ov.max(8.0)).clamp(0.45, 2.1);
-                // imagery that arrived while the game ran fades in with the distance from where the rover was then
-                let w = if self.tiles.fresh().is_empty() { 1.0 } else { TileId::containing(lon, lat).map_or(1.0, |t| self.tiles.weight(t, lon, lat)) };
-                if w < 1.0 {
-                    lerp(patch, d, w)
-                } else {
-                    d
-                }
-            }
-            _ => patch,
+        let (detail, _) = self.imagery(x, y, lon, lat, footprint, sm);
+        let micro = if cell_m < 8.0 {
+            let (g1, g2) = self.grain(x, y);
+            1.0 + g1 + g2
+        } else {
+            1.0
         };
-        let micro = if cell_m < 8.0 { 1.0 + 0.3 * (vnoise(x / 1.7, y / 1.7, self.seed_misc ^ 91) - 0.5) + 0.2 * (vnoise(x / 0.45, y / 0.45, self.seed_misc ^ 92) - 0.5) } else { 1.0 };
         let shade = detail * micro;
         ar *= shade;
         ag *= shade;
@@ -393,7 +580,7 @@ impl Generator {
 
         // relief
         let wild = self.wildness(x, y);
-        let rf = (0.55 + 1.7 * sstep(0.02, 0.22, slope as f64)) as f32 * (0.75 + 0.5 * self.chaos.noise(x / 3000.0, y / 3000.0, 0x5502)) * (1.0 + 1.2 * wild);
+        let rf = self.relief_factor(x, y, slope as f64);
         let age = 1.0 + 3.0 * sstep(500.0, 3000.0, dem as f64) + 1.5 * sstep(0.04, 0.15, slope as f64);
         let (dh_crater, boulder_boost) = self.craters(x, y, cell_m, 6.0 * age);
         let mut h = dem + self.fractal(x, y, cell_m, rf) + self.aeolian(x, y, cell_m, sandy) + dh_crater;
@@ -967,6 +1154,165 @@ mod tests {
         assert!((before.1 - after.1).abs() < 1.0, "{} vs {}", before.1, after.1);
     }
 
+    fn plain_gen(lon: f64, lat: f64, ctx: &Arc<CtxStore>, chaos: Chaos) -> Generator {
+        Generator::new(World::new(lon, lat), Region::flat(lon, lat, 0.0), ctx.clone(), chaos)
+    }
+
+    /// The brightness factors of `Generator::detail` at `n` places of a 400 m square round (lon, lat), for pixels `px` wide
+    /// on cells as wide.
+    fn shades(g: &Generator, lon: f64, lat: f64, px: f64, n: usize) -> Vec<f32> {
+        let mut sm = g.sampler();
+        (0..n)
+            .map(|i| {
+                let (lon, lat) = (lon + (i % 37) as f64 * 1.9e-4, lat + (i / 37) as f64 * 1.7e-4);
+                let (x, y) = g.world.to_xy(lon, lat);
+                g.detail(x, y, px, px, 0.1, &mut sm).shade
+            })
+            .collect()
+    }
+
+    fn spread(v: &[f32]) -> f32 {
+        let m = v.iter().map(|s| s.ln()).sum::<f32>() / v.len() as f32;
+        (v.iter().map(|s| (s.ln() - m).powi(2)).sum::<f32>() / v.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn the_detail_below_the_data_is_the_same_for_every_ground_model_and_follows_the_seed() {
+        let dir = crate::ctx::fixtures::scratch("detail_body");
+        let ctx = Arc::new(CtxStore::new(&dir));
+        let chaos = Chaos::new(1.0, 777);
+        // two ground models with other origins (the rover's and an orbiter's patch) see the same brightness at a place
+        let (a, b) = (plain_gen(10.0, 5.0, &ctx, chaos), plain_gen(10.03, 4.98, &ctx, chaos));
+        let (sa, sb) = (shades(&a, 10.01, 5.0, 4.0, 400), shades(&b, 10.01, 5.0, 4.0, 400));
+        for (x, y) in sa.iter().zip(&sb) {
+            assert!((x - y).abs() < 1e-5, "{} against {}", x, y);
+        }
+        assert!(spread(&sa) > 0.02, "the pixels finer than the data show detail: {}", spread(&sa));
+        // the same seed gives the same ground, another seed another one
+        assert_eq!(sa, shades(&plain_gen(10.0, 5.0, &ctx, Chaos::new(1.0, 777)), 10.01, 5.0, 4.0, 400));
+        assert_ne!(sa, shades(&plain_gen(10.0, 5.0, &ctx, Chaos::new(1.0, 778)), 10.01, 5.0, 4.0, 400));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_detail_below_the_data_grows_with_the_randomness_level_and_most_at_level_2() {
+        let dir = crate::ctx::fixtures::scratch("detail_level");
+        let ctx = Arc::new(CtxStore::new(&dir));
+        let at = |level: f32, px: f64| spread(&shades(&plain_gen(10.0, 5.0, &ctx, Chaos::new(level, 777)), 10.01, 5.0, px, 400));
+        for px in [0.2, 4.0] {
+            let (one, two) = (at(1.0, px), at(2.0, px));
+            assert!(one > 0.01 && two > 3.0 * one, "{} m pixels: level 1 {}, level 2 {}", px, one, two);
+            assert!(at(1.5, px) > 1.2 * one && at(1.5, px) < 0.8 * two);
+        }
+        // the relief that 8 m cells leave out of 0.3 m pixels: there, and higher at level 2
+        let relief = |level: f32| {
+            let g = plain_gen(10.0, 5.0, &ctx, Chaos::new(level, 777));
+            let mut sm = g.sampler();
+            (0..400).map(|i| g.detail(i as f64 * 3.1, i as f64 * 1.7, 8.0, 0.3, 0.1, &mut sm)).map(|d| d.gx.hypot(d.gy)).sum::<f64>() / 400.0
+        };
+        let (one, two) = (relief(1.0), relief(2.0));
+        assert!(one > 0.02 && two > 1.3 * one, "mean slope of the relief: level 1 {}, level 2 {}", one, two);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_detail_below_the_data_is_continuous_across_the_cells_and_the_pixel_sizes() {
+        let dir = crate::ctx::fixtures::scratch("detail_lod");
+        let ctx = Arc::new(CtxStore::new(&dir));
+        let g = plain_gen(10.0, 5.0, &ctx, Chaos::new(2.0, 777));
+        let mut sm = g.sampler();
+        for i in 0..200 {
+            let (x, y) = (i as f64 * 3.7, i as f64 * 1.3 - 100.0);
+            // the brightness a pixel shows does not depend on the level of cells it is drawn on (the grain the cells finer
+            // than 8 m keep aside), so changing the level changes nothing
+            let on = |cell: f64, px: f64, sm: &mut Sampler| g.detail(x, y, cell, px, 0.1, sm).shade;
+            assert!((on(2.0, 4.0, &mut sm) - on(16.0, 4.0, &mut sm)).abs() < 1e-5);
+            assert!((on(32.0, 30.0, &mut sm) - on(128.0, 30.0, &mut sm)).abs() < 1e-5);
+            // and a pixel slightly smaller shows nearly the same
+            let (s0, s1) = (on(8.0, 3.0, &mut sm), on(8.0, 3.03, &mut sm));
+            assert!((s0 - s1).abs() < 0.03, "{} against {}", s0, s1);
+            let (d0, d1) = (g.detail(x, y, 8.0, 0.3, 0.1, &mut sm), g.detail(x, y, 8.0, 0.303, 0.1, &mut sm));
+            assert!((d0.gx - d1.gx).abs() < 0.05 && (d0.gy - d1.gy).abs() < 0.05, "{:?} against {:?}", d0, d1);
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_procedural_brightness_never_overrides_the_5_m_imagery_where_it_is() {
+        use crate::ctx::fixtures::{install, scratch};
+        if !crate::jxl::tools_available() {
+            eprintln!("SKIP: cjxl/djxl missing");
+            return;
+        }
+        let dir = scratch("detail_native");
+        let ctx = Arc::new(CtxStore::new(&dir));
+        let tile = TileId { lon0: 0, lat0: 0 };
+        install(&ctx, &dir, tile, (4.0 * M_PER_DEG / 5.0).round() as usize, 64, &crate::ctx::fixtures::flat(120));
+        let (with, without) = (plain_gen(2.0, 2.0, &ctx, Chaos::new(1.0, 777)), plain_gen(-2.0, 2.0, &ctx, Chaos::new(1.0, 777)));
+        // pixels of 10 m on the 5 m imagery: all of it is measured
+        let s = shades(&with, 2.0, 2.0, 10.0, 400);
+        assert!(s.iter().all(|&v| v == 1.0), "{:?}", &s[..5]);
+        // without it the coarse colour mosaic leaves the octaves of 6 to 24 m to the procedural detail
+        assert!(spread(&shades(&without, -2.0, 2.0, 10.0, 400)) > 0.02);
+        // and on the imagery, the detail below it (3 to 6 m) when a pixel is finer still
+        assert!(spread(&shades(&with, 2.0, 2.0, 1.0, 400)) > 0.01);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_pixel_finer_than_the_cells_shows_imagery_that_arrived_later_only_beyond_the_keep_distance() {
+        use crate::ctx::fixtures::{checker, install, scratch};
+        use crate::ctx::{FRESH_FULL_M, FRESH_KEEP_M};
+        if !crate::jxl::tools_available() {
+            eprintln!("SKIP: cjxl/djxl missing");
+            return;
+        }
+        let dir = scratch("detail_arrival");
+        let ctx = Arc::new(CtxStore::new(&dir));
+        let w = (4.0 * M_PER_DEG / 5.0).round() as usize;
+        let game = crate::ctx::GameTiles::begin(&ctx);
+        let then = game.view();
+        // a 5 m tile arrives while the rover is on it, 590 m north of its southern border
+        let b = TileId { lon0: 136, lat0: -4 };
+        install(&ctx, &dir, b, w, 64, &checker(60, 200, 3));
+        let (lon0, lat0) = (138.0, -3.99);
+        assert_eq!(game.take_in(lon0, lat0), vec![b]);
+        let (now, always) = (game.view(), crate::ctx::GameTiles::begin(&ctx).view());
+        let world = World::new(lon0, lat0);
+        let make = |set: &Arc<TileSet>| Generator::with_tiles(world, Region::flat(lon0, lat0, 0.0), ctx.clone(), set.clone(), Chaos::new(1.0, 12345));
+        let (g_then, g_now, g_always) = (make(&then), make(&now), make(&always));
+        let detail = |g: &Generator, d: f64, bearing: f64| {
+            let (lon, lat) = crate::util::destination(lon0, lat0, bearing, d);
+            let (x, y) = world.to_xy(lon, lat);
+            g.detail(x, y, 32.0, 1.0, 0.1, &mut g.sampler())
+        };
+        let mut changed = 0;
+        for bearing in [0.0, 45.0, 90.0, 270.0, 315.0] {
+            for d in [0.0, 7.0, 20.0, 49.0, FRESH_KEEP_M] {
+                assert_eq!(detail(&g_now, d, bearing), detail(&g_then, d, bearing), "{} m at {} degrees", d, bearing);
+            }
+            for d in [FRESH_FULL_M, 211.0, 433.0] {
+                assert_eq!(detail(&g_now, d, bearing), detail(&g_always, d, bearing), "{} m at {} degrees", d, bearing);
+                changed += (detail(&g_now, d, bearing) != detail(&g_then, d, bearing)) as usize;
+            }
+        }
+        assert!(changed > 10, "the imagery shows beyond the fade distance ({} of 15 places)", changed);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_value_noise_with_its_slope_is_the_value_noise_and_its_slope() {
+        for i in 0..2000 {
+            let (x, y) = (i as f64 * 0.137 - 50.0, (i * 7 % 113) as f64 * 0.291 - 9.0);
+            let (v, dx, dy) = vnoise_grad(x, y, 0x77);
+            assert_eq!(v, vnoise(x, y, 0x77));
+            let e = 1e-4;
+            let fx = (vnoise(x + e, y, 0x77) - vnoise(x - e, y, 0x77)) / (2.0 * e as f32);
+            let fy = (vnoise(x, y + e, 0x77) - vnoise(x, y - e, 0x77)) / (2.0 * e as f32);
+            assert!((dx - fx).abs() < 0.02 && (dy - fy).abs() < 0.02, "{} {}: {} {} against {} {}", x, y, dx, dy, fx, fy);
+        }
+    }
+
     #[test]
     fn imagery_that_arrives_later_changes_the_ground_beyond_the_fade_distance_and_nothing_within_the_keep_distance() {
         use crate::ctx::fixtures::{checker, install, scratch};
@@ -995,12 +1341,19 @@ mod tests {
             let (x, y) = world.to_xy(lon, lat);
             g.cell(x, y, size, &mut g.sampler())
         };
+        let detail = |g: &Generator, d: f64, bearing: f64, size: f64| {
+            let (lon, lat) = crate::util::destination(lon0, lat0, bearing, d);
+            let (x, y) = world.to_xy(lon, lat);
+            g.detail(x, y, size, 0.05, 0.1, &mut g.sampler())
+        };
         let mut seen = 0;
         for bearing in [0.0, 45.0, 90.0, 180.0, 270.0, 315.0] {
             for size in [0.5, 2.0, 8.0, 25.0] {
                 // nothing changes where the rover is and around it, whatever the imagery says there
                 for d in [0.0, 1.0, 5.0, 20.0, 49.0, FRESH_KEEP_M] {
                     assert_eq!(cell(&g_now, d, bearing, size), cell(&g_then, d, bearing, size), "{} m at {} degrees, cells of {} m", d, bearing, size);
+                    // nor what a pixel finer than the cells shows
+                    assert_eq!(detail(&g_now, d, bearing, size), detail(&g_then, d, bearing, size), "{} m at {} degrees, cells of {} m", d, bearing, size);
                 }
                 // far enough, the ground is what it would have been had the tile always been there
                 for d in [FRESH_FULL_M, 151.0, 300.0, 580.0] {

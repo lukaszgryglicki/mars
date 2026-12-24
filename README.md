@@ -60,10 +60,12 @@ software window is the fallback).
   arrives later is used at once). F (or F FOLLOW) stops the following and starts it again (the camera turns back to the target);
   a turn by hand (a key, a drag, a typed aim) ends it and says so, and a target that sets or goes behind Mars is let go with a word.
   The overlay says `FOLLOWING ...` or `TARGET ...`, and four magenta corners mark the target where it is in the picture.
-* **Forward view (G, the G FORWARD button of the F1 camera page).** The camera looks the way the vehicle goes and turns with
-  it: the rover's heading while it drives, an orbiter's ground track while it flies (from straight above, an orbiter's picture
-  then has the way it flies at the top). Arrows or a drag turn it off to a side (or up and down) and it keeps that offset (the
-  overlay says `FORWARD: LOOKS THE WAY ... GOES, 30.0° RIGHT`); each vehicle has its own; G again, or C, F, K and the auto
+* **Forward view (G, the G FORWARD button of the F1 camera page).** The camera looks the way the vehicle goes, in azimuth and
+  elevation, and turns with it, at the moment the picture shows: the rover along its heading, tilted up or down with the slope of
+  the ground under it (a rover standing still looks the way it faces, level with the ground), an orbiter along its velocity
+  over the ground it flies over (the ground turning with Mars, the local horizon under the orbiter: a little up or down where its
+  orbit climbs or falls); from the zenith or the nadir G brings the camera down or up to it. Arrows or a drag turn it off to a
+  side or up and down and it keeps that offset (the overlay says `FORWARD: LOOKS THE WAY ... GOES, 30.0° RIGHT, 5.0° UP`); each vehicle has its own; G again, or C, F, K and the auto
   camera end it. The map page keeps its heading triangle.
 * **A real sky.** Butterscotch daylight, the blue sunset aureole, twilight, dust storms that dim and tint the view,
   clouds (aphelion belt cirrus, volcano clouds, polar hood, fog, noctilucent clouds), Phobos, Deimos, the planets, Earth and its
@@ -86,7 +88,7 @@ software window is the fallback).
   of latitude; the polar one (see Two relay orbiters) is a slow one in the sky of the high latitudes for a good part of its
   18.5 hour orbit.
 * **The deep sky, in every band.** Zoomed in, the sky behind the stars is drawn from the most detailed map there is for the size
-  of a pixel, from the rover and from the orbiters: the 4k picture of the Milky Way for the wide views, then the NASA SVS Milky Way
+  of a pixel, from the rover and from the orbiters: the 4k picture of the Milky Way for the wide views (towards the edges of a wide picture, where its pixels span less sky, the finer maps that they need, up to a view 180 degrees wide), then the NASA SVS Milky Way
   at 79" and 19.8" a pixel (the 64k map), then the photographic plates of DSS2 (12.9" to 0.8") and Pan-STARRS (0.4" and 0.2", north
   of -30 degrees) down to the narrowest field of one arc second (finer than the finest survey: its pixels are drawn bigger). The near infrared camera sees 2MASS and the ultraviolet one GALEX (both to 0.8"); from
   an orbiter the thermal camera sees the warm dust of the Milky Way at 12 micrometres (AllWISE W3, to 1.6"; from the ground the air
@@ -122,8 +124,17 @@ software window is the fallback).
   Tethys, Dione, Rhea and Iapetus 2048, and the Sun a picture of 4096 across (all of the SDO frames); Venus' radar has its full 18775
   (Magellan) and Phobos 14400. Each is as fine as the largest disc of its body needs at one arc second over the widest picture (2048
   pixels: Io 9,200 pixels round, Vesta 6,000, Titan 6,200, Rhea 1,800), or as its data are: no map is made smaller than its data
-  for the memory. Finer than that the data on this computer do not go, and the pixels of the map are drawn bigger (the Earth fills the picture far beyond 16384 pixels round at one arc second: up to 300,000 at its closest; Jupiter's HST
-  maps are 3600; a test checks every map against its largest disc from 2025 to 2041 and its data). Each camera has a
+  for the memory. The Earth's colour and near-infrared maps also have a **copy at the full size of their data**, 21600 pixels round
+  (the Blue Marble at every one of its pixels in the gaps of VIIRS, VIIRS resampled from its 16384 and counted as no finer), read a
+  tile at a time in the background for the part of the disc in view (at most 384 MB of tiles, the finer copy standing in until
+  they are read). Finer than that the data on this computer do not go (the Earth fills the picture far beyond them at one arc second: up to 300,000 pixels round at its closest; Jupiter's HST
+  maps are 3600; a test checks every map against its largest disc from 2025 to 2041 and its data, the Blue Marble included), and
+  below the pixels of the finest map the game **makes up the detail**, fading in where a texel is larger than a pixel: small
+  craters and rough ground on solid bodies (also in the relief and the radar echo of the radar, the lidar and the 3D views),
+  clouds on the Earth, a faint haze on Venus and Titan, eddies drawn out along the belts of the giant planets, and some tenths
+  of a kelvin to the thermal camera; it is the same at the same place of a body, made from the seed of the game as the
+  randomness level says (the fixed one at 0), twice as strong at 1.95 and five times at 2 (the Sun's granulation twice), and
+  keeps the light of the disc. Each camera has a
   map of its own: the visible and the low-light camera the colour map, the near-infrared camera a near-infrared one (the oceans of Earth are black in it), the
   ultraviolet camera an ultraviolet one (Earth is a violet haze with bright clouds, Venus has its cloud pattern), the multispectrum picture all
   three, and **the thermal camera shows temperatures**: Earth's from the infrared brightness temperature that the satellite Suomi NPP measured by day and by night
@@ -349,11 +360,18 @@ software window is the fallback).
   jumps through 0, 0.5, 1, 1.5, 2 and through 4, 8, 14, 20, 30, 45, 60 degrees, a right click
   steps back): a new random level builds the terrain again, with the seed of the game, a new max slope is felt by the rover at once and
   saved with the game; the switch cannot be turned on or off inside a game, and nothing else is locked. Without it the three
-  are chosen once, at the start (the New game form).
+  are chosen once, at the start (the New game form). The switch also adds a SETTINGS row after the max slope, **Atmosphere in the
+  views** (on by default; Enter, Left/Right or a click turn it off): off, the cameras of the rover and of both orbiters see
+  Mars as if it had no air, for the clearest views (with radio level 0, the best pictures the data can give): no haze or dust
+  over distant ground, no fog, clouds or dust storms in the pictures, no glow over the limb, a black daytime sky with the stars
+  and the bodies of the sky undimmed. The ground keeps the light the weather lets through to it, and the weather and every
+  reading stay as they are; the pictures say `NO ATMOSPHERE`. It is for the run only: never saved, not in the New game form,
+  no command line option, and without the switch the row is not there and the air is always shown.
 * **Units.** Metric with the best fitting prefix by default (a dose rate of 5e-8 Sv/h reads `50.0 nSv/h`), switch
   to imperial or plain SI, or change every single unit on the SETTINGS page.
 * **Old-TV look and Mars sound.** Snow, torn lines, dropouts, hum bars and colour bleed grow as the radio link
-  gets worse (the SETTINGS page draws them off, very light, light, normal or heavy; radio level 0 draws none, and below
+  gets worse (the SETTINGS page draws them off, very light, light, normal or heavy; radio level 0 draws none, not even
+  on the screen of a solar conjunction or of a camera with no picture, which then stay clean and do not flicker, and below
   level 1 much less of them, a quarter at 0.5); wind and dust are heard through the rover's microphone. `,` makes it quieter, `.` louder (a percent a press,
   Shift: 5 %, Ctrl: a tenth of a percent), `/` mutes, and the buttons next to MENU and PAUSE at the top do the same; `--no-sound` never opens the sound system.
 * **Save and load at any time**: 20 slots plus an autosave of every game (on exit, and every N minutes of play in the
@@ -434,7 +452,7 @@ make test-tools # the tests of the Python tools (the body-map converter's skip t
 | `--radio-level X` | radio level of new games, 0 (an ideal link, no picture effects) .. 2 (a rescue mode), default 1; the New game form starts with it, and a saved game keeps its own |
 | `--max-slope DEG` | the steepest slope the rover climbs on loose sand, 4 (a hard game) .. 60 (an extreme climber), default 14; chosen once for a game and saved with it |
 | `--camera-elevation M` | the height of the camera mast at the start, 0 .. 150 m, default 0 (the New game form starts with it); a mast command changes it in the game |
-| `--allow-params-edit` | the SETTINGS page may change the random level, the radio level and the max slope while playing; off by default, fixed for the run |
+| `--allow-params-edit` | the SETTINGS page may change the random level, the radio level and the max slope while playing, and shows the row that removes the air from the pictures; off by default, fixed for the run |
 | `--seed N` | the same number repeats a random game |
 | `--lon L --lat L` | start place, e.g. `137.4417`, `137d26m30sE`, `-4.5895`, `4d35m22sS` or `random` |
 | `--date D` | start moment in UTC, `random` or `best` |
@@ -1099,13 +1117,13 @@ once for a game; with `--allow-params-edit` the SETTINGS page (F8) can change th
 | Where | Keys |
 |---|---|
 | everywhere | F1 camera, F2 sensors, F3 map, F4 charts, F5 commands, F6 system, F7 objects, F8 settings; Esc menu (R resume, S save, L load, H help, N new game, M main menu, Q save and quit, X X quit without saving); P pause; **R recover (the panic key; in the pause menu R resumes)**; F9 quick save; F10 help; F11 full screen; F12 screenshot (`shots/`); `,` quieter, `.` louder, `/` mute; **Shift makes the step of any number a big one, Ctrl a tiny one; E types the number of the page** (camera aim, map scale, chart window, speed limit). The top bar has buttons for MENU, PAUSE, the volume and SHOT; a red R RECOVER button shows above the message line when a slope has stopped the rover |
-| camera | arrows turn, + / - or wheel zoom (one arc second to 180 degrees: 3 % a press, Shift 15 %, Ctrl 0.6 %), drag with the mouse, Tab or 1..9 and 0 pick the picture (11 of them: visible, night, near infrared, thermal, ultraviolet, radar, lidar, multispectrum, thermal triple, 3D elevation, 3D slope; 0 goes from one 3D view to the other), E types the azimuth, elevation and field of view, H home, N north, B back, U look at the zenith, Shift+U look down (an orbiter's nadir), K / Shift+K point at the next / previous sky body (the other vehicles first, with their distances, then the Sun, moons, planets, Earth) and follow it as the sky turns until a key, a drag or an aim moves the camera (zooming does not), C lock what is under the cross (a place, a body, the stars) as the target and follow it, F stop / start following the target, G forward view on / off (the camera looks the way the vehicle goes, the rover's heading or an orbiter's ground track, and turns with it; arrows or a drag turn it off to a side and it keeps that; C, F, K and A end it), L name the sky bodies, A auto camera on / off on the rover and the orbiters (it looks around by itself; a key, a drag or the wheel holds it for 20 s), W add a waypoint ahead, D distance ahead, Enter send, S stop, T reductor on / off |
+| camera | arrows turn, + / - or wheel zoom (one arc second to 180 degrees: 3 % a press, Shift 15 %, Ctrl 0.6 %), drag with the mouse, Tab or 1..9 and 0 pick the picture (11 of them: visible, night, near infrared, thermal, ultraviolet, radar, lidar, multispectrum, thermal triple, 3D elevation, 3D slope; 0 goes from one 3D view to the other), E types the azimuth, elevation and field of view, H home, N north, B back, U look at the zenith, Shift+U look down (an orbiter's nadir), K / Shift+K point at the next / previous sky body (the other vehicles first, with their distances, then the Sun, moons, planets, Earth) and follow it as the sky turns until a key, a drag or an aim moves the camera (zooming does not), C lock what is under the cross (a place, a body, the stars) as the target and follow it, F stop / start following the target, G forward view on / off (the camera looks the way the vehicle goes, azimuth and elevation: the rover along its heading and the slope under it, an orbiter along its velocity over the ground, and turns with it; arrows or a drag turn it off to a side or up and down and it keeps that; C, F, K and A end it), L name the sky bodies, A auto camera on / off on the rover and the orbiters (it looks around by itself; a key, a drag or the wheel holds it for 20 s), W add a waypoint ahead, D distance ahead, Enter send, S stop, T reductor on / off |
 | map | click adds a waypoint, drag or arrows pan (a cross marks the middle of a moved map: W adds a waypoint there), wheel or + / - zoom (from the whole planet to 30 m across), E types the scale, right click removes, 1..5 layers, G global, C follow the rover, Backspace undo, Delete clear |
 | commands | Enter send the plan, V send a speed limit, [ and ] change it (E types it), S stop, X cancel the selected command, T reductor on / off (with one waypoint planned it sends the drive too), R recover, ; and ' the height of the camera mast (Shift+E types it), M send it |
 | sensors | Up/Down pick a reading, U change its unit (on the camera FOV: deg min sec / decimal degrees), S metric/imperial/SI, C coordinate style |
 | charts | Up/Down pick a channel, 1..7 window, + / - stretch or shrink it, Left/Right scroll (Shift faster, Ctrl slower), Home oldest, End live, **E types the length of the window (minutes, 0 for all the history) and how far back it ends (days before the newest sample, decimals for hours: 0.5 is 12 hours; 0 is the newest)**, U change the unit, L log scale on / off (readings that are never negative) |
 | objects | Up/Down, G drive next to it, M show on the map, C look at it |
-| settings | Up/Down pick a row, Left/Right, a click or Enter change it (Shift: big steps, Ctrl: tiny ones; E or the TYPE button types a number): unit system, coordinates, old-TV effect, random level, radio level and max slope (all three locked unless the game was started with `--allow-params-edit`), scan lines, camera resolution, volume, sound, window size, full screen, Save game and Load game (Enter opens the slot list), then every display unit |
+| settings | Up/Down pick a row, Left/Right, a click or Enter change it (Shift: big steps, Ctrl: tiny ones; E or the TYPE button types a number): unit system, coordinates, old-TV effect, random level, radio level and max slope (all three locked unless the game was started with `--allow-params-edit`), Atmosphere in the views (only with `--allow-params-edit`: off removes the air from the pictures), scan lines, camera resolution, volume, sound, window size, full screen, Save game and Load game (Enter opens the slot list), then every display unit |
 | new game | Tab / Up / Down pick a field (the last, AUTOSAVE, beside the random seed: minutes between two autosaves, 0 for none or 10 and more), F2 random place, F3 random date, F4 best date, F5 / F6 randomness, **F1 / F12 radio level**, F9 / F10 max slope (Shift: big steps, Ctrl: tiny ones), F7 / F8 or PageUp / PageDown the 89 places (the wheel scrolls the list, a click picks), **Shift+F7 / F8 or Shift+PageUp / PageDown the 42 dates** (landing days with their places, dust storms, the strongest solar particle events, closest approaches, solar conjunctions, seasons, polar nights and polar days with a link, and moments of the relay orbiters five minutes before they happen), Enter starts |
 
 ## Saving and loading
@@ -1124,14 +1142,14 @@ save it first if you want to keep it.
 | Save into a slot you choose | **Esc** (the pause menu; the game pauses), then **S**. Pick a slot with Up/Down, PgUp/PgDn, Home/End or a click, and press **Enter** (button ENTER SAVE HERE); a game already in that slot is replaced. **N** saves into the first free slot, **D** twice deletes the selected slot, **Esc** goes back |
 | Load | **Esc**, then **L** (in the main menu: L LOAD A SAVED GAME, or C CONTINUE for the newest save). The list has the autosave of every game first (`auto` in cyan, the newest at the top), then the slots 1 to 20; it scrolls with Up/Down, PgUp/PgDn and Home/End, opens on the newest save, and under it names the whole game of the selected one. Press **Enter**: a "PREPARING THE ROVER" screen reads the maps, then the game goes on from the saved moment |
 | Save or load from the settings | **F8**, the **Save game** and **Load game** rows: **Enter** (or a click, Space) opens the same slot list as above |
-| Autosave | every game has its own, named after where and when it started and when you started it: `<place>, <moment>, started <YYYY-MM-DD HH:MM:SS.S> UTC`, for example `Gale crater, Curiosity lands, started 2026-12-24 11:25:03.4 UTC` (the place is the name from the list, or the coordinates; the moment is the name from the dates list, or the date). It is written when the program ends (closing the window, or **Esc**, **Q** SAVE AND QUIT) and, when asked for, every N minutes of play: `--autosave N` or the AUTOSAVE field of the new game form, N 10 or more (0, the default, for none; the value stays for the rest of the run, for loaded games too). That one is written in the background while the game goes on (the game is taken in a moment, then compressed and written on another thread; only a failure says something), not while paused, in a blackout, or after the rover is lost; a save that ends the game waits for it first. It never goes into another game's: start a new game, save and quit, and the first game's autosave is still there. A game loaded from its autosave or from one of its saves in the slots goes on with that same autosave (every save carries the name of its game). The 99 most recent games keep theirs; a hundredth game takes the autosave written the longest ago. The single autosave of older versions (slot 0) is listed and loads, and is never written again. By hand only slots 1 to 20 can be written |
+| Autosave | every game has its own, named after where and when it started and when you started it: `<place>, <moment>, started <YYYY-MM-DD HH:MM:SS.S> UTC`, for example `Gale crater, Curiosity lands, started 2026-12-24 11:25:03.4 UTC` (the place is the name from the list, or the coordinates; the moment is the name from the dates list, or the date). It is written when the program ends (closing the window, or **Esc**, **Q** SAVE AND QUIT) and, when asked for, every N minutes of play: `--autosave N` or the AUTOSAVE field of the new game form, N 10 or more (0, the default, for none; the value stays for the rest of the run, for loaded games too). That one is written in the background while the game goes on (the game is taken in a moment, then compressed and written on another thread; only a failure says something), not while paused, in a blackout, or after the rover is lost; a save that ends the game waits for it first. It never goes into another game's: start a new game, save and quit, and the first game's autosave is still there. A game loaded from its autosave or from one of its saves in the slots goes on with that same autosave (every save carries the name of its game). There is no limit: every game keeps its own, and none is ever overwritten by another. The single autosave of older versions (slot 0) is listed and loads, and is never written again. By hand only slots 1 to 20 can be written |
 | Quit without saving | **Esc**, then **X** QUIT WITHOUT SAVING, and **X** again to confirm (any other key calls it off): the program ends and writes no autosave; the saves on disk stay as they were |
 | See or delete the saves from the shell | `make saves` (or `marsrover saves`) lists them; `make clean-saves` (`marsrover saves --delete-all`) deletes every saved game, the autosaves and the slots; `saves/prefs.txt`, the preferences, stays. `ARGS="--saves DIR"` for another folder. A single save: **D** twice in the list |
 
 A quick test: press F9, let the game run (or turn the camera, or send a command), then Esc, **L**, Enter: the clocks and the rover are back
 at the moment of the save.
 
-The saves are folders `saves/slotN/`, N from 1 to 20 for the slots and from 101 to 199 for the autosaves of the games (`meta.txt`
+The saves are folders `saves/slotN/`, N from 1 to 20 for the slots and from 101 up for the autosaves of the games (one for each game) (`meta.txt`
 is a readable summary with the name of the game, `state.bin` the checksummed state, compressed with zstd, `seg-<hash>.bin` the
 blocks of the history), and `saves/prefs.txt` keeps
 the units, picture, sound and window settings, the log scales of the charts and the randomness, radio level and max slope that the New game form
@@ -1166,16 +1184,23 @@ make run
 ```
 
 `make data` is the one command for a fresh clone, and the same command fills in whatever is missing later: after the files of the
-table below (about 67 GB to download, about 26 GB kept as JPEG XL) it makes the maps of the bodies when they are not there yet
-(as `make bodies`, about 30 minutes; it needs Python 3 with numpy, OpenCV, Pillow and SciPy), downloads the 5 m tiles of the 89
+table below (about 67 GB to download, about 26 GB kept as JPEG XL) it makes again the quarter-size copy of the 64k Milky Way when an
+earlier version made it without naming its set (`marsrover convert-data`, from the set), then the maps of the bodies that are missing,
+incomplete or out of date (`tools/make_bodies.py --repair`: `bodies.json` stamps every body whose maps are all made with the recipe they
+were made by, so only the bodies without a stamp, with another recipe, without the finer copies or the copies at the full size of the
+data that are wanted, or with a map or copy that is gone are made again, from the pictures kept in `data/bodies`; all of them, about 30 minutes, the first time after a
+converter without stamps; it needs Python 3 with numpy, OpenCV, Pillow and SciPy), downloads the 5 m tiles of the 89
 places of the New game list that are not here yet (`marsrover ctx-fetch all-places`: 81 tiles, about 1.8 GB each to download and
-0.3 GB each kept, a few hours in all) and ends with what `marsrover check-data` says (`state: complete` when all is there). Then
-every place of the list starts at once. With words (`ARGS="dem sky"`), `--list` or `--no-convert` it only does the files.
+0.3 GB each kept, a few hours in all) and ends with what `marsrover check-data --all` says (`state: complete` when all is there;
+`make data` fails otherwise). Then every place of the list starts at once. A map of a body that the running game could not read
+is read again once its file changes. With words (`ARGS="dem sky"`), `--list` or `--no-convert` it only does the files.
 
 To be sure the data is sound, `make data-validation` (`marsrover check-data --all --verify`) fails when anything at all is
 missing and decodes every chunk of every 5 m tile on the computer: a damaged tile is named, with the command that fetches it again
-(remove its folder from `data/ctx` first). The JPEG XL sets of the files are checked against their index whenever they are opened
-(every tile there, at the size it was made with) and were read back and compared with the original before it was deleted. To start
+(remove its folder from `data/ctx` first). `--verify` decodes the 5 m tiles only. The other JPEG XL sets (the rasters of the table
+below and the maps of the bodies) are checked against their index (every tile there, at the size it was made with) by `check-data`
+and whenever they are opened, and were read back and compared with the original before it was deleted; the sky survey tiles are
+checked to be there, not decoded. To start
 again from nothing, `make clean-data CONFIRM=yes` deletes the whole data folder (`$MARS_DATA` or `./data`) and `make data` fetches
 and makes it all again (it only reports the size of the folder without `CONFIRM=yes`).
 
@@ -1194,7 +1219,7 @@ time, size, SHA-256 and URL of every file in `data/MANIFEST.tsv`. After each dow
 | `make data ARGS="--conns 4"` | connections per big file (default 12) |
 | `make data ARGS="--no-convert"` | downloads only; the images stay as they came, until `make convert` |
 | `make convert` | `marsrover convert-data` on the data folder: stores every raster image as JPEG XL, proves it, deletes the original; `make convert ARGS="--list"` only says what it would do |
-| `make bodies` | makes the maps of the Sun, the planets and the larger moons (`data/bodies/maps`, 166 sets, 0.90 GB: 117 maps and the finer copies of 49 of them, for the Sun, the Earth, Mercury, the Moon, the four large moons of Jupiter, Titan's radar, Ceres, Vesta, Tethys, Dione, Rhea and Iapetus) from the pictures that `make data` fetched into `data/bodies`; `make bodies ARGS="earth jupiter"` only those, `ARGS="--no-fine"` without the finer copies (making the copies of the Earth takes about 25 GB of memory). It needs Python 3 with numpy, OpenCV, Pillow and SciPy, and for the pictures still in their downloaded form (GeoTIFF; Akatsuki's NetCDF files of Venus always) the GDAL command-line tools `gdal_translate` and `gdalinfo` with NetCDF support (`gdal-bin` on Debian/Ubuntu, `gdal` on FreeBSD, Fedora and Homebrew; it says so before it makes anything); it is optional: without the maps the bodies stay discs without a face |
+| `make bodies` | makes the maps of the Sun, the planets and the larger moons (`data/bodies/maps`, 169 sets, 1.21 GB: 117 maps, the finer copies of 50 of them and the Earth's visible and near infrared maps at the full size of their data, for the Sun, the Earth, Mercury, the Moon, the four large moons of Jupiter, Titan's radar, Ceres, Vesta, Tethys, Dione, Rhea and Iapetus) from the pictures that `make data` fetched into `data/bodies`; `make bodies ARGS="earth jupiter"` only those, `ARGS="--no-fine"` without the finer copies (making the copies of the Earth takes about 25 GB of memory), `ARGS="--no-native"` without the Earth's copies at the full size of the Blue Marble. It needs Python 3 with numpy, OpenCV, Pillow and SciPy, and for the pictures still in their downloaded form (GeoTIFF; Akatsuki's NetCDF files of Venus always) the GDAL command-line tools `gdal_translate` and `gdalinfo` with NetCDF support (`gdal-bin` on Debian/Ubuntu, `gdal` on FreeBSD, Fedora and Homebrew; it says so before it makes anything); it is optional: without the maps the bodies stay discs without a face |
 
 The game makes the rest of `data/` itself: `ctx/` (the 5 m tiles as lossy JPEG XL: those of the places of the New game list by
 `make data`, the others on demand, see below),
@@ -1206,6 +1231,9 @@ from orbit, no infrared map, a plain night sky ...); and the **tools** `cjxl` / 
 here and the state of the global map cache. The last line is the state: `complete`, `the game starts` (what is missing is listed
 above, with the gigabytes `make data` still has to fetch) or `the game cannot start`. The exit code is 0 when the game can start, 1 when it
 cannot and 2 for an unknown option; `--all` also wants every optional file and both tools (exit 1 otherwise), the gate that `make test-real-data` begins with.
+For `--all`, `bodies.json` must list a visible, near infrared and ultraviolet map of every body, and every map and finer copy it
+names must be there (as the PNG file or its whole JPEG XL set); every sky survey tile that comes with the data (20,592) must be there
+as its picture or as the mark that its survey has no data there (`Npix<n>.none`, from the server's answer). What is missing is named.
 It honours `--data DIR` and `MARS_DATA` like the game. A place whose 5 m tile is not here is played with the 232 m colour map, and
 with `MARS_OFFLINE=1` it is never fetched.
 
@@ -1223,7 +1251,7 @@ highest zoom and 1.9 GB of sky survey tiles, which the game can do without), and
 | Milky Way 2020, 64k in galactic coordinates | 3.2 GB | lossy JPEG XL, 1.2 GB: every pixel of the 65536 x 32768 picture, in 1024 tiles of 2048 x 1024; and a quarter-size copy of 94 MB (16384 x 8192) made from it for the wider views | the Milky Way zoomed in (the copy from 316" to 79" a pixel, the whole picture from 79" to 19.8") | NASA Scientific Visualization Studio, Gaia (ESA/DPAC), Hipparcos/Tycho |
 | Human hardware on Mars and the real rover traverses | 4 MB | as it is (tables) | objects | azmth.space (CC BY 4.0), from NASA/JPL, HiRISE, NSSDCA, ESA, CNSA |
 | NAIF SPICE: `jup365`, `sat441` (the moons of Jupiter and of Saturn) | 1.8 GB | as it is (kernels) | Io, Europa, Ganymede, Callisto and Titan in the sky | NASA/JPL NAIF |
-| Pictures of the Sun, the planets and their larger moons (about 65 files, see below; the four VIIRS layers of the Earth also in 16 quarters of 8192 x 4096 for its finer maps, 0.2 GB) | 2.7 GB | JPEG XL sets, 3.1 GB with the maps made from them (`bodies/maps`, 1.14 GB, the finer copies 0.95 GB of it) | the faces of the bodies at the highest zoom, in the bands of the cameras | NASA, USGS Astrogeology, STScI/MAST, ESA, see [License](#license) |
+| Pictures of the Sun, the planets and their larger moons (about 65 files, see below; the four VIIRS layers of the Earth also in 16 quarters of 8192 x 4096 for its finer maps, 0.2 GB) | 2.7 GB | JPEG XL sets, 3.3 GB with the maps made from them (`bodies/maps`, 1.21 GB, the finer copies and the copies at the full size 1.02 GB of it) | the faces of the bodies at the highest zoom, in the bands of the cameras | NASA, USGS Astrogeology, STScI/MAST, ESA, see [License](#license) |
 | Sky surveys to HiPS order 4 (2MASS, GALEX, AllWISE W3; Haslam 408 MHz to order 2; NVSS and SUMSS from order 2), `marsrover sky-fetch` | 1.9 GB, 20,592 tiles (17,040 of them, the other 3,552 outside a survey) | JPEG XL, lossless from the JPEG and PNG tiles | the near infrared, ultraviolet, thermal and radio sky | CDS HiPS, see [License](#license) |
 | Finer sky survey tiles (DSS2 to order 9, Pan-STARRS to 11, the others to 6 to 9) | on demand | JPEG XL, lossless from the tiles | the sky zoomed in, down to 0.2" a pixel | CDS HiPS, see [License](#license) |
 | Global CTX mosaic V01, 5 m | on demand | lossy JPEG XL chunks, about 300 MB a tile (140 to 580): every 5 m pixel, with a quarter-size copy (20 m) and the 1/16 overview (80 m) for the views whose pixels are coarser | detail from orbit and from the orbiters' close looks | Caltech Murray Lab; images by MRO CTX, Malin Space Science Systems, NASA/JPL; Earth and Space Science, doi:10.1029/2024EA003555 |
@@ -1282,11 +1310,12 @@ which is what the game uses, not with its projection keys, and `convert-data` is
 numbers that is to be stored lossless (a raster the converter does not know) is kept too: its sets hold 8-bit pictures, which would lose the numbers, and a set an
 earlier version made of such a file is not trusted. A set is never made over a complete set that was made from another file, and an original that changed while its set was being proven is not deleted (both are reported as `failed` and the original stays).
 The quarter-size copy of the 64k Milky Way (`*_quarter.jxlset`) records the set it was made from (`quarter_of.json`) and is never made over
-a set of another file; when memory makes the converter cut the 16k Milky Way into tiles, the game's 4k picture is made from those tiles.
+a set of another file; a copy that does not record it (made by an earlier version) is not used beside the set, and `convert-data` makes it
+again from the set (`make data` does it too, or `make convert`); when memory makes the converter cut the 16k Milky Way into tiles, the game's 4k picture is made from those tiles.
 
 **No pixel is thrown away.** Every set keeps every pixel of its original, at its full size: a picture too big for the memory is
-kept in tiles (the 64k Milky Way in 1024 of them, a 5 m CTX tile in chunks of 2048 pixels; `check-data --verify` decodes them
-all), and the original is deleted only after the proof above (every part decoded and compared with its source). The
+kept in tiles (the 64k Milky Way in 1024 of them, a 5 m CTX tile in chunks of 2048 pixels; `check-data --verify` decodes
+all those of the 5 m tiles), and the original is deleted only after the proof above (every part decoded and compared with its source). The
 smaller copies (the quarter of the 64k Milky Way, the quarter and the 1/16 overview of each CTX tile, the base maps of the
 bodies beside their finer copies) are only added, like the mip-maps of a texture: a view takes the coarsest copy whose pixels
 are not coarser than its own, and the full size as soon as the zoom needs it, down to the original pixels. A test checks that
@@ -1335,6 +1364,8 @@ What a tile goes through, and what the game sees of it:
    (at once for three tries in a row, then a little later each time, from 2 s up to 20 s), and the old ground stays under the wheels
    meanwhile. A saved game keeps the tiles its ground was built with and where each arrival counts from, so a game loaded later stands on
    the same ground; a tile that became ready since arrives at the rover as if it came while driving.
+   A tile made before the quarter-size copy existed (or whose copy cannot be read) gives the same 20 m means from its own 5 m chunks
+   until it has one, and a copy that another program (`ctx-fetch`) adds while the game runs is noticed and read from then on.
 
 Crossing a border again and again asks for the tile once (one job serves every crossing); a failed download is asked for again 10
 minutes later (the page says when); several tiles can be queued, the one under the rover jumps the queue, and the others
@@ -1342,7 +1373,9 @@ are fetched one at a time in no fixed order. **The orbiters** use the 5 m tiles 
 orbit (pixels of 100 m or finer, down to the narrowest field of one arc second) draws every tile here at once, across the whole
 picture, and asks for every missing tile under its fine pixels, the one under the middle of the picture first (it jumps the
 queue) and the others after it. An orbiter moves fast, so it may queue many: the queue has no limit, and the tiles still waiting
-when the game ends are dropped. To watch one place while its tile comes, lock onto it with C: the camera follows it as the orbiter flies over (F stops and resumes that). A game that is paused takes nothing in, and the clocks stand still. Leaving a game, saving or
+when the game ends are dropped. **The rover's camera** does the same for what it looks at: a zoom onto ground whose pixels are 100 m or finer
+asks for the missing tiles under them, the one under the cross first, as far as the 30 km within which a tile is taken in (a wide view
+asks for no distant ground); the picture keeps the coarser imagery meanwhile and shows the tile when it arrives, without a restart. To watch one place while its tile comes, lock onto it with C: the camera follows it as the orbiter flies over (F stops and resumes that). A game that is paused takes nothing in, and the clocks stand still. Leaving a game, saving or
 loading it does not touch a download (the job belongs to the store, not to the game: loading a game that starts on a tile that
 is being fetched waits for the same job). **Quitting while a tile is being made**, or while tiles of the sky surveys are being downloaded (Q, the window's close button, or Save and quit), asks
 first: ENTER (the default) finishes the tile that is being downloaded, unpacked or converted and the sky tiles on their way, drops the tiles that wait for their turn
@@ -1362,6 +1395,11 @@ tiles downloaded by hand are imported with `marsrover ctx-import ZIP...`.
 
 Below the resolution of the maps (a few metres) the terrain is invented: rocks, sand ripples, pebbles and small craters
 follow the surface class and the randomness level, and are the same everywhere you look at the same place.
+What a pixel shows below its ground cells (a zoomed-in camera on distant ground, an orbiter's close look) is drawn from the
+pixel's own size: the 5 m imagery wherever a tile is here, and below the finest data of the place (the 5 m imagery, else the
+232 m colour) procedural brightness and relief tied to the place and the seed, the same from the rover and both orbiters, and
+stronger with the randomness level (from level 1 growing to twice just below 2, four times at 2). It only changes what the ground looks like:
+the ground the rover drives on stays as its cells have it, also when a tile arrives.
 
 The first start builds a global map cache (`data/overview/overview_v1.bin`, 29 MB, about 95 s) in the background. The cache
 records the size and modification time of the four rasters it was made from (elevation, colour, infrared day and night):
@@ -1392,7 +1430,9 @@ current already), `marsrover prepare-overview --rebuild` makes it again even the
   gentle enough, no ledge, normal gear first, then the low range), and dry-runs the best six with the real drive step before it commits.
 * Terrain: a clipmap of 13 levels (12.5 cm to 512 m cells) around the rover, real heights where they exist, procedural
   detail below. The camera picture is rendered by a column march into a cylindrical G-buffer (depth, albedo, light) from which all eleven
-  camera modes are cheap post-processes (the 3D views read the elevation and slope of the ground at every pixel). The sky is computed per pixel.
+  camera modes are cheap post-processes (the 3D views read the elevation and slope of the ground at every pixel). Its samples are 0.9 of a
+  pixel apart in the middle of the picture at any resolution and angle: the rows near the zenith and the nadir have fewer columns
+  of their own, and each column holds only the rows the picture needs, so straight down or up costs no more than ahead. The sky is computed per pixel.
 * Lens: up to a 110 degree field of view the camera is a pinhole (`r = f tan(theta)`, straight lines stay straight). Beyond that
   it is a lens `r = (f / s) tan(s theta)` with `s = 55 degrees / (half the field of view)`: the middle keeps the scale of the
   pinhole, the picture edge is stretched no more than that of a 110 degree picture, and 180 degrees shows everything from
@@ -1461,12 +1501,12 @@ current already), `marsrover prepare-overview --rebuild` makes it again even the
   * The vehicles are black spheres 2 m across, not models of themselves, and they are drawn over whatever is farther in every
     kind of picture: seen from the rover by day, the air in front of an orbiter would hide its silhouette, and it is drawn all the same.
   * At one arc second over the widest picture the maps of some bodies stay coarser than the pixels of their discs and their pixels are
-    drawn bigger: the Earth (16384 pixels round of up to 300,000; the GIBS layers of one day, the Blue Marble of 21600 under the gaps),
+    drawn bigger, with made-up detail below them: the Earth (21600 pixels round of up to 300,000; the GIBS layers of one day at 16384, the Blue Marble of 21600 under the gaps),
     the Moon (8192 of up to 81,000: the LROC colour map; the 100 m WAC mosaic is shaded by its own low sun and is not used), Mercury
     (23040 of 45,000: all of its 665 m mosaic), Venus' clouds (2880), the giant planets (the HST maps,
     3600 for Jupiter), Ganymede (11520 of 13,300) and Ceres (7680 of 8,900), the latter two all their data, and Phobos and Deimos seen
     from an orbiter (all of their Viking maps). A finer copy, once read, stays in memory.
-  * `make bodies` needs Python 3 with numpy, OpenCV, Pillow and SciPy, and the GDAL command-line tools (`gdal_translate`, `gdalinfo`, with NetCDF) for the pictures not yet stored as JPEG XL; with all the maps loaded the game holds about 2.1 GB more, and up to 6.6 GB more with every finer copy (a copy is read only for a body whose disc its map is too coarse for, and stays: a close look at one body in one camera adds 0.01 to 0.80 GB, the most Mercury in colour; its relief, 0.53 GB, is read by the radar, the lidar and the 3D views).
+  * `make bodies` needs Python 3 with numpy, OpenCV, Pillow and SciPy, and the GDAL command-line tools (`gdal_translate`, `gdalinfo`, with NetCDF) for the pictures not yet stored as JPEG XL; with all the maps loaded the game holds about 2.1 GB more, and up to 6.6 GB more with every finer copy (a copy is read only for a body whose disc its map is too coarse for, and stays: a close look at one body in one camera adds 0.01 to 0.80 GB, the most Mercury in colour; its relief, 0.53 GB, is read by the radar, the lidar and the 3D views); the Earth's copies at the full size of their data are read a tile at a time and hold at most 384 MB of tiles).
 
 ## Source layout
 
@@ -1482,8 +1522,10 @@ current already), `marsrover prepare-overview --rebuild` makes it again even the
 `make test` runs the unit and integration tests through `tools/test_report.py`, which ends with a summary: how many passed, failed,
 were ignored or filtered out, how many of the passes really checked something, and how many skipped themselves (a `SKIP` line) because a
 prerequisite is missing (the data, `cjxl` / `djxl`, `curl`), counted by reason. Plain `cargo test` hides that, a test that skips still
-passes. A computer without the data and the JPEG XL tools runs everything that needs neither; `make test-real-data` is the gate for a
-computer that has everything (`check-data --all`, then the same run with `--strict`, which fails when any test had to skip).
+passes. A test ends early only with such a line, and only when what it needs is not downloaded at all; data that is there but
+does not open (damaged, half converted) fails the test. A computer without the data and the JPEG XL tools runs everything that needs
+neither; `make test-real-data` is the gate for a computer that has everything (`check-data --all`, then the same run with `--strict`,
+which fails when any test had to skip or was filtered out).
 `make selftest` drives the real data through the screens listed above (not the loading and rover-lost screens).
 
 ## License

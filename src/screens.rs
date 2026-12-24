@@ -622,15 +622,17 @@ pub fn game_over(c: &mut Canvas, ui: &mut Ui, reason: &str, frame: u32) {
 }
 
 /// The black screen with static that covers everything while the rover cannot be heard.
-pub fn blackout(c: &mut Canvas, b: &Blackout, earth: f64, view: f64, frame: u32) {
+/// The blackout screen; `noise` is the noise of the radio level (`radio::noise`): at level 0 none, so the screen is black and
+/// its words steady, however long the blackout lasts.
+pub fn blackout(c: &mut Canvas, b: &Blackout, earth: f64, view: f64, frame: u32, noise: f32) {
     let (w, h) = (200usize, 150usize);
     let mut rgb = vec![0u8; w * h * 3];
-    fx::static_screen(&mut rgb, w, h, frame, 0.16);
+    fx::static_screen(&mut rgb, w, h, frame, 0.16 * noise);
     c.blit_rgb_scaled(0, 0, W as i32, H as i32, w, h, &rgb);
     c.fill_rect(0, 0, W as i32, 20, pal::BLACK);
     txt(c, 6, 3, &format!("EARTH {}", utc(earth)), pal::TEXT);
     txt(c, ROVER_CLOCK_X, 3, &format!("ROVER {}", utc(view)), pal::AMBER);
-    let flicker = if frame / 7 % 5 == 0 { pal::DIM } else { pal::RED };
+    let flicker = if noise > 0.0 && frame / 7 % 5 == 0 { pal::DIM } else { pal::RED };
     big(c, 400, 188, "BLACKOUT", flicker, 6, Align::Center);
     c.text_aligned(400, 290, "NO SIGNAL FROM THE ROVER", pal::TEXT, &LARGE, 2, Align::Center);
     c.text_aligned(400, 326, b.reason, pal::AMBER, &LARGE, 1, Align::Center);
@@ -709,7 +711,7 @@ mod tests {
         all.extend(layout_of(|c, ui| pause_menu(c, ui, 2, &"the game could not be saved: the disk is full. ".repeat(8))));
         for reason in ["EARTH BELOW HORIZON, NO RELAY IN VIEW", crate::comms::BLINDED_REASON] {
             let b = Blackout { from: 1.6e9, to: None, shown_s: 3.0, reason, skipped_s: 86_400.0 };
-            all.extend(layout_of(|c, _| blackout(c, &b, 1.6e9 + 900.0, 1.6e9, 3)).into_iter().map(|f| format!("blackout: {}", f)));
+            all.extend(layout_of(|c, _| blackout(c, &b, 1.6e9 + 900.0, 1.6e9, 3, 1.0)).into_iter().map(|f| format!("blackout: {}", f)));
         }
         let job = Job::new();
         *job.ctx.lock().unwrap() = Some((TileId::containing(137.4, -4.6).unwrap(), std::sync::Arc::new(crate::ctx::Progress::new())));
@@ -857,7 +859,28 @@ mod tests {
         game_over(&mut c, &mut ui, "fell from a cliff", 0);
         assert_eq!(ui.hits.len(), 4);
         let b = Blackout { from: 0.0, to: None, shown_s: 12.0, reason: "FAR SIDE OF MARS", skipped_s: 4000.0 };
-        blackout(&mut c, &b, 1.6e9, 1.6e9, 5);
+        blackout(&mut c, &b, 1.6e9, 1.6e9, 5, 1.0);
         assert!(count_non_bg(&c) > W * H / 2);
+    }
+
+    /// At radio level 0 the blackout is a black screen with steady words: no static and no flicker, frame after frame. At the
+    /// other levels its static is as strong as the noise of the level.
+    #[test]
+    fn the_blackout_has_no_static_and_no_flicker_at_radio_level_0() {
+        let b = Blackout { from: 0.0, to: None, shown_s: 12.0, reason: "FAR SIDE OF MARS", skipped_s: 4000.0 };
+        let draw = |frame: u32, level: f32| {
+            let mut c = Canvas::new(W, H);
+            blackout(&mut c, &b, 1.6e9, 1.6e9, frame, crate::radio::noise(level));
+            c
+        };
+        // the band between the clocks and the big word holds nothing but the static
+        let static_of = |c: &Canvas| (30..150).flat_map(|y| (0..W as i32).map(move |x| (x, y))).map(|(x, y)| unpack(c.get(x, y)).iter().map(|&v| v as u32).sum::<u32>()).sum::<u32>();
+        // frames 0 to 6 of every 35 are those of the flicker
+        let (still, later) = (draw(10, 0.0), draw(3, 0.0));
+        assert_eq!(static_of(&still), 0, "no static at level 0");
+        assert!(still.px == later.px, "no flicker and no static at level 0: every frame is the same");
+        let (half, full, next) = (static_of(&draw(10, 0.5)), static_of(&draw(10, 1.0)), draw(11, 1.0));
+        assert!(half > 0 && full > 3 * half, "the static follows the level: {} at 0.5, {} at 1", half, full);
+        assert!(next.px != draw(10, 1.0).px, "the static moves from frame to frame");
     }
 }

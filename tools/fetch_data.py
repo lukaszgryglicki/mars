@@ -18,10 +18,10 @@ usage: tools/fetch_data.py [--data DIR] [--conns N] [--memory-cap GB] [--list] [
   --no-convert     keep the rasters as they were downloaded (see below)
   name-substring   only the files whose path contains one of these words (for example: dem sky spice bodies)
 Run it again after an interruption: finished files are skipped and partial ones are resumed.
-A whole run (no name-substring, no --list or --no-convert) then also makes the maps of the bodies when they are not there yet
-(tools/make_bodies.py, as `make bodies`), downloads the 5 m CTX tiles of every place of the New game list that are not here yet
-(`marsrover ctx-fetch all-places`) and ends with what `marsrover check-data` says: after it the game starts at once anywhere
-on that list. It is the same command to fill in whatever is missing later.
+A whole run (no name-substring, no --list or --no-convert) then also makes the maps of the bodies that are missing, incomplete or
+out of date (tools/make_bodies.py --repair), downloads the 5 m CTX tiles of every place of the New game list that are not here yet
+(`marsrover ctx-fetch all-places`) and ends with what `marsrover check-data --all` says, which fails the run when anything is
+still missing: after it the game starts at once anywhere on that list. It is the same command to fill in whatever is missing later.
 The USGS host limits every connection to about 1 MB/s, so each big file is split in N ranges
 that are fetched in parallel with curl and written in place (sparse .part file + .state file).
 The pictures of the Sun, the planets and their moons (data/bodies, about 6 GB with the kernels)
@@ -490,17 +490,34 @@ def fetch_sky():
     return done
 
 
-def make_body_maps():
-    """The maps of the Sun, the planets and their moons at the highest zoom (tools/make_bodies.py, as `make bodies`), made from
-    data/bodies when they are not there yet. True when they are there, False when they could not be made."""
-    if os.path.isfile(os.path.join(DATA, "bodies", "maps", "bodies.json")):
+def repair_sets():
+    """A quarter-size copy of a picture (sky/*_quarter.jxlset) made by an earlier version does not name the revision of the set it
+    was made from (quarter_of.json): the game does not use it, and marsrover convert-data makes it again from that set. True when
+    there is nothing to do or it is done, False when it failed, None when it cannot be run (no build of the game, or no libjxl tools)."""
+    sky = os.path.join(DATA, "sky")
+    names = os.listdir(sky) if os.path.isdir(sky) else []
+    stale = sorted("sky/" + d for d in names if d.endswith("_quarter.jxlset") and not os.path.isfile(os.path.join(sky, d, "quarter_of.json")))
+    if not stale:
         return True
-    log("making the maps of the Sun, the planets and their moons from data/bodies (tools/make_bodies.py, about 30 minutes)")
+    log("making %s again from the set of its picture, which an earlier version did not name (marsrover convert-data)" % " ".join(stale))
+    done = jxlset.convert_data(DATA, *stale)
+    if done is None:
+        log("%s: making it again needs the game (make release) and the libjxl tools; the game uses the whole picture meanwhile" % " ".join(stale))
+    elif not done:
+        log("FAILED to make %s again (the game uses the whole picture meanwhile)" % " ".join(stale))
+    return done
+
+
+def make_body_maps():
+    """The maps of the Sun, the planets and their moons at the highest zoom (tools/make_bodies.py --repair), made from data/bodies
+    for the bodies whose maps are missing, incomplete or out of date (bodies.json says which are made, and by what). True when
+    they are all there, False when they could not be made."""
+    log("making the maps of the Sun, the planets and their moons that are missing or out of date from data/bodies (tools/make_bodies.py --repair; all of them: about 30 minutes)")
     env = dict(os.environ)
     exe = jxlset.marsrover()
     if exe:
         env.setdefault("MARSROVER", exe)
-    if subprocess.run([sys.executable, os.path.join(ROOT, "tools", "make_bodies.py"), "--data", DATA], env=env).returncode != 0:
+    if subprocess.run([sys.executable, os.path.join(ROOT, "tools", "make_bodies.py"), "--data", DATA, "--repair"], env=env).returncode != 0:
         log("FAILED the maps of the bodies: tools/make_bodies.py needs Python 3 with numpy, OpenCV, Pillow and SciPy (see the README); "
             "the bodies are plain discs until `make bodies` makes them")
         return False
@@ -520,10 +537,12 @@ def fetch_places():
 
 
 def check_data():
-    """What `marsrover check-data` says of the data folder now (nothing without a build of the game)."""
+    """What `marsrover check-data --all` says of the data folder now: True when it is complete, False when anything is missing,
+    None without a build of the game."""
     exe = jxlset.marsrover()
-    if exe is not None:
-        subprocess.run([exe, "check-data", "--data", DATA])
+    if exe is None:
+        return None
+    return subprocess.run([exe, "check-data", "--all", "--data", DATA]).returncode == 0
 
 
 def main():
@@ -615,9 +634,10 @@ def main():
             # a whole run (no words) leaves a folder to play with: the maps of the bodies and the 5 m tiles of every place too
             whole = True
             if not words and converting:
-                whole = make_body_maps()
+                whole = repair_sets() is not False
+                whole = make_body_maps() and whole
                 whole = fetch_places() is not False and whole
-                check_data()
+                whole = check_data() is not False and whole
             return 1 if unconverted or not sky or not whole else 0
         todo = failed
         log("pass %d finished, %d failed, retrying in 60 s" % (attempt, len(failed)))

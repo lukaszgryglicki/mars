@@ -370,10 +370,11 @@ impl Game {
         let mut gens: Vec<&Generator> = patch.as_deref().into_iter().collect();
         gens.push(&self.terrain.gen);
         let sky = self.assets.sky.as_ref();
+        let clear = prefs.no_air().then(|| os.model.without_air());
         let scene = OrbitScene {
             fix: &os.fix,
             enu: os.enu,
-            sky: &os.model,
+            sky: clear.as_ref().unwrap_or(&os.model),
             stars: sky.map(|s| &s.catalog),
             milky: sky.and_then(|s| s.milkyway.as_ref()),
             bodies: Some(&*self.assets.bodies),
@@ -419,6 +420,48 @@ impl Game {
         more.dedup();
         let said: Vec<String> = more.into_iter().filter_map(|t| self.ask_tile_unsaid(t, false, &why)).collect();
         for m in said.iter().chain(&lead) {
+            self.say(m);
+        }
+    }
+
+    /// The 5 m imagery (CTX) of the ground that the rover's picture shows with pixels finer than the global maps give
+    /// (`orbview::GEN_FP_M`) is downloaded in the background where it is not here, as for an orbiter's close look: the
+    /// tile under the cross first (ahead of the tiles that wait, unless the rover's own tile is missing), then the others
+    /// that the points of a grid over the picture fall on. Only tiles that the game takes in (within
+    /// `ctx::TAKE_IN_RANGE_M` of the rover) are asked for, so a wide view asks for no distant ground and the picture shows
+    /// a tile once it is here; the ones the rover's drive asked for already are not asked for again (`ask_tile`).
+    pub(super) fn want_view_imagery(&mut self) {
+        let (Some(img), Some(shot)) = (self.picture.as_ref(), self.sky_shot.as_ref()) else { return };
+        let Eye::Rover { lon, lat, .. } = shot.eye else { return };
+        let (w, h) = (img.w, img.h);
+        if w == 0 || h == 0 || img.depth.len() != w * h {
+            return;
+        }
+        let proj = crate::sky::Projector::new(shot.az * DEG, shot.el * DEG, shot.fov * DEG, w, h).rolled(shot.roll * DEG);
+        let px = shot.fov * DEG / w as f64;
+        let world = self.terrain.gen.world;
+        let (ex, ey) = world.to_xy(lon, lat);
+        let ground = |i: usize, j: usize| {
+            let d = img.depth[j * w + i] as f64;
+            let dir = proj.dir(i as f64 + 0.5, j as f64 + 0.5);
+            d.is_finite().then(|| (world.to_lonlat(ex + dir.x * d, ey + dir.y * d), d * px))
+        };
+        let n = CLOSE_GRID;
+        let points = std::iter::once((w / 2, h / 2)).chain((0..(n + 1) * (n + 1)).map(|k| ((w - 1) * (k % (n + 1)) / n, (h - 1) * (k / (n + 1)) / n)));
+        let mut tiles: Vec<(TileId, bool)> = Vec::new();
+        for (k, (i, j)) in points.enumerate() {
+            let Some(((plon, plat), fp)) = ground(i, j) else { continue };
+            match TileId::containing(plon, plat) {
+                Some(t) if fp <= orbview::GEN_FP_M && t.distance_m(lon, lat) <= crate::ctx::TAKE_IN_RANGE_M && !tiles.iter().any(|v| v.0 == t) => tiles.push((t, k == 0)),
+                _ => {}
+            }
+        }
+        let ctx = self.assets.geo.ctx.clone();
+        let own_here = TileId::containing(lon, lat).is_none_or(|t| ctx.is_ready(t));
+        let why = "for the view of the rover's camera";
+        let said: Vec<String> = tiles.into_iter().filter_map(|(t, middle)| self.ask_tile_unsaid(t, middle && own_here, why)).collect();
+        // the line about the tile in the middle is the one on show
+        for m in said.iter().rev() {
             self.say(m);
         }
     }

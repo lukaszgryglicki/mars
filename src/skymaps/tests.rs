@@ -14,11 +14,13 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-/// A data folder with the game's 64k Milky Way sets in it (links to the real ones); None when they are not here.
+/// A data folder with the game's 64k Milky Way sets in it (links to the real ones); None (and a line that says so) when they
+/// are not here.
 fn with_milky_way(name: &str) -> Option<PathBuf> {
     let full = data().join(MILKYWAY_64K);
     let (set, quarter) = (full.with_extension("jxlset"), crate::convert::quarter_of(&full).with_extension("jxlset"));
-    if !set.join(mosaic::INDEX).exists() || !quarter.join(mosaic::INDEX).exists() {
+    if let Some(s) = [&set, &quarter].into_iter().find(|s| !s.join(mosaic::INDEX).exists()) {
+        eprintln!("SKIP: the Milky Way set {} is not on this computer", s.display());
         return None;
     }
     let dir = scratch(name);
@@ -191,6 +193,7 @@ fn held(dir: &Path) -> (Arc<SkyMaps>, Server) {
 #[test]
 fn a_narrower_view_asks_for_a_finer_map_and_a_wide_view_of_visible_light_for_none() {
     if !jxl::tools_available() {
+        eprintln!("skipped: cjxl/djxl missing");
         return;
     }
     let dir = scratch("levels");
@@ -222,6 +225,7 @@ fn a_narrower_view_asks_for_a_finer_map_and_a_wide_view_of_visible_light_for_non
 #[test]
 fn where_the_finest_survey_has_no_tile_the_finest_one_that_may_have_it_is_downloaded() {
     if !jxl::tools_available() {
+        eprintln!("skipped: cjxl/djxl missing");
         return;
     }
     let dir = scratch("holes");
@@ -253,6 +257,7 @@ fn where_the_finest_survey_has_no_tile_the_finest_one_that_may_have_it_is_downlo
 #[test]
 fn a_survey_tile_is_downloaded_once_kept_as_jpeg_xl_shown_by_the_badge_while_it_comes_and_a_missing_one_is_remembered() {
     if !jxl::tools_available() || Command::new("curl").arg("--version").output().is_err() {
+        eprintln!("skipped: cjxl/djxl or curl missing");
         return;
     }
     let dir = scratch("download");
@@ -320,6 +325,7 @@ fn parts(dir: &Path) -> Vec<PathBuf> {
 #[test]
 fn at_the_quit_the_downloads_of_the_sky_on_their_way_are_finished_none_starts_and_a_stop_kills_them_leaving_nothing_behind() {
     if !jxl::tools_available() || Command::new("curl").arg("--version").output().is_err() {
+        eprintln!("skipped: cjxl/djxl or curl missing");
         return;
     }
     let dss2 = SURVEYS.iter().find(|s| s.key == "dss2").unwrap();
@@ -371,6 +377,7 @@ fn at_the_quit_the_downloads_of_the_sky_on_their_way_are_finished_none_starts_an
 #[test]
 fn the_stars_and_nebulae_of_dss2_add_to_the_milky_way_below_them() {
     if !jxl::tools_available() || Command::new("curl").arg("--version").output().is_err() {
+        eprintln!("skipped: cjxl/djxl or curl missing");
         return;
     }
     let Some(dir) = with_milky_way("adds") else { return };
@@ -398,6 +405,7 @@ fn the_stars_and_nebulae_of_dss2_add_to_the_milky_way_below_them() {
 #[test]
 fn sky_fetch_downloads_the_kept_tiles_that_are_not_here_and_marks_those_the_surveys_lack() {
     if !jxl::tools_available() || Command::new("curl").arg("--version").output().is_err() {
+        eprintln!("skipped: cjxl/djxl or curl missing");
         return;
     }
     let all = kept_tiles();
@@ -440,6 +448,7 @@ fn walk_files(dir: &Path) -> Vec<PathBuf> {
 #[test]
 fn round_a_bright_star_that_the_game_draws_itself_a_survey_gives_way_to_the_maps_of_the_milky_way() {
     if !jxl::tools_available() || Command::new("curl").arg("--version").output().is_err() {
+        eprintln!("skipped: cjxl/djxl or curl missing");
         return;
     }
     let Some(dir) = with_milky_way("spot") else { return };
@@ -491,10 +500,16 @@ fn round_a_bright_star_that_the_game_draws_itself_a_survey_gives_way_to_the_maps
 #[test]
 fn the_64k_milky_way_is_as_bright_as_the_games_picture_that_it_refines() {
     if !jxl::tools_available() {
+        eprintln!("skipped: cjxl/djxl missing");
         return;
     }
     let Some(dir) = with_milky_way("bright") else { return };
-    let Ok(mw4k) = crate::stars::MilkyWay::load_any(&data().join(crate::stars::MILKYWAY_FILE)) else { return };
+    let file = data().join(crate::stars::MILKYWAY_FILE);
+    if !file.exists() && !mosaic::set_path(&file).exists() {
+        eprintln!("SKIP: the 4k Milky Way is not on this computer");
+        return;
+    }
+    let mw4k = crate::stars::MilkyWay::load_any(&file).unwrap_or_else(|e| panic!("the 4k Milky Way {} does not open: {}", file.display(), e));
     let maps = SkyMaps::open(&dir).unwrap();
     maps.set_offline(true);
     // galactic places: the plane towards the centre and Cygnus, the poles' sides
@@ -523,12 +538,18 @@ fn the_64k_milky_way_is_as_bright_as_the_games_picture_that_it_refines() {
 #[test]
 fn every_pixel_of_the_64k_milky_way_is_kept_and_drawn_at_the_highest_zoom_and_its_quarter_size_copy_only_in_wider_views() {
     if !jxl::tools_available() {
+        eprintln!("skipped: cjxl/djxl missing");
         return;
     }
     let Some(dir) = with_milky_way("every_pixel") else { return };
     let maps = SkyMaps::open(&dir).unwrap();
     maps.set_offline(true);
-    let (full, quarter) = (maps.sets[SET_64K as usize].as_ref().unwrap(), maps.sets[SET_QUARTER as usize].as_ref().unwrap());
+    let full = maps.sets[SET_64K as usize].as_ref().unwrap();
+    let Some(quarter) = maps.sets[SET_QUARTER as usize].as_ref() else {
+        eprintln!("SKIP: the quarter-size copy of the 64k Milky Way does not name the revision it was made from (make convert makes it again)");
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    };
     // the whole picture, cut in quarters and the quarters in quarters, beside a copy of a quarter of its width and height
     assert_eq!((full.index.layout.width, full.index.layout.height), (65536, 32768));
     assert_eq!(full.index.tiles.len(), 1 << (2 * full.index.depth));
@@ -548,9 +569,15 @@ fn every_pixel_of_the_64k_milky_way_is_kept_and_drawn_at_the_highest_zoom_and_it
 #[test]
 fn the_tiles_of_a_survey_lie_the_way_the_stars_of_the_catalogue_do() {
     if !jxl::tools_available() {
+        eprintln!("skipped: cjxl/djxl missing");
         return;
     }
-    let Ok(cat) = crate::stars::StarCatalog::load(&data().join(crate::stars::STARS_FILE)) else { return };
+    let file = data().join(crate::stars::STARS_FILE);
+    if !file.exists() {
+        eprintln!("SKIP: the star catalogue is not on this computer");
+        return;
+    }
+    let cat = crate::stars::StarCatalog::load(&file).unwrap_or_else(|e| panic!("the star catalogue {} does not open: {}", file.display(), e));
     // the infrared tiles of order 4 (25.8") that come with the data
     let maps = SkyMaps::open(&data()).unwrap();
     maps.set_offline(true);
@@ -580,6 +607,7 @@ fn the_tiles_of_a_survey_lie_the_way_the_stars_of_the_catalogue_do() {
         }
     }
     if tried < 10 {
+        eprintln!("SKIP: only {} stars of the catalogue lie on the infrared tiles that are on this computer", tried);
         return;
     }
     assert!(brighter * 10 >= tried * 9, "a star of the catalogue is a bright spot where the tiles put it: {} of {}", brighter, tried);
@@ -602,12 +630,15 @@ fn write_flat_sky(path: &Path, w: usize, h: usize, rgb: [f32; 3]) {
 #[test]
 fn the_quarter_size_copy_of_an_earlier_milky_way_is_never_used_with_the_new_one() {
     if !crate::jxl::tools_available() {
+        eprintln!("skipped: cjxl/djxl missing");
         return;
     }
-    // the game's own copy, made before the copies named the revision of their picture, is still its copy
+    // the game's own copy is used when it names the revision of the set (`convert-data` makes a copy made before the copies
+    // did again)
     if let Some(real) = with_milky_way("quarter_revision_real") {
         let maps = SkyMaps::open(&real).unwrap();
-        assert!(maps.sets[SET_QUARTER as usize].is_some() && maps.sets[SET_64K as usize].is_some(), "the 64k Milky Way and its quarter-size copy");
+        let named = real.join("sky").join(crate::convert::quarter_of(Path::new(MILKYWAY_64K)).with_extension(mosaic::SUFFIX).file_name().unwrap()).join(crate::convert::QUARTER_FILE).is_file();
+        assert!(maps.sets[SET_QUARTER as usize].is_some() == named && maps.sets[SET_64K as usize].is_some(), "the 64k Milky Way and its quarter-size copy");
         let _ = fs::remove_dir_all(&real);
     }
     let dir = scratch("quarter_revision");
@@ -680,4 +711,175 @@ fn the_quarter_size_copy_of_an_earlier_milky_way_is_never_used_with_the_new_one(
     assert!(SkyMaps::open(&dir).unwrap().sets[SET_QUARTER as usize].is_none(), "another picture is not the copy");
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&aside);
+}
+
+/// A worker that has looked for a tile is held here, before what it found counts, while a test has a `Gate` for that tile
+/// of its data folder.
+struct Gate {
+    data: PathBuf,
+    key: TileKey,
+    reached: std::sync::mpsc::SyncSender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+static GATE: Mutex<Option<Gate>> = Mutex::new(None);
+
+pub(super) fn gate(data: &Path, key: TileKey) {
+    let held = {
+        let mut g = GATE.lock().unwrap_or_else(|e| e.into_inner());
+        if g.as_ref().is_some_and(|g| g.data == data && g.key == key) {
+            g.take()
+        } else {
+            None
+        }
+    };
+    if let Some(g) = held {
+        let _ = g.reached.send(());
+        let _ = g.release.recv_timeout(Duration::from_secs(10));
+    }
+}
+
+/// A view that may download a tile while a worker of an earlier view, which might only read it, finds it not here: the
+/// earlier answer does not take the download off the list.
+#[test]
+fn a_tile_not_here_for_an_earlier_view_stays_wanted_by_a_later_view_that_may_download_it() {
+    if !jxl::tools_available() {
+        return;
+    }
+    let dir = scratch("not_here_race");
+    let (maps, _server) = held(&dir);
+    let d = radec(13.2, -72.8);
+    let foot = 0.01 * DEG_PER_640;
+    let (top, below) = (hips_key("panstarrs", 11, d), hips_key("panstarrs", 10, d));
+    let (reached, at_gate) = std::sync::mpsc::sync_channel(1);
+    let (let_go, release) = std::sync::mpsc::sync_channel(1);
+    *GATE.lock().unwrap() = Some(Gate { data: dir.clone(), key: below, reached, release });
+    // the first view downloads the finest tile and only reads the one below it, which is held once it is found not here
+    drop(maps.view(SkyBand::Visible, foot, &[d], &[]));
+    assert_eq!(fetched(&maps, SkyBand::Visible), [top]);
+    at_gate.recv_timeout(Duration::from_secs(10)).expect("a worker looked for the tile below");
+    // the finest tile turns out missing: the next view may download the one below
+    let p = maps.tile_path(top).with_extension("none");
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(p, b"").unwrap();
+    drop(maps.view(SkyBand::Visible, foot, &[d], &[]));
+    assert_eq!(fetched(&maps, SkyBand::Visible), [below]);
+    let_go.send(()).unwrap();
+    let start = Instant::now();
+    while !maps.queue.lock().unwrap().downloading.contains(&below) {
+        assert!(start.elapsed() < Duration::from_secs(10), "the download of the later view was lost: {:?}", fetched(&maps, SkyBand::Visible));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(fetched(&maps, SkyBand::Visible), [below]);
+    maps.shutdown(Duration::from_millis(500));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A quarter-size copy made before the copies named the revision of their picture, of another picture of the same size
+/// and tone, beside the set of the picture whose original is gone: never used, and `convert-data` makes it again from the
+/// set, after which every zoom shows the picture of the set.
+#[test]
+fn a_quarter_size_copy_that_does_not_name_its_revision_is_not_used_until_convert_data_makes_it_again_from_the_set() {
+    if !crate::jxl::tools_available() {
+        return;
+    }
+    let dir = scratch("quarter_legacy");
+    let full = dir.join(MILKYWAY_64K);
+    let (w, h) = (1024usize, 512usize);
+    let opts = |keep_source: bool| crate::convert::Options { budget: mosaic::DEFAULT_BUDGET, jobs: 2, keep_source, tile_pixels: 100_000 };
+    let (set, qset) = (mosaic::set_path(&full), mosaic::set_path(&crate::convert::quarter_of(&full)));
+    // the blue picture's copy, as a copy made before the copies named their picture
+    write_flat_sky(&full, w, h, [0.001, 0.03, 0.25]);
+    crate::convert::run(&dir, &[], &opts(true), &|_| {});
+    let aside = dir.with_extension("aside");
+    let _ = fs::remove_dir_all(&aside);
+    fs::create_dir_all(&aside).unwrap();
+    let blue_copy = aside.join("blue_copy");
+    assert!(std::process::Command::new("cp").arg("-a").arg(&qset).arg(&blue_copy).status().unwrap().success());
+    fs::remove_file(blue_copy.join(crate::convert::QUARTER_FILE)).unwrap();
+    // the red picture converted, its original deleted; the blue copy beside it, with the tone of the red set
+    std::thread::sleep(Duration::from_millis(20));
+    write_flat_sky(&full, w, h, [0.25, 0.03, 0.001]);
+    crate::convert::run(&dir, &[], &opts(false), &|_| {});
+    assert!(!full.exists() && set.join(mosaic::INDEX).exists());
+    fs::remove_dir_all(&qset).unwrap();
+    assert!(std::process::Command::new("cp").arg("-a").arg(&blue_copy).arg(&qset).status().unwrap().success());
+    fs::copy(set.join(crate::convert::TONE_FILE), qset.join(crate::convert::TONE_FILE)).unwrap();
+    let red = |c: [f32; 3]| c[0] > c[2] * 10.0;
+    let maps = SkyMaps::open(&dir).unwrap();
+    assert!(maps.sets[SET_QUARTER as usize].is_none() && maps.sets[SET_64K as usize].is_some(), "the copy that does not name its revision is not used");
+    drop(maps);
+    // convert-data makes it again from the set, once
+    let said = std::sync::Mutex::new(Vec::new());
+    let out = crate::convert::run(&dir, &[], &opts(false), &|l| said.lock().unwrap().push(l.to_string()));
+    assert!(out.len() == 1 && out[0].rel.ends_with("_quarter.jxlset") && matches!(out[0].status, crate::convert::Status::Converted(_)), "{:?} {:?}", out, said.lock().unwrap());
+    assert!(crate::convert::run(&dir, &[], &opts(false), &|_| {}).is_empty(), "made once");
+    let maps = SkyMaps::open(&dir).unwrap();
+    let (q, whole) = (maps.sets[SET_QUARTER as usize].as_ref().expect("the copy made again is used"), maps.sets[SET_64K as usize].as_ref().unwrap());
+    assert_eq!((q.index.layout.width, q.index.layout.height), (w / 4, h / 4));
+    // every zoom shows the red picture: the copy is the mean of the boxes of 4 x 4 pixels of the set
+    let (qt, wt) = (q.decode(0).unwrap(), whole.decode(0).unwrap());
+    let (mut worst, mut n) = (0.0f32, 0);
+    for y in 0..qt.h.min(wt.h / 4) {
+        for x in 0..qt.w.min(wt.w / 4) {
+            let mean: [f32; 3] = std::array::from_fn(|c| (0..16).map(|k| whole.lut[wt.px[((y * 4 + k / 4) * wt.w + x * 4 + k % 4) * 3 + c] as usize]).sum::<f32>() / 16.0);
+            let got: [f32; 3] = std::array::from_fn(|c| q.lut[qt.px[(y * qt.w + x) * 3 + c] as usize]);
+            worst = (0..3).map(|c| (got[c] - mean[c]).abs() / mean[0]).fold(worst, f32::max);
+            assert!(red(std::array::from_fn(|c| q.lut[qt.px[(y * qt.w + x) * 3 + c] as usize])), "the copy at {} {}", x, y);
+            n += 1;
+        }
+    }
+    assert!(n > 100 && worst < 0.1, "{} pixels, the worst {}", n, worst);
+    let stamp: serde_json::Value = serde_json::from_slice(&fs::read(qset.join(crate::convert::QUARTER_FILE)).unwrap()).unwrap();
+    assert_eq!((stamp["bytes"].as_u64(), stamp["mtime_ns"].as_u64()), (Some(whole.index.source_bytes), whole.index.source_mtime_ns), "the copy names the revision of the set");
+    maps.shutdown(Duration::from_millis(200));
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&aside);
+}
+
+/// A picture 121 to 180 degrees wide (2048 x 1075) whose middle the game's 4k picture is enough for: towards its edges and
+/// corners its pixels span less sky, and there it asks for the maps that they need (many tiles of them), none finer, none
+/// in the middle and no map coarser than the 4k picture that the middle keeps showing; from 120 to 121 degrees the detail stays.
+#[test]
+fn a_wide_picture_asks_towards_its_corners_for_the_finer_maps_that_its_pixels_there_need() {
+    if !jxl::tools_available() {
+        return;
+    }
+    let dir = scratch("wide_corners");
+    // a Milky Way (and its quarter-size copy) coarser than the 4k picture
+    write_flat_sky(&dir.join(MILKYWAY_64K), 1024, 512, [0.1, 0.1, 0.1]);
+    crate::convert::run(&dir, &[], &crate::convert::Options { budget: mosaic::DEFAULT_BUDGET, jobs: 2, keep_source: true, tile_pixels: 100_000 }, &|_| {});
+    let (maps, _server) = held(&dir);
+    assert!(maps.chain(SkyBand::Visible).iter().filter(|l| l.pixel > MW4K_PIXEL).count() == 2);
+    let model = crate::sky::tests::model(30.0, 0.5);
+    let mut mw = crate::stars::MilkyWay::from_rgb(1, 1, vec![0; 3]);
+    mw.maps = Some(maps.clone());
+    let (w, h) = (2048, 1075);
+    for fov in [120.0, 121.0, 150.0, 180.0] {
+        let proj = crate::sky::Projector::new(0.3, 0.5, f64::to_radians(fov), w, h);
+        let (cx, cy) = (w as f64 * 0.5, h as f64 * 0.5);
+        let corners = [(0.5, 0.5), (w as f64 - 0.5, 0.5), (0.5, h as f64 - 0.5), (w as f64 - 0.5, h as f64 - 0.5)];
+        let corner = corners.iter().map(|&(x, y)| proj.footprint(x, y)).fold(f64::INFINITY, f64::min);
+        assert!(corner < MW4K_PIXEL * 0.75, "{} degrees: the corners' pixels span {} degrees", fov, corner.to_degrees());
+        let views = model.sky_views(Some(&mw), None, &proj, &[SkyBand::Visible]);
+        let v = &views[0].1;
+        let finest = v.target_pixel().unwrap_or_else(|| panic!("{} degrees: no maps for the corners", fov));
+        let needed = maps.chain(SkyBand::Visible).iter().map(|l| l.pixel).filter(|&p| p <= corner).fold(0.0, f64::max);
+        assert_eq!(finest, needed, "{} degrees: maps for {} degree pixels", fov, corner.to_degrees());
+        let order = (5..=9).find(|&o| hips_pixel(o + 9) == finest).unwrap();
+        let want = fetched(&maps, SkyBand::Visible);
+        for &(x, y) in &corners {
+            let d = model.to_icrf.mulv(proj.dir(x, y));
+            assert!(want.contains(&hips_key("dss2", order, d)), "{} degrees: the corner ({}, {}) lacks DSS2 order {}", fov, x, y, order);
+        }
+        if fov > 121.0 {
+            assert!(proj.footprint(cx, cy) >= MW4K_PIXEL, "{} degrees: the middle's pixels span less than the 4k picture's", fov);
+            assert!(!want.contains(&hips_key("dss2", order, model.to_icrf.mulv(proj.dir(cx, cy)))), "{} degrees: the middle downloads DSS2", fov);
+            assert!(v.levels.iter().all(|l| l.pixel < MW4K_PIXEL), "{} degrees: a map coarser than the 4k picture", fov);
+        }
+        let surveys = |k: &TileKey| if let TileKey::Hips { survey, order: o, .. } = k { (SURVEYS[*survey as usize].key, *o as u32) } else { ("", 0) };
+        assert!(want.len() > 100 && want.iter().all(|k| surveys(k) == ("dss2", order)), "{} degrees: {} tiles, some not of DSS2 order {}", fov, want.len(), order);
+        drop(views);
+    }
+    let _ = fs::remove_dir_all(&dir);
 }

@@ -1555,7 +1555,7 @@ pub(crate) mod tests {
             eprintln!("SKIP: SPICE kernels not downloaded");
             return None;
         }
-        Astro::open(&dir).ok().map(Arc::new)
+        Some(Arc::new(Astro::open(&dir).unwrap_or_else(|e| panic!("the SPICE kernels in {} do not open: {}", dir.display(), e))))
     }
 
     pub fn flat_sim(a: &Arc<Astro>, lon: f64, lat: f64, unix: f64, chaos: Chaos) -> Sim {

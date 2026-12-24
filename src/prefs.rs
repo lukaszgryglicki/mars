@@ -52,6 +52,9 @@ pub struct Prefs {
     /// The game was started with `--allow-params-edit`: the settings can change the random level of the game, the radio
     /// level and the max slope of the rover. For this run only, never saved, and nothing in the game turns it on or off.
     pub params_edit: bool,
+    /// The views of the rover and the orbiters see no air (`SkyModel::without_air`): set in the settings, only with
+    /// `--allow-params-edit` (`no_air`). For this run only, never saved; off by default.
+    pub no_atmosphere: bool,
     /// The rover and the orbiters share their target, following, body of K, sensor row, map, charts and units (Ctrl+O); off,
     /// each vehicle keeps its own (`Game::look_through`).
     pub share_vehicles: bool,
@@ -91,6 +94,7 @@ impl Default for Prefs {
             chart_log: 0,
             radio: crate::radio::DEFAULT_LEVEL,
             params_edit: false,
+            no_atmosphere: false,
             share_vehicles: false,
         }
     }
@@ -106,6 +110,11 @@ fn tv_level(v: &str) -> Option<u8> {
 }
 
 impl Prefs {
+    /// The views leave out the air: the setting is on, and parameter editing too (without it the setting is always off).
+    pub fn no_air(&self) -> bool {
+        self.params_edit && self.no_atmosphere
+    }
+
     pub fn to_text(&self) -> String {
         format!(
             "{}tv={}\nscanlines={}\nquality={}\nvolume={:.3}\nmuted={}\nsize={}\nlevel={}\nslope={}\nmast={}\nradio={}\nchartlog={:x}\nsharevehicles={}\n",
@@ -239,6 +248,8 @@ mod tests {
         assert_eq!(q.units.label(Quantity::Pressure), p.units.label(Quantity::Pressure));
         assert_eq!(q.units.coord_style(), p.units.coord_style());
         assert!(!q.fullscreen && !q.no_sound && !q.params_edit, "full screen, --no-sound and --allow-params-edit are for one run only: they are never saved");
+        let clear = Prefs { params_edit: true, no_atmosphere: true, ..p.clone() };
+        assert!(clear.no_air() && clear.to_text() == p.to_text(), "the views without the air are for one run only too");
         assert_eq!(q.radio, 0.4, "the radio level of the last game is the one the next form starts with");
         assert!(p.to_text().contains("radio=0.400") && !p.to_text().contains("params"));
         assert_eq!(Prefs::default().slope, 14.0);
@@ -264,6 +275,8 @@ mod tests {
         assert_eq!(g.level, 2.0);
         assert!(g.scanlines);
         assert!(!g.params_edit, "a file edited by hand cannot turn the editing mode on");
+        let h = Prefs::from_text("no_atmosphere=true\nno_air=true\n");
+        assert!(!h.no_atmosphere && !Prefs { params_edit: true, ..h }.no_air(), "nor the views without the air");
         assert_eq!(g.radio, 0.0, "but it can say which radio level the next game form starts with");
     }
 

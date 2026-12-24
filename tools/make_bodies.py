@@ -126,7 +126,9 @@ def gdal_small(path, w, h, bands=(1,), float_data=False):
     out = []
     mask = None
     for b in bands:
-        tmp = tempfile.NamedTemporaryFile(suffix=".tif", delete=False)
+        # a whole map of floats is about a gigabyte: in the data folder, not the system's /tmp
+        os.makedirs(WORK, exist_ok=True)
+        tmp = tempfile.NamedTemporaryFile(suffix=".tif", delete=False, dir=WORK)
         tmp.close()
         cmd = ["gdal_translate", "-q", "-r", "average", "-outsize", str(w), str(h), "-b", str(b), "-ot", "Float32", "-of", "GTiff", path, tmp.name]
         subprocess.run(cmd, check=True)
@@ -705,8 +707,8 @@ def joined(quarters, read):
 
 
 def make_earth(D, w, W=4096, fine=False):
-    """The maps of the Earth, W pixels round; `fine`: the finer copies from the 16k quarters of the GIBS layers (the relief and the
-    radar derived from it only have their maps)."""
+    """The maps of the Earth, W pixels round; `fine`: the finer copies from the 16k quarters of the GIBS layers and of the relief
+    at every pixel of ETOPO (the radar derived from the relief only has its map)."""
     src = os.path.join(D, "bodies/earth")
     H = W // 2
     f = W / 4096.0
@@ -757,12 +759,15 @@ def make_earth(D, w, W=4096, fine=False):
         ok = np.isfinite(k)
         k = fill_nearest(np.nan_to_num(k, nan=250.0), ok, blur=10.0)
         w.kelvin("earth", name, k, 180.0, 330.0, "Suomi NPP VIIRS band I5 11.45 um brightness temperature, 2021-06-21 (NASA GIBS)")
-    if fine:
-        return
     etopo = os.path.join(src, "dem_etopo_2022_60s.tif")
+    etopo_note = "ETOPO 2022 60 arc-second surface elevation (NOAA NCEI), the sea floor below the sea level"
+    if fine:
+        if have(etopo):
+            w.relief("earth", dem(etopo, (21600, 10800)), etopo_note)
+        return
     if have(etopo):
-        h = dem(etopo, (16384, 8192))
-        w.relief("earth", h, "ETOPO 2022 60 arc-second surface elevation (NOAA NCEI), the sea floor below the sea level")
+        h = dem(etopo, (W, H))
+        w.relief("earth", h, etopo_note)
         # a radar sees the sea dark (it reflects the beam away) and the land the brighter the rougher it is
         small = resize(h, 4096, 2048).astype(np.float64)
         modes = ("nearest", "wrap")
@@ -1156,10 +1161,11 @@ MAKERS.update({n: make_small(n) for n in SMALL})
 # picture, 2048 pixels: a disc of D arc seconds is pi * D * 2048 pixels round) outgrow their maps: the Earth up to 300,000 pixels,
 # the Moon 82,000, Mercury 47,000, Ganymede 14,000, Callisto 13,000, Io 9,800, Vesta 9,600, Ceres 9,400, Europa 8,400, Titan
 # 6,200, the large moons of Saturn 1,300 to 1,800, and the Sun more than any picture of it (its map is the picture of its disc).
-# Each is as fine as that, or as the data on this computer allow, and a whole map in memory can be (16384 pixels round).
+# Each is as fine as that, or as the data on this computer are (never finer than its data, never coarser either: Mercury and
+# the Earth's relief need more than their data have, so they keep every pixel of it).
 FINE = {
     "earth": lambda D, w: make_earth(D, w, W=16384, fine=True),
-    "mercury": lambda D, w: make_mercury(D, w, size=(16384, 8192), relief=(16384, 8192)),
+    "mercury": lambda D, w: make_mercury(D, w, size=(23040, 11520), relief=(23040, 11520)),
     "moon": lambda D, w: make_moon(D, w, size=(8192, 4096), radar=(11520, 5760), relief=False),
     "sun": lambda D, w: make_sun(D, w, side=4096),
     "io": lambda D, w: make_io(D, w, size=(10240, 5120)),

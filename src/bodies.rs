@@ -849,8 +849,8 @@ mod tests {
     }
 
     /// Every map of real data is as fine as the largest disc of its body in the sky of Mars needs, at the narrowest view of the
-    /// cameras (one arc second) over their widest picture (2048 pixels), or as the data it is made of are, or as a whole map
-    /// in memory can be (16384 pixels round): the map itself or its finer copy, which the disc takes when the map is too
+    /// cameras (one arc second) over their widest picture (2048 pixels), or as the data it is made of are (no pixel of the data
+    /// is left out where the disc needs it): the map itself or its finer copy, which the disc takes when the map is too
     /// coarse for it. The largest discs are those of 2025 to 2041 (every 4 days; the orbiters are as far as the ground from all
     /// but the moons of Mars, whose maps are their whole data); the Sun's map is the picture of its disc, as wide as it.
     #[test]
@@ -904,7 +904,7 @@ mod tests {
             let a = *largest.get(&body).unwrap_or_else(|| panic!("{} is in the sky", body.name()));
             let need = if body == Body::Sun { 2.0 * crate::globe::SUN_PICTURE_REACH * a } else { std::f64::consts::TAU * a } * px_per_rad;
             let finest = width_of(&lib.dir, &m.file).max(lib.fine.get(&(body, band)).map_or(0, |f| width_of(&lib.dir, f)));
-            let want = need.min(whole as f64).min(16384.0);
+            let want = need.min(whole as f64);
             report.push(format!("{} {}: need {:.0}, data {}, map {}", body.name(), band.key(), need, whole, finest));
             assert!(finest as f64 >= 0.97 * want, "the {} map of {} is {} pixels round: its largest disc needs {:.0}, its data have {}", band.key(), body.name(), finest, need, whole);
         }

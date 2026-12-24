@@ -521,6 +521,31 @@ fn the_64k_milky_way_is_as_bright_as_the_games_picture_that_it_refines() {
 }
 
 #[test]
+fn every_pixel_of_the_64k_milky_way_is_kept_and_drawn_at_the_highest_zoom_and_its_quarter_size_copy_only_in_wider_views() {
+    if !jxl::tools_available() {
+        return;
+    }
+    let Some(dir) = with_milky_way("every_pixel") else { return };
+    let maps = SkyMaps::open(&dir).unwrap();
+    maps.set_offline(true);
+    let (full, quarter) = (maps.sets[SET_64K as usize].as_ref().unwrap(), maps.sets[SET_QUARTER as usize].as_ref().unwrap());
+    // the whole picture, cut in quarters and the quarters in quarters, beside a copy of a quarter of its width and height
+    assert_eq!((full.index.layout.width, full.index.layout.height), (65536, 32768));
+    assert_eq!(full.index.tiles.len(), 1 << (2 * full.index.depth));
+    assert_eq!((quarter.index.layout.width * 4, quarter.index.layout.height * 4), (65536, 32768));
+    let d = radec(266.4, -28.9);
+    // the views of pixels finer than the copy's take the whole picture, down to the narrowest field (the surveys finer
+    // still are not on this computer: the whole picture stays under them)
+    for (arcsec, want) in [(300.0, quarter.pixel()), (80.0, quarter.pixel()), (79.0, full.pixel()), (20.0, full.pixel()), (5.0, full.pixel()), (1.0, full.pixel())] {
+        let v = view_until(&maps, SkyBand::Visible, arcsec * ARCSEC, &[d], &[], 30.0, |v| v.raw(d).is_some_and(|(_, px)| (px / want - 1.0).abs() < 1e-9));
+        let px = v.raw(d).map(|(_, px)| px / ARCSEC);
+        eprintln!("view pixels {:>5.1}\": the Milky Way drawn from the map of {:.2}\" pixels", arcsec, px.unwrap_or(f64::NAN));
+        assert!(px.is_some_and(|p| (p * ARCSEC / want - 1.0).abs() < 1e-9), "{}\" pixels: drawn from {:?}\" pixels, not {:.2}\"", arcsec, px, want / ARCSEC);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_tiles_of_a_survey_lie_the_way_the_stars_of_the_catalogue_do() {
     if !jxl::tools_available() {
         return;

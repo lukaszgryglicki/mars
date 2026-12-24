@@ -896,7 +896,12 @@ fn convert_exr_tiled(path: &Path, policy: Policy, opts: &Options, log: &dyn Fn(&
     let (w, h) = (probe.layout.width, probe.layout.height);
     let quarter_bytes = (w / 4) as u64 * (h / 4) as u64 * 3 * 5;
     let quarter = w % 4 == 0 && h % 4 == 0 && w >= 64 && h >= 64 && quarter_bytes + (1 << 30) <= opts.budget;
-    log(&format!("  {}x{} floating point picture: read once for its brightness{}", w, h, if quarter { " and for a copy of a quarter of its size" } else { "" }));
+    log(&format!(
+        "  {}x{} floating point picture: read once for its brightness{}; every pixel of it is kept, in tiles",
+        w,
+        h,
+        if quarter { " and for an extra copy of a quarter of its size for the wide views" } else { "" }
+    ));
     let stats = probe.stats(quarter)?;
     let tone = Tone { white: stats.white, reference: stats.reference, soft: stats.soft };
     log(&format!(
@@ -919,14 +924,14 @@ fn convert_exr_tiled(path: &Path, policy: Policy, opts: &Options, log: &dyn Fn(&
             log(&format!("  no copy of a quarter of the size: {} (it is left as it is)", why));
         } else {
             let source = MemSource { layout: Layout { width: w / 4, height: h / 4, ..probe.layout.clone() }, data };
-            log(&format!("  the copy of a quarter of the size, {}:", mosaic::set_path(&qpath).display()));
+            log(&format!("  the extra copy of a quarter of the size (for the wide views), {}:", mosaic::set_path(&qpath).display()));
             let mark = serde_json::json!({ "of": parent, "bytes": revision.0, "mtime_ns": revision.1 });
             let marked = [companions[0].clone(), (QUARTER_FILE, serde_json::to_vec(&mark).unwrap_or_default())];
             make_set(&qpath, &source, (source.data.len() as u64, None), runtime, opts, log, &marked)?;
         }
     }
     let source = ExrSource { lut: tone.lut(), ..probe };
-    log("  the whole picture:");
+    log(&format!("  the whole picture, every pixel ({}x{}):", w, h));
     let summary = make_set(path, &source, revision, runtime, opts, log, &companions)?;
     // a copy of an earlier revision of the picture (none was made of this one: the memory did not allow it) goes; only
     // the picture's own copy, never the set of another file

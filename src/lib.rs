@@ -179,6 +179,21 @@ pub fn run_cli() {
                     failed = true;
                 }
             }
+            // every tile here that has no quarter-size copy (one made before the copies were) gets it, from its own chunks
+            let mut old: Vec<ctx::TileId> = std::fs::read_dir(std::path::Path::new(&data).join("ctx")).into_iter().flatten().flatten().filter_map(|e| ctx::TileId::parse(&e.file_name().to_string_lossy())).filter(|t| store.is_ready(*t) && !store.has_quarter(*t)).collect();
+            old.sort_by_key(|t| t.name());
+            old.dedup();
+            for (i, t) in old.iter().enumerate() {
+                let t0 = std::time::Instant::now();
+                match store.add_quarter(*t, &ctx::Progress::new()) {
+                    Ok(true) => println!("{}: quarter-size copy (20 m) made from the tile in {:.0} s ({} of {})", t.name(), t0.elapsed().as_secs_f64(), i + 1, old.len()),
+                    Ok(false) => {}
+                    Err(e) => {
+                        eprintln!("{}: the quarter-size copy could not be made: {}", t.name(), e);
+                        failed = true;
+                    }
+                }
+            }
         }
         Some("prepare-overview") => {
             let rebuild = args[1..].iter().any(|a| a == "--rebuild");

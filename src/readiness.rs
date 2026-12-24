@@ -118,8 +118,14 @@ pub fn check(data: &Path, find: &dyn Fn(&str) -> Option<PathBuf>) -> Report {
         }
     }
     let store = crate::ctx::CtxStore::new(data);
-    let tiles = std::fs::read_dir(data.join("ctx")).into_iter().flatten().flatten().filter_map(|e| crate::ctx::TileId::parse(&e.file_name().to_string_lossy())).filter(|t| store.is_ready(*t)).count();
+    let ready: Vec<crate::ctx::TileId> = std::fs::read_dir(data.join("ctx")).into_iter().flatten().flatten().filter_map(|e| crate::ctx::TileId::parse(&e.file_name().to_string_lossy())).filter(|t| store.is_ready(*t)).collect();
+    let tiles = ready.len();
     let _ = writeln!(text, "\n5 m CTX imagery: {} tiles of 4 x 4 degrees on this computer; a tile you play in is downloaded then (about 1.8 GB, 4 to 30 minutes)", tiles);
+    let without = ready.iter().filter(|t| !store.has_quarter(**t)).count();
+    if without > 0 {
+        complete = false;
+        let _ = writeln!(text, "5 m tiles without their quarter-size copy (20 m, for the views of 20 to 80 m pixels; the tile itself is whole): {} of {}; `make data` (`marsrover ctx-fetch all-places`) makes them from the tiles, nothing is downloaded", without, tiles);
+    }
     let (places, missing) = places_ready(&store);
     let _ = writeln!(text, "{}", places);
     if missing > 0 {
@@ -250,8 +256,15 @@ mod tests {
         for t in crate::setup::tiles_of_places(crate::setup::PRESETS.len()) {
             put(&dir, &format!("ctx/{}/ov.jxl", t.name()));
         }
+        // and their quarter-size copies, which the views of 20 to 80 m pixels read
         let r = check(&dir, &tools);
-        assert!(r.can_start && r.complete && r.text.contains("state: complete"), "{}", r.text);
+        let n = crate::setup::tiles_of_places(crate::setup::PRESETS.len()).len();
+        assert!(r.can_start && !r.complete && r.text.contains(&format!("without their quarter-size copy (20 m, for the views of 20 to 80 m pixels; the tile itself is whole): {} of {}", n, n)), "{}", r.text);
+        for t in crate::setup::tiles_of_places(crate::setup::PRESETS.len()) {
+            put(&dir, &format!("ctx/{}/{}", t.name(), crate::ctx::M4_DONE));
+        }
+        let r = check(&dir, &tools);
+        assert!(r.can_start && r.complete && r.text.contains("state: complete") && !r.text.contains("quarter-size"), "{}", r.text);
         let r = check(&dir, &|name: &str| (name != "curl").then(|| PathBuf::from("/usr/bin/tool")));
         assert!(r.can_start && !r.complete && r.text.contains("MISSING  curl"), "{}", r.text);
         let r = check(&dir, &|_: &str| None);

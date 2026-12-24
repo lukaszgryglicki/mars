@@ -18,6 +18,12 @@ use std::time::{Duration, Instant};
 
 pub const CHUNK: usize = 2048;
 pub const OV_FACTOR: usize = 16;
+/// The extra copy of a tile at a quarter of its width and height (`m4_<row>_<col>.jxl`, some 20 m a pixel, cut into chunks
+/// like the tile): the views whose pixels are 20 to 80 m read it, so that no copy coarser than their pixels stands in for the
+/// tile there (the overview takes over at its own 80 m). Every pixel of the tile stays in its own chunks; `M4_DONE` says
+/// that the copy is whole.
+pub const M4_FACTOR: usize = 4;
+pub const M4_DONE: &str = "m4.json";
 pub const BASE_URL: &str = "https://murray-lab.caltech.edu/CTX/V01/tiles";
 /// Metres per CTX pixel.
 pub const PIXEL_M: f64 = 4.999_974_485;
@@ -448,7 +454,8 @@ impl Pool {
 
 /// Checks a ready tile in `dir` to the last pixel (`check-data --verify`): every chunk of its grid is there and decodes,
 /// the chunks fit together (all `CHUNK` square but the last column and row, which share their width and height), the
-/// overview decodes to the size of the whole over `OV_FACTOR` and shows some ground, and the size is that of the
+/// overview decodes to the size of the whole over `OV_FACTOR` and shows some ground, the quarter-size copy (when the tile
+/// has it: `M4_DONE`) is whole in the same way at the size of the whole over `M4_FACTOR`, and the size is that of the
 /// manifest when there is one (the tiles of earlier versions have none). Gives the width and height of the tile, or
 /// what is wrong with it. `threads` decoders run at once.
 pub fn verify_tile(dir: &Path, threads: usize) -> Result<(usize, usize), String> {
@@ -497,6 +504,32 @@ pub fn verify_tile(dir: &Path, threads: usize) -> Result<(usize, usize), String>
     if !ov.iter().any(|&v| v > 2) {
         return Err("the overview has no ground, only no-data".to_string());
     }
+    if let Ok(text) = fs::read_to_string(dir.join(M4_DONE)) {
+        let m: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{}: {}", M4_DONE, e))?;
+        let (w4, h4) = (width.div_ceil(M4_FACTOR), height.div_ceil(M4_FACTOR));
+        if (m["width"].as_u64(), m["height"].as_u64()) != (Some(w4 as u64), Some(h4 as u64)) {
+            return Err(format!("{} says {} x {}, the quarter of {} x {} is {} x {}", M4_DONE, m["width"], m["height"], width, height, w4, h4));
+        }
+        let (rows4, cols4) = (h4.div_ceil(CHUNK), w4.div_ceil(CHUNK));
+        let cells: Vec<(usize, usize)> = (0..rows4).flat_map(|r| (0..cols4).map(move |c| (r, c))).collect();
+        let wrong: Vec<String> = pool.install(|| {
+            use rayon::prelude::*;
+            cells
+                .par_iter()
+                .filter_map(|&(r, c)| {
+                    let want = (CHUNK.min(w4 - c * CHUNK), CHUNK.min(h4 - r * CHUNK));
+                    match jxl::decode_gray(&dir.join(format!("m4_{}_{}.jxl", r, c))) {
+                        Ok((w, h, _)) if (w, h) == want => None,
+                        Ok((w, h, _)) => Some(format!("chunk m4_{}_{} of the quarter-size copy is {} x {}, not {} x {}", r, c, w, h, want.0, want.1)),
+                        Err(e) => Some(format!("chunk m4_{}_{} of the quarter-size copy does not decode: {}", r, c, e)),
+                    }
+                })
+                .collect()
+        });
+        if let Some(first) = wrong.into_iter().min() {
+            return Err(first);
+        }
+    }
     if let Ok(text) = fs::read_to_string(dir.join(MANIFEST)) {
         let m: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{}: {}", MANIFEST, e))?;
         let (mw, mh) = (m["width"].as_u64().unwrap_or(0) as usize, m["height"].as_u64().unwrap_or(0) as usize);
@@ -525,6 +558,8 @@ fn write_manifest(dir: &Path, t: TileId, zip: &Path, conv: &Converted, p: &Conve
         "chunk": CHUNK,
         "chunks": conv.chunks,
         "overview_factor": OV_FACTOR,
+        "quarter_factor": M4_FACTOR,
+        "quarter_chunks": conv.quarter_chunks,
         "distance": p.distance,
         "effort": p.effort,
         "no_data": "brightness 2 or less",
@@ -545,21 +580,24 @@ pub struct Converted {
     pub width: usize,
     pub height: usize,
     pub chunks: usize,
-    /// All the chunks and the overview, decoded again and compared with their sources.
+    /// The chunks of the quarter-size copy (`M4_FACTOR`).
+    pub quarter_chunks: usize,
+    /// All the chunks, those of the quarter-size copy and the overview, decoded again and compared with their sources.
     pub check: Check,
 }
 
-/// The most memory a conversion of a mosaic `width` pixels wide holds at once: the rows of one band of chunks, and per
+/// The most memory a conversion of a mosaic `width` pixels wide holds at once: the rows of one band of chunks and of one
+/// band of the quarter-size copy, and per
 /// encoder (or the decoder that checks its chunk) the crop and the codec, with the same margin as the sets of
 /// `marsrover convert-data` (see `mosaic::tile_peak`). It does not grow with the height, and it is far below the 32 GB
 /// that conversions may use.
 pub fn conversion_peak(width: usize, procs: usize) -> u64 {
     let worker = mosaic::tile_peak((CHUNK * CHUNK) as u64, 1, 1, 8) as f64 * 1.25;
-    (width as u64) * CHUNK as u64 + (procs.max(1) as f64 * worker) as u64
+    (width as u64 + width.div_ceil(M4_FACTOR) as u64) * CHUNK as u64 + (procs.max(1) as f64 * worker) as u64
 }
 
-/// Converts an 8-bit grayscale mosaic TIFF into `out_dir/c_<row>_<col>.jxl` chunks plus `ov.jxl` (1/16 overview). Every
-/// chunk is decoded again and compared with the picture it was made from before it is kept (see `Check`), so a
+/// Converts an 8-bit grayscale mosaic TIFF into `out_dir/c_<row>_<col>.jxl` chunks, the chunks of its quarter-size copy
+/// (`m4_<row>_<col>.jxl`, `M4_FACTOR`) and `ov.jxl` (1/16 overview). Every chunk is decoded again and compared with the picture it was made from before it is kept (see `Check`), so a
 /// conversion that ends well is a conversion that can be read; the memory it needs is `conversion_peak`.
 pub fn convert_tiff(tif: &Path, out_dir: &Path, work: &Path, p: &ConvertParams, progress: &Progress) -> io::Result<Converted> {
     let t = Tiff::open(tif)?;
@@ -576,7 +614,8 @@ pub fn convert_tiff(tif: &Path, out_dir: &Path, work: &Path, p: &ConvertParams, 
             let _ = fs::remove_file(e.path());
         }
     }
-    progress.set_stage(Stage::Convert, (nr * nc + 1) as u64);
+    let mut quarter = Quarter::new(w, h);
+    progress.set_stage(Stage::Convert, (nr * nc + quarter.grid() + 1) as u64);
     let (ovw, ovh) = (w.div_ceil(OV_FACTOR), h.div_ceil(OV_FACTOR));
     let mut ov = vec![0u8; ovw * ovh];
     let mut pool = Pool {
@@ -607,6 +646,7 @@ pub fn convert_tiff(tif: &Path, out_dir: &Path, work: &Path, p: &ConvertParams, 
                 ov[oy * ovw + ox] = sum.checked_div(cnt).map_or(0, |v| v as u8);
             }
         }
+        quarter.add(&band[..w * hh], y0, hh, &Emit { out: out_dir, work, stem: &stem }, &mut pool, p, progress)?;
         for c in 0..nc {
             progress.check()?;
             let x0 = c * CHUNK;
@@ -659,9 +699,155 @@ pub fn convert_tiff(tif: &Path, out_dir: &Path, work: &Path, p: &ConvertParams, 
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
+    quarter.finish(out_dir)?;
     fs::rename(&tmp, out_dir.join("ov.jxl"))?;
     progress.done.fetch_add(1, Ordering::Relaxed);
-    Ok(Converted { width: w, height: h, chunks: nr * nc, check: pool.checks })
+    Ok(Converted { width: w, height: h, chunks: nr * nc, quarter_chunks: quarter.grid(), check: pool.checks })
+}
+
+/// Where the chunks of a quarter-size copy go: the folder of the tile, the scratch folder and the name the scratch files
+/// begin with.
+struct Emit<'a> {
+    out: &'a Path,
+    work: &'a Path,
+    stem: &'a str,
+}
+
+/// The quarter-size copy of a tile (`M4_FACTOR`) as it is made, a band of rows of the tile at a time: each of its pixels is
+/// the mean of the pixels with data of its 4 x 4 pixels of the tile (no data where none has), as each pixel of the overview
+/// is of its 16 x 16.
+struct Quarter {
+    w: usize,
+    w4: usize,
+    h4: usize,
+    /// `CHUNK` rows of the copy: the band of its chunks that is being made.
+    band: Vec<u8>,
+}
+
+impl Quarter {
+    fn new(w: usize, h: usize) -> Quarter {
+        let w4 = w.div_ceil(M4_FACTOR);
+        Quarter { w, w4, h4: h.div_ceil(M4_FACTOR), band: vec![0u8; w4 * CHUNK] }
+    }
+
+    /// The number of chunks of the copy.
+    fn grid(&self) -> usize {
+        self.h4.div_ceil(CHUNK) * self.w4.div_ceil(CHUNK)
+    }
+
+    /// Takes the rows `y0..y0 + hh` of the tile (`rows`, the whole width; `y0` a multiple of `CHUNK`, each row of the tile
+    /// once and in order) and, once they finish a band of chunks of the copy, sends its chunks to `pool` (which encodes,
+    /// checks and keeps them). A chunk that is there already (a conversion that goes on) is kept as it is.
+    fn add(&mut self, rows: &[u8], y0: usize, hh: usize, to: &Emit, pool: &mut Pool, p: &ConvertParams, progress: &Progress) -> io::Result<()> {
+        let (w, w4) = (self.w, self.w4);
+        let first = y0 / M4_FACTOR / CHUNK * CHUNK;
+        let end = (y0 + hh).div_ceil(M4_FACTOR);
+        for y4 in y0 / M4_FACTOR..end {
+            let line = &mut self.band[(y4 - first) * w4..(y4 - first + 1) * w4];
+            for (x4, o) in line.iter_mut().enumerate() {
+                let (mut sum, mut cnt) = (0u32, 0u32);
+                for yy in (y4 * M4_FACTOR).max(y0)..((y4 + 1) * M4_FACTOR).min(y0 + hh) {
+                    let row = &rows[(yy - y0) * w..(yy - y0 + 1) * w];
+                    for &v in &row[x4 * M4_FACTOR..((x4 + 1) * M4_FACTOR).min(w)] {
+                        if v != 0 {
+                            sum += v as u32;
+                            cnt += 1;
+                        }
+                    }
+                }
+                *o = sum.checked_div(cnt).map_or(0, |v| v as u8);
+            }
+        }
+        if end != (first + CHUNK).min(self.h4) {
+            return Ok(());
+        }
+        let (r4, hh4) = (first / CHUNK, end - first);
+        for c4 in 0..w4.div_ceil(CHUNK) {
+            progress.check()?;
+            let (x0, cw) = (c4 * CHUNK, CHUNK.min(w4 - c4 * CHUNK));
+            let name = format!("m4_{}_{}.jxl", r4, c4);
+            let dst = to.out.join(&name);
+            if dst.exists() {
+                progress.done.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let pgm = to.work.join(format!("{}_m4_{}_{}.pgm", to.stem, r4, c4));
+            let crop: Vec<u8> = (0..hh4).flat_map(|r| self.band[r * w4 + x0..r * w4 + x0 + cw].iter().copied()).collect();
+            if let Err(e) = jxl::write_pgm(&pgm, cw, hh4, &crop) {
+                let _ = fs::remove_file(&pgm);
+                return Err(e);
+            }
+            pool.submit(pgm, to.out.join(format!("tmp_{}", name)), dst, p, progress)?;
+        }
+        Ok(())
+    }
+
+    /// Says that the copy is whole, once its chunks are all in place.
+    fn finish(&self, out: &Path) -> io::Result<()> {
+        let mark = serde_json::json!({ "factor": M4_FACTOR, "width": self.w4, "height": self.h4, "chunk": CHUNK, "chunks": self.grid() });
+        fs::write(out.join(M4_DONE), serde_json::to_vec_pretty(&mark).map_err(io::Error::other)?)
+    }
+}
+
+/// Makes the quarter-size copy (`M4_FACTOR`) of a ready tile in `dir` that has none (one made before the copies were): its
+/// chunks are decoded a band at a time (`p.procs` at once) and the copy is made of them as a conversion makes it of the
+/// mosaic, each of its chunks decoded again and compared before it is kept. The tile itself is only read. Gives whether a
+/// copy was made (`false`: the tile has its copy already).
+pub fn add_quarter_level(dir: &Path, work: &Path, p: &ConvertParams, progress: &Progress) -> io::Result<bool> {
+    if dir.join(M4_DONE).is_file() {
+        return Ok(false);
+    }
+    let bad = |m: String| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {}", dir.display(), m));
+    let mut cells = HashSet::new();
+    for e in fs::read_dir(dir)? {
+        let e = e?;
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with("tmp_") {
+            let _ = fs::remove_file(e.path());
+            continue;
+        }
+        if let Some(cell) = name.strip_prefix("c_").and_then(|n| n.strip_suffix(".jxl")).and_then(|n| n.split_once('_')).and_then(|(r, c)| Some((r.parse::<usize>().ok()?, c.parse::<usize>().ok()?))) {
+            cells.insert(cell);
+        }
+    }
+    let rows = cells.iter().map(|c| c.0 + 1).max().ok_or_else(|| bad("no chunks".to_string()))?;
+    let cols = cells.iter().map(|c| c.1 + 1).max().unwrap_or(0);
+    if cells.len() != rows * cols {
+        return Err(bad(format!("{} of the {} chunks of its {} x {} grid are there", cells.len(), rows * cols, rows, cols)));
+    }
+    fs::create_dir_all(work)?;
+    let decode = |r: usize, c: usize| jxl::decode_gray(&dir.join(format!("c_{}_{}.jxl", r, c))).map_err(|e| bad(format!("chunk c_{}_{} does not decode: {}", r, c, e)));
+    let (last_w, last_h) = (decode(0, cols - 1)?.0, decode(rows - 1, 0)?.1);
+    let (w, h) = ((cols - 1) * CHUNK + last_w, (rows - 1) * CHUNK + last_h);
+    let mut quarter = Quarter::new(w, h);
+    progress.set_stage(Stage::Convert, quarter.grid() as u64);
+    let threads = rayon::ThreadPoolBuilder::new().num_threads(p.procs.max(1)).build().map_err(io::Error::other)?;
+    let mut pool = Pool { running: Vec::new(), max: p.procs.max(1), checks: Check::default() };
+    let stem = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let mut band = vec![0u8; w * CHUNK];
+    for r in 0..rows {
+        progress.check()?;
+        let hh = if r + 1 == rows { last_h } else { CHUNK };
+        let decoded: Vec<io::Result<(usize, usize, Vec<u8>)>> = threads.install(|| {
+            use rayon::prelude::*;
+            (0..cols).into_par_iter().map(|c| decode(r, c)).collect()
+        });
+        for (c, chunk) in decoded.into_iter().enumerate() {
+            let (cw, ch, data) = chunk?;
+            let want = (if c + 1 == cols { last_w } else { CHUNK }, hh);
+            if (cw, ch) != want {
+                return Err(bad(format!("chunk c_{}_{} is {} x {}, not {} x {}", r, c, cw, ch, want.0, want.1)));
+            }
+            for row in 0..hh {
+                band[row * w + c * CHUNK..row * w + c * CHUNK + cw].copy_from_slice(&data[row * cw..(row + 1) * cw]);
+            }
+        }
+        quarter.add(&band[..w * hh], r * CHUNK, hh, &Emit { out: dir, work, stem: &stem }, &mut pool, p, progress)?;
+    }
+    pool.drain(progress, p)?;
+    pool.checks.verdict("the quarter-size copy")?;
+    quarter.finish(dir)?;
+    Ok(true)
 }
 
 /// Writes the overview picture and starts its encoder, which holds the tile's lock like the chunk encoders do.
@@ -970,9 +1156,13 @@ pub struct Chunk {
 struct TileMeta {
     w: usize,
     h: usize,
+    /// Whether the tile has its quarter-size copy (`M4_DONE`).
+    m4: bool,
 }
 
 const OV_KEY: u16 = u16::MAX;
+/// The rows of the chunks of the quarter-size copy in the keys of the cache begin here.
+const M4_BASE: u16 = 0x4000;
 const CACHE_BYTES: usize = 160 << 20;
 
 /// Within this distance (m) of the place where the rover was when a tile reached the game, the ground stays as it was;
@@ -1379,8 +1569,9 @@ impl CtxStore {
         let meta = self.meta.lock().ok().and_then(|mm| mm.get(&t).copied().flatten());
         let (fx0, fx1, fy0, fy1) = match meta {
             Some(mt) if r != OV_KEY => {
-                let (x, y) = (c as usize * CHUNK, r as usize * CHUNK);
-                (x as f64 / mt.w as f64, ((x + CHUNK) as f64 / mt.w as f64).min(1.0), y as f64 / mt.h as f64, ((y + CHUNK) as f64 / mt.h as f64).min(1.0))
+                let (r, f) = if r >= M4_BASE { (r - M4_BASE, M4_FACTOR) } else { (r, 1) };
+                let (x, y, span) = (c as usize * CHUNK * f, r as usize * CHUNK * f, CHUNK * f);
+                (x as f64 / mt.w as f64, ((x + span) as f64 / mt.w as f64).min(1.0), y as f64 / mt.h as f64, ((y + span) as f64 / mt.h as f64).min(1.0))
             }
             _ => (0.0, 1.0, 0.0, 1.0),
         };
@@ -1638,6 +1829,25 @@ impl CtxStore {
         })
     }
 
+    /// Whether a ready tile has its quarter-size copy (`M4_FACTOR`).
+    pub fn has_quarter(&self, t: TileId) -> bool {
+        self.tile_dir(t).join(M4_DONE).is_file()
+    }
+
+    /// Makes the quarter-size copy of a ready tile that has none (`add_quarter_level`), holding the tile's lock (another
+    /// program that works on the tile is waited for); the samplers of this program read it at once. Gives whether a copy
+    /// was made.
+    pub fn add_quarter(&self, t: TileId, progress: &Progress) -> io::Result<bool> {
+        if !self.is_ready(t) || self.has_quarter(t) {
+            return Ok(false);
+        }
+        let lock = self.lock_tile(t, progress)?;
+        let params = ConvertParams { lock: Some(lock.handle()?), ..ConvertParams::default() };
+        let made = add_quarter_level(&self.tile_dir(t), &self.work, &params, progress);
+        self.forget(t);
+        made
+    }
+
     /// The tile's lock if nobody holds it.
     fn try_lock_tile(&self, t: TileId) -> io::Result<Option<TileLock>> {
         fs::create_dir_all(&self.work)?;
@@ -1780,6 +1990,8 @@ impl CtxStore {
         }
         let file = if r == OV_KEY {
             self.tile_dir(t).join("ov.jxl")
+        } else if r >= M4_BASE {
+            self.tile_dir(t).join(format!("m4_{}_{}.jxl", r - M4_BASE, c))
         } else {
             self.tile_dir(t).join(format!("c_{}_{}.jxl", r, c))
         };
@@ -1829,6 +2041,7 @@ impl CtxStore {
             self.load(t, nr - 1, nc - 1).map(|last| TileMeta {
                 w: (nc as usize - 1) * CHUNK + last.w,
                 h: (nr as usize - 1) * CHUNK + last.h,
+                m4: self.tile_dir(t).join(M4_DONE).is_file(),
             })
         } else {
             None
@@ -1847,15 +2060,19 @@ impl CtxStore {
             return None;
         }
         let (fx, fy) = tile_fractions(t, lon, lat)?;
-        if footprint_m >= 3.0 * PIXEL_M * 4.0 {
+        // the quarter-size copy (20 m) for footprints finer than the overview's pixels (80 m), where the tile has it
+        let m4 = (20.0..OV_FACTOR as f64 * PIXEL_M).contains(&footprint_m) && self.tile_meta(t).is_some_and(|m| m.m4);
+        if !m4 && footprint_m >= 3.0 * PIXEL_M * 4.0 {
             let ov = self.load(t, OV_KEY, 0)?;
             return overview_value(&ov, fx, fy, self.tile_meta(t));
         }
         let meta = self.tile_meta(t)?;
-        let (px, py) = ((fx * meta.w as f64) as usize, (fy * meta.h as f64) as usize);
-        let m = ((footprint_m / PIXEL_M).round() as usize).clamp(1, 8);
-        let (bx, by) = (px.saturating_sub(m / 2).min(meta.w - 1), py.saturating_sub(m / 2).min(meta.h - 1));
-        let ch = self.load(t, (by / CHUNK) as u16, (bx / CHUNK) as u16)?;
+        let (f, base) = if m4 { (M4_FACTOR, M4_BASE) } else { (1, 0) };
+        let (w, h) = (meta.w.div_ceil(f), meta.h.div_ceil(f));
+        let (px, py) = ((fx * meta.w as f64 / f as f64) as usize, (fy * meta.h as f64 / f as f64) as usize);
+        let m = ((footprint_m / (PIXEL_M * f as f64)).round() as usize).clamp(1, 8);
+        let (bx, by) = (px.saturating_sub(m / 2).min(w - 1), py.saturating_sub(m / 2).min(h - 1));
+        let ch = self.load(t, base + (by / CHUNK) as u16, (bx / CHUNK) as u16)?;
         let (lx, ly) = (bx % CHUNK, by % CHUNK);
         let (mut sum, mut cnt) = (0u32, 0u32);
         for yy in ly..(ly + m).min(ch.h) {
@@ -2001,23 +2218,37 @@ impl Sampler<'_> {
         }
         let (fx, fy) = tile_fractions(t, lon, lat)?;
         if footprint_m >= 20.0 {
+            // the quarter-size copy (20 m) for pixels finer than the overview's (80 m), where the tile has it
+            if let Some(m) = meta.filter(|m| m.m4 && footprint_m < OV_FACTOR as f64 * PIXEL_M) {
+                if let Some(v) = self.bilinear(t, m, M4_FACTOR, fx, fy, footprint_m) {
+                    return Some(v);
+                }
+            }
             return overview_value(self.chunk_of(t, OV_KEY, 0)?, fx, fy, meta);
         }
-        let meta = meta?;
-        let taps = (footprint_m / PIXEL_M).round().clamp(1.0, 4.0);
+        self.bilinear(t, meta?, 1, fx, fy, footprint_m)
+    }
+
+    /// Bilinear brightness at the tile fractions (`fx`, `fy`) of the tile (`factor` 1) or of its quarter-size copy
+    /// (`M4_FACTOR`), averaged over the footprint (up to 4 x 4 of its pixels); None without data.
+    fn bilinear(&mut self, t: TileId, meta: TileMeta, factor: usize, fx: f64, fy: f64, footprint_m: f64) -> Option<f32> {
+        let (w, h) = (meta.w.div_ceil(factor), meta.h.div_ceil(factor));
+        let (sx, sy) = (meta.w as f64 / factor as f64, meta.h as f64 / factor as f64);
+        let base = if factor == 1 { 0 } else { M4_BASE };
+        let taps = (footprint_m / (PIXEL_M * factor as f64)).round().clamp(1.0, 4.0);
         let offsets: &[f64] = if taps <= 1.0 { &[0.0] } else { &[-0.25, 0.25] };
         let (mut acc, mut n) = (0.0f32, 0.0f32);
         for &oy in offsets {
             for &ox in offsets {
-                let px = (fx * meta.w as f64 + ox * taps - 0.5).clamp(0.0, (meta.w - 1) as f64);
-                let py = (fy * meta.h as f64 + oy * taps - 0.5).clamp(0.0, (meta.h - 1) as f64);
+                let px = (fx * sx + ox * taps - 0.5).clamp(0.0, (w - 1) as f64);
+                let py = (fy * sy + oy * taps - 0.5).clamp(0.0, (h - 1) as f64);
                 let (x0, y0) = (px.floor(), py.floor());
                 let (tx, ty) = (((px - x0).clamp(0.0, 1.0)) as f32, ((py - y0).clamp(0.0, 1.0)) as f32);
                 let (x0, y0) = (x0 as usize, y0 as usize);
-                let (x1, y1) = ((x0 + 1).min(meta.w - 1), (y0 + 1).min(meta.h - 1));
+                let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
                 let mut vals = [(0.0f32, 0.0f32); 4];
                 for (i, (xx, yy, w)) in [(x0, y0, (1.0 - tx) * (1.0 - ty)), (x1, y0, tx * (1.0 - ty)), (x0, y1, (1.0 - tx) * ty), (x1, y1, tx * ty)].into_iter().enumerate() {
-                    if let Some(v) = self.pixel(t, ((yy / CHUNK) as u16, (xx / CHUNK) as u16), xx, yy) {
+                    if let Some(v) = self.pixel(t, (base + (yy / CHUNK) as u16, (xx / CHUNK) as u16), xx, yy) {
                         vals[i] = (v as f32, w);
                     }
                 }
@@ -2324,6 +2555,120 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
+    /// The quarter-size copy of a tile: made with the tile, each pixel the mean of 4 x 4 of its pixels (across two bands of
+    /// chunks of the copy in a tall tile and two columns in a wide one); read for the pixels of 20 to 80 m, which see the
+    /// detail of the tile that the overview's 80 m pixels blur (a tile without the copy gives the overview there, as before);
+    /// checked by `verify_tile`; and made again from the chunks of a tile that has none.
+    #[test]
+    fn a_tile_has_a_quarter_size_copy_for_the_pixels_of_20_to_80_m_and_an_old_tile_gets_one() {
+        if !jxl::tools_available() {
+            eprintln!("skipped: cjxl/djxl missing");
+            return;
+        }
+        let dir = scratch("quarter");
+        // stripes 12 pixels (60 m) wide, dark and bright, and a corner of no data
+        let stripes = |w: usize, h: usize| -> Vec<u8> { (0..w * h).map(|i| if i % w < 8 && i / w < 8 { 0 } else if (i % w / 12) % 2 == 0 { 70 } else { 170 }).collect() };
+        let quarter_of = |px: &[u8], w: usize, h: usize| -> Vec<u8> {
+            let (w4, h4) = (w.div_ceil(4), h.div_ceil(4));
+            (0..w4 * h4)
+                .map(|i| {
+                    let (x4, y4) = (i % w4, i / w4);
+                    let v: Vec<u32> = (y4 * 4..(y4 * 4 + 4).min(h)).flat_map(|y| (x4 * 4..(x4 * 4 + 4).min(w)).map(move |x| (x, y))).map(|(x, y)| px[y * w + x] as u32).filter(|&v| v != 0).collect();
+                    if v.is_empty() {
+                        0
+                    } else {
+                        (v.iter().sum::<u32>() / v.len() as u32) as u8
+                    }
+                })
+                .collect()
+        };
+        // the copy as its chunks hold it, against the mean of the tile's pixels
+        let copy_error = |tile: &Path, want: &[u8], w4: usize, h4: usize| -> f64 {
+            let (mut sum, mut n) = (0u64, 0u64);
+            for r in 0..h4.div_ceil(CHUNK) {
+                for c in 0..w4.div_ceil(CHUNK) {
+                    let (cw, ch, data) = jxl::decode_gray(&tile.join(format!("m4_{}_{}.jxl", r, c))).unwrap();
+                    assert_eq!((cw, ch), (CHUNK.min(w4 - c * CHUNK), CHUNK.min(h4 - r * CHUNK)), "chunk m4_{}_{}", r, c);
+                    for y in 0..ch {
+                        for x in 0..cw {
+                            sum += (data[y * cw + x] as i32 - want[(r * CHUNK + y) * w4 + c * CHUNK + x] as i32).unsigned_abs() as u64;
+                            n += 1;
+                        }
+                    }
+                }
+            }
+            assert_eq!(n as usize, w4 * h4, "the copy covers the whole tile");
+            sum as f64 / n as f64
+        };
+        let (tall, wide) = (TileId { lon0: 8, lat0: 16 }, TileId { lon0: 12, lat0: 16 });
+        let store = CtxStore::new(&dir);
+        for (t, w, h) in [(tall, 300, 4 * CHUNK + 8), (wide, 4 * CHUNK + 160, 64)] {
+            let px = stripes(w, h);
+            let tif = dir.join("_work").join(format!("{}.tif", t.name()));
+            fs::write(&tif, crate::tiff::tests::make_tiff(w, h, 8, 1, &px)).unwrap();
+            let part = dir.join("ctx").join(format!("{}.partial", t.name()));
+            let conv = convert_tiff(&tif, &part, &dir.join("_work"), &ConvertParams::default(), &Progress::new()).unwrap();
+            fs::rename(&part, store.tile_dir(t)).unwrap();
+            let (w4, h4) = (w.div_ceil(4), h.div_ceil(4));
+            assert_eq!(conv.quarter_chunks, 2, "{}: two chunks of the copy", t.name());
+            assert!(store.has_quarter(t));
+            let mark: serde_json::Value = serde_json::from_slice(&fs::read(store.tile_dir(t).join(M4_DONE)).unwrap()).unwrap();
+            assert_eq!((mark["width"].as_u64(), mark["height"].as_u64()), (Some(w4 as u64), Some(h4 as u64)));
+            let err = copy_error(&store.tile_dir(t), &quarter_of(&px, w, h), w4, h4);
+            assert!(err < 3.0, "{}: the copy is the mean of 4 x 4 pixels of the tile (mean error {:.2})", t.name(), err);
+            assert_eq!(verify_tile(&store.tile_dir(t), 2), Ok((w, h)));
+        }
+        // across the stripes of the wide tile: the middles of a dark and of a bright stripe, and of a dark one in the second
+        // column of chunks of the copy; the dense sampler and the direct one (which takes the mean over the footprint, wider
+        // than a stripe at 60 m and more)
+        let at = |x: f64| (12.0 + 4.0 * x / (4 * CHUNK + 160) as f64, 18.0);
+        let read = |store: &CtxStore, fp: f64| {
+            let mut sm = store.sampler();
+            [6.0, 18.0, 8214.0].map(|x| {
+                let (lon, lat) = at(x);
+                (sm.sample(lon, lat, fp).unwrap(), store.sample(lon, lat, fp).unwrap())
+            })
+        };
+        let stripe = [70.0, 170.0, 70.0];
+        let sharp = |store: &CtxStore, fp: f64, direct: bool| read(store, fp).iter().zip(stripe).all(|(&(a, b), want)| (a - want).abs() < 10.0 && (!direct || (b - want).abs() < 10.0));
+        for fp in [20.0, 30.0, 50.0, 79.0] {
+            assert!(sharp(&store, fp, fp <= 50.0), "{} m: {:?}, the stripes are {:?}", fp, read(&store, fp), stripe);
+        }
+        // the overview's pixels are as wide as a dark and a bright stripe together, and it takes over at its 80 m
+        let blurred = |v: f32| (v - 70.0).abs() > 15.0 && (v - 170.0).abs() > 15.0;
+        assert!(read(&store, 80.0).iter().all(|&(a, b)| blurred(a) && blurred(b)), "{:?}", read(&store, 80.0));
+        // a tile of an earlier version, without the copy: the overview for 20 to 80 m too, as before
+        for e in fs::read_dir(store.tile_dir(wide)).unwrap() {
+            let p = e.unwrap().path();
+            let name = p.file_name().unwrap().to_string_lossy().to_string();
+            if name.starts_with("m4_") || name == M4_DONE {
+                fs::remove_file(p).unwrap();
+            }
+        }
+        let old = CtxStore::new(&dir);
+        assert!(!old.has_quarter(wide));
+        assert!(read(&old, 40.0).iter().all(|&(a, _)| blurred(a)), "{:?}", read(&old, 40.0));
+        assert_eq!(verify_tile(&old.tile_dir(wide), 2), Ok((4 * CHUNK + 160, 64)), "a tile without the copy is whole");
+        // which `add_quarter` gives it, from its own chunks; the samplers of the store read it at once
+        let mut sm = old.sampler();
+        let (lon, lat) = at(6.0);
+        assert!(blurred(sm.sample(lon, lat, 40.0).unwrap()));
+        assert!(old.add_quarter(wide, &Progress::new()).unwrap());
+        assert!(old.has_quarter(wide) && !old.add_quarter(wide, &Progress::new()).unwrap(), "made once");
+        assert!((sm.sample(lon, lat, 40.0).unwrap() - 70.0).abs() < 10.0);
+        let (w, h) = (4 * CHUNK + 160, 64);
+        let err = copy_error(&old.tile_dir(wide), &quarter_of(&stripes(w, h), w, h), w.div_ceil(4), h.div_ceil(4));
+        assert!(err < 4.0, "the copy made from the chunks (mean error {:.2})", err);
+        assert!(sharp(&old, 40.0, true), "{:?}", read(&old, 40.0));
+        assert_eq!(verify_tile(&old.tile_dir(wide), 2), Ok((w, h)));
+        assert!(fs::read_dir(dir.join("_work")).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".pgm")), "no scratch files are left");
+        // a chunk of the copy that is gone is found
+        fs::remove_file(old.tile_dir(wide).join("m4_0_1.jxl")).unwrap();
+        let e = verify_tile(&old.tile_dir(wide), 2).unwrap_err();
+        assert!(e.contains("m4_0_1 of the quarter-size copy does not decode"), "{}", e);
+        fs::remove_dir_all(&dir).ok();
+    }
+
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("marsrover_ctx_{}_{}", std::process::id(), name));
         let _ = fs::remove_dir_all(&dir);
@@ -2527,7 +2872,7 @@ mod tests {
     fn the_overview_is_scaled_by_the_real_size_of_the_tile() {
         // four overview pixels for a tile 61 pixels wide: the last one covers only 13 of them
         let ov = Chunk { w: 4, h: 1, data: vec![10, 20, 30, 40] };
-        let tile = Some(TileMeta { w: 61, h: 16 });
+        let tile = Some(TileMeta { w: 61, h: 16, m4: false });
         // tile pixel 40 is the centre of overview pixel 2 (pixels 32..48)
         let v = overview_value(&ov, 40.0 / 61.0, 0.5, tile).unwrap();
         assert!((v - 30.0).abs() < 1e-3, "{}", v);

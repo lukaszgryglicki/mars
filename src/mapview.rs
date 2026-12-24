@@ -1204,8 +1204,11 @@ mod tests {
         assert_eq!(src.pick(Layer::Elevation, far.0, far.1, 100.0), Some(Src::Gen));
         assert_eq!(src.pick(Layer::Colour, far.0, far.1, 150.0), Some(Src::Near), "coarser than the ground model draws it");
         assert_eq!(src.pick(Layer::IrNight, far.0, far.1, 2.0), Some(Src::Near), "THEMIS is the finest infrared");
-        let far_away = (lon + 50_000.0 / (M_PER_DEG * (lat * DEG).cos()), lat);
-        assert_eq!(src.pick(Layer::Colour, far_away.0, far_away.1, 2.0), Some(Src::Near), "beyond the ground model's 200 m window");
+        // (the ground model draws the fine pixels as far as its fine windows go: 50 km away too)
+        let still = (lon + 50_000.0 / (M_PER_DEG * (lat * DEG).cos()), lat);
+        assert_eq!(src.pick(Layer::Colour, still.0, still.1, 2.0), Some(Src::Gen));
+        let far_away = (lon + (terrain.gen.region.near_fade().0 + 2_000.0) / (M_PER_DEG * (lat * DEG).cos()), lat);
+        assert_eq!(src.pick(Layer::Colour, far_away.0, far_away.1, 2.0), Some(Src::Near), "beyond the ground model's fine windows");
         // the fine detail of a map of 2 m pixels there, as it is drawn and as each coarser source would draw it
         let geom = Geom::for_extent(0.3, far.0, far.1, 200, 150);
         // the fine detail of a map of 2 m pixels there (each pixel less the mean of its neighbours), as it is drawn and

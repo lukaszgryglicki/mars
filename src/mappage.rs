@@ -1202,7 +1202,8 @@ mod tests {
         polar.extent_km = 12.0;
         let maps = [(Geom::local(137.44, -4.59, 12.0, MAP.w, MAP.h), 137.44, -4.59), (Geom::local(-20.0, 60.0, 200.0, MAP.w, MAP.h), -20.0, 60.0), (polar.geom(30.0, 86.0, MAP.w, MAP.h), 30.0, 86.0)];
         for (view, lon, lat) in maps {
-            let reach = cone_reach(&view);
+            // (a cone of some tens of kilometres: a longer one bends on a map of longitudes and latitudes far from the equator)
+            let reach = cone_reach(&view).min(80_000.0);
             for (bearing, fov) in [(60.0, 40.0), (350.0, 90.0), (180.0, 0.01), (0.0, 180.0), (270.0, 120.0)] {
                 let pts = cone(&view, lon, lat, bearing, fov, reach);
                 assert_eq!(pts[0], view.to_px(lon, lat), "the cone starts at the camera");

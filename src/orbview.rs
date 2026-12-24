@@ -1745,6 +1745,11 @@ mod tests {
             eprintln!("SKIP: no map of Phobos");
             return;
         }
+        // its other maps read before the pictures too (the radar and the lidar draw its relief): a map read in the background
+        // between two of the pictures would change the second
+        for band in [crate::bodies::Band::Nir, crate::bodies::Band::Uv, crate::bodies::Band::Elev] {
+            let _ = a.bodies.map_now(crate::bodies::Body::Phobos, band);
+        }
         let transit = crate::clock::unix_from_ymdhms(2026, 12, 24, 13, 9, 0.0);
         let (f, e, sky, g, _) = phobos_sky(a, Node::Mpo, transit);
         let rover = rover_craft(&f, &e, 128.953180509003, -2.844724474508, 0.0).expect("the rover on the side of Mars facing MPO");

@@ -769,10 +769,27 @@ impl MapState {
     }
 }
 
-/// Copies the part of a raster that shows `view` onto the canvas at (dx, dy), shifting by the centre difference.
-pub fn blit_view(c: &mut Canvas, dx: i32, dy: i32, view: &Geom, r: &Raster) {
+/// Copies the part of a raster that shows `view` onto the canvas at (dx, dy), shifting by the centre difference. The view
+/// fills `size` pixels of the layout: when it has more pixels (those of a scaled canvas) they are copied one for one.
+pub fn blit_view(c: &mut Canvas, dx: i32, dy: i32, size: (i32, i32), view: &Geom, r: &Raster) {
     let (cx, cy) = r.geom.to_px(view.lon_c, view.lat_c);
     let (ox, oy) = ((cx - view.w as f64 / 2.0).round() as i32, (cy - view.h as f64 / 2.0).round() as i32);
+    if (view.w, view.h) != size {
+        let bg = crate::gfx::unpack(crate::gfx::pal::BG);
+        let mut rgb: Vec<u8> = (0..view.w.max(0) as usize * view.h.max(0) as usize).flat_map(|_| bg).collect();
+        for y in 0..view.h {
+            let sy = y + oy;
+            for x in 0..view.w {
+                let sx = x + ox;
+                if (0..r.geom.h).contains(&sy) && (0..r.geom.w).contains(&sx) {
+                    let (i, o) = ((sy as usize * r.geom.w as usize + sx as usize) * 3, (y as usize * view.w as usize + x as usize) * 3);
+                    rgb[o..o + 3].copy_from_slice(&r.rgb[i..i + 3]);
+                }
+            }
+        }
+        c.blit_rgb_scaled(dx, dy, size.0, size.1, view.w as usize, view.h as usize, &rgb);
+        return;
+    }
     for y in 0..view.h {
         let sy = y + oy;
         if sy < 0 || sy >= r.geom.h {
@@ -1325,12 +1342,12 @@ mod tests {
         let r = Raster { geom, rgb, range: None };
         let view = Geom::local(10.0, 0.0, 1.0, 10, 8);
         let mut c = Canvas::new(40, 30);
-        blit_view(&mut c, 5, 3, &view, &r);
+        blit_view(&mut c, 5, 3, (view.w, view.h), &view, &r);
         assert_eq!(c.get(5 + 5, 3 + 4), crate::gfx::rgb(255, 0, 0));
         // moving the view centre east by 3 pixels moves the bright pixel 3 pixels left
         let shifted = Geom { lon_c: view.lon_c + 3.0 / (view.cos_c * view.ppd), ..view };
         let mut c2 = Canvas::new(40, 30);
-        blit_view(&mut c2, 5, 3, &shifted, &r);
+        blit_view(&mut c2, 5, 3, (shifted.w, shifted.h), &shifted, &r);
         assert_eq!(c2.get(5 + 2, 3 + 4), crate::gfx::rgb(255, 0, 0));
     }
 }

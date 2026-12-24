@@ -1157,7 +1157,7 @@ pub fn render(scene: &OrbitScene, cam: &OrbitCam, set: &Settings) -> Image {
                     let (r, v, b) = (compose(&layers[0], CamMode::Nir, k), compose(&layers[1], CamMode::Visible, k), compose(&layers[2], CamMode::Uv, k));
                     [tone(lum(r) * gain), tone(lum(v) * gain), tone(lum(b) * gain)]
                 }
-                m => finish(m, compose(main, m, k), gain, t_range, r_range, set.frame, i, j),
+                m => finish(m, compose(main, m, k), gain, t_range, r_range, (set.frame, set.speckle), i, j),
             };
             drow[i] = main[k].depth;
             let n = hash2f(i as i64, j as i64, 0xD17) - 0.5;
@@ -1166,7 +1166,7 @@ pub fn render(scene: &OrbitScene, cam: &OrbitCam, set: &Settings) -> Image {
             }
         }
     });
-    draw_crafts(&mut rgb, &depth, &proj, &scene.crafts);
+    draw_crafts(&mut rgb, &crate::render::craft_occluders(&depth, &proj, &resolved, &scene.crafts), &proj, &scene.crafts);
     let elevation = set.mode == CamMode::Elevation3d;
     let body_ranges = match lib {
         Some(l) if elevation => globe::elevation_scales(&resolved, &proj, l, &depth),
@@ -1177,7 +1177,7 @@ pub fn render(scene: &OrbitScene, cam: &OrbitCam, set: &Settings) -> Image {
 
 /// The colour of a value of a mode (`render::Frame::finish` for the orbiter's ranges).
 #[allow(clippy::too_many_arguments)]
-fn finish(mode: CamMode, v: [f32; 3], g: f32, t_range: (f32, f32), r_range: (f32, f32), frame: u32, i: usize, j: usize) -> [f32; 3] {
+fn finish(mode: CamMode, v: [f32; 3], g: f32, t_range: (f32, f32), r_range: (f32, f32), (frame, strength): (u32, f32), i: usize, j: usize) -> [f32; 3] {
     match mode {
         CamMode::Visible | CamMode::Multispectrum => [tone(v[0] * g), tone(v[1] * g), tone(v[2] * g)],
         CamMode::ThermalTriple | CamMode::Elevation3d | CamMode::Slope3d => [v[0].clamp(0.0, 1.0), v[1].clamp(0.0, 1.0), v[2].clamp(0.0, 1.0)],
@@ -1198,11 +1198,8 @@ fn finish(mode: CamMode, v: [f32; 3], g: f32, t_range: (f32, f32), r_range: (f32
             if v[2] < 0.0 {
                 return crate::render::radio_sky(v[1]);
             }
-            let mut sp = 0.0f32;
-            for look in 0..4u32 {
-                sp -= hash2f(i as i64, j as i64, frame.wrapping_mul(7) ^ (0x5EC1E + look)).max(1e-4).ln();
-            }
-            let db = 10.0 * (v[0].max(1e-4) * sp / 4.0).log10();
+            let sp = crate::render::speckle(strength, frame, i, j);
+            let db = 10.0 * (v[0].max(1e-4) * sp).log10();
             let y = ((db + 22.0) / 24.0).clamp(0.0, 1.0);
             [y, y * 0.78, y * 0.18]
         }
@@ -1430,7 +1427,7 @@ mod tests {
             thermal: &th,
             seed: 7,
         };
-        let img = render(&scene, &cam, &Settings { w: 640, h: 336, mode, gain: 1.0, frame: 1, max_range: 0.0, two_exposures });
+        let img = render(&scene, &cam, &Settings { w: 640, h: 336, mode, gain: 1.0, frame: 1, speckle: 1.0, max_range: 0.0, two_exposures });
         let t3 = std::time::Instant::now();
         eprintln!(
             "{} {} at {:.1} {:.1} {:.0} km: weather {:.0} ms, temperatures {:.0} ms, picture {:.0} ms; Ls {:.0}, below {:?}",
@@ -1620,7 +1617,7 @@ mod tests {
         let w = Weather::new(&a.astro, &Chaos::deterministic(), unix, Some(&r.overview)).unwrap();
         let th = ThermalTable::new(w.ls_deg, w.sun_au, w.mean_tau);
         let cam = OrbitCam { yaw: g.dir.x.atan2(g.dir.y), pitch: g.dir.z.asin(), fov: fov_deg * DEG, roll: 0.0 };
-        let set = Settings { w: 320, h: 168, mode, gain: 1.0, frame: 1, max_range: 0.0, two_exposures: false };
+        let set = Settings { w: 320, h: 168, mode, gain: 1.0, frame: 1, speckle: 1.0, max_range: 0.0, two_exposures: false };
         let shot = |bodies| {
             let scene = OrbitScene { fix: &f, enu: e, sky: &sky, stars: None, milky: None, bodies, crafts: Vec::new(), ground: Ground { overview: Some(&r.overview), regions: Vec::new(), terrain: None, gens: Vec::new() }, weather: &w, thermal: &th, seed: 7 };
             render(&scene, &cam, &set)
@@ -1696,6 +1693,43 @@ mod tests {
             let (with, without, disc, _) = at_phobos(&r, behind, mode);
             assert!(disc.iter().filter(|&&d| d).count() > 100);
             assert!(with.rgb == without.rgb && with.depth.iter().zip(&without.depth).all(|(a, b)| a.to_bits() == b.to_bits()), "{:?}: Phobos behind Mars is not seen", mode);
+        }
+    }
+
+    /// A vehicle behind Phobos is hidden by it: the rover 7838 km behind the moon as MPO sees it at the transit of
+    /// 2026-12-24 13:09 changes no pixel of a picture of one arc second that Phobos fills, in every camera; one in front of
+    /// Phobos is drawn over it.
+    #[test]
+    fn a_vehicle_behind_phobos_is_hidden_by_it_and_one_in_front_of_it_is_drawn() {
+        let Some(r) = real() else { return };
+        let a = &r.assets;
+        if a.bodies.map_now(crate::bodies::Body::Phobos, crate::bodies::Band::Vis).is_err() {
+            eprintln!("SKIP: no map of Phobos");
+            return;
+        }
+        let transit = crate::clock::unix_from_ymdhms(2026, 12, 24, 13, 9, 0.0);
+        let (f, e, sky, g, _) = phobos_sky(a, Node::Mpo, transit);
+        let rover = rover_craft(&f, &e, 128.953180509003, -2.844724474508, 0.0).expect("the rover on the side of Mars facing MPO");
+        assert!(rover.range_km > g.dist_km + 7000.0, "{} km to the rover, {} km to Phobos", rover.range_km, g.dist_km);
+        let w = Weather::new(&a.astro, &Chaos::deterministic(), transit, Some(&r.overview)).unwrap();
+        let th = ThermalTable::new(w.ls_deg, w.sun_au, w.mean_tau);
+        let cam = OrbitCam { yaw: rover.dir.x.atan2(rover.dir.y), pitch: rover.dir.z.asin(), fov: DEG / 3600.0, roll: 0.0 };
+        let near = Craft { range_km: 5000.0, ..rover };
+        for mode in [CamMode::Visible, CamMode::Thermal, CamMode::Radar, CamMode::Lidar, CamMode::Elevation3d] {
+            let set = Settings { w: 320, h: 168, mode, gain: 1.0, frame: 1, speckle: 1.0, max_range: 0.0, two_exposures: false };
+            let shot = |crafts: Vec<Craft>| {
+                let scene = OrbitScene { fix: &f, enu: e, sky: &sky, stars: None, milky: None, bodies: Some(&a.bodies), crafts, ground: Ground { overview: Some(&r.overview), regions: Vec::new(), terrain: None, gens: Vec::new() }, weather: &w, thermal: &th, seed: 7 };
+                render(&scene, &cam, &set)
+            };
+            let (none, behind, front) = (shot(Vec::new()), shot(vec![rover]), shot(vec![near]));
+            let proj = Projector::new(cam.yaw, cam.pitch, cam.fov, set.w, set.h);
+            let mut disc = vec![f32::INFINITY; set.w * set.h];
+            globe::mark_disc(&g, &mut disc, &proj);
+            assert!(disc.iter().all(|d| d.is_finite()), "{:?}: Phobos fills the picture", mode);
+            let changed = |img: &Image| (0..set.w * set.h).filter(|&k| img.rgb[3 * k..3 * k + 3] != none.rgb[3 * k..3 * k + 3]).count();
+            assert_eq!(changed(&behind), 0, "{:?}: the rover behind Phobos changes nothing", mode);
+            assert!(changed(&front) > 50, "{:?}: a vehicle in front of Phobos is drawn over it ({} pixels)", mode, changed(&front));
+            assert!(behind.depth.iter().zip(&none.depth).all(|(a, b)| a.to_bits() == b.to_bits()), "{:?}: the depth stays that of the ground", mode);
         }
     }
 

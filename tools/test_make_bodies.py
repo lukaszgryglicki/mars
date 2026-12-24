@@ -226,5 +226,44 @@ class FineCopies(unittest.TestCase):
                 self.assertTrue(np.abs(back - a).max() < 0.01, "%s reads back its heights" % name)
 
 
+@unittest.skipIf(MISSING, "the converter's dependencies are missing: %s" % MISSING)
+class GdalCheck(unittest.TestCase):
+    """The pictures still in their downloaded form are read with GDAL's tools: without them the converter says so and how to
+    get them before it makes anything; the pictures stored as JPEG XL sets need no GDAL."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.path = os.environ.get("PATH", "")
+        self.addCleanup(os.environ.__setitem__, "PATH", self.path)
+
+    def put(self, rel):
+        path = os.path.join(self.dir.name, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        open(path, "wb").close()
+
+    def test_without_gdal_a_downloaded_raster_stops_the_converter_with_what_to_install(self):
+        self.put("bodies/venus/akatsuki_lir_x.nc")
+        self.put("bodies/mars/x.jxl/index.json")
+        os.environ["PATH"] = self.dir.name  # no gdal_translate, no gdalinfo
+        problem = make_bodies.gdal_problem(self.dir.name, ["venus", "mars"])
+        self.assertIn("gdal_translate and gdalinfo not found", problem)
+        self.assertIn("bodies/venus/akatsuki_lir_x.nc", problem)
+        self.assertIn("apt install gdal-bin", problem)
+        self.assertIsNone(make_bodies.gdal_problem(self.dir.name, ["mars"]), "a JPEG XL set needs no GDAL")
+        self.assertIsNone(make_bodies.gdal_problem(self.dir.name, ["jupiter"]), "nor a body without pictures")
+
+    def test_a_gdal_without_netcdf_is_named_for_the_netcdf_files(self):
+        self.put("bodies/venus/akatsuki_lir_x.nc")
+        bin_dir = os.path.join(self.dir.name, "bin")
+        os.makedirs(bin_dir)
+        for tool, out in (("gdal_translate", ""), ("gdalinfo", "GTiff -raster- (rw+vs): GeoTIFF")):
+            with open(os.path.join(bin_dir, tool), "w") as f:
+                f.write("#!/bin/sh\necho '%s'\n" % out)
+            os.chmod(os.path.join(bin_dir, tool), 0o755)
+        os.environ["PATH"] = bin_dir
+        self.assertIn("no NetCDF driver", make_bodies.gdal_problem(self.dir.name, ["venus"]))
+
+
 if __name__ == "__main__":
     unittest.main()

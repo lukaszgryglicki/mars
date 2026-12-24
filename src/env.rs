@@ -444,7 +444,9 @@ fn dust_devil(site: &Site, unix: f64, sun_el: f64, tau: f32, ch: &Chaos) -> (f32
     let slot = (unix / 240.0).floor();
     let seed = (site.lon * 7.0 + site.lat * 13.0) as i64;
     let heat = (sun_el.sin().max(0.0)).powf(0.7) * (1.0 - (tau / 5.0).min(0.9) as f64);
-    let p = 0.18 * heat * ch.boost() as f64;
+    // the extreme mode: five times as many, twice as strong
+    let x = ch.extreme() as f64;
+    let p = (0.18 * heat * ch.boost() as f64 * (1.0 + 4.0 * x)).min(0.9);
     let key = slot as i64 + seed;
     let fs = ch.feature_seed(key, 4242);
     let h = |n: i64| hash2f(key, n, fs) as f64;
@@ -458,7 +460,8 @@ fn dust_devil(site: &Site, unix: f64, sun_el: f64, tau: f32, ch: &Chaos) -> (f32
         return (0.0, 0.0, false);
     }
     let shape = (x * std::f64::consts::PI).sin().powi(2);
-    ((1.0 + 3.0 * h(4)) as f32 * shape as f32, (4.0 + 12.0 * h(5)) as f32 * shape as f32, true)
+    let strong = 1.0 + ch.extreme();
+    ((1.0 + 3.0 * h(4)) as f32 * shape as f32 * strong, (4.0 + 12.0 * h(5)) as f32 * shape as f32 * strong, true)
 }
 
 /// Wind speed (m/s) and the direction it blows from (degrees).
@@ -676,16 +679,21 @@ pub struct HistoricSep {
 
 const H: f64 = 3600.0;
 
-/// The strongest solar particle events known at Mars. 2017 and 2024 are those Curiosity's RAD measured on the surface (the
-/// dose rate 2 to 3 times the cosmic rays for half a day in September 2017, the shock on 13 September at 02:50; 8.1 mGy at
-/// the surface after the X12 flare of 20 May 2024, the most since the landing); 2003 is the Halloween storm that ended
-/// Mars Odyssey's MARIE on 28 October, which no instrument measured on the surface: its levels there are an estimate.
+/// The strongest solar particle events known at Mars. 2017 and 2024 are those Curiosity's RAD measured on the surface, and
+/// their shapes follow its measurements: in September 2017 the dose rate rose from 19:50 on the 10th for some eight hours,
+/// stayed at 2 to 3 times that of the cosmic rays for some ten and declined until the shock of the 13th, 544 uGy of solar
+/// particles in all (Zeitlin et al. 2018); on 20 May 2024 the dose rate rose by 4900 % to 352 uGy/h, the most since the
+/// landing, and the event left 8.1 mGy (Posner et al. 2025, NASA). The peaks here are dose equivalents (the cosmic rays'
+/// 0.64 mSv a day for 0.21 mGy): the protons of an event weigh some 0.6 times as much per gray as the heavy ions of the
+/// cosmic rays, so the 49 times of the X12 flare in grays is 30 times in sieverts, and September 2017 is 1.2. 2003 is the
+/// Halloween storm that ended Mars Odyssey's MARIE on 28 October, which no instrument measured on the surface: its levels
+/// there are an estimate.
 pub const HISTORIC_SEPS: [HistoricSep; 5] = [
     HistoricSep { name: "HALLOWEEN STORMS OF 2003", onset: 1_067_191_200.0, rise_s: 2.0 * H, plateau_s: 4.0 * H, decay_s: 12.0 * H, peak: 2.0, forbush: None },
     HistoricSep { name: "HALLOWEEN STORMS OF 2003 (MARIE LOST)", onset: 1_067_342_400.0, rise_s: 1.0 * H, plateau_s: 8.0 * H, decay_s: 18.0 * H, peak: 14.0, forbush: Some((1_067_500_800.0, 0.25)) },
     HistoricSep { name: "HALLOWEEN STORMS OF 2003", onset: 1_067_461_200.0, rise_s: 1.0 * H, plateau_s: 4.0 * H, decay_s: 15.0 * H, peak: 5.0, forbush: None },
-    HistoricSep { name: "SOLAR STORM OF SEPTEMBER 2017", onset: 1_505_073_000.0, rise_s: 8.0 * H, plateau_s: 11.0 * H, decay_s: 12.0 * H, peak: 1.6, forbush: Some((1_505_271_000.0, 0.15)) },
-    HistoricSep { name: "X12 FLARE OF 20 MAY 2024", onset: 1_716_183_900.0, rise_s: 1.5 * H, plateau_s: 3.0 * H, decay_s: 10.0 * H, peak: 30.0, forbush: None },
+    HistoricSep { name: "SOLAR STORM OF SEPTEMBER 2017", onset: 1_505_073_000.0, rise_s: 8.0 * H, plateau_s: 11.0 * H, decay_s: 12.0 * H, peak: 1.2, forbush: Some((1_505_271_000.0, 0.15)) },
+    HistoricSep { name: "X12 FLARE OF 20 MAY 2024", onset: 1_716_183_900.0, rise_s: 1.5 * H, plateau_s: 3.0 * H, decay_s: 15.0 * H, peak: 30.0, forbush: None },
 ];
 
 impl HistoricSep {
@@ -736,6 +744,12 @@ impl Storm {
 /// The solar particle events at a time: those of the history at every level of randomness, and random ones as often as the
 /// activity of the Sun and the randomness of the game make them (`Chaos::sep_rate`).
 pub fn solar_storm(unix: f64, ch: &Chaos) -> Storm {
+    random_storms(historic_storm(unix), unix, ch, solar_activity(unix))
+}
+
+/// The solar particle events of the history at a time, which every game has whatever its randomness: what is known of a
+/// moment before the seed of its game is.
+pub fn historic_storm(unix: f64) -> Storm {
     let mut st = Storm::QUIET;
     let mut strongest = 0.0;
     for e in &HISTORIC_SEPS {
@@ -750,7 +764,10 @@ pub fn solar_storm(unix: f64, ch: &Chaos) -> Storm {
         }
         st.gcr *= e.forbush_at(unix);
     }
-    let act = solar_activity(unix);
+    st
+}
+
+fn random_storms(mut st: Storm, unix: f64, ch: &Chaos, act: f64) -> Storm {
     let day = (unix / 86_400.0).floor() as i64;
     for back in 0..3 {
         let d = day - back;
@@ -790,6 +807,8 @@ pub fn radiation_parts(site: &Site, pressure_pa: f64, unix: f64, ch: &Chaos) -> 
     let mut dose = GCR_USV_H * gcr_min_max * shield * storm.gcr;
     // slow random modulation (Forbush decreases, local weather)
     dose *= 1.0 + boost * (0.03 * ch.tnoise(61, unix, 43_200.0) as f64 + 0.01 * ch.tnoise(62, unix, 900.0) as f64);
+    // the extreme mode: the cosmic rays swing by a quarter within hours (shocks and the heliosphere in turmoil)
+    dose *= 1.0 + 0.25 * ch.extreme() as f64 * ch.tnoise(63, unix, 5400.0) as f64;
     let sep = GCR_USV_H * storm.mag * (1.0 + 0.1 * site.alt_m.max(0.0) / 5000.0);
     (dose, sep, storm.active)
 }
@@ -892,11 +911,18 @@ pub fn sample_env(site: &Site, sky: &SkyState, surf: &Surface, ch: &Chaos) -> En
         ice: slab.cover,
     });
     let t_ground = th.t_now as f64;
-    let air_k = th.t_mean as f64 + 0.62 * (th.t_lag as f64 - th.t_mean as f64) - lapse_k(site.alt_m);
+    let x = ch.extreme() as f64;
+    // the extreme mode: the air warms and cools by ten degrees and more within the hour, the ground by some degrees
+    let (air_swing, ground_swing) = if x > 0.0 {
+        (x * (9.0 * ch.tnoise(131, sky.unix, 1800.0) as f64 + 3.0 * ch.tnoise(132, sky.unix, 120.0) as f64), x * 6.0 * ch.tnoise(133, sky.unix, 2400.0) as f64)
+    } else {
+        (0.0, 0.0)
+    };
+    let t_ground = t_ground + ground_swing;
+    let air_k = th.t_mean as f64 + 0.62 * (th.t_lag as f64 - th.t_mean as f64) - lapse_k(site.alt_m) + air_swing;
     let air_k = air_k.max(frost_point_k(p as f64) - 2.0);
     // the thaw: gas leaving the sunlit ice blows the air outwards, and now and then bursts through it as a jet of gas and dust
     let latent = th.latent as f64;
-    let x = ch.extreme() as f64;
     // the extreme mode: the gas leaving the ice blows up to three times as hard
     let thaw = polar::thaw_wind_ms(latent, slab.cover) * (1.0 + 2.0 * x);
     let jet = polar::outburst(site, sky.unix, slab.cover, latent, ch);
@@ -921,6 +947,8 @@ pub fn sample_env(site: &Site, sky: &SkyState, surf: &Surface, ch: &Chaos) -> En
     let uv_t = (-0.8 * cloud_tau).exp() as f32;
     let (uv, uvbc) = (uv * uv_t, uvbc * uv_t);
     let x_h2o = (60.0 + 220.0 * (0.5 + 0.5 * ((sky.ls_deg - 120.0) * DEG).cos()) * (0.4 + 0.6 * (site.lat.abs() / 90.0).powf(0.5))) * (1.0 / (1.0 + tau as f64 * 0.2));
+    // the extreme mode: moist and dry air come and go within hours
+    let x_h2o = (x_h2o * (1.0 + 1.2 * x * ch.tnoise(134, sky.unix, 3600.0) as f64)).max(5.0);
     let e_i = ice_vapour_pressure(air_k);
     let rh = (100.0 * x_h2o * 1e-6 * p as f64 / e_i).clamp(0.0, 100.0);
     let pressure = (p - dp + jet_dp as f32).max(1.0);
@@ -1260,6 +1288,21 @@ mod tests {
     /// in a season that has none, solar particle events are many times as frequent and stronger, and planet-wide dust storms
     /// come in years that history did not have them (above level 1 already, now and then).
     #[test]
+    fn the_historic_solar_particle_events_leave_the_doses_curiosity_measured() {
+        // the protons of an event weigh some 0.6 times as much per gray as the heavy ions of the cosmic rays
+        let q_sep = 0.61 * GCR_USV_H / 8.75;
+        let absorbed_ugy = |name: &str| {
+            let e = HISTORIC_SEPS.iter().find(|e| e.name.contains(name)).unwrap();
+            let step = 60.0;
+            (0..10 * 24 * 60).map(|i| e.mag_at(e.onset + i as f64 * step) * GCR_USV_H * step / 3600.0).sum::<f64>() / q_sep
+        };
+        let x12 = absorbed_ugy("X12");
+        assert!((x12 / 8100.0 - 1.0).abs() < 0.15, "the X12 flare left {:.0} uGy, RAD measured 8.1 mGy", x12);
+        let sep2017 = absorbed_ugy("SEPTEMBER 2017");
+        assert!((369.0..=544.0).contains(&sep2017), "September 2017 left {:.0} uGy, RAD measured 369 to 544", sep2017);
+    }
+
+    #[test]
     fn the_extreme_mode_at_level_2_makes_a_wild_mars_and_up_to_1_95_mars_is_as_it_was() {
         let site = Site { lon: 137.4, lat: -4.6, alt_m: -4400.0 };
         let series = |level: f32| -> Vec<Env> { (0..600).map(|i| sample_env(&site, &SkyState { unix: 1.6e9 + i as f64 * 300.0, ..sky(13.0, 250.0, -4.6) }, &Surface::default(), &Chaos::new(level, 3))).collect() };
@@ -1276,6 +1319,20 @@ mod tests {
         assert!(cover(&wild) > 0.15 && cover(&calm) < 0.02, "clouds in the dusty season: {} against {}", cover(&wild), cover(&calm));
         let swing = |v: &[Env]| v.iter().map(|e| e.tau).fold(0.0f32, f32::max) / v.iter().map(|e| e.tau).fold(f32::MAX, f32::min);
         assert!(swing(&wild) > 2.0 && swing(&calm) < 1.5, "walls of dust that come and go: {} against {}", swing(&wild), swing(&calm));
+        // the air warms and cools by ten degrees within half an hour, the ground by some degrees
+        let half_hour = |v: &[Env], f: fn(&Env) -> f32| v.windows(7).map(|w| (f(&w[6]) - f(&w[0])).abs()).fold(0.0f32, f32::max);
+        let (air, ground) = (|e: &Env| e.air_temp_c, |e: &Env| e.ground_temp_c);
+        assert!(half_hour(&wild, air) > 8.0 && half_hour(&calm, air) < 2.0, "the air in half an hour: {} K against {} K", half_hour(&wild, air), half_hour(&calm, air));
+        assert!(half_hour(&wild, ground) > 4.0 && half_hour(&calm, ground) < 3.0, "the ground in half an hour: {} K against {} K", half_hour(&wild, ground), half_hour(&calm, ground));
+        let ratio = |v: &[Env], f: fn(&Env) -> f32| v.iter().map(f).fold(0.0f32, f32::max) / v.iter().map(f).fold(f32::MAX, f32::min).max(1e-6);
+        let water = |e: &Env| e.comp.h2o;
+        assert!(ratio(&wild, water) > 3.0 && ratio(&calm, water) < 1.2, "the water vapour from its least to its most: {} against {}", ratio(&wild, water), ratio(&calm, water));
+        let devils = |v: &[Env]| v.iter().filter(|e| e.dust_devil).count();
+        assert!(devils(&wild) > 3 * devils(&calm).max(1), "dust devils: {} against {}", devils(&wild), devils(&calm));
+        let quiet_dose = |v: &[Env]| -> Vec<Env> { v.iter().filter(|e| !e.sep_event).cloned().collect() };
+        let dose = |e: &Env| e.dose_usv_h;
+        let (qw, qc) = (quiet_dose(&wild), quiet_dose(&calm));
+        assert!(qw.len() > 100 && ratio(&qw, dose) > 1.3 && ratio(&qc, dose) < 1.12, "the cosmic rays from least to most: {} against {}", ratio(&qw, dose), ratio(&qc, dose));
         // the spring thaw of the northern cap blows three times as hard
         let thaw = |level: f32| sample_env(&Site { lon: 0.0, lat: 85.0, alt_m: -3000.0 }, &sky(12.0, 45.0, 85.0), &Surface::default(), &Chaos::new(level, 3)).thaw_wind_ms;
         assert!(thaw(1.95) > 1.0 && (thaw(2.0) / thaw(1.95) - 3.0).abs() < 0.01, "{} m/s against {} m/s", thaw(2.0), thaw(1.95));

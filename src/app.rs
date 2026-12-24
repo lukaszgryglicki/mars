@@ -436,7 +436,14 @@ impl App {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        write_png(path, W, H, 3, &self.canvas.to_rgb()).map_err(|e| format!("cannot write {}: {}", path.display(), e))
+        write_png(path, self.canvas.pw, self.canvas.ph, 3, &self.canvas.to_rgb()).map_err(|e| format!("cannot write {}: {}", path.display(), e))
+    }
+
+    /// Draws from now on at `scale` pixels for a pixel of the 800x600 layout (`gfx::Canvas::set_scale`): those that the
+    /// window has for it.
+    pub fn set_view_scale(&mut self, scale: f32) {
+        self.canvas.set_scale(scale);
+        self.prefs.view_scale = self.canvas.scale();
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -1021,12 +1028,13 @@ impl App {
     }
 
     fn refresh_preview(&mut self) {
-        let key = format!("{}|{}|{}", self.setup.lon.text, self.setup.lat.text, self.setup.date.text);
+        let key = format!("{}|{}|{}|{}|{}", self.setup.lon.text, self.setup.lat.text, self.setup.date.text, self.setup.level.text, self.setup.seed.text);
         if self.preview.as_ref().is_some_and(|(k, _, _)| *k == key) {
             return;
         }
         let concrete = self.setup.concrete();
-        let preview = concrete.and_then(|(lon, lat, t)| setup::preview(&self.assets.astro, lon, lat, t));
+        let chaos = self.setup.known_chaos();
+        let preview = concrete.and_then(|(lon, lat, t)| setup::preview(&self.assets.astro, lon, lat, t, chaos.as_ref()));
         let tile = setup::parse_lon(&self.setup.lon.text).zip(setup::parse_lat(&self.setup.lat.text)).and_then(|(lon, lat)| crate::ctx::TileId::containing(lon, lat)).map(|t| (t, self.assets.geo.ctx.is_ready(t)));
         self.preview = Some((key, preview, tile));
     }

@@ -118,11 +118,16 @@ fn draw_seg(c: &mut Canvas, a: (f64, f64), b: (f64, f64), col: Color, r: Rect, h
 /// The map geometry for the current state (centred on the vehicle on show, the rover or the place under an orbiter, unless the
 /// operator panned away).
 pub fn view_geom(g: &mut Game) -> Geom {
+    view_geom_px(g, MAP.w, MAP.h)
+}
+
+/// The map geometry for the current state at `w` x `h` pixels (those of the canvas on a scaled one).
+fn view_geom_px(g: &mut Game, w: i32, h: i32) -> Geom {
     let (lon, lat) = match g.map.centre {
         Some(c) => c,
         None => g.vehicle_place(),
     };
-    g.map.geom(lon, lat, MAP.w, MAP.h)
+    g.map.geom(lon, lat, w, h)
 }
 
 pub fn map(d: &mut Draw, g: &mut Game) {
@@ -134,10 +139,13 @@ pub fn map(d: &mut Draw, g: &mut Game) {
         g.assets.start_overview();
     }
     let pose = g.sim.view_pose();
-    let src = Sources { terrain: &g.terrain, overview: ov.as_deref() };
     {
-        let raster = g.map.raster(view, &src);
-        blit_view(d.c, MAP.x, MAP.y, &view, raster);
+        // the map is made at the pixels that the canvas has for it (`Canvas::set_scale`), not made small and scaled up
+        let (pw, ph) = (d.c.sx(MAP.right()) - d.c.sx(MAP.x), d.c.sy(MAP.bottom()) - d.c.sy(MAP.y));
+        let fine = if (pw, ph) == (MAP.w, MAP.h) { view } else { view_geom_px(g, pw, ph) };
+        let src = Sources { terrain: &g.terrain, overview: ov.as_deref() };
+        let raster = g.map.raster(fine, &src);
+        blit_view(d.c, MAP.x, MAP.y, (MAP.w, MAP.h), &fine, raster);
     }
     let c = &mut *d.c;
     c.set_clip(MAP.x, MAP.y, MAP.w, MAP.h);

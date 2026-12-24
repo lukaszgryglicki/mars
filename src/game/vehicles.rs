@@ -222,17 +222,17 @@ impl Game {
 
     /// The moment of the vehicle that the operator sees now, and whether its data come in live. An orbiter's moment is one
     /// light time of its own way ago; while it has no way to Earth its data stay on board and the console holds the last
-    /// moment that came.
+    /// moment that came. An orbiter nothing of which has reached Earth yet (a game begun in a solar conjunction) has no
+    /// moment to show, also once its way is open again and its first data are on their way.
     pub fn view(&self) -> (f64, bool) {
         match self.vehicle {
             Node::Rover => (self.sim.view_time(), true),
             n => {
                 let live = self.sim.view_time_of(n);
-                let up = self.sim.orbiter(n).is_some_and(|o| o.link.up());
                 match self.sim.history_of(n).last() {
                     Some(s) if live - s.t > LIVE_GAP_S => (s.t, false),
-                    None if !up => (live, false),
-                    _ => (live, true),
+                    Some(_) => (live, true),
+                    None => (live, false),
                 }
             }
         }
@@ -381,7 +381,7 @@ impl Game {
             seed: self.orbit_seed(),
         };
         let cam = OrbitCam { yaw: self.cam.az * DEG, pitch: self.cam.el * DEG, fov: self.cam.fov * DEG, roll: self.cam.roll * DEG };
-        let set = Settings { w, h, mode: self.cam.mode, gain: 1.0, frame: self.frame.wrapping_add(1), max_range: 0.0, two_exposures: self.cam.two_exposures };
+        let set = Settings { w, h, mode: self.cam.mode, gain: 1.0, frame: self.frame.wrapping_add(1), speckle: crate::radio::noise(prefs.radio), max_range: 0.0, two_exposures: self.cam.two_exposures };
         let t0 = std::time::Instant::now();
         let img = orbview::render(&scene, &cam, &set);
         let ms = t0.elapsed().as_secs_f32() * 1000.0;

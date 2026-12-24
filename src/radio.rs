@@ -97,11 +97,19 @@ pub fn quality(level: f32, link: f32, chaos: &Chaos, t: f64) -> f32 {
         return 1.0;
     }
     let wild = wildness(chaos);
-    // below 1 only a part of what is wrong with the link remains; above 1 less and less of its quality
-    let base = if level < 1.0 { 1.0 - (1.0 - link) * level } else { link * (1.0 - 0.82 * (level - 1.0).powf(1.3)) };
+    // below 1 only a part of what is wrong with the link remains, the less the nearer 0 (a quarter at 0.5); above 1 less and
+    // less of its quality
+    let base = if level < 1.0 { 1.0 - (1.0 - link) * level * level } else { link * (1.0 - 0.82 * (level - 1.0).powf(1.3)) };
     let swing = SWING * level.powf(2.5) * wild;
     let q = base * (1.0 + swing * wobble(chaos, t)) * (1.0 - 0.92 * fade(level, wild, chaos, t));
     q.clamp(0.0, 1.0)
+}
+
+/// How much of the noise of a real camera and a real link the pictures get at a level: none at 0 (no grain, no hum, no
+/// speckle of the radar and no hits of solar particles, whatever happens), a quarter at 0.5, all of it from 1 up (where
+/// the worse quality of the link adds the rest).
+pub fn noise(level: f32) -> f32 {
+    clamp_level(level).min(1.0).powi(2)
 }
 
 /// Whether the picture is held at this moment, the way a link that loses frames holds the last one: never at levels up to 1,
@@ -142,6 +150,16 @@ mod tests {
             assert!(series(0.0, 0.0, &chaos).iter().all(|q| *q == 0.0), "no link, nothing to get");
             assert!((0..2400).all(|k| !held(0.0, 0.0, &chaos, k as f64 * 0.25)));
         }
+    }
+
+    /// Between 0 and 1 the picture gets much better as the level goes down: a quarter of what is wrong with the link at 0.5,
+    /// a hundredth at 0.1, and a quarter of the noise of the camera too (`noise`).
+    #[test]
+    fn below_level_one_the_link_is_much_better_the_nearer_the_level_is_to_0() {
+        let chaos = Chaos::new(1.0, 7);
+        let bad = |level: f32| 1.0 - mean(&series(level, 0.6, &chaos));
+        assert!((bad(0.5) - 0.25 * 0.4).abs() < 0.01 && (bad(0.1) - 0.01 * 0.4).abs() < 0.002, "{} {}", bad(0.5), bad(0.1));
+        assert_eq!((noise(0.0), noise(0.5), noise(1.0), noise(2.0), noise(f32::NAN)), (0.0, 0.25, 1.0, 1.0, 1.0));
     }
 
     #[test]

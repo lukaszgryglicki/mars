@@ -5,21 +5,25 @@ use crate::units::Units;
 use crate::util::trim_num;
 use std::path::Path;
 
-pub const TV_NAMES: [&str; 4] = ["off", "light", "normal", "heavy"];
+pub const TV_NAMES: [&str; 5] = ["off", "very light", "light", "normal", "heavy"];
+/// The Old-TV effect of a new preferences file.
+pub const TV_DEFAULT: u8 = 3;
 pub const QUALITY_NAMES: [&str; 4] = ["auto", "low", "medium", "high"];
 /// Window sizes to choose from. The picture is 800x600, which is what a new window has (`DEFAULT_SIZE`): a smaller window
 /// scales it down, the largest one (and full screen or a dragged window edge) scales it up.
-pub const WINDOW_SIZES: [(u32, u32); 5] = [(400, 300), (512, 384), (640, 480), (800, 600), (1024, 768)];
+pub const WINDOW_SIZES: [(u32, u32); 7] = [(400, 300), (512, 384), (640, 480), (800, 600), (1024, 768), (1600, 1200), (2048, 1536)];
 /// Index of the 800x600 window in `WINDOW_SIZES`.
 pub const DEFAULT_SIZE: u8 = 3;
 
 #[derive(Clone, Debug)]
 pub struct Prefs {
     pub units: Units,
-    /// Old-TV effect: 0 off, 1 light, 2 normal, 3 heavy.
+    /// Old-TV effect, an index into `TV_NAMES`: 0 off, 1 very light, 2 light, 3 normal, 4 heavy. The file keeps its name
+    /// (`tv=very light`); an older file has the number of the four levels it knew (0 off, 1 light, 2 normal, 3 heavy).
     pub tv: u8,
     pub scanlines: bool,
-    /// Camera picture size: 0 chosen from the frame rate, 1 low, 2 medium, 3 high.
+    /// Camera picture size: 0 chosen from the frame rate, else the place in `game::RESOLUTIONS` plus one (1 low, 2 medium,
+    /// 3 high, then 800x420 up to 2048x1075).
     pub quality: u8,
     pub volume: f32,
     pub muted: bool,
@@ -29,6 +33,9 @@ pub struct Prefs {
     pub size: u8,
     /// Full screen. For this run only, never saved: a game always opens in a window unless `--fullscreen` says otherwise.
     pub fullscreen: bool,
+    /// How many pixels of the window a pixel of the 800x600 layout has now (`gfx::Canvas::scale`, 1 in a window that is
+    /// not larger than 800x600): the automatic camera resolution grows up to the pixels of the picture. Never saved.
+    pub view_scale: f32,
     /// Randomness of new games, 0 (deterministic) .. 2.
     pub level: f32,
     /// The climb ability of the rover in new games: the steepest slope on loose sand, degrees (`rover::Limits`).
@@ -69,7 +76,7 @@ impl Default for Prefs {
     fn default() -> Self {
         Prefs {
             units: Units::new(),
-            tv: 2,
+            tv: TV_DEFAULT,
             scanlines: true,
             quality: 0,
             volume: 0.7,
@@ -77,6 +84,7 @@ impl Default for Prefs {
             no_sound: false,
             size: DEFAULT_SIZE,
             fullscreen: false,
+            view_scale: 1.0,
             level: crate::chaos::DEFAULT_LEVEL,
             slope: crate::rover::SLOPE_DEFAULT_DEG,
             mast: 0.0,
@@ -88,12 +96,21 @@ impl Default for Prefs {
     }
 }
 
+/// The Old-TV level of a line of the preferences file: its name, or the number of an older file (0 off, 1 light, 2 normal,
+/// 3 heavy, and more is heavy).
+fn tv_level(v: &str) -> Option<u8> {
+    if let Some(i) = TV_NAMES.iter().position(|n| *n == v.trim()) {
+        return Some(i as u8);
+    }
+    v.trim().parse::<u8>().ok().map(|n| [0, 2, 3, 4][n.min(3) as usize])
+}
+
 impl Prefs {
     pub fn to_text(&self) -> String {
         format!(
             "{}tv={}\nscanlines={}\nquality={}\nvolume={:.3}\nmuted={}\nsize={}\nlevel={}\nslope={}\nmast={}\nradio={}\nchartlog={:x}\nsharevehicles={}\n",
             self.units.to_text(),
-            self.tv,
+            TV_NAMES[self.tv.min(TV_NAMES.len() as u8 - 1) as usize],
             self.scanlines,
             self.quality,
             self.volume,
@@ -115,9 +132,9 @@ impl Prefs {
             let Some((k, v)) = line.split_once('=') else { continue };
             let v = v.trim();
             match k.trim() {
-                "tv" => p.tv = v.parse::<u8>().map_or(p.tv, |n| n.min(3)),
+                "tv" => p.tv = tv_level(v).unwrap_or(p.tv),
                 "scanlines" => p.scanlines = v.parse().unwrap_or(p.scanlines),
-                "quality" => p.quality = v.parse::<u8>().map_or(p.quality, |n| n.min(3)),
+                "quality" => p.quality = v.parse::<u8>().map_or(p.quality, |n| n.min(crate::game::RESOLUTIONS.len() as u8)),
                 "volume" => p.volume = v.parse::<f32>().map_or(p.volume, |n| n.clamp(0.0, 1.0)),
                 "muted" => p.muted = v.parse().unwrap_or(p.muted),
                 "size" => p.size = v.parse::<u8>().map_or(p.size, |n| n.min(WINDOW_SIZES.len() as u8 - 1)),
@@ -147,9 +164,21 @@ impl Prefs {
         let bad = (1.0 - link_quality).clamp(0.0, 1.0);
         match self.tv {
             0 => None,
-            1 => Some(1.0 - bad * 0.5),
-            2 => Some(1.0 - bad),
+            1 => Some(1.0 - bad * 0.25),
+            2 => Some(1.0 - bad * 0.5),
+            3 => Some(1.0 - bad),
             _ => Some((1.0 - bad * 1.35 - 0.04).clamp(0.0, 1.0)),
+        }
+    }
+
+    /// How much of the grain and the hum of even a clean link the Old-TV setting draws (`fx::Tv::noise`, times the share
+    /// that the radio level leaves): less at the very light and light levels.
+    pub fn tv_floor(&self) -> f32 {
+        match self.tv {
+            0 => 0.0,
+            1 => 0.35,
+            2 => 0.7,
+            _ => 1.0,
         }
     }
 
@@ -228,7 +257,7 @@ mod tests {
         }
 
         let g = Prefs::from_text("tv=9\nvolume=abc\nlevel=99\nnonsense\nscanlines=maybe\nquality=-1\nsize=9\nradio=0\nparams_edit=true\n");
-        assert_eq!((g.tv, g.quality), (3, Prefs::default().quality));
+        assert_eq!((g.tv, g.quality), (4, Prefs::default().quality), "a number beyond the old levels is the heaviest");
         assert_eq!(g.size as usize, WINDOW_SIZES.len() - 1, "a size beyond the list is the largest");
         assert_eq!(Prefs::from_text("size=-1\n").size, DEFAULT_SIZE);
         assert_eq!(g.volume, Prefs::default().volume);
@@ -241,13 +270,14 @@ mod tests {
     #[test]
     fn a_new_window_has_the_size_of_the_picture_and_the_sound_text_tells_why_it_is_silent() {
         assert_eq!((WINDOW_SIZES[DEFAULT_SIZE as usize].0 as usize, WINDOW_SIZES[DEFAULT_SIZE as usize].1 as usize), (crate::gfx::W, crate::gfx::H), "a new window shows the picture as it is");
-        assert_eq!(WINDOW_SIZES.iter().copied().max(), Some((1024, 768)), "the largest window");
-        assert_eq!(WINDOW_SIZES.last(), Some(&(1024, 768)), "the sizes are listed from the smallest to the largest");
+        assert_eq!(WINDOW_SIZES.iter().copied().max(), Some((2048, 1536)), "the largest window");
+        assert_eq!(WINDOW_SIZES.last(), Some(&(2048, 1536)), "the sizes are listed from the smallest to the largest");
         assert!(WINDOW_SIZES.iter().all(|&(w, h)| w * 3 == h * 4), "every size keeps the 4:3 of the picture");
         assert!(WINDOW_SIZES.windows(2).all(|p| p[0].0 < p[1].0));
         // a remembered 800x600 stays what it was when sizes are added after it
         assert_eq!(Prefs::from_text("size=3\n").window_size(), (800, 600));
         assert_eq!(Prefs::from_text("size=4\n").window_size(), (1024, 768));
+        assert_eq!((Prefs::from_text("size=5\n").window_size(), Prefs::from_text("size=6\n").window_size()), ((1600, 1200), (2048, 1536)));
         let mut p = Prefs::default();
         assert_eq!(p.sound_text(), "on");
         p.muted = true;
@@ -357,12 +387,38 @@ mod tests {
     fn the_tv_effect_follows_the_link() {
         let mut p = Prefs { tv: 0, ..Prefs::default() };
         assert_eq!(p.picture_quality(0.3), None);
-        p.tv = 2;
-        assert!((p.picture_quality(0.3).unwrap() - 0.3).abs() < 1e-6);
-        p.tv = 1;
-        assert!(p.picture_quality(0.3).unwrap() > 0.6);
         p.tv = 3;
+        assert!((p.picture_quality(0.3).unwrap() - 0.3).abs() < 1e-6);
+        p.tv = 2;
+        assert!(p.picture_quality(0.3).unwrap() > 0.6);
+        p.tv = 4;
         assert!(p.picture_quality(0.3).unwrap() < 0.3);
         assert!(p.picture_quality(1.0).unwrap() > 0.95);
+    }
+
+    /// The very light level lies between off and light: a quarter of what the link spoils and a third of the grain of a
+    /// clean link; every level is ever stronger.
+    #[test]
+    fn the_very_light_tv_effect_lies_between_off_and_light() {
+        let q = |tv: u8| Prefs { tv, ..Prefs::default() }.picture_quality(0.3).unwrap_or(1.0);
+        let f = |tv: u8| Prefs { tv, ..Prefs::default() }.tv_floor();
+        assert!((q(1) - 0.825).abs() < 1e-6, "{}", q(1));
+        assert!(q(0) > q(1) && q(1) > q(2) && q(2) > q(3) && q(3) > q(4), "{} {} {} {} {}", q(0), q(1), q(2), q(3), q(4));
+        assert!(f(0) < f(1) && f(1) < f(2) && f(2) < f(3) && f(3) == f(4));
+        assert_eq!(TV_NAMES[1], "very light");
+    }
+
+    /// The file keeps the name of the level, and a file of an older game keeps the meaning of its number (it knew four
+    /// levels: off, light, normal and heavy).
+    #[test]
+    fn the_tv_level_is_saved_by_its_name_and_an_older_file_keeps_its_meaning() {
+        for tv in 0..TV_NAMES.len() as u8 {
+            let p = Prefs { tv, ..Prefs::default() };
+            assert!(p.to_text().contains(&format!("tv={}\n", TV_NAMES[tv as usize])));
+            assert_eq!(Prefs::from_text(&p.to_text()).tv, tv);
+        }
+        let old = |n: &str| Prefs::from_text(&format!("tv={}\n", n)).tv;
+        assert_eq!([old("0"), old("1"), old("2"), old("3"), old("7")], [0, 2, 3, 4, 4]);
+        assert_eq!((old("loud"), old(""), Prefs::default().tv, TV_NAMES[TV_DEFAULT as usize]), (TV_DEFAULT, TV_DEFAULT, TV_DEFAULT, "normal"));
     }
 }

@@ -213,7 +213,7 @@ fn run(sdl: &sdl2::Sdl, video: &sdl2::VideoSubsystem, app: &mut App, opts: &Opti
         app.prefs.size = s.min(WINDOW_SIZES.len() as u8 - 1);
     }
     if let Some(q) = opts.quality {
-        app.prefs.quality = q.min(3);
+        app.prefs.quality = q.min(crate::game::RESOLUTIONS.len() as u8);
     }
     if let Some(r) = opts.radio {
         app.prefs.radio = crate::radio::clamp_level(r);
@@ -318,15 +318,30 @@ fn run(sdl: &sdl2::Sdl, video: &sdl2::VideoSubsystem, app: &mut App, opts: &Opti
         let now = Instant::now();
         let dt = now.duration_since(last).as_secs_f64().min(10.0);
         last = now;
+        // the canvas has as many pixels as the window has for it: nothing is drawn small and then scaled up
+        let max_side = match &output {
+            Output::Gl { gl, .. } => gl.max_side(),
+            Output::Surface => SURFACE_MAX_SIDE,
+        };
+        app.set_view_scale(Gl::view_scale(W, H, win_w as i32, win_h as i32, max_side));
         app.update(dt);
         app.draw();
+        let (pw, ph) = (app.canvas.pw, app.canvas.ph);
         match &mut output {
             Output::Gl { gl, .. } => {
-                gl.present(app.canvas.bytes(), W, H, win_w as i32, win_h as i32);
+                gl.present(app.canvas.bytes(), pw, ph, win_w as i32, win_h as i32);
                 window.gl_swap_window();
             }
             Output::Surface => {
-                surf.with_lock_mut(|px| px.copy_from_slice(app.canvas.bytes()));
+                if surf.size() != (pw as u32, ph as u32) {
+                    surf = Surface::new(pw as u32, ph as u32, PixelFormatEnum::ABGR8888)?;
+                }
+                let (pitch, bytes) = (surf.pitch() as usize, app.canvas.bytes());
+                surf.with_lock_mut(|px| {
+                    for y in 0..ph {
+                        px[y * pitch..y * pitch + pw * 4].copy_from_slice(&bytes[y * pw * 4..(y + 1) * pw * 4]);
+                    }
+                });
                 let mut ws = window.surface(&pump)?;
                 let (sw, sh) = ws.size();
                 if let Some((x, y, w, h)) = Gl::letterbox(W, H, sw as i32, sh as i32) {
@@ -352,6 +367,9 @@ fn run(sdl: &sdl2::Sdl, video: &sdl2::VideoSubsystem, app: &mut App, opts: &Opti
     }
     Ok(())
 }
+
+/// The largest side of the canvas copied to a window without OpenGL.
+const SURFACE_MAX_SIDE: usize = 4096;
 
 /// Keys that act again while they are held down.
 fn repeats_when_held(k: Key) -> bool {

@@ -106,6 +106,7 @@ impl Game {
     pub(super) fn take_target(&mut self, t: Target) {
         self.target = Some(t);
         self.follow = true;
+        self.cam.forward = None;
         self.aimed = None;
         self.dark = false;
         if let Target::Body(name) = t {

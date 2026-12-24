@@ -148,8 +148,10 @@ pub struct When {
 }
 
 /// The dates of the start screen. Landings are the touchdown on the rover's clock to within a few minutes; the rest
-/// is the geometry of the ephemeris and the storms of the environment model (both are checked by tests).
-pub const WHENS: [When; 30] = [
+/// is the geometry of the ephemeris and the storms of the environment model (both are checked by tests). The moments of
+/// the relay orbiters are five minutes before their event as the operator sees it (one light time after it happens),
+/// to have time to get ready: O looks through an orbiter, K finds the other vehicles.
+pub const WHENS: [When; 37] = [
     When { name: "Viking 1 lands", utc: "1976-07-20 11:53:06", place: Some("Chryse Planitia"), note: "the first lander that sent pictures from the ground" },
     When { name: "Viking 2 lands", utc: "1976-09-03 22:37:50", place: Some("Viking 2"), note: "Utopia Planitia, where frost later covered the stones" },
     When { name: "Pathfinder lands", utc: "1997-07-04 16:56:55", place: Some("Pathfinder"), note: "airbags, and the first rover, Sojourner" },
@@ -180,6 +182,13 @@ pub const WHENS: [When; 30] = [
     When { name: "Ls 180, northern autumn", utc: "2025-11-29 12:07:00", place: None, note: "autumn equinox: the dusty season is about to start" },
     When { name: "Ls 251, perihelion", utc: "2026-03-26 03:23:00", place: None, note: "closest to the Sun: the season of the dust storms" },
     When { name: "Ls 270, southern summer", utc: "2026-04-25 03:50:00", place: None, note: "southern summer solstice: the Sun never sets at the south pole" },
+    When { name: "MPO closest to Mars", utc: "2026-02-01 16:53:36", place: None, note: "3350 km over Tharsis in full sun, 5 minutes after the start (O looks through MPO)" },
+    When { name: "MPO farthest from Mars", utc: "2026-10-27 20:35:37", place: None, note: "23 580 km up over Valles Marineris: the whole lit disc, 5 minutes after the start (O)" },
+    When { name: "MPO over the north cap", utc: "2026-11-17 07:15:58", place: Some("Phoenix"), note: "63.4 N, the farthest north it flies, over the spring frost, the pole in view, in 5 minutes (O)" },
+    When { name: "MPO over the south cap", utc: "2025-12-20 13:25:11", place: Some("Mars Polar Lander"), note: "63.4 S, the farthest south it flies, over the spring frost, the pole in view, in 5 minutes (O)" },
+    When { name: "LMO over Pavonis Mons", utc: "2026-06-01 19:17:53", place: Some("Pavonis Mons"), note: "the equatorial relay 393 km right above the summit, in the sun, in 5 minutes (K finds it)" },
+    When { name: "LMO over Meridiani Planum", utc: "2026-06-01 11:23:02", place: Some("Meridiani Planum"), note: "over Opportunity's plains (115 km off its track), in the sun, in 5 minutes (K finds it)" },
+    When { name: "LMO and MPO closest", utc: "2026-06-30 23:29:18", place: None, note: "2957 km apart over the equator in 5 minutes: each sees the other close up (K)" },
 ];
 
 pub const F_LON: usize = 0;
@@ -413,7 +422,7 @@ impl Setup {
             return;
         };
         let from = (now - 120.0 * 86_400.0).max(MIN_UNIX);
-        let t = best_moment_before(astro, lon, lat, now).unwrap_or(from);
+        let t = best_moment_before(astro, lon, lat, now, self.known_chaos().as_ref()).unwrap_or(from);
         self.date.set(&clock::format_utc(t));
         self.message = "best date: link up, afternoon light".to_string();
     }
@@ -570,13 +579,21 @@ pub struct Preview {
     pub link: comms::LinkState,
 }
 
-pub fn preview(astro: &Astro, lon: f64, lat: f64, unix: f64) -> Option<Preview> {
+/// The solar particle events of a moment as the game will have them: all of them with the randomness the game will have
+/// (`ch`, see `Setup::known_chaos`), else those of the history, which every game has.
+fn storm_of(unix: f64, ch: Option<&Chaos>) -> crate::env::Storm {
+    ch.map_or_else(|| crate::env::historic_storm(unix), |c| crate::env::solar_storm(unix, c))
+}
+
+/// The moment of a start: the Sun, the season and the radio link as the game will have it, with its solar particle events
+/// (one that blinds the relays leaves only the direct link); the ground around is not known yet, so the horizon is open.
+pub fn preview(astro: &Astro, lon: f64, lat: f64, unix: f64, ch: Option<&Chaos>) -> Option<Preview> {
     let et = clock::et_from_unix(unix);
     let frame = astro.frame(et);
     let sun = astro.mars_to(BODY_SUN, et)?;
     let enu = astro::enu(lon, lat);
     let (_, el) = astro::az_el(enu.local(frame.m.mulv(sun.unit())));
-    let link = comms::link_state(astro, et, lon, lat, 0.0, 0.5, &|_| 0.0)?;
+    let link = comms::link_state_in(astro, et, lon, lat, 0.0, 0.5, &storm_of(unix, ch), &|_| 0.0)?;
     Some(Preview {
         ltst_h: astro::ltst_hours(frame.m.mulv(sun), lon),
         sun_el_deg: el / DEG,
@@ -587,6 +604,17 @@ pub fn preview(astro: &Astro, lon: f64, lat: f64, unix: f64) -> Option<Preview> 
 }
 
 impl Setup {
+    /// The randomness the game will have, when it is known before it starts: at level 0 (nothing depends on the seed) or
+    /// with a typed seed; None when the seed is left to chance.
+    pub fn known_chaos(&self) -> Option<Chaos> {
+        let level = self.level_value().ok()?;
+        match self.explicit_seed().ok()? {
+            _ if level <= 0.0 => Some(Chaos::new(0.0, 0)),
+            Some(seed) => Some(Chaos::new(level, seed)),
+            None => None,
+        }
+    }
+
     /// Longitude, latitude and date when all three fields hold concrete values (not "random" or "best").
     pub fn concrete(&self) -> Option<(f64, f64, f64)> {
         Some((parse_lon(&self.lon.text)?, parse_lat(&self.lat.text)?, clock::parse_utc(&self.date.text)?))
@@ -596,14 +624,15 @@ impl Setup {
 /// The best moment (see `best_moment`) in the year before `now`: the first one found from four months before it, else from
 /// two months earlier, and so on back for about a Mars year in all (near a pole the Sun and Earth are above the horizon
 /// together for only a part of it).
-pub fn best_moment_before(astro: &Astro, lon: f64, lat: f64, now: f64) -> Option<f64> {
+pub fn best_moment_before(astro: &Astro, lon: f64, lat: f64, now: f64, ch: Option<&Chaos>) -> Option<f64> {
     let from = (now - 120.0 * 86_400.0).max(MIN_UNIX);
-    (0..BEST_WINDOWS).find_map(|k| best_moment(astro, lon, lat, (from - k as f64 * 60.0 * 86_400.0).max(MIN_UNIX)))
+    (0..BEST_WINDOWS).find_map(|k| best_moment(astro, lon, lat, (from - k as f64 * 60.0 * 86_400.0).max(MIN_UNIX), ch))
 }
 
 /// First moment from `from` (up to four sols later) with a working link and a pleasant afternoon sun; failing that,
-/// the first daylight moment with a link in the next two months.
-pub fn best_moment(astro: &Astro, lon: f64, lat: f64, from: f64) -> Option<f64> {
+/// the first daylight moment with a link in the next two months. The link is the one the game will have, with the solar
+/// particle events of the moment (`ch` as in `preview`).
+pub fn best_moment(astro: &Astro, lon: f64, lat: f64, from: f64, ch: Option<&Chaos>) -> Option<f64> {
     let probe = |t: f64| -> Option<(f64, f64, bool, f32)> {
         let et = clock::et_from_unix(t);
         let frame = astro.frame(et);
@@ -611,7 +640,7 @@ pub fn best_moment(astro: &Astro, lon: f64, lat: f64, from: f64) -> Option<f64> 
         let enu = astro::enu(lon, lat);
         let (_, el) = astro::az_el(enu.local(frame.m.mulv(sun.unit())));
         let ltst = astro::ltst_hours(frame.m.mulv(sun), lon);
-        let link = comms::link_state(astro, et, lon, lat, 0.0, 0.5, &|_| 0.0)?;
+        let link = comms::link_state_in(astro, et, lon, lat, 0.0, 0.5, &storm_of(t, ch), &|_| 0.0)?;
         Some((el / DEG, ltst, link.kind != LinkKind::None, link.quality))
     };
     let mut t = from;
@@ -801,8 +830,44 @@ mod tests {
             let sep = astro.sep_deg(clock::et_from_unix(t)).unwrap();
             assert!(sep < 1.5, "{}: the Sun is {:.2} degrees from Mars", name, sep);
             for (lon, lat) in [(137.44, -4.59), (-133.8, 18.65), (0.0, 80.0)] {
-                assert!(!preview(&astro, lon, lat, t).unwrap().link.up(), "{} at {} {}: there is a link", name, lon, lat);
+                assert!(!preview(&astro, lon, lat, t, None).unwrap().link.up(), "{} at {} {}: there is a link", name, lon, lat);
             }
+        }
+        // the relay orbiters: each event happens 5 minutes after the start as the operator sees it (one light time after the
+        // moment on Mars), within half a minute, and is what the note says
+        {
+            use crate::comms::Node;
+            use crate::orbiter::fix;
+            let event = |name: &str| {
+                let t = moment(name);
+                t - astro.earth_distance_km(clock::et_from_unix(t)).unwrap() / 299_792.458 + 300.0
+            };
+            // the moment of the least of `f` within ten minutes of `t`
+            let least = |t: f64, f: &dyn Fn(f64) -> f64| (-600..=600).map(|k| t + k as f64).min_by(|a, b| f(*a).total_cmp(&f(*b))).unwrap();
+            let at = |name: &str, f: &dyn Fn(f64) -> f64| {
+                let (e, t) = (event(name), least(event(name), f));
+                assert!((t - e).abs() < 30.0, "{}: the event is {:.0} s from 5 minutes after the start", name, t - e);
+                t
+            };
+            let r = |t: f64| fix(&astro, t, Node::Mpo).unwrap().alt_m / 1000.0;
+            assert!((r(at("MPO closest to Mars", &r)) - 3350.0).abs() < 10.0);
+            assert!((r(at("MPO farthest from Mars", &|t| -r(t))) - 23_580.0).abs() < 10.0);
+            for (name, sign) in [("MPO over the north cap", 1.0), ("MPO over the south cap", -1.0)] {
+                let t = at(name, &|t| -sign * fix(&astro, t, Node::Mpo).unwrap().lat);
+                let f = fix(&astro, t, Node::Mpo).unwrap();
+                let ls = astro.ls_deg(clock::et_from_unix(t)).unwrap();
+                assert!(sign * f.lat > 63.4 && crate::polar::ice(f.lat, 0.0, 0.25, 200.0, ls).cover > 0.6, "{}: {:.2} degrees, Ls {:.0}", name, f.lat, ls);
+                assert!(f.pos.unit().dot(f.sun) > 0.3 && astro.sep_deg(clock::et_from_unix(t)).unwrap() > 5.0, "{}: in the sun, and no conjunction", name);
+            }
+            for (name, place, off) in [("LMO over Pavonis Mons", "Pavonis Mons", 0.1), ("LMO over Meridiani Planum", "Meridiani Planum", 2.1)] {
+                let p = PRESETS.iter().find(|p| p.name == place).unwrap();
+                let up = crate::astro::enu(p.lon, p.lat).u;
+                let angle = |t: f64| fix(&astro, t, Node::Lmo).unwrap().pos.unit().dot(up).clamp(-1.0, 1.0).acos() / DEG;
+                let t = at(name, &angle);
+                assert!(angle(t) < off && up.dot(fix(&astro, t, Node::Lmo).unwrap().sun) > 0.6, "{}: {:.3} degrees off, in the sun", name, angle(t));
+            }
+            let apart = |t: f64| (fix(&astro, t, Node::Lmo).unwrap().pos - fix(&astro, t, Node::Mpo).unwrap().pos).norm();
+            assert!((apart(at("LMO and MPO closest", &apart)) - 2957.0).abs() < 5.0);
         }
         // the seasons: the solar longitude of the name
         for (name, ls) in [("Ls 0, northern spring", 0.0), ("Ls 90, northern summer", 90.0), ("Ls 180, northern autumn", 180.0), ("Ls 251, perihelion", 251.0), ("Ls 270, southern summer", 270.0)] {
@@ -817,7 +882,7 @@ mod tests {
         };
         // the solar particle events: at their height, as many times the dose of the cosmic rays as RAD measured (2017 and
         // 2024) or as estimated (2003); in the first hour of the X12 flare the relays were blinded, later they are not
-        for (name, (lo, hi), what) in [("Halloween solar storm 2003", (12.0, 18.0), "HALLOWEEN STORMS OF 2003 (MARIE LOST)"), ("Solar storm Sept 2017", (2.0, 3.0), "SOLAR STORM OF SEPTEMBER 2017"), ("X12 solar flare 2024", (25.0, 35.0), "X12 FLARE OF 20 MAY 2024")] {
+        for (name, (lo, hi), what) in [("Halloween solar storm 2003", (12.0, 18.0), "HALLOWEEN STORMS OF 2003 (MARIE LOST)"), ("Solar storm Sept 2017", (1.8, 3.0), "SOLAR STORM OF SEPTEMBER 2017"), ("X12 solar flare 2024", (25.0, 35.0), "X12 FLARE OF 20 MAY 2024")] {
             let t = moment(name);
             let (gcr, sep, on) = crate::env::radiation_parts(&gale, 750.0, t, &Chaos::new(1.0, 7));
             assert!(on && ((gcr + sep) / gcr) > lo && ((gcr + sep) / gcr) < hi, "{}: {:.0} + {:.0} uSv/h", name, gcr, sep);
@@ -1153,7 +1218,7 @@ mod tests {
             return;
         };
         let t = clock::unix_from_ymdhms(2021, 3, 10, 12, 0, 0.0);
-        let p = preview(&a, 137.4417, -4.5895, t).unwrap();
+        let p = preview(&a, 137.4417, -4.5895, t, None).unwrap();
         assert!((0.0..24.0).contains(&p.ltst_h) && p.sun_el_deg.abs() <= 90.0);
         assert!(p.link.owlt_s > 150.0 && p.link.owlt_s < 1300.0, "{}", p.link.owlt_s);
         assert!(p.mars_date.is_some());
@@ -1162,6 +1227,66 @@ mod tests {
         assert!(s.concrete().is_some());
         s.date.set("best");
         assert!(s.concrete().is_none());
+    }
+
+    /// The preview has the link the game starts with: in the X12 flare of May 2024 the relays over Chryse are blinded and the
+    /// game begins in a blackout, at level 0 and with any seed; a quiet date keeps its relay; and with a typed seed the
+    /// preview foresees the random events of that seed as the game has them.
+    #[test]
+    fn the_preview_has_the_link_the_game_starts_with_in_a_solar_particle_event() {
+        let Some(a) = astro() else {
+            eprintln!("SKIP: no ephemeris");
+            return;
+        };
+        let (lon, lat) = (-47.9497, 22.2697);
+        let game_link = |t: f64, ch: Chaos| crate::sim::tests::flat_sim(&a, lon, lat, t, ch).link;
+        // the same way to Earth; the quality differs a little with the height of the rover over its ground, not known yet
+        let same = |p: &comms::LinkState, g: &comms::LinkState| p.kind == g.kind && p.up() == g.up() && (p.quality - g.quality).abs() < 0.05;
+        let flare = clock::parse_utc("2024-05-20 06:30:00").unwrap();
+        let quiet = comms::link_state(&a, clock::et_from_unix(flare), lon, lat, 0.0, 0.5, &|_| 0.0).unwrap();
+        assert!(quiet.up() && quiet.kind != LinkKind::Direct, "without the flare a relay would pass the link on");
+        let mut s = Setup::new(0.0, flare, None);
+        assert!(s.known_chaos().is_some(), "at level 0 the seed does not matter");
+        s.level.set("1.3");
+        assert!(s.known_chaos().is_none(), "a random seed of a random game is not known before it starts");
+        s.seed.set("42");
+        assert_eq!(s.known_chaos().map(|c| (c.level(), c.seed)), Some((1.3, 42)));
+        let calm = (0..500).map(|i| flare - 8.0 * 86_400.0 + i as f64 * 600.0).find(|&t| quiet_up(&a, lon, lat, t)).expect("a quiet moment with a link");
+        for ch in [None, Some(Chaos::new(0.0, 0)), Some(Chaos::new(1.3, 42))] {
+            let p = preview(&a, lon, lat, flare, ch.as_ref()).unwrap();
+            assert!(!p.link.up(), "{:?}: the relays are blinded and Earth is down: {:?}", ch, p.link);
+            // with the seed left to chance, any game has the flare of the history
+            assert!(same(&p.link, &game_link(flare, ch.unwrap_or(Chaos::new(1.3, 7)))), "{:?}: the game starts as the preview says", ch);
+            let p = preview(&a, lon, lat, calm, ch.as_ref()).unwrap();
+            assert!(p.link.up(), "{:?}: a quiet date keeps its link: {:?}", ch, p.link);
+            if let Some(ch) = ch {
+                assert!(same(&p.link, &game_link(calm, ch)), "{:?}: the game starts as the preview says", ch);
+            }
+        }
+        // a random event of a typed seed that blinds the relays: the preview of that seed has it, the history alone does not
+        let wild = Chaos::new(2.0, 42);
+        let t = (0..20_000)
+            .map(|i| clock::unix_from_ymdhms(2022, 1, 1, 0, 0, 0.0) + i as f64 * 1800.0)
+            .find(|&t| crate::env::solar_storm(t, &wild).blind && !crate::env::historic_storm(t).blind && comms::link_state(&a, clock::et_from_unix(t), lon, lat, 0.0, 0.5, &|_| 0.0).is_some_and(|l| l.kind != LinkKind::Direct && l.kind != LinkKind::None))
+            .expect("a random event that blinds the relays while one is over Chryse");
+        let p = preview(&a, lon, lat, t, Some(&wild)).unwrap();
+        assert!(matches!(p.link.kind, LinkKind::None | LinkKind::Direct) && same(&p.link, &game_link(t, wild)), "{}: {:?}", clock::format_utc(t), p.link);
+        assert!(preview(&a, lon, lat, t, None).unwrap().link.up(), "the history alone has no event then");
+        // the best date is one the game has a good link at: a strong random event of the seed that spoils the links for a day
+        // (at 19:00 on 1 January 2022 the quiet sky would have had the best moment at once) puts it a sol later
+        let (from, lon) = (clock::parse_utc("2022-01-01 19:00:00").unwrap(), -100.0);
+        let good = |t: f64| {
+            let l = crate::sim::tests::flat_sim(&a, lon, 0.0, t, wild).link;
+            l.up() && l.quality >= 0.45
+        };
+        let quiet_best = (0..144).map(|i| from + i as f64 * 600.0).find(|&t| quiet_up(&a, lon, 0.0, t) && comms::link_state(&a, clock::et_from_unix(t), lon, 0.0, 0.0, 0.5, &|_| 0.0).unwrap().quality >= 0.45).unwrap();
+        assert!(quiet_best < from + 3600.0 && !good(quiet_best), "the quiet sky's best moment {} is spoilt by the event", clock::format_utc(quiet_best));
+        let best = best_moment(&a, lon, 0.0, from, Some(&wild)).unwrap();
+        assert!(best > from + 12.0 * 3600.0 && good(best), "{}", clock::format_utc(best));
+    }
+
+    fn quiet_up(a: &Astro, lon: f64, lat: f64, t: f64) -> bool {
+        comms::link_state(a, clock::et_from_unix(t), lon, lat, 0.0, 0.5, &|_| 0.0).is_some_and(|l| l.up())
     }
 
     #[test]

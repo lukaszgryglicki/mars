@@ -320,7 +320,7 @@ pub fn paint_sun(g: &Globe, buf: &mut [Rgb], proj: &Projector, look: &Look, l0: 
     // the picture has the solar north up and the west to the right, as the sky looks
     let up = (g.pole - g.dir * g.pole.dot(g.dir)).unit();
     let right = g.dir.cross(up);
-    let map = look.lib.map(Body::Sun, look.band);
+    let map = look.lib.map_for(Body::Sun, look.band, 2.0 * SUN_PICTURE_REACH * r_px);
     let u = if look.band == Band::Uv { 0.0 } else { SUN_LIMB };
     // the ultraviolet picture (1700 A) is of a higher layer, where the granulation is fainter
     let grain = if look.band == Band::Uv { 0.5 } else { 1.0 };
@@ -532,7 +532,7 @@ fn paint_sun_thermal(g: &Globe, buf: &mut [[f32; 3]], proj: &Projector, lib: &Li
     let r_px = g.px_radius(proj);
     let Some((x0, x1, y0, y1)) = clip(proj, cx, cy, r_px + 2.0) else { return };
     let (right, up, ang) = sun_frame(g);
-    let map = lib.map(Body::Sun, Band::Vis);
+    let map = lib.map_for(Body::Sun, Band::Vis, 2.0 * SUN_PICTURE_REACH * r_px);
     let lod = map.as_ref().map_or(0.0, |m| Map::lod_for(m.size().0 as f64 / (2.0 * SUN_PICTURE_REACH * r_px).max(1.0)));
     buf.par_chunks_mut(proj.w).enumerate().skip(y0).take(y1 - y0).for_each(|(j, row)| {
         for (i, px) in row.iter_mut().enumerate().take(x1).skip(x0) {
@@ -626,7 +626,7 @@ pub fn paint_active(g: &Globe, buf: &mut [[f32; 3]], proj: &Projector, lib: &Lib
             return;
         }
         let (right, up, ang) = sun_frame(g);
-        let map = lib.map(Body::Sun, Band::Uv);
+        let map = lib.map_for(Body::Sun, Band::Uv, 2.0 * SUN_PICTURE_REACH * r_px);
         let lod = map.as_ref().map_or(0.0, |m| Map::lod_for(m.size().0 as f64 / (2.0 * SUN_PICTURE_REACH * r_px).max(1.0)));
         buf.par_chunks_mut(proj.w).enumerate().skip(y0).take(y1 - y0).for_each(|(j, row)| {
             for (i, px) in row.iter_mut().enumerate().take(x1).skip(x0) {

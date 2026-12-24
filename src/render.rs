@@ -260,6 +260,9 @@ pub struct Settings {
     pub gain: f32,
     /// Changes every frame: seeds the sensor noise of the radar speckle.
     pub frame: u32,
+    /// How much of the speckle of the radar the picture gets (`radio::noise` of the radio level): 0 none, the backscatter
+    /// as the data have it; 1 the four looks of a real radar, other in every frame.
+    pub speckle: f32,
     pub max_range: f64,
     /// Two exposures in one picture (X on the camera page; on at first for the orbiters, off for the rover): the sky is
     /// exposed as if the planet were not in the picture (its own meter and the body the camera is pointed at) and the
@@ -637,6 +640,20 @@ struct Frame<'a> {
 #[inline]
 pub(crate) fn lum(c: Rgb) -> f32 {
     0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+/// The speckle of a radar at a pixel, about 1 on average: the mean of four looks, other in every frame, `strength` of it
+/// (0 none: exactly 1).
+pub(crate) fn speckle(strength: f32, frame: u32, i: usize, j: usize) -> f32 {
+    if strength <= 0.0 {
+        return 1.0;
+    }
+    let mut sp = 0.0f32;
+    for look in 0..4u32 {
+        // a seed of its own for every look of every frame (frame * 7 ^ look gave some frames the same four looks)
+        sp -= hash2f(i as i64, j as i64, frame.wrapping_mul(4).wrapping_add(look) ^ 0x5EC1E).max(1e-4).ln();
+    }
+    1.0 + strength.min(1.0) * (sp / 4.0 - 1.0)
 }
 
 #[inline]
@@ -1069,11 +1086,7 @@ impl Frame<'_> {
             CamMode::Thermal => ironbow((v[0] - self.t_range.0) / (self.t_range.1 - self.t_range.0)),
             CamMode::Radar => {
                 // speckle, then a logarithmic amber display
-                let mut sp = 0.0f32;
-                for look in 0..4u32 {
-                    sp -= hash2f(i as i64, j as i64, self.set.frame.wrapping_mul(7) ^ (0x5EC1E + look)).max(1e-4).ln();
-                }
-                let sp = sp / 4.0;
+                let sp = speckle(self.set.speckle, self.set.frame, i, j);
                 let db = 10.0 * (v[0].max(1e-4) * sp).log10();
                 let y = ((db + 22.0) / 24.0).clamp(0.0, 1.0);
                 if v[2] < 0.0 {
@@ -1392,7 +1405,7 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
             }
         }
     });
-    draw_crafts(&mut rgb, &depth, &proj, &scene.crafts);
+    draw_crafts(&mut rgb, &craft_occluders(&depth, &proj, &resolved, &scene.crafts), &proj, &scene.crafts);
     let elevation = set.mode == CamMode::Elevation3d;
     let body_ranges = match lib {
         Some(l) if elevation => globe::elevation_scales(&resolved, &proj, l, &depth),
@@ -1404,6 +1417,18 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
 /// Draws the vehicles of `crafts` into a finished picture as the black spheres they are shown as (`sky::Craft`), in every
 /// kind of picture: over the sky and whatever is behind them, behind the ground that is nearer (`depth`, metres, infinite
 /// where the picture shows the sky). A sphere smaller than a pixel darkens the pixel by the share of it that it covers.
+/// What hides a vehicle at each pixel (m): the ground and the objects (`depth`, the depth of the picture, which stays theirs
+/// alone) or a body of the sky whose disc is drawn there (Phobos with a relay behind it), whichever is nearer.
+pub(crate) fn craft_occluders(depth: &[f32], proj: &Projector, resolved: &[&crate::globe::Globe], crafts: &[Craft]) -> Vec<f32> {
+    let mut near = depth.to_vec();
+    if !crafts.is_empty() {
+        for g in resolved {
+            crate::globe::mark_disc(g, &mut near, proj);
+        }
+    }
+    near
+}
+
 pub fn draw_crafts(rgb: &mut [u8], depth: &[f32], proj: &Projector, crafts: &[Craft]) {
     let (w, h) = (proj.w, proj.h);
     let angle = |a: V3, b: V3| a.cross(b).norm().atan2(a.dot(b));
@@ -1542,6 +1567,22 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
+    fn the_radar_speckle_is_other_in_every_frame_and_none_at_strength_0() {
+        let field = |frame: u32| (0..64).map(|i| speckle(1.0, frame, i, 7)).collect::<Vec<f32>>();
+        let frames: Vec<Vec<f32>> = (0..300).map(field).collect();
+        for a in 0..frames.len() {
+            for b in a + 1..frames.len() {
+                // the same four looks in another order differ only in the last bits of the sum
+                let apart = frames[a].iter().zip(&frames[b]).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+                assert!(apart > 0.01, "frames {} and {} have the same speckle", a, b);
+            }
+        }
+        let mean = frames.iter().flatten().map(|&v| v as f64).sum::<f64>() / (300.0 * 64.0);
+        assert!((mean - 1.0).abs() < 0.03, "about 1 on average: {}", mean);
+        assert!((0..300).all(|f| speckle(0.0, f, 3, 5) == 1.0));
+    }
+
+    #[test]
     fn a_vehicle_is_a_black_sphere_2_m_across_in_front_of_what_is_farther_and_behind_the_nearer_ground() {
         use std::f64::consts::PI;
         let (w, h) = (640, 480);
@@ -1677,7 +1718,7 @@ pub(crate) mod tests {
             let objects: Vec<ObjInst> = things.iter().map(|&(parts, y)| ObjInst { parts, x: 0.0, y, z: self.terrain.height(0.0, y) as f64, heading: 0.0, dust: 0.0, warm: false }).collect();
             let scene = Scene { terrain: &self.terrain, sky: &self.sky, stars: None, milky: None, objects: &objects, env: &self.env, thermal: &self.thermal, cloud_shift: (0.0, 0.0), crafts: vec![], bodies: None };
             let cam = Camera { x: 0.0, y: 0.0, z: self.terrain.height(0.0, 0.0) as f64 + eye, yaw: 0.0, pitch: pitch * DEG, fov: fov * DEG };
-            render(&scene, &cam, &Settings { w: 640, h: 336, mode: CamMode::Elevation3d, gain: 1.0, frame: 1, max_range: 80_000.0, two_exposures: false })
+            render(&scene, &cam, &Settings { w: 640, h: 336, mode: CamMode::Elevation3d, gain: 1.0, frame: 1, speckle: 1.0, max_range: 80_000.0, two_exposures: false })
         }
 
         /// A picture (640 by 336) in `mode` from 2 m above the ground at the origin, the camera `yaw` and `pitch` degrees
@@ -1690,7 +1731,7 @@ pub(crate) mod tests {
         fn photograph_among(&self, lib: Option<&Library>, mode: CamMode, (yaw, pitch, fov): (f64, f64, f64), objects: &[ObjInst]) -> Image {
             let scene = Scene { terrain: &self.terrain, sky: &self.sky, stars: None, milky: None, objects, env: &self.env, thermal: &self.thermal, cloud_shift: (0.0, 0.0), crafts: vec![], bodies: lib };
             let cam = Camera { x: 0.0, y: 0.0, z: self.terrain.height(0.0, 0.0) as f64 + 2.0, yaw: yaw * DEG, pitch: pitch * DEG, fov: fov * DEG };
-            render(&scene, &cam, &Settings { w: 640, h: 336, mode, gain: 1.0, frame: 1, max_range: 80_000.0, two_exposures: false })
+            render(&scene, &cam, &Settings { w: 640, h: 336, mode, gain: 1.0, frame: 1, speckle: 1.0, max_range: 80_000.0, two_exposures: false })
         }
     }
 

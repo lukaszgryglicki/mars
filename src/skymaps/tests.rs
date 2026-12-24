@@ -559,3 +559,100 @@ fn the_tiles_of_a_survey_lie_the_way_the_stars_of_the_catalogue_do() {
     }
     assert!(brighter * 10 >= tried * 9, "a star of the catalogue is a bright spot where the tiles put it: {} of {}", brighter, tried);
 }
+
+/// A floating point Milky Way of one colour, as the 64k map is stored.
+fn write_flat_sky(path: &Path, w: usize, h: usize, rgb: [f32; 3]) {
+    use exr::prelude::*;
+    let channels = SpecificChannels::rgb(|p: Vec2<usize>| {
+        // a little texture, so that the brightness has a spread to find its white in
+        let k = 1.0 + 0.3 * ((p.x() * 7 + p.y() * 13) % 11) as f32 / 11.0;
+        (f16::from_f32(rgb[0] * k), f16::from_f32(rgb[1] * k), f16::from_f32(rgb[2] * k))
+    });
+    Image::from_encoded_channels((w, h), Encoding::SMALL_LOSSLESS, channels).write().to_file(path).unwrap();
+}
+
+/// The quarter-size copy of the Milky Way belongs to the revision of the picture it was made from: a new picture
+/// converted when the memory allows no copy removes the old copy, and a copy and a whole picture of two revisions (an
+/// update stopped half way, either way round) are never used together; the copy of another file is never touched.
+#[test]
+fn the_quarter_size_copy_of_an_earlier_milky_way_is_never_used_with_the_new_one() {
+    if !crate::jxl::tools_available() {
+        return;
+    }
+    // the game's own copy, made before the copies named the revision of their picture, is still its copy
+    if let Some(real) = with_milky_way("quarter_revision_real") {
+        let maps = SkyMaps::open(&real).unwrap();
+        assert!(maps.sets[SET_QUARTER as usize].is_some() && maps.sets[SET_64K as usize].is_some(), "the 64k Milky Way and its quarter-size copy");
+        let _ = fs::remove_dir_all(&real);
+    }
+    let dir = scratch("quarter_revision");
+    let full = dir.join(MILKYWAY_64K);
+    let (w, h) = (1024usize, 512usize);
+    let quarter_bytes = (w / 4 * h / 4 * 3 * 5) as u64;
+    let opts = |budget: u64| crate::convert::Options { budget, jobs: 2, keep_source: true, tile_pixels: 100_000 };
+    let (with_copy, without_copy) = (opts(mosaic::DEFAULT_BUDGET), opts((1 << 30) + quarter_bytes - 1));
+    let convert = |o: &crate::convert::Options| {
+        let out = crate::convert::run(&dir, &[], o, &|_| {});
+        assert!(out.iter().all(|o| matches!(o.status, crate::convert::Status::Converted(_))), "{:?}", out.iter().map(|o| format!("{} {:?}", o.rel, o.status)).collect::<Vec<_>>());
+    };
+    let (set, qset) = (mosaic::set_path(&full), mosaic::set_path(&crate::convert::quarter_of(&full)));
+    let colour = |maps: &SkyMaps, k: usize| -> [u8; 3] {
+        let m = maps.sets[k].as_ref().unwrap();
+        let tile = m.decode(0).unwrap();
+        [tile.px[0], tile.px[1], tile.px[2]]
+    };
+    let blueish = |c: [u8; 3]| c[2] as i32 > c[0] as i32 + 40;
+    // the first picture, blue, and its copy
+    write_flat_sky(&full, w, h, [0.001, 0.03, 0.25]);
+    convert(&with_copy);
+    let maps = SkyMaps::open(&dir).unwrap();
+    assert!(blueish(colour(&maps, SET_QUARTER as usize)) && blueish(colour(&maps, SET_64K as usize)), "both of the blue picture");
+    // copies of the sets outside the data folder
+    let aside = dir.with_extension("aside");
+    let _ = fs::remove_dir_all(&aside);
+    fs::create_dir_all(&aside).unwrap();
+    let save = |from: &Path, to: &str| {
+        let to = aside.join(to);
+        std::process::Command::new("cp").arg("-a").arg(from).arg(&to).status().unwrap();
+        to
+    };
+    let (old_set, old_qset) = (save(&set, "old_set"), save(&qset, "old_qset"));
+    // a new picture, red, under the same name, converted with too little memory for a copy: the blue copy goes
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    write_flat_sky(&full, w, h, [0.25, 0.03, 0.001]);
+    convert(&without_copy);
+    assert!(!qset.exists(), "the copy of the blue picture is removed");
+    let maps = SkyMaps::open(&dir).unwrap();
+    assert!(maps.sets[SET_QUARTER as usize].is_none() && !blueish(colour(&maps, SET_64K as usize)), "the red picture alone");
+    // the blue copy left with the red picture (its removal stopped half way): not used
+    std::process::Command::new("cp").arg("-a").arg(&old_qset).arg(&qset).status().unwrap();
+    assert!(SkyMaps::open(&dir).unwrap().sets[SET_QUARTER as usize].is_none(), "a copy of the blue picture with the red one");
+    // the red copy made, the red picture not yet in place (the blue set still is): while the red original is here the blue
+    // set is not whole, and the red copy is the picture; once the original is gone the blue set is used, without the copy
+    fs::remove_dir_all(&qset).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    write_flat_sky(&full, w, h, [0.25, 0.03, 0.001]);
+    convert(&with_copy);
+    let red_set = save(&set, "red_set");
+    fs::remove_dir_all(&set).unwrap();
+    std::process::Command::new("cp").arg("-a").arg(&old_set).arg(&set).status().unwrap();
+    let maps = SkyMaps::open(&dir).unwrap();
+    assert!(maps.sets[SET_64K as usize].is_none() && !blueish(colour(&maps, SET_QUARTER as usize)), "the red copy of the red original alone");
+    fs::remove_file(&full).unwrap();
+    let maps = SkyMaps::open(&dir).unwrap();
+    assert!(maps.sets[SET_QUARTER as usize].is_none() && blueish(colour(&maps, SET_64K as usize)), "a copy of the red picture with the blue one");
+    // both red: used together
+    fs::remove_dir_all(&set).unwrap();
+    std::process::Command::new("cp").arg("-a").arg(&red_set).arg(&set).status().unwrap();
+    let maps = SkyMaps::open(&dir).unwrap();
+    assert!(!blueish(colour(&maps, SET_QUARTER as usize)) && !blueish(colour(&maps, SET_64K as usize)), "both of the red picture");
+    // a floating point picture of its own that has the copy's name is not the copy, also without the 64k map
+    let _ = fs::remove_dir_all(&dir);
+    let dir = scratch("quarter_revision");
+    write_flat_sky(&crate::convert::quarter_of(&full).with_extension("exr"), w, h, [0.25, 0.03, 0.001]);
+    convert(&with_copy);
+    assert!(mosaic::set_path(&crate::convert::quarter_of(&full)).join(mosaic::INDEX).exists());
+    assert!(SkyMaps::open(&dir).unwrap().sets[SET_QUARTER as usize].is_none(), "another picture is not the copy");
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&aside);
+}

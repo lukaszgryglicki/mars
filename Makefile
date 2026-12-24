@@ -35,7 +35,8 @@ data: release
 
 # Makes the maps that the cameras show of the Sun, the planets and their larger moons at the highest zoom (./data/bodies/maps) from the
 # pictures that `make data` fetched into ./data/bodies; ARGS="earth jupiter" makes only those. Python 3 with numpy, OpenCV, Pillow and
-# SciPy is needed, and the game (the pictures are read from their JPEG XL sets with it).
+# SciPy is needed, and the game (the pictures are read from their JPEG XL sets with it); pictures still in their downloaded form
+# (GeoTIFF, NetCDF) need the GDAL command-line tools gdal_translate and gdalinfo, with NetCDF support for Venus (it checks first).
 bodies: release
 	MARSROVER=./$(BINARY) $(PYTHON) tools/make_bodies.py $(ARGS)
 

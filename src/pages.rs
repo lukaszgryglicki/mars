@@ -339,7 +339,8 @@ pub fn camera(d: &mut Draw, g: &mut Game) {
     if !blackout && !lost && !g.paused && !held && g.render_due() {
         g.render_camera(d.prefs);
     }
-    let tv = fx::Tv { quality: d.prefs.picture_quality(rq).unwrap_or(1.0), frame: d.frame, t: d.t as f32, scanlines: d.prefs.scanlines };
+    let noise = crate::radio::noise(d.prefs.radio);
+    let tv = fx::Tv { quality: d.prefs.picture_quality(rq).unwrap_or(1.0), frame: d.frame, t: d.t as f32, scanlines: d.prefs.scanlines, noise: noise * d.prefs.tv_floor() };
     match &g.picture {
         Some(img) if !lost => {
             let mut rgb = img.rgb.clone();
@@ -347,9 +348,9 @@ pub fn camera(d: &mut Draw, g: &mut Game) {
             if d.prefs.tv != 0 && d.prefs.radio > 0.0 {
                 fx::apply(&mut rgb, img.w, img.h, &tv);
             }
-            // solar particles hit the sensor itself, whatever the radio does
+            // solar particles hit the sensor itself, whatever the link does (but not the ideal camera of radio level 0)
             let storm = crate::env::solar_storm(g.view_time(), &g.sim.chaos);
-            fx::particle_hits(&mut rgb, img.w, img.h, d.frame, fx::particle_rate(storm.mag, g.on_orbiter()));
+            fx::particle_hits(&mut rgb, img.w, img.h, d.frame, fx::particle_rate(storm.mag, g.on_orbiter(), noise));
             d.c.blit_rgb_scaled(pic.x, pic.y, pic.w, pic.h, img.w, img.h, &rgb);
         }
         _ => {
@@ -468,6 +469,11 @@ fn camera_overlay(d: &mut Draw, g: &mut Game, reading: &Option<Reading>, pic: Re
     if g.auto.on {
         let status = if g.following().is_some() { "WAITS WHILE THE CAMERA FOLLOWS ITS TARGET".to_string() } else { g.auto.status() };
         c.text_shadow(pic.x + 22, line, &format!("AUTO CAMERA: {}", status), pal::CYAN, &SMALL);
+        line += 13;
+    }
+    if let Some(f) = g.cam.forward {
+        let side = if f.offset.abs() < 0.05 { String::new() } else { format!(", {:.1}\u{b0} {}", f.offset.abs(), if f.offset > 0.0 { "RIGHT" } else { "LEFT" }) };
+        c.text_shadow(pic.x + 22, line, &format!("FORWARD: LOOKS THE WAY {} GOES{}  (G STOPS)", if g.on_orbiter() { g.vehicle.short() } else { "THE ROVER" }, side), pal::CYAN, &SMALL);
         line += 13;
     }
     if let Some(t) = g.target() {
@@ -849,7 +855,10 @@ fn camera_controls(d: &mut Draw, g: &mut Game, reading: &Option<Reading>) {
     // two exposures: the sky as if the planet were not in the picture, the planet in its own
     d.ui.button(c, Rect::new(x, y0 + 19, 64, 16), "X 2 EXPO", Act::Key(Key::Char('x'), Mods::NONE), g.cam.two_exposures);
     x += 66;
-    txt(c, x + 6, y0 + 22, "Shift big  Ctrl tiny", pal::DIM);
+    // the forward view: the camera looks the way the vehicle goes
+    d.ui.button(c, Rect::new(x, y0 + 19, 64, 16), "G FORWARD", Act::Key(Key::Char('g'), Mods::NONE), g.cam.forward.is_some());
+    x += 66;
+    txt(c, x + 4, y0 + 22, "Shift/Ctrl", pal::DIM);
     let p = g.sim.view_pose();
     let line = match g.orbiter_fix() {
         Some(f) if g.on_orbiter() => orbit_line(&g.cam, g.vehicle.short(), f, &d.prefs.units),
@@ -928,6 +937,7 @@ pub fn camera_key(g: &mut Game, k: Key, m: Mods) -> bool {
             Err(e) => g.say(&e),
         },
         Key::Char('f') => g.toggle_follow(),
+        Key::Char('g') => g.toggle_forward(),
         Key::Char('x') => {
             g.cam.two_exposures = !g.cam.two_exposures;
             g.say(if g.cam.two_exposures {
@@ -960,6 +970,7 @@ pub fn camera_key(g: &mut Game, k: Key, m: Mods) -> bool {
             g.auto.set_on(on);
             if on {
                 g.stop_tracking();
+                g.cam.forward = None;
             }
             g.say(&if on {
                 format!("auto camera on: it looks around by itself, a key, a drag or the wheel holds it for {:.0} s (A switches it off)", crate::autocam::HOLD_S)

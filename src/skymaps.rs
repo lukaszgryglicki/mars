@@ -381,7 +381,11 @@ impl SkyMaps {
             return None;
         }
         let full = data.join(MILKYWAY_64K);
-        let sets = vec![SetMap::open(&crate::convert::quarter_of(&full)), SetMap::open(&full)];
+        let whole = SetMap::open(&full);
+        // the quarter-size copy only of the revision of the picture its set is (an update stopped half way leaves them apart)
+        let name = full.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let quarter = SetMap::open(&crate::convert::quarter_of(&full)).filter(|q| crate::convert::quarter_fits(&q.dir, &name, whole.as_ref().map(|m| (m.dir.as_path(), &m.index))));
+        let sets = vec![quarter, whole];
         let maps = Arc::new(SkyMaps {
             data: data.to_path_buf(),
             sets,

@@ -818,9 +818,37 @@ pub fn quarter_of(path: &Path) -> PathBuf {
     path.with_file_name(format!("{}_quarter.png", stem))
 }
 
-/// The file of the quarter-size copy of a floating point picture that names the picture (`{"of": "<its file name>"}`): a
-/// set of that name made from anything else is not the copy, and is never replaced by it.
+/// The file of the quarter-size copy of a floating point picture that names the picture and the revision of it the copy
+/// was made from (`{"of": "<its file name>", "bytes": <its size>, "mtime_ns": <when it was last changed>}`, as the set of
+/// the picture has them, `Index::source_bytes` and `source_mtime_ns`): a set of that name made from anything else is not
+/// the copy, and is never replaced by it; a copy of another revision of the picture is not used with its set.
 pub const QUARTER_FILE: &str = "quarter_of.json";
+
+/// The revision of the picture the quarter-size copy `set` was made from, if its `QUARTER_FILE` says it (copies made
+/// before it did say only the name).
+fn quarter_revision(set: &Path) -> Option<(u64, Option<u64>)> {
+    let v: serde_json::Value = serde_json::from_slice(&fs::read(set.join(QUARTER_FILE)).ok()?).ok()?;
+    Some((v.get("bytes")?.as_u64()?, v.get("mtime_ns").and_then(|m| m.as_u64())))
+}
+
+/// Whether the set `qset` is the quarter-size copy of the picture `parent` (its file name) as its set `parent_set` (the
+/// folder and its index; None when there is none) is now: made from the same revision of it. A copy made before the
+/// copies named the revision was made in the same run as the set of the picture: it is a quarter of its size and has its
+/// tone. An update of the picture stopped half way leaves the two of different revisions: the copy is not used then.
+pub fn quarter_fits(qset: &Path, parent: &str, parent_set: Option<(&Path, &Index)>) -> bool {
+    if quarter_parent(qset).as_deref() != Some(parent) {
+        return false;
+    }
+    let Some((pdir, pindex)) = parent_set else { return true };
+    match quarter_revision(qset) {
+        Some(rev) => rev == (pindex.source_bytes, pindex.source_mtime_ns),
+        None => {
+            let quarter_size = Index::read(qset).is_ok_and(|q| q.layout.width * 4 == pindex.layout.width && q.layout.height * 4 == pindex.layout.height);
+            let tone = |d: &Path| fs::read(d.join(TONE_FILE)).ok();
+            quarter_size && tone(qset).is_some() && tone(qset) == tone(pdir)
+        }
+    }
+}
 
 /// The file whose quarter-size copy the set `set` is, if it is one: it says so (`QUARTER_FILE`), or it was made before the
 /// copies said it (a set of a floating point picture, which has its `Tone`, that stands for a `_quarter.png` file of no
@@ -881,23 +909,33 @@ fn convert_exr_tiled(path: &Path, policy: Policy, opts: &Options, log: &dyn Fn(&
     ));
     let runtime = Policy { runtime: true, ..policy };
     let companions = [(TONE_FILE, tone.json())];
+    let qpath = quarter_of(path);
+    let parent = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let revision = (original.len(), mosaic::mtime_ns(&original));
     if let Some(q) = stats.quarter {
         let data: Vec<u8> = q.iter().map(|&v| tone.sample(v)).collect();
         drop(q);
-        let qpath = quarter_of(path);
-        let parent = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         if let Some(why) = quarter_conflict(&qpath, &parent) {
             log(&format!("  no copy of a quarter of the size: {} (it is left as it is)", why));
         } else {
             let source = MemSource { layout: Layout { width: w / 4, height: h / 4, ..probe.layout.clone() }, data };
             log(&format!("  the copy of a quarter of the size, {}:", mosaic::set_path(&qpath).display()));
-            let marked = [companions[0].clone(), (QUARTER_FILE, serde_json::to_vec(&serde_json::json!({ "of": parent })).unwrap_or_default())];
+            let mark = serde_json::json!({ "of": parent, "bytes": revision.0, "mtime_ns": revision.1 });
+            let marked = [companions[0].clone(), (QUARTER_FILE, serde_json::to_vec(&mark).unwrap_or_default())];
             make_set(&qpath, &source, (source.data.len() as u64, None), runtime, opts, log, &marked)?;
         }
     }
     let source = ExrSource { lut: tone.lut(), ..probe };
     log("  the whole picture:");
-    make_set(path, &source, (original.len(), mosaic::mtime_ns(&original)), runtime, opts, log, &companions)
+    let summary = make_set(path, &source, revision, runtime, opts, log, &companions)?;
+    // a copy of an earlier revision of the picture (none was made of this one: the memory did not allow it) goes; only
+    // the picture's own copy, never the set of another file
+    let qset = mosaic::set_path(&qpath);
+    if qset.exists() && quarter_parent(&qset).as_deref() == Some(parent.as_str()) && quarter_revision(&qset) != Some((revision.0, revision.1)) {
+        log(&format!("  {} was made from an earlier {}: removed (the views use the whole picture instead)", qset.display(), parent));
+        fs::remove_dir_all(&qset)?;
+    }
+    Ok(summary)
 }
 
 /// Width, height and number of components of a JPEG picture of 8 bit samples, read from its frame header.

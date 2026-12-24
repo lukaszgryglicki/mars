@@ -153,7 +153,9 @@ pub struct HorizonMask {
     pub el_deg: [f32; MASK_N],
 }
 
-/// The horizon is sampled every 2 degrees of azimuth: a peak or a notch narrower than that is all that can be missed.
+/// The horizon is sampled every 2 degrees of azimuth, and along each direction at the resolution the ground is read at
+/// (`horizon_steps`): a peak or a notch narrower than 2 degrees, or a crest narrower than a cell of the ground that far
+/// (2 m within 80 m, 2.5 % of the distance beyond), is all that can be missed.
 pub const MASK_N: usize = 180;
 pub const MASK_STEP_DEG: f64 = 360.0 / MASK_N as f64;
 
@@ -163,9 +165,17 @@ fn horizon_reach(eye_m: f64) -> f64 {
     (24_000.0 * (eye_m / 2.0).max(1.0).sqrt()).min(100_000.0)
 }
 
-/// Sample distances: 60 m growing by 20 % per step up to `reach`.
+/// Sample distances along a ray, up to `reach`: every 2 m from 3 m (the ground right in front of the rover, where a bank
+/// of a few metres hides much of the sky), then every 2.5 % of the distance, the cell of the ground that far
+/// (`build_at` reads it in cells of d / 40): nothing wider than a cell of the ground falls between two samples. Some 270
+/// samples a ray out to 24 km, 330 out to 100 km.
 fn horizon_steps(reach: f64) -> impl Iterator<Item = f64> {
-    std::iter::successors(Some(60.0f64), |d| Some(d * 1.2)).take_while(move |d| *d <= reach)
+    std::iter::successors(Some(3.0f64), |d| Some(d + horizon_cell(*d))).take_while(move |d| *d <= reach)
+}
+
+/// The cell (m) the ground is read in for the horizon `d` metres away.
+fn horizon_cell(d: f64) -> f64 {
+    (d / 40.0).max(2.0)
 }
 
 impl HorizonMask {
@@ -184,11 +194,28 @@ impl HorizonMask {
         let mut el_deg = [0.0f32; MASK_N];
         for (i, e) in el_deg.iter_mut().enumerate() {
             let az = (i as f64 * MASK_STEP_DEG) * DEG;
-            let mut best = f64::MIN;
-            for d in horizon_steps(reach) {
+            let angle = |d: f64| {
                 let (px, py) = (x + az.sin() * d, y + az.cos() * d);
-                let h = g.height_at(px, py, (d / 40.0).max(2.0)) as f64 - d * d / (2.0 * R_MARS);
-                best = best.max(((h - eye) / d).atan());
+                let h = g.height_at(px, py, horizon_cell(d)) as f64 - d * d / (2.0 * R_MARS);
+                ((h - eye) / d).atan()
+            };
+            let (mut best, mut at) = (f64::MIN, 0.0);
+            for d in horizon_steps(reach) {
+                let a = angle(d);
+                if a > best {
+                    (best, at) = (a, d);
+                }
+            }
+            // the crest lies within a cell of the highest sample: halve the way to it four times
+            let mut half = horizon_cell(at) / 2.0;
+            for _ in 0..4 {
+                for d in [at - half, at + half] {
+                    let a = angle(d);
+                    if d > 0.0 && a > best {
+                        (best, at) = (a, d);
+                    }
+                }
+                half /= 2.0;
             }
             *e = (best / DEG).max(0.0) as f32;
         }
@@ -266,5 +293,41 @@ mod tests {
         let old: Vec<f32> = (0..36).map(|i| low.at(i as f64 * 10.0) as f32 + i as f32 * 0.01).collect();
         let back = HorizonMask::from_samples(0.0, 0.0, 0.0, &old);
         assert!((0..36).all(|i| (back.at(i as f64 * 10.0) - old[i] as f64).abs() < 1e-5));
+    }
+
+    /// A bank 15 m high and 20 m wide 40 m from the rover, and the rim of a crater 400 m high and 700 m wide 5.2 km away all
+    /// round: neither falls between the samples of a direction (the old ones, 60 m and then 20 % farther each, missed both).
+    /// The bank hides the relay orbiter 12 degrees up behind it, and the top of a 150 m mast sees over it again.
+    #[test]
+    fn a_bank_right_in_front_of_the_rover_and_a_wide_rim_far_away_are_both_in_the_horizon() {
+        use crate::{clock, comms};
+        let (lon, lat) = (137.4417, -4.5895);
+        let crest = |d: f64, h: f64| (h - 2.0 - d * d / (2.0 * R_MARS)) / d;
+        // the rim, 5246.8 m away: from the camera 4.29 degrees high in every direction
+        let radius = 5246.79191542379;
+        let rim = FnGround::new(0.0, 0.0, move |x, y| (400.0 * (1.0 - ((x.hypot(y) - radius) / 350.0).abs()).max(0.0)) as f32);
+        let m = HorizonMask::build(&rim, 0.0, 0.0);
+        let want = crest(radius, 400.0).atan() / DEG;
+        assert!(m.el_deg.iter().all(|&e| e as f64 > want - 0.1 && e as f64 <= want + 1e-3), "{:.3} degrees, from {:?} to {:?}", want, m.el_deg.iter().copied().reduce(f32::min), m.el_deg.iter().copied().reduce(f32::max));
+        let Some(astro) = crate::sim::tests::astro() else { return };
+        let t0 = clock::et_from_unix(clock::unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0));
+        let (et, sight) = (0..20_000)
+            .find_map(|k| {
+                let t = t0 + k as f64;
+                let s = comms::relay_sight(&astro, t, lon, lat, 2.0)?;
+                (12.0..16.0).contains(&(s.dir.z.asin() / DEG)).then_some((t, s))
+            })
+            .expect("the relay 12 to 16 degrees up");
+        let az = sight.dir.x.atan2(sight.dir.y);
+        let (sa, ca) = az.sin_cos();
+        let bank = FnGround::new(lon, lat, move |x, y| (15.0 * (1.0 - ((x * sa + y * ca - 40.0) / 10.0).abs()).max(0.0)) as f32);
+        let (low, high) = (HorizonMask::build(&bank, 0.0, 0.0), HorizonMask::build_at(&bank, 0.0, 0.0, 150.0));
+        let seen = low.at(az / DEG);
+        assert!(seen > 15.0 && seen <= crest(40.0, 15.0).atan() / DEG + 1e-3, "the bank stands {:.2} degrees high", seen);
+        let link = |mask: &HorizonMask, eye: f64| comms::link_state(&astro, et, lon, lat, eye, 0.2, &|a| mask.at(a)).unwrap();
+        assert!(!link(&low, 2.0).pairs[0], "the bank hides the relay 12 to 16 degrees up");
+        assert!(high.at(az / DEG) < 0.01 && link(&high, 152.0).pairs[0], "from the top of the mast the relay is in sight");
+        let flat = HorizonMask::build(&FnGround::flat(lon, lat, 0.0), 0.0, 0.0);
+        assert!(flat.el_deg.iter().all(|&e| e == 0.0) && link(&flat, 2.0).pairs[0], "open ground hides nothing");
     }
 }

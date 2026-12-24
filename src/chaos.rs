@@ -96,17 +96,17 @@ impl Chaos {
         smoothstep(1.95, MAX_LEVEL, self.level)
     }
 
-    /// How much more often random solar particle events come than in the default game: as the other random effects, and ten
-    /// times that in the extreme mode.
+    /// How much more often random solar particle events come than in the default game: as the other random effects, and
+    /// twenty times that in the extreme mode.
     pub fn sep_rate(&self) -> f64 {
-        self.boost() as f64 * (1.0 + 9.0 * self.extreme() as f64)
+        self.boost() as f64 * (1.0 + 19.0 * self.extreme() as f64)
     }
 
     /// The peak of a random solar particle event (multiples of the cosmic rays at the surface) for a uniform draw `u`: mostly
-    /// weak, now and then some ten times the cosmic rays; in the extreme mode the strongest are like the X12 flare of 2024 and
-    /// beyond.
+    /// weak, now and then some ten times the cosmic rays; in the extreme mode many are like the X12 flare of 2024 and the
+    /// strongest five times that, a storm of the size of Carrington's.
     pub fn sep_peak(&self, u: f64) -> f64 {
-        0.3 + 9.0 * u.powi(3) + 50.0 * self.extreme() as f64 * u.powi(4)
+        0.3 + 9.0 * u.powi(3) + 150.0 * self.extreme() as f64 * u.powi(4)
     }
 
     fn seed32(&self) -> u32 {

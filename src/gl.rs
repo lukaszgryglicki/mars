@@ -1,5 +1,6 @@
-//! Fixed-function OpenGL 1.x presentation: the 800x600 picture is uploaded into one power-of-two RGBA texture and
-//! drawn as a textured quad (letterboxed to keep 4:3). No shaders, no extensions: only functions that exist in every
+//! Fixed-function OpenGL 1.x presentation: the picture of the canvas (800x600, or as many pixels as the window has for it:
+//! `gfx::Canvas::set_scale`) is uploaded into one power-of-two RGBA texture, as large as it needs and the driver allows,
+//! and drawn as a textured quad (letterboxed to keep 4:3). No shaders, no extensions: only functions that exist in every
 //! OpenGL since 1.1, loaded by name through SDL so no GL library has to be linked.
 
 use std::ffi::c_void;
@@ -23,8 +24,12 @@ const GL_DEPTH_TEST: u32 = 0x0B71;
 const GL_LIGHTING: u32 = 0x0B50;
 const GL_BLEND: u32 = 0x0BE2;
 const GL_NO_ERROR: u32 = 0;
+const GL_MAX_TEXTURE_SIZE: u32 = 0x0D33;
 
+/// The side of the texture at first (enough for the 800x600 canvas).
 const TEX: usize = 1024;
+/// The largest side of the texture that a picture may need, whatever the driver allows.
+const TEX_MAX: usize = 4096;
 
 type FnClearColor = extern "system" fn(f32, f32, f32, f32);
 type FnClear = extern "system" fn(u32);
@@ -45,9 +50,14 @@ type FnTexCoord2f = extern "system" fn(f32, f32);
 type FnVertex2f = extern "system" fn(f32, f32);
 type FnColor3f = extern "system" fn(f32, f32, f32);
 type FnGetError = extern "system" fn() -> u32;
+type FnGetIntegerv = extern "system" fn(u32, *mut i32);
 
 pub struct Gl {
     tex: u32,
+    /// The side of the texture now, and the largest that the driver allows (at most `TEX_MAX`).
+    tex_side: std::cell::Cell<usize>,
+    max_side: usize,
+    tex_image: FnTexImage2D,
     clear_color: FnClearColor,
     clear: FnClear,
     viewport: FnViewport,
@@ -86,8 +96,14 @@ impl Gl {
         let tex_image = load!(loader, "glTexImage2D", FnTexImage2D);
         let pixel_storei = load!(loader, "glPixelStorei", FnPixelStorei);
         let bind_texture = load!(loader, "glBindTexture", FnBindTexture);
+        let get_integerv = load!(loader, "glGetIntegerv", FnGetIntegerv);
+        let mut max = 0i32;
+        get_integerv(GL_MAX_TEXTURE_SIZE, &mut max);
         let gl = Gl {
             tex: 0,
+            tex_side: std::cell::Cell::new(TEX),
+            max_side: (max.max(TEX as i32) as usize).min(TEX_MAX),
+            tex_image,
             clear_color: load!(loader, "glClearColor", FnClearColor),
             clear: load!(loader, "glClear", FnClear),
             viewport: load!(loader, "glViewport", FnViewport),
@@ -129,11 +145,37 @@ impl Gl {
         Ok(Gl { tex, ..gl })
     }
 
-    /// Draws an RGBA picture (4 bytes per pixel, at most 1024x1024) scaled into the window, keeping the aspect ratio.
+    /// How many pixels of a `win_w` x `win_h` window a pixel of the `w` x `h` layout gets (`gfx::Canvas::set_scale`): those of
+    /// the letterboxed picture, never fewer than 1 (a smaller window shows the layout scaled down) and no more than a
+    /// picture of `max_side` on a side holds.
+    pub fn view_scale(w: usize, h: usize, win_w: i32, win_h: i32, max_side: usize) -> f32 {
+        let Some((_, _, vw, _)) = Self::letterbox(w, h, win_w, win_h) else { return 1.0 };
+        let cap = max_side as f32 / w.max(h) as f32;
+        (vw as f32 / w as f32).min(cap).max(1.0)
+    }
+
+    /// The largest side of a picture that `present` can show.
+    pub fn max_side(&self) -> usize {
+        self.max_side
+    }
+
+    /// Draws an RGBA picture (4 bytes per pixel, at most `max_side` on a side) scaled into the window, keeping the aspect
+    /// ratio. The texture grows to the next power of two that holds the picture.
     pub fn present(&self, rgba: &[u8], w: usize, h: usize, win_w: i32, win_h: i32) {
-        if w == 0 || h == 0 || w > TEX || h > TEX || rgba.len() < w * h * 4 || win_w <= 0 || win_h <= 0 {
+        if w == 0 || h == 0 || w > self.max_side || h > self.max_side || rgba.len() < w * h * 4 || win_w <= 0 || win_h <= 0 {
             return;
         }
+        let tex = self.tex_side.get();
+        if w > tex || h > tex {
+            let side = w.max(h).next_power_of_two().min(self.max_side);
+            (self.bind_texture)(GL_TEXTURE_2D, self.tex);
+            (self.tex_image)(GL_TEXTURE_2D, 0, GL_RGBA as i32, side as i32, side as i32, 0, GL_RGBA, GL_UNSIGNED_BYTE, std::ptr::null());
+            if (self.get_error)() != GL_NO_ERROR {
+                return;
+            }
+            self.tex_side.set(side);
+        }
+        let tex = self.tex_side.get();
         let aspect = w as f32 / h as f32;
         let (mut vw, mut vh) = (win_w, (win_w as f32 / aspect) as i32);
         if vh > win_h {
@@ -156,17 +198,17 @@ impl Gl {
         (self.bind_texture)(GL_TEXTURE_2D, self.tex);
         (self.tex_sub_image)(GL_TEXTURE_2D, 0, 0, 0, w as i32, h as i32, GL_RGBA, GL_UNSIGNED_BYTE, rgba.as_ptr() as *const c_void);
         // the texels beyond the picture repeat its last column and row, so that magnifying never blends its edge with black
-        if w < TEX {
+        if w < tex {
             let col: Vec<u8> = (0..h).flat_map(|y| rgba[(y * w + w - 1) * 4..(y * w + w) * 4].iter().copied()).collect();
             (self.tex_sub_image)(GL_TEXTURE_2D, 0, w as i32, 0, 1, h as i32, GL_RGBA, GL_UNSIGNED_BYTE, col.as_ptr() as *const c_void);
         }
-        if h < TEX {
+        if h < tex {
             let last = &rgba[(h - 1) * w * 4..h * w * 4];
             let mut row = last.to_vec();
             row.extend_from_slice(&last[(w - 1) * 4..w * 4]);
-            (self.tex_sub_image)(GL_TEXTURE_2D, 0, 0, h as i32, (w + 1).min(TEX) as i32, 1, GL_RGBA, GL_UNSIGNED_BYTE, row.as_ptr() as *const c_void);
+            (self.tex_sub_image)(GL_TEXTURE_2D, 0, 0, h as i32, (w + 1).min(tex) as i32, 1, GL_RGBA, GL_UNSIGNED_BYTE, row.as_ptr() as *const c_void);
         }
-        let (u, v) = (w as f32 / TEX as f32, h as f32 / TEX as f32);
+        let (u, v) = (w as f32 / tex as f32, h as f32 / tex as f32);
         (self.color)(1.0, 1.0, 1.0);
         (self.begin)(GL_QUADS);
         (self.tex_coord)(0.0, 0.0);
@@ -237,6 +279,18 @@ mod tests {
         assert_eq!(Gl::letterbox(800, 600, 800, 600), Some((0, 0, 800, 600)));
         assert_eq!(Gl::letterbox(0, 600, 800, 600), None);
         assert_eq!(Gl::letterbox(800, 600, 0, 600), None);
+    }
+
+    /// A window larger than the layout gets a canvas of its own pixels: 2.56 of them for a pixel of the layout in a
+    /// 2048x1536 window, 2 in a 1600x1200 one, 1.8 in full screen on 1920x1080; a smaller window keeps the layout's
+    /// pixels, and the canvas is never larger than the texture holds.
+    #[test]
+    fn the_canvas_has_the_pixels_of_the_window() {
+        let s = |w: i32, h: i32, max: usize| Gl::view_scale(800, 600, w, h, max);
+        assert_eq!((s(2048, 1536, 4096), s(1600, 1200, 4096), s(1024, 768, 4096), s(800, 600, 4096)), (2.56, 2.0, 1.28, 1.0));
+        assert!((s(1920, 1080, 4096) - 1.8).abs() < 1e-6);
+        assert_eq!((s(400, 300, 4096), s(0, 0, 4096)), (1.0, 1.0));
+        assert_eq!((s(2048, 1536, 2048), s(2048, 1536, 1024), s(4000, 3000, 4096), s(8000, 6000, 4096)), (2.56, 1.28, 5.0, 4096.0 / 800.0));
     }
 
     #[test]

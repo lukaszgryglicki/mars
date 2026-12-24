@@ -1,6 +1,9 @@
 //! Software canvas for the 800x600 user interface: pixels, text from the baked bitmap fonts, lines, discs and picture blits.
+//! A window larger than 800x600 gets a canvas of its own pixels (`Canvas::set_scale`): the layout stays the 800x600 one,
+//! and everything is drawn at the finer pixels, the text in an outline font and the camera picture at its own pixels.
 
 use crate::font_data as fd;
+use std::collections::HashMap;
 
 pub const W: usize = 800;
 pub const H: usize = 600;
@@ -75,10 +78,20 @@ pub enum Align {
 }
 
 pub struct Canvas {
+    /// The size of the layout: everything is drawn in its pixels.
     pub w: usize,
     pub h: usize,
+    /// The pixels of the canvas, `pw` x `ph` (`w` x `h` times `scale`).
     pub px: Vec<Color>,
+    pub pw: usize,
+    pub ph: usize,
+    scale: f32,
     clip: [i32; 4],
+    /// The clip in the pixels of the canvas.
+    pclip: [i32; 4],
+    /// The characters of the outline font drawn so far: by character, cell width of the layout and cell width in sixteenths
+    /// of a pixel of the canvas (`None`: the font does not have it).
+    glyphs: HashMap<(char, u16, u32), Option<Glyph>>,
     /// What is drawn, while it is `Some` (the tests of the layout turn it on): the texts and the filled boxes.
     pub marks: Option<Vec<Mark>>,
 }
@@ -131,9 +144,75 @@ fn layer_faults(marks: &[Mark], meet: impl Fn(&[i32; 4], &[i32; 4]) -> bool) -> 
     faults
 }
 
+/// The outline font of the text of a canvas drawn at more pixels than its layout (`Canvas::set_scale`): DejaVu Sans Mono
+/// (Bitstream Vera licence, `src/fonts/DejaVu-LICENSE.txt`), rasterised at the size of the cells of the bitmap fonts.
+fn outline_font() -> Option<&'static fontdue::Font> {
+    static FONT: std::sync::OnceLock<Option<fontdue::Font>> = std::sync::OnceLock::new();
+    FONT.get_or_init(|| fontdue::Font::from_bytes(&include_bytes!("fonts/DejaVuSansMono.ttf")[..], fontdue::FontSettings::default()).ok()).as_ref()
+}
+
+/// A character of the outline font at one size: its coverage (0..255) and where it lies against the top left of its cell.
+struct Glyph {
+    w: usize,
+    h: usize,
+    dx: i32,
+    dy: i32,
+    cover: Vec<u8>,
+}
+
+/// The ascent of the cell of a bitmap font (rows above its baseline): 11 of the 13 of the small one, 16 of the 20 of the
+/// large one (the X11 misc-fixed 6x13 and 10x20).
+fn ascent_of(font: &Font) -> f32 {
+    if font.h >= 20 {
+        16.0
+    } else {
+        11.0
+    }
+}
+
 impl Canvas {
     pub fn new(w: usize, h: usize) -> Canvas {
-        Canvas { w, h, px: vec![pal::BG; w * h], clip: [0, 0, w as i32, h as i32], marks: None }
+        Canvas { w, h, px: vec![pal::BG; w * h], pw: w, ph: h, scale: 1.0, clip: [0, 0, w as i32, h as i32], pclip: [0, 0, w as i32, h as i32], glyphs: HashMap::new(), marks: None }
+    }
+
+    /// How many pixels a pixel of the layout has (1 at first). Everything is laid out on the `w` x `h` canvas as before, and
+    /// drawn at `scale` times its pixels: boxes, lines and discs at the finer pixels, text in an outline font of that size
+    /// and pictures at as many of their pixels as the canvas has. At 1 it is the canvas it always was.
+    pub fn set_scale(&mut self, scale: f32) {
+        let scale = if scale.is_finite() { scale.clamp(1.0, 8.0) } else { 1.0 };
+        let (pw, ph) = ((self.w as f32 * scale).round() as usize, (self.h as f32 * scale).round() as usize);
+        if scale == self.scale && (pw, ph) == (self.pw, self.ph) {
+            return;
+        }
+        (self.scale, self.pw, self.ph) = (scale, pw, ph);
+        self.px = vec![pal::BG; pw * ph];
+        self.glyphs.clear();
+        let c = self.clip;
+        self.set_clip(c[0], c[1], c[2] - c[0], c[3] - c[1]);
+    }
+
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// The pixel column of the canvas where column `x` of the layout begins.
+    #[inline]
+    pub fn sx(&self, x: i32) -> i32 {
+        if self.scale == 1.0 {
+            x
+        } else {
+            (x as f32 * self.scale).round() as i32
+        }
+    }
+
+    /// The pixel row of the canvas where row `y` of the layout begins.
+    #[inline]
+    pub fn sy(&self, y: i32) -> i32 {
+        if self.scale == 1.0 {
+            y
+        } else {
+            (y as f32 * self.scale).round() as i32
+        }
     }
 
     fn mark(&mut self, text: Option<&str>, r: [i32; 4]) {
@@ -153,6 +232,7 @@ impl Canvas {
         }
     }
 
+    /// The pixels as bytes, R G B A, `pw` x `ph` of them.
     pub fn bytes(&self) -> &[u8] {
         // SAFETY: a Vec<u32> is contiguous and every byte pattern is a valid u8.
         unsafe { std::slice::from_raw_parts(self.px.as_ptr() as *const u8, self.px.len() * 4) }
@@ -164,32 +244,65 @@ impl Canvas {
 
     pub fn set_clip(&mut self, x: i32, y: i32, w: i32, h: i32) {
         self.clip = [x.max(0), y.max(0), (x + w).min(self.w as i32), (y + h).min(self.h as i32)];
+        self.pclip = [self.sx(self.clip[0]), self.sy(self.clip[1]), self.sx(self.clip[2]), self.sy(self.clip[3])];
     }
 
     pub fn reset_clip(&mut self) {
-        self.clip = [0, 0, self.w as i32, self.h as i32];
+        self.set_clip(0, 0, self.w as i32, self.h as i32);
+    }
+
+    /// Fills the pixels of the canvas (not of the layout) x0..x1, y0..y1 inside the clip.
+    fn fill_px(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, c: Color) {
+        let (x0, y0, x1, y1) = (x0.max(self.pclip[0]), y0.max(self.pclip[1]), x1.min(self.pclip[2]), y1.min(self.pclip[3]));
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        for yy in y0..y1 {
+            let row = yy as usize * self.pw;
+            self.px[row + x0 as usize..row + x1 as usize].fill(c);
+        }
+    }
+
+    /// Blends colour `c` over the pixels of the canvas x0..x1, y0..y1 inside the clip.
+    fn blend_px(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, c: Color, a: f32) {
+        let (x0, y0, x1, y1) = (x0.max(self.pclip[0]), y0.max(self.pclip[1]), x1.min(self.pclip[2]), y1.min(self.pclip[3]));
+        for yy in y0..y1 {
+            for xx in x0..x1 {
+                let i = yy as usize * self.pw + xx as usize;
+                self.px[i] = mix(self.px[i], c, a);
+            }
+        }
     }
 
     #[inline]
     pub fn put(&mut self, x: i32, y: i32, c: Color) {
         if x >= self.clip[0] && y >= self.clip[1] && x < self.clip[2] && y < self.clip[3] {
-            self.px[y as usize * self.w + x as usize] = c;
+            if self.scale == 1.0 {
+                self.px[y as usize * self.w + x as usize] = c;
+            } else {
+                self.fill_px(self.sx(x), self.sy(y), self.sx(x + 1), self.sy(y + 1), c);
+            }
         }
     }
 
+    /// The colour of a pixel of the layout (the first pixel of the canvas in it).
     pub fn get(&self, x: i32, y: i32) -> Color {
         if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 {
             return 0;
         }
-        self.px[y as usize * self.w + x as usize]
+        self.px[self.sy(y) as usize * self.pw + self.sx(x) as usize]
     }
 
     /// Alpha blend (`a` in 0..1) of colour `c` over the pixel.
     #[inline]
     pub fn blend(&mut self, x: i32, y: i32, c: Color, a: f32) {
         if x >= self.clip[0] && y >= self.clip[1] && x < self.clip[2] && y < self.clip[3] {
-            let i = y as usize * self.w + x as usize;
-            self.px[i] = mix(self.px[i], c, a);
+            if self.scale == 1.0 {
+                let i = y as usize * self.w + x as usize;
+                self.px[i] = mix(self.px[i], c, a);
+            } else {
+                self.blend_px(self.sx(x), self.sy(y), self.sx(x + 1), self.sy(y + 1), c, a);
+            }
         }
     }
 
@@ -202,10 +315,7 @@ impl Canvas {
         if x1 <= x0 || y1 <= y0 {
             return;
         }
-        for yy in y0..y1 {
-            let row = yy as usize * self.w;
-            self.px[row + x0 as usize..row + x1 as usize].fill(c);
-        }
+        self.fill_px(self.sx(x0), self.sy(y0), self.sx(x1), self.sy(y1), c);
     }
 
     pub fn fill_rect_alpha(&mut self, x: i32, y: i32, w: i32, h: i32, c: Color, a: f32) {
@@ -214,12 +324,7 @@ impl Canvas {
         }
         let (x0, y0) = (x.max(self.clip[0]), y.max(self.clip[1]));
         let (x1, y1) = ((x + w).min(self.clip[2]), (y + h).min(self.clip[3]));
-        for yy in y0..y1 {
-            for xx in x0..x1 {
-                let i = yy as usize * self.w + xx as usize;
-                self.px[i] = mix(self.px[i], c, a);
-            }
-        }
+        self.blend_px(self.sx(x0), self.sy(y0), self.sx(x1), self.sy(y1), c, a);
     }
 
     pub fn frame(&mut self, x: i32, y: i32, w: i32, h: i32, c: Color) {
@@ -238,6 +343,9 @@ impl Canvas {
     }
 
     pub fn line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, c: Color) {
+        if self.scale != 1.0 {
+            return self.fine_line(x0, y0, x1, y1, c);
+        }
         let (dx, dy) = ((x1 - x0).abs(), -(y1 - y0).abs());
         let (sx, sy) = (if x0 < x1 { 1 } else { -1 }, if y0 < y1 { 1 } else { -1 });
         let (mut x, mut y, mut err) = (x0, y0, dx + dy);
@@ -258,6 +366,34 @@ impl Canvas {
         }
     }
 
+    /// A line of the layout at the finer pixels of a scaled canvas: from the middle of its first pixel to the middle of its
+    /// last, as thick as a pixel of the layout, with steps of the pixels of the canvas.
+    fn fine_line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, c: Color) {
+        let s = self.scale;
+        let brush = (s.round() as i32).max(1);
+        let mid = |v: i32| ((v as f32 + 0.5) * s).floor() as i32;
+        let (ax, ay, bx, by) = (mid(x0), mid(y0), mid(x1), mid(y1));
+        let (dx, dy) = ((bx - ax).abs(), -(by - ay).abs());
+        let (stx, sty) = (if ax < bx { 1 } else { -1 }, if ay < by { 1 } else { -1 });
+        let (mut x, mut y, mut err) = (ax, ay, dx + dy);
+        let half = brush / 2;
+        loop {
+            self.fill_px(x - half, y - half, x - half + brush, y - half + brush, c);
+            if x == bx && y == by {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x += stx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y += sty;
+            }
+        }
+    }
+
     pub fn polyline(&mut self, pts: &[(i32, i32)], c: Color) {
         for w in pts.windows(2) {
             self.line(w[0].0, w[0].1, w[1].0, w[1].1, c);
@@ -265,6 +401,19 @@ impl Canvas {
     }
 
     pub fn disc(&mut self, cx: i32, cy: i32, r: i32, c: Color) {
+        if self.scale != 1.0 {
+            let s = self.scale;
+            let (pcx, pcy, rr) = ((cx as f32 + 0.5) * s, (cy as f32 + 0.5) * s, (r.max(0) as f32 + 0.5) * s);
+            for py in (pcy - rr).floor() as i32..=(pcy + rr).ceil() as i32 {
+                for px in (pcx - rr).floor() as i32..=(pcx + rr).ceil() as i32 {
+                    let (ex, ey) = (px as f32 + 0.5 - pcx, py as f32 + 0.5 - pcy);
+                    if ex * ex + ey * ey <= rr * rr {
+                        self.fill_px(px, py, px + 1, py + 1, c);
+                    }
+                }
+            }
+            return;
+        }
         for y in -r..=r {
             for x in -r..=r {
                 if x * x + y * y <= r * r {
@@ -275,6 +424,20 @@ impl Canvas {
     }
 
     pub fn ring(&mut self, cx: i32, cy: i32, r: i32, c: Color) {
+        if self.scale != 1.0 {
+            let s = self.scale;
+            let (pcx, pcy, rr, half) = ((cx as f32 + 0.5) * s, (cy as f32 + 0.5) * s, r.max(0) as f32 * s, s * 0.5);
+            let out = rr + half + 1.0;
+            for py in (pcy - out).floor() as i32..=(pcy + out).ceil() as i32 {
+                for px in (pcx - out).floor() as i32..=(pcx + out).ceil() as i32 {
+                    let (ex, ey) = (px as f32 + 0.5 - pcx, py as f32 + 0.5 - pcy);
+                    if ((ex * ex + ey * ey).sqrt() - rr).abs() <= half {
+                        self.fill_px(px, py, px + 1, py + 1, c);
+                    }
+                }
+            }
+            return;
+        }
         let (mut x, mut y, mut d) = (r, 0, 1 - r);
         while x >= y {
             for (px, py) in [(x, y), (y, x), (-x, y), (-y, x), (x, -y), (y, -x), (-x, -y), (-y, -x)] {
@@ -310,17 +473,19 @@ impl Canvas {
         let marks = self.marks.take();
         let mut cx = x;
         for ch in s.chars() {
-            let rows = font.glyph(ch);
-            for (j, bits) in rows.iter().enumerate() {
-                if *bits == 0 {
-                    continue;
-                }
-                for i in 0..font.w {
-                    if bits >> i & 1 != 0 {
-                        if scale == 1 {
-                            self.put(cx + i as i32, y + j as i32, c);
-                        } else {
-                            self.fill_rect(cx + i as i32 * scale, y + j as i32 * scale, scale, scale, c);
+            if self.scale == 1.0 || !self.outline_char(cx, y, ch, c, font, scale) {
+                let rows = font.glyph(ch);
+                for (j, bits) in rows.iter().enumerate() {
+                    if *bits == 0 {
+                        continue;
+                    }
+                    for i in 0..font.w {
+                        if bits >> i & 1 != 0 {
+                            if scale == 1 {
+                                self.put(cx + i as i32, y + j as i32, c);
+                            } else {
+                                self.fill_rect(cx + i as i32 * scale, y + j as i32 * scale, scale, scale, c);
+                            }
                         }
                     }
                 }
@@ -329,6 +494,50 @@ impl Canvas {
         }
         self.marks = marks;
         cx
+    }
+
+    /// A character in the outline font, in the cell of the bitmap font at (x, y) of the layout; false when the outline font
+    /// does not have it (the bitmap font draws it then, its pixels made larger).
+    fn outline_char(&mut self, x: i32, y: i32, ch: char, c: Color, font: &Font, scale: i32) -> bool {
+        if ch == ' ' {
+            return true;
+        }
+        let cell_w = (font.w as i32 * scale) as f32 * self.scale;
+        let key = (ch, font.w as u16 * scale as u16, (cell_w * 16.0).round() as u32);
+        if !self.glyphs.contains_key(&key) {
+            let Some(f) = outline_font() else { return false };
+            if f.lookup_glyph_index(ch) == 0 {
+                self.glyphs.insert(key, None);
+            } else {
+                // a size where the advance of the font is the width of the cell, and the baseline where the bitmap font has it
+                let px = cell_w / 0.602;
+                let (m, cover) = f.rasterize(ch, px);
+                let base = ascent_of(font) * scale as f32 * self.scale;
+                let dx = ((cell_w - m.advance_width) * 0.5 + m.xmin as f32).round() as i32;
+                let dy = (base - m.ymin as f32 - m.height as f32).round() as i32;
+                self.glyphs.insert(key, Some(Glyph { w: m.width, h: m.height, dx, dy, cover }));
+            }
+        }
+        let Some(Some(g)) = self.glyphs.get(&key) else { return false };
+        let (ox, oy) = (self.sx(x) + g.dx, self.sy(y) + g.dy);
+        let clip = self.pclip;
+        for j in 0..g.h {
+            let py = oy + j as i32;
+            if py < clip[1] || py >= clip[3] {
+                continue;
+            }
+            for i in 0..g.w {
+                let a = g.cover[j * g.w + i];
+                let px = ox + i as i32;
+                if a == 0 || px < clip[0] || px >= clip[2] {
+                    continue;
+                }
+                let k = py as usize * self.pw + px as usize;
+                // a little more ink than the coverage, as light text on a dark ground wants
+                self.px[k] = mix(self.px[k], c, (a as f32 / 255.0).powf(0.8));
+            }
+        }
+        true
     }
 
     pub fn text_aligned(&mut self, x: i32, y: i32, s: &str, c: Color, font: &Font, scale: i32, align: Align) -> i32 {
@@ -347,15 +556,18 @@ impl Canvas {
         self.text(x, y, s, c, font, 1);
     }
 
-    /// Copies an RGB picture (`sw` x `sh` bytes) scaled to the rectangle (dx, dy, dw, dh) with bilinear filtering.
+    /// Copies an RGB picture (`sw` x `sh` bytes) scaled to the rectangle (dx, dy, dw, dh) of the layout with bilinear
+    /// filtering, at as many pixels as the canvas has there (a picture of 2048 columns fills a canvas of scale 2.56 pixel
+    /// for pixel).
     pub fn blit_rgb_scaled(&mut self, dx: i32, dy: i32, dw: i32, dh: i32, sw: usize, sh: usize, src: &[u8]) {
         if sw == 0 || sh == 0 || dw <= 0 || dh <= 0 || src.len() < sw * sh * 3 {
             return;
         }
+        let (dx, dy, dw, dh) = (self.sx(dx), self.sy(dy), self.sx(dx + dw) - self.sx(dx), self.sy(dy + dh) - self.sy(dy));
         let fx = sw as f32 / dw as f32;
         let fy = sh as f32 / dh as f32;
-        let (x0, x1) = (dx.max(self.clip[0]), (dx + dw).min(self.clip[2]));
-        let (y0, y1) = (dy.max(self.clip[1]), (dy + dh).min(self.clip[3]));
+        let (x0, x1) = (dx.max(self.pclip[0]), (dx + dw).min(self.pclip[2]));
+        let (y0, y1) = (dy.max(self.pclip[1]), (dy + dh).min(self.pclip[3]));
         for y in y0..y1 {
             let sy = ((y - dy) as f32 + 0.5) * fy - 0.5;
             let (iy, ty) = (sy.floor(), sy - sy.floor());
@@ -371,13 +583,14 @@ impl Canvas {
                     let bot = p(xa, yb) + (p(xb, yb) - p(xa, yb)) * tx;
                     *o = (top + (bot - top) * ty + 0.5) as u8;
                 }
-                self.px[y as usize * self.w + x as usize] = rgb(out[0], out[1], out[2]);
+                self.px[y as usize * self.pw + x as usize] = rgb(out[0], out[1], out[2]);
             }
         }
     }
 
+    /// The pixels as RGB bytes, `pw` x `ph` of them.
     pub fn to_rgb(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.w * self.h * 3);
+        let mut out = Vec::with_capacity(self.pw * self.ph * 3);
         for &p in &self.px {
             out.extend_from_slice(&unpack(p));
         }
@@ -494,5 +707,86 @@ mod tests {
         assert_eq!(&c.bytes()[0..4], &[255, 0, 0, 255]);
         let m = mix(rgb(0, 0, 0), rgb(200, 100, 50), 0.5);
         assert_eq!(unpack(m), [100, 50, 25]);
+    }
+
+    /// A canvas of a window larger than the layout draws at its own pixels: boxes, lines and discs at the finer pixels, the
+    /// layout (and what the tests of the layout see) as it was.
+    #[test]
+    fn a_scaled_canvas_draws_the_layout_at_its_own_pixels() {
+        let mut c = Canvas::new(W, H);
+        c.set_scale(2.0);
+        assert_eq!((c.pw, c.ph, c.px.len(), c.bytes().len()), (1600, 1200, 1600 * 1200, 1600 * 1200 * 4));
+        c.fill_rect(10, 10, 5, 5, pal::GREEN);
+        let at = |c: &Canvas, x: usize, y: usize| c.px[y * c.pw + x];
+        assert!(at(&c, 20, 20) == pal::GREEN && at(&c, 29, 29) == pal::GREEN && at(&c, 30, 30) != pal::GREEN && at(&c, 19, 19) != pal::GREEN);
+        // a line is as thick as a pixel of the layout, and its steps are those of the canvas
+        c.line(100, 100, 300, 101, pal::RED);
+        let rows: Vec<usize> = (195..215).filter(|&y| at(&c, 400, y) == pal::RED).collect();
+        assert_eq!(rows.len(), 2, "{:?}", rows);
+        // the clip is the clip of the layout
+        c.set_clip(50, 50, 10, 10);
+        c.fill_rect(0, 0, 100, 100, pal::CYAN);
+        assert!(at(&c, 100, 100) == pal::CYAN && at(&c, 119, 119) == pal::CYAN && at(&c, 120, 120) != pal::CYAN && at(&c, 99, 99) != pal::CYAN);
+        c.reset_clip();
+        c.disc(400, 300, 3, pal::AMBER);
+        let lit = c.px.iter().filter(|p| **p == pal::AMBER).count();
+        assert!((100..200).contains(&lit), "a disc of radius 3.5 pixels of the layout, 7 of the canvas: {}", lit);
+        // back to the layout's own pixels
+        c.set_scale(1.0);
+        assert_eq!((c.pw, c.ph, c.px.len()), (W, H, W * H));
+        c.set_scale(f32::NAN);
+        assert_eq!(c.scale(), 1.0);
+    }
+
+    /// Text on a scaled canvas is drawn in the outline font inside the cells of the bitmap font, and the layout that the
+    /// tests check is the same at every scale.
+    #[test]
+    fn text_on_a_scaled_canvas_is_drawn_in_the_outline_font_in_the_cells_of_the_layout() {
+        let draw = |scale: f32| {
+            let mut c = Canvas::new(W, H);
+            c.set_scale(scale);
+            c.marks = Some(Vec::new());
+            c.text(100, 200, "Gale 13.5 km ΔT°", pal::TEXT, &SMALL, 1);
+            c.text(100, 300, "MARS", pal::AMBER, &LARGE, 2);
+            c
+        };
+        let (one, hd) = (draw(1.0), draw(2.56));
+        assert_eq!(one.marks, hd.marks, "the same layout");
+        let ink = |c: &Canvas, col: Color| {
+            let mut b = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+            for (i, p) in c.px.iter().enumerate() {
+                if *p != pal::BG && unpack(*p).iter().zip(unpack(col)).all(|(a, b)| (*a as i32 - b as i32).abs() < 120) {
+                    let (x, y) = ((i % c.pw) as i32, (i / c.pw) as i32);
+                    b = [b[0].min(x), b[1].min(y), b[2].max(x + 1), b[3].max(y + 1)];
+                }
+            }
+            b
+        };
+        let small = ink(&hd, pal::TEXT);
+        let cells = [hd.sx(100), hd.sy(200), hd.sx(100 + 16 * 6), hd.sy(200 + 13)];
+        assert!(small[0] >= cells[0] && small[1] >= cells[1] - 2 && small[2] <= cells[2] && small[3] <= cells[3] + 2, "{:?} in {:?}", small, cells);
+        assert!(small[2] - small[0] > 200, "the ink spans the text: {:?}", small);
+        let large = ink(&hd, pal::AMBER);
+        assert!(large[0] >= hd.sx(100) && large[2] <= hd.sx(100 + 4 * 20) && large[3] - large[1] > 60, "{:?}", large);
+        // the outline font has more levels than on and off: its edges are smooth
+        let levels: std::collections::HashSet<Color> = hd.px.iter().copied().filter(|p| *p != pal::BG).collect();
+        assert!(levels.len() > 20, "{} colours", levels.len());
+    }
+
+    /// A camera picture of as many pixels as its place on a scaled canvas has is copied pixel for pixel: 2048x1075 into the
+    /// 800x420 of the layout at the scale of a 2048x1536 window.
+    #[test]
+    fn a_picture_of_the_pixels_of_a_scaled_canvas_is_copied_pixel_for_pixel() {
+        let mut c = Canvas::new(W, H);
+        c.set_scale(2.56);
+        let (pw, ph) = (2048usize, 1075usize);
+        let src: Vec<u8> = (0..pw * ph * 3).map(|i| (i * 7 % 251) as u8).collect();
+        c.blit_rgb_scaled(0, 42, 800, 420, pw, ph, &src);
+        let (x0, y0) = (c.sx(0) as usize, c.sy(42) as usize);
+        assert_eq!((c.sx(800) - c.sx(0), c.sy(462) - c.sy(42)), (2048, 1075));
+        for (x, y) in [(0, 0), (1, 0), (2047, 1074), (1000, 500), (333, 777)] {
+            let i = (y * pw + x) * 3;
+            assert_eq!(unpack(c.px[(y0 + y) * c.pw + x0 + x]), [src[i], src[i + 1], src[i + 2]], "{} {}", x, y);
+        }
     }
 }

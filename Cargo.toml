@@ -25,6 +25,7 @@ zip = { version = "3", default-features = false, features = ["deflate-flate2"] }
 # float_roundtrip: the numbers of index.json (the geo-reference of a raster) read back exactly as they were written
 serde_json = { version = "1", features = ["float_roundtrip"] }
 rayon = "1"
+fontdue = { version = "0.9.3", default-features = false, features = ["std"] }
 
 [profile.dev]
 opt-level = 1

@@ -277,6 +277,60 @@ fn in_a_solar_conjunction_the_rover_blacks_out_and_an_orbiter_shows_that_nothing
     assert!(g.sim.blackout().is_some(), "back on the rover, its blackout begins again");
 }
 
+/// A game begun in the solar conjunction of October 2021, half a minute before it ends: when MPO's way to Earth opens, what
+/// it kept on board is on its way for a light time, and until the first of it arrives the orbiter has nothing to show (no
+/// picture, no readings), also in a game saved and loaded then; then it is live.
+#[test]
+fn an_orbiter_heard_of_for_the_first_time_after_a_conjunction_shows_nothing_until_its_data_arrive() {
+    let Some(g) = gale_game(conjunction()) else { return };
+    let astro = g.assets.astro.clone();
+    let sep = |t: f64| astro.sep_deg(crate::clock::et_from_unix(t)).unwrap();
+    let (mut lo, mut hi) = (conjunction(), conjunction());
+    while sep(hi) < crate::comms::CONJUNCTION_DEG {
+        (lo, hi) = (hi, hi + 3600.0);
+        assert!(hi < conjunction() + 40.0 * 86_400.0);
+    }
+    for _ in 0..40 {
+        let mid = 0.5 * (lo + hi);
+        if sep(mid) < crate::comms::CONJUNCTION_DEG { lo = mid } else { hi = mid }
+    }
+    let Some(mut g) = gale_game(hi.floor() - 30.0) else { return };
+    let prefs = prefs();
+    g.look_through(Node::Mpo);
+    assert!(g.orbiter_unheard() && !g.sim.orbiter(Node::Mpo).unwrap().link.up());
+    while !g.sim.orbiter(Node::Mpo).unwrap().link.up() {
+        play(&mut g, 0.5);
+        assert!(g.sim.earth_time() < hi + 120.0, "the conjunction ends");
+    }
+    let first = g.sim.orbiter(Node::Mpo).unwrap().history.iter().map(|s| s.known).fold(f64::INFINITY, f64::min);
+    assert!(first > g.sim.earth_time() + 300.0, "the data kept on board are a light time on their way");
+    let nothing = |g: &mut Game, what: &str| {
+        assert!(g.history().is_empty() && g.orbiter_unheard() && !g.view().1, "{}: nothing has come", what);
+        assert!(g.reading().is_none(), "{}: no readings", what);
+        assert!(!g.render_camera(&prefs) && g.picture.is_none(), "{}: no picture", what);
+    };
+    nothing(&mut g, "the way is open");
+    // saved and loaded while the first data are on their way
+    let root = std::env::temp_dir().join(format!("mars-first-data-{}", std::process::id()));
+    crate::save::save_slot(&g.sim, 1.0, &root, 1, "MPO unheard").unwrap();
+    let st = crate::save::load_slot(&root, 1).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+    let mut back = Game::new(g.assets.clone(), session::load_blocking(g.assets.clone(), session::Request::Resume(Box::new(st))).expect("the game loads"));
+    back.look_through(Node::Mpo);
+    nothing(&mut back, "loaded");
+    for g in [&mut g, &mut back] {
+        while g.sim.earth_time() < first - 2.0 {
+            g.update(2.0);
+        }
+        nothing(g, "just before the first data arrive");
+        play(g, 4.0);
+        assert!(!g.history().is_empty() && !g.orbiter_unheard() && g.view().1, "the first data have come and MPO is live");
+        assert!(g.reading().is_some() && g.render_camera(&prefs), "its readings and its picture");
+        let rover_lag = g.sim.earth_time() - g.sim.view_time();
+        assert!(rover_lag > 0.0 && rover_lag < 3600.0, "the rover's clock goes on: {} s behind Earth", rover_lag);
+    }
+}
+
 #[test]
 fn a_game_saved_while_looking_through_an_orbiter_comes_back_on_the_rover_with_the_orbiter_s_history() {
     let Some(mut g) = gale_game(morning()) else { return };
@@ -295,4 +349,86 @@ fn a_game_saved_while_looking_through_an_orbiter_comes_back_on_the_rover_with_th
     assert_eq!(back.history().len(), history.len());
     // bit for bit: an orbiter has no mast (NaN), and a NaN is not equal to itself
     assert!(back.history().iter().zip(&history).all(|(a, b)| a.t == b.t && a.known == b.known && a.v.map(f32::to_bits) == b.v.map(f32::to_bits)));
+}
+
+/// Radio level 0 is an ideal camera as well as an ideal link: in the X12 flare of May 2024 the radar of the rover and of both
+/// orbiters draws the same picture in frame after frame (no speckle that changes), while at level 1 the speckle moves. The
+/// ground of the rover streams in over the first frames: at level 0 the pictures become the same once it is in (a speckle
+/// would never let them), at level 1 they never do.
+#[test]
+fn at_radio_level_0_the_radar_has_no_speckle_on_any_vehicle_even_in_the_x12_flare() {
+    let Some(mut g) = gale_game(crate::clock::unix_from_ymdhms(2024, 5, 20, 9, 0, 0.0)) else { return };
+    assert!(crate::env::solar_storm(g.view_time(), &g.sim.chaos).mag > 10.0, "the flare is on");
+    let nodes: Vec<Node> = if overview_ready(&g) { [Node::Rover].into_iter().chain(crate::orbiter::ORBITERS).collect() } else { vec![Node::Rover] };
+    for n in nodes {
+        g.look_through(n);
+        g.cam.mode = CamMode::Radar;
+        let still = |g: &mut Game, radio: f32, tries: usize| {
+            let prefs = Prefs { radio, ..prefs() };
+            assert!(g.render_camera(&prefs), "{:?} draws", n);
+            let mut a = g.picture.as_ref().unwrap().rgb.clone();
+            for _ in 0..tries {
+                // the next frame of the game (it seeds the speckle)
+                g.frame = g.frame.wrapping_add(1);
+                assert!(g.render_camera(&prefs));
+                let b = g.picture.as_ref().unwrap().rgb.clone();
+                if a == b {
+                    return true;
+                }
+                a = b;
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            false
+        };
+        assert!(still(&mut g, 0.0, 120), "{:?}: the same picture at level 0", n);
+        assert!(!still(&mut g, 1.0, 8), "{:?}: the speckle moves at level 1", n);
+    }
+}
+
+/// G: the camera looks the way the vehicle goes and turns with it, the rover's heading or an orbiter's ground track; a hand
+/// sets it off to a side and it keeps that; each vehicle has its own; K (following a body) ends it.
+#[test]
+fn g_turns_the_camera_the_way_the_vehicle_goes_and_a_hand_sets_it_off_to_a_side() {
+    let Some(mut g) = gale_game(morning()) else { return };
+    assert!(camera_key(&mut g, Key::Char('g'), Mods::NONE));
+    let h = g.sim.view_pose().heading as f64;
+    assert!(wrap180(g.cam.az - h).abs() < 1e-9 && g.cam.forward.is_some(), "{} against the heading {}", g.cam.az, h);
+    g.cam.az = wrap360(g.cam.az + 30.0);
+    play(&mut g, 1.0);
+    assert!((wrap180(g.cam.az - g.travel_heading()) - 30.0).abs() < 1e-6 && g.cam.forward.is_some_and(|f| (f.offset - 30.0).abs() < 1e-6), "the hand's 30 degrees stay");
+    if overview_ready(&g) {
+        // MPO's orbit is inclined: its ground track turns as it flies (LMO's equatorial one always heads east)
+        g.look_through(Node::Mpo);
+        play(&mut g, 0.5);
+        assert!(g.cam.forward.is_none(), "each vehicle has its own camera");
+        g.cam.el = -30.0;
+        assert!(camera_key(&mut g, Key::Char('g'), Mods::NONE));
+        let track = crate::orbiter::fix(&g.assets.astro, g.view_time(), Node::Mpo).expect("where MPO is").heading_deg;
+        assert!(wrap180(g.cam.az - track).abs() < 1e-9, "{} against the ground track {}", g.cam.az, track);
+        g.cam.az = wrap360(g.cam.az - 10.0);
+        play(&mut g, 600.0);
+        let now = crate::orbiter::fix(&g.assets.astro, g.view_time(), Node::Mpo).unwrap().heading_deg;
+        assert!(wrap180(now - track).abs() > 0.1, "the ground track turns: {} then {}", track, now);
+        assert!((wrap180(g.cam.az - now) + 10.0).abs() < 1e-6, "the camera turns with it, 10 degrees to the left: {} against {}", g.cam.az, now);
+        assert!(camera_key(&mut g, Key::Char('k'), Mods::NONE));
+        assert!(g.cam.forward.is_none(), "following a body ends the forward view");
+        g.look_through(Node::Rover);
+        assert!(g.cam.forward.is_some_and(|f| (f.offset - 30.0).abs() < 1e-6), "the rover's camera still looks forward, 30 degrees right");
+    }
+    assert!(camera_key(&mut g, Key::Char('g'), Mods::NONE));
+    assert!(g.cam.forward.is_none(), "G again: the camera stays where it is");
+}
+
+/// A moment of the relays in the dates list starts five minutes before its event as the operator sees it: five minutes
+/// into the game LMO shows the moment it comes closest to MPO.
+#[test]
+fn the_closest_meeting_of_the_orbiters_from_the_dates_list_comes_five_minutes_into_the_game() {
+    let w = crate::setup::WHENS.iter().find(|w| w.name == "LMO and MPO closest").unwrap();
+    let Some(mut g) = gale_game(crate::clock::parse_utc(w.utc).unwrap()) else { return };
+    g.look_through(Node::Lmo);
+    play(&mut g, 300.0);
+    let apart = |t: f64| (crate::orbiter::fix(&g.assets.astro, t, Node::Lmo).unwrap().pos - crate::orbiter::fix(&g.assets.astro, t, Node::Mpo).unwrap().pos).norm();
+    let now = g.view_time();
+    let closest = (-120..=120).map(|k| now + k as f64).min_by(|a, b| apart(*a).total_cmp(&apart(*b))).unwrap();
+    assert!((closest - now).abs() < 30.0 && apart(now) < 2960.0, "LMO shows {:.0} s from the meeting, {:.0} km apart", now - closest, apart(now));
 }

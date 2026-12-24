@@ -573,9 +573,10 @@ fn level_text(level: f32, name: &str) -> String {
 /// The camera picture size setting as text: the preset with its pixels, `auto` with the range it moves in.
 fn camera_resolution_text(quality: u8) -> String {
     let (w, h) = RESOLUTIONS[RESOLUTIONS.len() - 1];
-    match quality as usize % 4 {
+    match quality as usize % (RESOLUTIONS.len() + 1) {
         0 => format!("auto, up to {}x{}", w, h),
-        q => format!("{} {}x{}", QUALITY_NAMES[q], RESOLUTIONS[q - 1].0, RESOLUTIONS[q - 1].1),
+        q if q < QUALITY_NAMES.len() => format!("{} {}x{}", QUALITY_NAMES[q], RESOLUTIONS[q - 1].0, RESOLUTIONS[q - 1].1),
+        q => format!("{}x{}", RESOLUTIONS[q - 1].0, RESOLUTIONS[q - 1].1),
     }
 }
 
@@ -586,7 +587,7 @@ pub fn setting_text(prefs: &Prefs, random: f32, slope: f64, row: usize) -> (Stri
         ROW_UNIT_SYSTEM => ("Unit system".to_string(), prefs.units.system().name().to_string()),
         ROW_COORDINATES => ("Coordinates".to_string(), prefs.units.coord_style().name().to_string()),
         ROW_FOV_STYLE => ("Field of view".to_string(), prefs.units.fov_style().name().to_string()),
-        ROW_TV => ("Old-TV picture effect".to_string(), TV_NAMES[prefs.tv as usize % 4].to_string()),
+        ROW_TV => ("Old-TV picture effect".to_string(), TV_NAMES[prefs.tv as usize % TV_NAMES.len()].to_string()),
         ROW_RANDOM => ("Random level (0 fixed, 2 most)".to_string(), level_text(random, Chaos::level_name(random))),
         ROW_RADIO => ("Radio level (0 ideal, 2 rescue)".to_string(), level_text(prefs.radio, radio::name(prefs.radio))),
         ROW_SLOPE => ("Max slope (4 hard, 60 extreme)".to_string(), format!("{}\u{b0}  {}", crate::setup::slope_text(slope), crate::setup::slope_name(slope))),
@@ -697,10 +698,10 @@ pub fn change_setting(prefs: &mut Prefs, row: usize, dir: i32, pace: Pace) {
         ROW_UNIT_SYSTEM => prefs.units.cycle_system(),
         ROW_COORDINATES => prefs.units.cycle_coord_style(),
         ROW_FOV_STYLE => prefs.units.cycle_fov_style(),
-        ROW_TV => prefs.tv = step(prefs.tv, 4),
+        ROW_TV => prefs.tv = step(prefs.tv, TV_NAMES.len() as u8),
         ROW_RADIO => prefs.radio = radio::step(prefs.radio, dir, pace),
         ROW_SCANLINES => prefs.scanlines = !prefs.scanlines,
-        ROW_RESOLUTION => prefs.quality = step(prefs.quality, 4),
+        ROW_RESOLUTION => prefs.quality = step(prefs.quality, RESOLUTIONS.len() as u8 + 1),
         // with --no-sound there is no sound to change, and the saved settings stay as they are
         ROW_VOLUME | ROW_SOUND if prefs.no_sound => {}
         ROW_VOLUME => prefs.step_volume(if dir == 0 { 1 } else { dir }, pace),
@@ -785,12 +786,15 @@ mod tests {
         let mut p = Prefs::default();
         let before = p.tv;
         change_setting(&mut p, ROW_TV, 1);
-        assert_eq!(p.tv, (before + 1) % 4);
+        assert_eq!(p.tv, (before + 1) % 5);
         change_setting(&mut p, ROW_TV, -1);
         assert_eq!(p.tv, before);
         p.tv = 0;
         change_setting(&mut p, ROW_TV, -1);
-        assert_eq!(p.tv, 3);
+        assert_eq!(p.tv, 4);
+        change_setting(&mut p, ROW_TV, 1);
+        change_setting(&mut p, ROW_TV, 1);
+        assert_eq!(setting_text(&p, 1.0, ROW_TV).1, "very light", "after off comes the very light effect");
         change_setting(&mut p, ROW_SCANLINES, 0);
         assert!(!p.scanlines);
         for _ in 0..120 {
@@ -890,7 +894,7 @@ mod tests {
         let (tv, scan) = (p.tv, p.scanlines);
         change_setting(&mut p, ROW_TV, 1);
         change_setting(&mut p, ROW_SCANLINES, 0);
-        assert_eq!((p.tv, p.scanlines), ((tv + 1) % 4, !scan));
+        assert_eq!((p.tv, p.scanlines), ((tv + 1) % 5, !scan));
         p.params_edit = true;
         assert!((0..SETTING_ROWS).all(|r| !locked(&p, r)), "nothing is locked in the editing mode");
         change_setting(&mut p, ROW_RADIO, 1);
@@ -951,13 +955,13 @@ mod tests {
             change_setting(&mut p, ROW_WINDOW, 1);
             seen.push(setting_text(&p, 1.0, ROW_WINDOW).1);
         }
-        assert_eq!(seen, ["1024x768", "400x300", "512x384", "640x480", "800x600"], "forward goes up to 1024x768 and wraps to the smallest");
+        assert_eq!(seen, ["1024x768", "1600x1200", "2048x1536", "400x300", "512x384", "640x480", "800x600"], "forward goes up to 2048x1536 and wraps to the smallest");
         change_setting(&mut p, ROW_WINDOW, -1);
         assert_eq!(setting_text(&p, 1.0, ROW_WINDOW).1, "640x480");
         for _ in 0..3 {
             change_setting(&mut p, ROW_WINDOW, -1);
         }
-        assert_eq!(setting_text(&p, 1.0, ROW_WINDOW).1, "1024x768", "backward wraps from the smallest to the largest");
+        assert_eq!(setting_text(&p, 1.0, ROW_WINDOW).1, "2048x1536", "backward wraps from the smallest to the largest");
 
         assert_eq!(setting_text(&p, 1.0, ROW_FULLSCREEN), ("Full screen (F11)".to_string(), "off".to_string()));
         change_setting(&mut p, ROW_FULLSCREEN, 1);
@@ -987,15 +991,22 @@ mod tests {
     #[test]
     fn the_camera_resolution_names_its_pixels_and_never_exceeds_the_largest_picture() {
         let mut p = Prefs::default();
-        let texts: Vec<String> = (0..4)
+        let texts: Vec<String> = (0..=RESOLUTIONS.len() as u8)
             .map(|q| {
                 p.quality = q;
                 setting_text(&p, 1.0, ROW_RESOLUTION).1
             })
             .collect();
-        assert_eq!(texts, ["auto, up to 640x336", "low 320x168", "medium 480x252", "high 640x336"]);
-        assert!(RESOLUTIONS.iter().all(|&(w, h)| w <= 640 && h <= 336), "the largest camera picture has as many columns as it had");
-        assert!(RESOLUTIONS.iter().all(|&(w, h)| w * 21 == h * 40), "all are of the shape of the 800x420 picture they are shown in");
+        assert_eq!(texts, ["auto, up to 2048x1075", "low 320x168", "medium 480x252", "high 640x336", "800x420", "1024x538", "1280x672", "1536x806", "1600x840", "2048x1075"]);
+        assert!(RESOLUTIONS.iter().all(|&(w, h)| w <= 2048 && h <= 1075), "the largest camera picture fills the largest window pixel for pixel");
+        assert!(RESOLUTIONS.iter().all(|&(w, h)| (w as i64 * 21 - h as i64 * 40).abs() <= 20), "all are of the shape of the 800x420 picture they are shown in");
+        assert!(RESOLUTIONS.windows(2).all(|r| r[0].0 < r[1].0));
+        // the settings go round all of them
+        p.quality = RESOLUTIONS.len() as u8;
+        change_setting(&mut p, ROW_RESOLUTION, 1);
+        assert_eq!(p.quality, 0);
+        change_setting(&mut p, ROW_RESOLUTION, -1);
+        assert_eq!(setting_text(&p, 1.0, ROW_RESOLUTION).1, "2048x1075");
     }
 
     #[test]

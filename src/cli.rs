@@ -65,8 +65,9 @@ PLAY OPTIONS
   --date D           start moment, UTC \"YYYY-MM-DD HH:MI:SS\" (1970-01-01 .. now), or random or best
   --new              skip the menu and start the game with these values
   --fullscreen       full screen (F11 or the settings switch it while playing)
-  --size WxH         window: 400x300, 512x384, 640x480, 800x600 (default) or 1024x768 (the largest); remembered
-  --resolution R     camera picture: auto, low 320x168, medium 480x252 or high 640x336 (the largest); remembered
+  --size WxH         window: 400x300, 512x384, 640x480, 800x600 (default), 1024x768, 1600x1200 or 2048x1536; remembered
+  --resolution R     camera picture: auto, low 320x168, medium 480x252, high 640x336, 800x420, 1024x538, 1280x672,
+                     1536x806, 1600x840 or 2048x1075; remembered
   --software         no OpenGL: copy the picture to the window
   --no-sound         silent: never open the sound system (no sound card needed)
   --frames N         leave after N frames        --screenshot FILE   save the last frame as PNG
@@ -86,6 +87,7 @@ SCREENSHOT OPTIONS (besides the place options above)
   --labels           name the Sun, moons, planets and the relay orbiters in the picture
   --map-layer 1..5   colour, IR day, IR night, elevation, slope        --map-zoom 0..11   --map-km KM (0.03 .. 4000, 0 = planet)
   --chart N          selected reading on the charts page               --chart-window 1..7
+  --size WxH         drawn at the pixels of a window of that size      --resolution R   camera picture (as for play)
   (--data DIR also works for ctx-fetch, ctx-import, prepare-overview, prepare-sky, convert-data, sky-fetch and check-data;
    --memory-cap GB works for every command)
 ";
@@ -247,7 +249,8 @@ fn parse_size(text: &str) -> Result<u8, String> {
         .ok_or_else(|| format!("--size {}: the window sizes are {}", text, WINDOW_SIZES.iter().map(name).collect::<Vec<_>>().join(", ")))
 }
 
-/// A camera picture size: `auto`, `low`, `medium`, `high`, or the pixels of one of them (640x336): its number in the settings.
+/// A camera picture size: `auto`, `low`, `medium`, `high`, or the pixels of any of them (640x336, 2048x1075): its number in
+/// the settings.
 fn parse_resolution(text: &str) -> Result<u8, String> {
     let wanted = text.trim().to_ascii_lowercase();
     QUALITY_NAMES
@@ -256,7 +259,7 @@ fn parse_resolution(text: &str) -> Result<u8, String> {
         .or_else(|| RESOLUTIONS.iter().position(|(w, h)| format!("{}x{}", w, h) == wanted).map(|i| i + 1))
         .map(|i| i as u8)
         .ok_or_else(|| {
-            let sizes: Vec<String> = RESOLUTIONS.iter().zip(&QUALITY_NAMES[1..]).map(|((w, h), n)| format!("{} {}x{}", n, w, h)).collect();
+            let sizes: Vec<String> = RESOLUTIONS.iter().enumerate().map(|(i, (w, h))| QUALITY_NAMES.get(i + 1).map_or(format!("{}x{}", w, h), |n| format!("{} {}x{}", n, w, h))).collect();
             format!("--resolution {}: auto, {}", text, sizes.join(", "))
         })
 }
@@ -311,7 +314,7 @@ fn settle(app: &mut App, frames: usize) {
 
 fn screenshot(args: &[String]) -> Result<(), String> {
     let mut valued = COMMON.to_vec();
-    valued.extend(["out", "screen", "overlay", "page", "advance", "mode", "az", "el", "fov", "map-layer", "map-zoom", "map-km", "chart", "chart-window", "vehicle"]);
+    valued.extend(["out", "screen", "overlay", "page", "advance", "mode", "az", "el", "fov", "map-layer", "map-zoom", "map-km", "chart", "chart-window", "vehicle", "size", "resolution"]);
     let f = Flags::parse(args, &valued, &["labels", "allow-params-edit"])?;
     let out = PathBuf::from(f.get("out").ok_or("screenshot needs --out FILE.png")?);
     let (data, saves) = dirs(&f);
@@ -321,6 +324,14 @@ fn screenshot(args: &[String]) -> Result<(), String> {
     let mut app = prepared_app(&f, assets.clone(), saves)?;
     // looking at a game must not write into the saved games
     app.set_autosave(false);
+    // drawn at the pixels of a window of that size (the camera picture too, with --resolution)
+    if let Some(s) = f.get("size") {
+        let (w, h) = WINDOW_SIZES[parse_size(s)? as usize];
+        app.set_view_scale(crate::gl::Gl::view_scale(crate::gfx::W, crate::gfx::H, w as i32, h as i32, 4096));
+    }
+    if let Some(r) = f.get("resolution") {
+        app.prefs.quality = parse_resolution(r)?;
+    }
     match f.get("screen").unwrap_or("game") {
         "menu" => {}
         "setup" => app.open_new_game_screen(),
@@ -765,7 +776,7 @@ fn polar_scenario(app: &mut App, assets: &Arc<Assets>, out: &std::path::Path, re
     let in_spring = |t: f64| astro.ls_deg(clock::et_from_unix(t)).is_some_and(|ls| (25.0..=75.0).contains(&ls));
     for (lon, lat, tag) in [(20.0, 85.0, "cap"), (0.0, 90.0, "pole")] {
         let moment = (0..72)
-            .find_map(|k| crate::setup::best_moment(astro, lon, lat, now - 10.0 * 86_400.0 * k as f64).filter(|t| *t <= now && in_spring(*t)))
+            .find_map(|k| crate::setup::best_moment(astro, lon, lat, now - 10.0 * 86_400.0 * k as f64, None).filter(|t| *t <= now && in_spring(*t)))
             .ok_or(format!("no spring moment with the Sun up and a link at {} N in the last Mars year", lat))?;
         app.open_new_game_screen();
         {
@@ -869,17 +880,17 @@ mod tests {
     fn the_window_and_the_camera_picture_sizes_are_chosen_from_their_lists() {
         let o = play_options(&args(&[])).unwrap();
         assert_eq!((o.size, o.quality), (None, None), "nothing given: the remembered settings stay");
-        for (text, index) in [("400x300", 0), ("512x384", 1), ("640x480", 2), ("800x600", 3), ("800X600", 3), ("1024x768", 4)] {
+        for (text, index) in [("400x300", 0), ("512x384", 1), ("640x480", 2), ("800x600", 3), ("800X600", 3), ("1024x768", 4), ("1600x1200", 5), ("2048x1536", 6)] {
             assert_eq!(play_options(&args(&["--size", text])).unwrap().size, Some(index), "{}", text);
         }
         let e = play_options(&args(&["--size", "1280x1024"])).err().expect("1280x1024 is not a window size");
-        assert!(e.contains("400x300") && e.contains("512x384") && e.contains("640x480") && e.contains("800x600") && e.contains("1024x768"), "{}", e);
+        assert!(e.contains("400x300") && e.contains("512x384") && e.contains("640x480") && e.contains("800x600") && e.contains("1024x768") && e.contains("2048x1536"), "{}", e);
         assert!(play_options(&args(&["--size", "wide"])).is_err() && play_options(&args(&["--size"])).is_err());
-        for (text, quality) in [("auto", 0), ("low", 1), ("medium", 2), ("high", 3), ("HIGH", 3), ("320x168", 1), ("480x252", 2), ("640x336", 3)] {
+        for (text, quality) in [("auto", 0), ("low", 1), ("medium", 2), ("high", 3), ("HIGH", 3), ("320x168", 1), ("480x252", 2), ("640x336", 3), ("800x420", 4), ("1024x538", 5), ("1600x840", 8), ("2048x1075", 9)] {
             assert_eq!(play_options(&args(&["--resolution", text])).unwrap().quality, Some(quality), "{}", text);
         }
-        let e = play_options(&args(&["--resolution", "800x600"])).err().expect("no camera picture is that large");
-        assert!(e.contains("high 640x336"), "no camera picture is larger than that: {}", e);
+        let e = play_options(&args(&["--resolution", "800x600"])).err().expect("no camera picture is of that shape");
+        assert!(e.contains("high 640x336") && e.contains(", 2048x1075"), "the camera pictures: {}", e);
         assert!(play_options(&args(&["--resolution", "ultra"])).is_err());
         assert!(USAGE.contains("--size WxH") && USAGE.contains("--resolution R"));
     }

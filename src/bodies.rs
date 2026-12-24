@@ -484,8 +484,9 @@ impl Library {
         self.get(body, band, false)
     }
 
-    /// The map for a disc whose circumference is `need` pixels: its finer copy when there is one, the map is coarser than that
-    /// and the copy is read (the first such ask starts reading it; the map stands in until then), else the map.
+    /// The map for a disc whose circumference is `need` pixels (for the Sun, whose map is the picture of its disc: the side of
+    /// that picture): its finer copy when there is one, the map is coarser than that and the copy is read (the first such ask
+    /// starts reading it; the map stands in until then), else the map.
     pub fn map_for(&self, body: Body, band: Band, need: f64) -> Option<Arc<Map>> {
         let map = self.map(body, band);
         if self.has_fine(body, band) && !self.coarse.load(std::sync::atomic::Ordering::Relaxed) && map.as_ref().is_some_and(|m| (m.size().0 as f64) < need) {

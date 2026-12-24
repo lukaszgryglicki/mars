@@ -102,7 +102,7 @@ pub fn backdrop(c: &mut Canvas, frame: u32, t: f64) {
             }
         }
     }
-    let tv = fx::Tv { quality: 0.8 + 0.1 * (t * 0.4).sin() as f32, frame, t: t as f32, scanlines: true };
+    let tv = fx::Tv { quality: 0.8 + 0.1 * (t * 0.4).sin() as f32, frame, t: t as f32, scanlines: true, noise: 1.0 };
     fx::apply(&mut rgb, BW, BH, &tv);
     c.blit_rgb_scaled(0, 0, W as i32, H as i32, BW, BH, &rgb);
 }
@@ -420,7 +420,7 @@ pub fn saves(c: &mut Canvas, ui: &mut Ui, mode: SaveMode, slots: &[SlotInfo], se
 
 const HELP: [(&str, &str); 10] = [
     ("PAGES", "F1 camera, F2 sensors, F3 map, F4 charts, F5 commands, F6 system, F7 objects, F8 settings (units, levels, save and load, window, sound). Esc opens the pause menu, P pauses, F9 quick save, F10 this help, F11 full screen, F12 screenshot. , and . change the volume, / mutes. Every key or click that changes a number takes a big step with Shift and a tiny one with Ctrl; E (or the TYPE button) types the number itself. The buttons do it all with the mouse. Quitting during a 5 m download asks first."),
-    ("CAMERA F1", "Arrows or a drag turn the 360\u{b0} camera, + and - or the wheel zoom from one arc second to 180\u{b0} (F8: deg min sec or decimal degrees). Tab, 1-9 and 0 pick one of 11 pictures: visible, night, near IR, thermal, UV, radar, lidar, multispectrum (R IR, G visible, B UV), thermal triple (R thermal, G IR day, B IR night), 3D elevation and 3D slope (0 toggles). H home, N north, B back, W waypoint ahead, D how far. U up, Shift+U down. K next body (the other vehicles first), star or galaxy (Shift+K back), L names them. C locks what is under the cross (ground, a body, the stars) and the camera follows it on every vehicle; F stops and starts it; a hand ends it, a zoom does not. A: the auto camera looks round by itself (a key, a drag or the wheel holds it 20 s). X: two exposures, the sky as if the planet were not in the picture (orbiters on, rover off)."),
+    ("CAMERA F1", "Arrows or a drag turn the 360\u{b0} camera, + and - or the wheel zoom from one arc second to 180\u{b0} (F8: deg min sec or degrees). Tab, 1-9 and 0 pick one of 11 pictures: visible, night, near IR, thermal, UV, radar, lidar, multispectrum (R IR, G visible, B UV), thermal triple (R thermal, G IR day, B IR night), 3D elevation and 3D slope (0 toggles). H home, N north, B back, W waypoint ahead, D how far. U up, Shift+U down. K next body (vehicles first), star or galaxy (Shift+K back), L names them. C locks what is under the cross (ground, a body, the stars) and the camera follows it on every vehicle; F stops and starts it; a hand ends it, a zoom does not. G looks the way the vehicle goes (a hand turns it aside). A: the auto camera looks round by itself (a hand holds it 20 s). X: two exposures, the sky as if the planet were not in the picture (orbiters on, rover off)."),
     ("ORBITERS O", "O looks through the next vehicle: the rover, LMO (a low relay orbiter), MPO (a high polar one); Shift+O back, or click the clock. An orbiter is a viewer only on its fixed orbit: the rover's cameras, sensors and charts, no commands. Each vehicle keeps its own camera, target, map, charts and units; Ctrl+O shares them. It sees Mars in 3D (relief, limb, air, clouds, frost, night side) and its own sky; the vehicles see each other as black spheres 2 m across. Its data reach Earth straight or via the other orbiter or the rover (3 vehicles at most, each hop with its light time and losses), else they wait on board."),
     ("MAP F3", "Click the map to add a waypoint (up to 10 per command), drag or arrow keys pan (W: a waypoint at the cross in the middle), wheel or + and - zoom from the whole planet down to 30 m, right click removes one. 1-5 or L change the layer (colour, IR day, IR night, elevation, slope). G global view, C back to the rover, Backspace undoes, Delete clears the plan."),
     ("COMMANDS F5", "Enter sends the plan. Commands travel at light speed, wait for a link and run in order; AT ROVER and BACK TO OP count down to the rover and back to you. V sets the speed limit ([ and ] change it), S stops the rover and clears its queue, X cancels the selected one. T switches the reductor on or off: 10 degrees more climb, 5 km/h at most, one waypoint up to 1 km. R is the panic key, also a red button after a stop on a slope: it drops all commands and drives one way out, 1 km at most. ; and ' set the camera mast (0-150 m, Shift+E types it), M sends it; from 5 m up the camera looks straight down."),
@@ -537,8 +537,18 @@ pub fn quit_dialog(c: &mut Canvas, ui: &mut Ui, q: crate::app::Quitting, tile: &
     if !finishing {
         ui.button(c, Rect::new(bx, p.y + 202, bw, 30), "ESC  BACK, DO NOT QUIT", Act::Key(Key::Escape, Mods::NONE), false);
     }
-    c.text_aligned(400, p.y + 244, "A stopped tile keeps its download; the next start completes it before a game can begin.", pal::DIM, &SMALL, 1, Align::Center);
+    c.text_aligned(400, p.y + 244, quit_footer(imagery, sky), pal::DIM, &SMALL, 1, Align::Center);
     c.text_aligned(400, p.y + 260, "Nothing half made is ever used: a tile is put in place only when it is whole.", pal::DIM, &SMALL, 1, Align::Center);
+}
+
+/// What a stop keeps: a tile of the 5 m imagery its download (finished at the next start), a tile of the sky surveys nothing
+/// (fetched again when a view needs it).
+pub(crate) fn quit_footer(imagery: bool, sky: usize) -> &'static str {
+    match (imagery, sky > 0) {
+        (true, false) => "A stopped tile keeps its download; the next start completes it before a game can begin.",
+        (true, true) => "The stopped imagery tile is finished at the next start; sky tiles come again when needed.",
+        (false, _) => "A stopped sky tile keeps nothing: it is fetched again when a view needs it.",
+    }
 }
 
 /// The tiles of the 5 m imagery stopped at the last quit, being finished before a game can begin (on the main menu): each
@@ -623,6 +633,17 @@ mod tests {
         let ground = unpack(c.get(700, 520));
         assert!(horizon[0] as u32 + horizon[1] as u32 > top[0] as u32 + top[1] as u32);
         assert!(ground[0] > ground[2], "{:?}", ground);
+    }
+
+    /// A stop keeps the download of an imagery tile for the next start and nothing of a sky tile: the quit dialog promises
+    /// each only what it does.
+    #[test]
+    fn the_quit_dialog_promises_the_next_start_only_for_the_imagery() {
+        assert!(quit_footer(true, 0).contains("next start"));
+        assert!(quit_footer(true, 3).contains("next start") && quit_footer(true, 3).contains("sky tiles come again"));
+        for sky in [1, 5] {
+            assert!(!quit_footer(false, sky).contains("next start") && quit_footer(false, sky).contains("fetched again"));
+        }
     }
 
     fn layout_of(draw: impl FnOnce(&mut Canvas, &mut Ui)) -> Vec<String> {

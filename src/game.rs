@@ -29,9 +29,12 @@ use std::sync::{Arc, Mutex};
 pub const EYE_M: f64 = 2.0;
 /// How far a camera-direction waypoint goes (cycled with a key).
 pub const AHEAD_M: [f64; 6] = [30.0, 100.0, 300.0, 1000.0, 3000.0, 10_000.0];
-/// Picture sizes (width, height) the camera is rendered at; the screen shows them scaled up to the 800x420 picture, so they
-/// are all of that shape.
-pub const RESOLUTIONS: [(usize, usize); 3] = [(320, 168), (480, 252), (640, 336)];
+/// Picture sizes (width, height) the camera is rendered at, all of the shape of the 800x420 picture of the screen (the
+/// height rounded to a pixel). The screen draws them at the pixels of the window (`gfx::Canvas::scale`): the 1024x538 one
+/// fills a 1024x768 window pixel for pixel, the 1600x840 one a 1600x1200 window and the 2048x1075 one a 2048x1536 window.
+pub const RESOLUTIONS: [(usize, usize); 9] = [(320, 168), (480, 252), (640, 336), (800, 420), (1024, 538), (1280, 672), (1536, 806), (1600, 840), (2048, 1075)];
+/// The size that the automatic choice may always grow to (640x336), whatever the window.
+const AUTO_TOP_MIN: usize = 2;
 pub const CHART_WINDOWS_S: [f64; 7] = [300.0, 900.0, 3600.0, 3.0 * 3600.0, 6.0 * 3600.0, 24.0 * 3600.0, 0.0];
 /// The shortest and the longest window that a chart can be zoomed or typed to, seconds: three samples of the ten-second
 /// period, and some two months.
@@ -126,6 +129,17 @@ pub struct CameraView {
     /// camera turns about the vertical and tilts; an orbiter's camera turns freely (`look`), and what it does to the
     /// picture is kept here.
     pub roll: f64,
+    /// G: the camera looks the way the vehicle goes and turns with it (`Game::drive_forward`), off to a side by what a hand
+    /// turned it; `None` when it does not.
+    pub forward: Option<Forward>,
+}
+
+/// The forward view of a camera: how far a hand has turned it from the way the vehicle goes (degrees, clockwise) and the
+/// bearing the view gave the camera last (a camera that is not there now was turned by a hand since).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Forward {
+    pub offset: f64,
+    pub set_az: f64,
 }
 
 impl CameraView {
@@ -144,7 +158,7 @@ impl CameraView {
     pub const ORBIT_FOV: f64 = 40.0;
 
     pub fn new(heading: f64) -> CameraView {
-        CameraView { az: heading, el: 0.0, fov: 70.0, mode: CamMode::Visible, ahead: 1, labels: false, body: "", el_min: Self::EL_MIN, orbit: false, roll: 0.0, two_exposures: false }
+        CameraView { az: heading, el: 0.0, fov: 70.0, mode: CamMode::Visible, ahead: 1, labels: false, body: "", el_min: Self::EL_MIN, orbit: false, roll: 0.0, two_exposures: false, forward: None }
     }
 
     /// The camera of a relay orbiter: it looks straight down at first, north at the top of the picture, and turns all the way
@@ -530,8 +544,52 @@ impl Game {
             self.prefetch_neighbours();
         }
         self.follow_target();
+        self.drive_forward();
         self.drive_auto_camera(dt);
         self.note_cameras();
+    }
+
+    /// The way the vehicle on show goes (compass degrees): the rover's heading, an orbiter's ground track.
+    pub fn travel_heading(&self) -> f64 {
+        match crate::orbiter::fix(&self.assets.astro, self.view_time(), self.vehicle) {
+            Some(f) if self.on_orbiter() => f.heading_deg,
+            _ => self.sim.view_pose().heading as f64,
+        }
+    }
+
+    /// G: the camera looks the way the vehicle goes and turns with it (the rover's heading, an orbiter's ground track; from
+    /// straight above, an orbiter's picture has the way it flies at the top), or stays where it is. It ends the following of
+    /// a target and the auto camera, as they end it.
+    pub fn toggle_forward(&mut self) {
+        if self.cam.forward.take().is_some() {
+            self.say("forward view off: the camera stays where it is (G looks forward again)");
+            return;
+        }
+        self.stop_tracking();
+        self.auto.set_on(false);
+        let az = wrap360(self.travel_heading());
+        self.cam.az = az;
+        self.cam.forward = Some(Forward { offset: 0.0, set_az: az });
+        self.dirty = true;
+        let who = if self.on_orbiter() { format!("{} flies", self.vehicle.short()) } else { "the rover drives".to_string() };
+        self.say(&format!("forward view: the camera looks the way {} and turns with it (arrows or a drag turn it off to a side or up and down, it keeps that; G stops it)", who));
+    }
+
+    /// Keeps the camera of the forward view (`toggle_forward`) turned the way the vehicle goes, off to the side that a hand
+    /// has turned it since. Following a target or the auto camera end it.
+    fn drive_forward(&mut self) {
+        let Some(f) = self.cam.forward else { return };
+        if self.following().is_some() || self.auto.on {
+            self.cam.forward = None;
+            return;
+        }
+        let offset = wrap180(f.offset + wrap180(self.cam.az - f.set_az));
+        let az = wrap360(self.travel_heading() + offset);
+        if wrap180(az - self.cam.az).abs() > self.cam.fov / 320.0 {
+            self.dirty = true;
+        }
+        self.cam.az = az;
+        self.cam.forward = Some(Forward { offset, set_az: az });
     }
 
     /// Lets the auto camera move the camera of the vehicle on show, when it is on and there is something to see (not in a
@@ -1011,9 +1069,16 @@ impl Game {
     /// The picture size to render at under the quality preference.
     pub fn resolution(&self, prefs: &Prefs) -> (usize, usize) {
         match prefs.quality {
-            0 => RESOLUTIONS[self.auto_res.min(RESOLUTIONS.len() - 1)],
+            0 => RESOLUTIONS[self.auto_res.min(Self::auto_top(prefs))],
             q => RESOLUTIONS[(q as usize - 1).min(RESOLUTIONS.len() - 1)],
         }
+    }
+
+    /// The largest picture that the automatic choice grows to: the first that has as many columns as the picture has pixels
+    /// in the window (`Prefs::view_scale`), 640x336 at least; a larger one would only be scaled down.
+    pub fn auto_top(prefs: &Prefs) -> usize {
+        let cols = crate::gfx::W as f32 * prefs.view_scale.max(1.0);
+        RESOLUTIONS.iter().position(|r| r.0 as f32 >= cols - 0.5).unwrap_or(RESOLUTIONS.len() - 1).max(AUTO_TOP_MIN)
     }
 
     /// How high the cameras of the rover are above the ground in the pictures the operator sees now (m): on the mast.
@@ -1072,7 +1137,7 @@ impl Game {
         let scene = Scene { terrain: &self.terrain, sky: &cc.cond.model, stars: sky.map(|s| &s.catalog), milky: sky.and_then(|s| s.milkyway.as_ref()), objects: &insts, env: &cc.cond.env, thermal: &cc.lut, cloud_shift: self.cloud_shift, crafts, bodies: Some(&*self.assets.bodies) };
         let cam = Camera { x, y, z: self.terrain.height(x, y) as f64 + self.eye_m(), yaw: self.cam.az * DEG, pitch: self.cam.el * DEG, fov: self.cam.fov * DEG };
         self.frame = self.frame.wrapping_add(1);
-        let set = Settings { w, h, mode: self.cam.mode, gain: auto_gain(&cc.cond.model, self.cam.mode), frame: self.frame, max_range: CAMERA_RANGE_M, two_exposures: self.cam.two_exposures };
+        let set = Settings { w, h, mode: self.cam.mode, gain: auto_gain(&cc.cond.model, self.cam.mode), frame: self.frame, speckle: crate::radio::noise(prefs.radio), max_range: CAMERA_RANGE_M, two_exposures: self.cam.two_exposures };
         let t0 = std::time::Instant::now();
         let img = render(&scene, &cam, &set);
         let ms = t0.elapsed().as_secs_f32() * 1000.0;
@@ -1104,7 +1169,7 @@ impl Game {
             self.auto_res -= 1;
             self.slow_frames = 0;
             self.render_ms *= 0.45;
-        } else if self.fast_frames >= 40 && self.auto_res + 1 < RESOLUTIONS.len() {
+        } else if self.fast_frames >= 40 && self.auto_res < Self::auto_top(prefs) {
             self.auto_res += 1;
             self.fast_frames = 0;
             self.render_ms *= 2.2;
@@ -1348,6 +1413,14 @@ mod target_flow;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The automatic camera resolution grows up to the pixels that the picture has in the window: 800x420 in the 800x600
+    /// one, 1024x538 in 1024x768, 1600x840 in 1600x1200 and 2048x1075 in 2048x1536 (and no more on a larger screen).
+    #[test]
+    fn the_automatic_resolution_grows_up_to_the_pixels_of_the_picture_in_the_window() {
+        let top = |s: f32| RESOLUTIONS[Game::auto_top(&Prefs { view_scale: s, ..Prefs::default() })];
+        assert_eq!([top(1.0), top(1.28), top(2.0), top(2.56), top(5.12), top(0.5)], [(800, 420), (1024, 538), (1600, 840), (2048, 1075), (2048, 1075), (800, 420)]);
+    }
 
     #[test]
     fn pages_map_to_function_keys() {

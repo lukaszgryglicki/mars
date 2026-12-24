@@ -2371,7 +2371,7 @@ pub(crate) mod tests {
         // 118 m from the pole (on the meridian 10), straight at it and 400 m on: through the pole and 282 m beyond
         for (lat, bearing) in [(89.998, 0.0), (-89.998, 180.0)] {
             let lon = 10.0;
-            let t = crate::setup::best_moment_before(&a, lon, lat, now).expect("a moment with the Sun and Earth up");
+            let t = crate::setup::best_moment_before(&a, lon, lat, now, Some(&Chaos::deterministic())).expect("a moment with the Sun and Earth up");
             let start = linked_start(&a, lon, lat, t, 25);
             let mut sim = flat_sim(&a, lon, lat, start, Chaos::deterministic());
             let target = destination(lon, lat, bearing, 400.0);
@@ -2621,11 +2621,11 @@ pub(crate) mod tests {
     fn a_relay_hidden_by_the_wall_of_a_crater_is_in_sight_from_the_top_of_the_camera_mast() {
         let Some(a) = astro() else { return };
         let (lon, lat) = (137.4417, -4.5895);
-        // a wall 600 m high 2 km away all round: some 15 degrees high from the floor, 11 from 150 m up
+        // a wall 600 m high 2 km away all round: 16.6 degrees high from the floor, 12.6 from 150 m up
         let crater = || FnGround::new(lon, lat, |x, y| if x.hypot(y) > 2000.0 { 600.0 } else { 0.0 });
         let g = crater();
         let (low, high) = (HorizonMask::build(&g, 0.0, 0.0), HorizonMask::build_at(&g, 0.0, 0.0, MAST_MAX_M));
-        assert!(low.at(0.0) > 13.0 && high.at(0.0) < 12.0, "{} {}", low.at(0.0), high.at(0.0));
+        assert!((low.at(0.0) - 16.6).abs() < 0.3 && (high.at(0.0) - 12.6).abs() < 0.3, "{} {}", low.at(0.0), high.at(0.0));
         let link = |t: f64, m: &HorizonMask| link_state(&a, et_from_unix(t), lon, lat, 0.0, 0.5, &|az| m.at(az)).unwrap();
         let mut t = unix_from_ymdhms(2021, 3, 10, 0, 0, 0.0);
         while !(link(t, &high).up() && !link(t, &low).up()) {

@@ -41,6 +41,7 @@ What is measured and what is derived (the README says it too):
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -257,10 +258,11 @@ class Writer:
         self.meta.setdefault(body, {})[band] = {"file": name, "kmin": kmin, "kmax": kmax, "mean": float(k.mean()), "real": True, "note": note}
         print("  %-8s %-3s %5dx%-5d %g..%g K, mean %.1f K" % (body, band, k.shape[1], k.shape[0], kmin, kmax, k.mean()))
 
-    def pattern(self, body, band, pat, note, real):
-        """A map of a pattern with a mean of 1 (the Sun)."""
+    def pattern(self, body, band, pat, note, real, rmax=None):
+        """A map of a pattern with a mean of 1 (the Sun); `rmax`: the scale, else its own."""
         pat = np.maximum(np.asarray(pat, np.float32), 0.0)
-        rmax = float("%.3g" % (float(np.percentile(pat, 99.95)) * 1.02))
+        self.made[(body, band)] = (pat, note, real, None)
+        rmax = pattern_scale(pat) if rmax is None else rmax
         v = np.clip(pat / rmax, 0, 1) ** (1.0 / GAMMA)
         name = "%s_%s.png" % (body, band)
         Image.fromarray((v * 255.0 + 0.5).astype(np.uint8), "L").save(os.path.join(self.out, name), optimize=True)
@@ -290,6 +292,10 @@ class Writer:
         with open(path, "w") as f:
             json.dump({"version": 1, "gamma": GAMMA, "bodies": old}, f, indent=1, sort_keys=True)
         print("wrote", path)
+
+
+def pattern_scale(pat):
+    return float("%.3g" % (float(np.percentile(pat, 99.95)) * 1.02))
 
 
 def relief_span(h):
@@ -323,6 +329,17 @@ class FineWriter:
             e = self.entry(body, band)
         v = np.clip(refl / e["rmax"], 0, 1) ** (1.0 / GAMMA)
         self.save(body, band, (v * 255.0 + 0.5).astype(np.uint8), refl.shape)
+
+    def pattern(self, body, band, pat, note, real):
+        e = self.entry(body, band)
+        pat = np.maximum(np.asarray(pat, np.float32), 0.0)
+        rmax = pattern_scale(pat)
+        if rmax > e["rmax"]:
+            made, bnote, breal, _ = self.base.made[(body, band)]
+            self.base.pattern(body, band, made, bnote, breal, rmax=rmax)
+            e = self.entry(body, band)
+        v = np.clip(pat / e["rmax"], 0, 1) ** (1.0 / GAMMA)
+        self.save(body, band, (v * 255.0 + 0.5).astype(np.uint8), pat.shape)
 
     def kelvin(self, body, band, k, kmin, kmax, note):
         e = self.entry(body, band)
@@ -405,7 +422,7 @@ def make_relief(D, w, body, rel, size, note, **kw):
     w.relief(body, dem(path, size, **kw), note)
 
 
-def make_sun(D, w):
+def make_sun(D, w, side=2048):
     src = os.path.join(D, "bodies/sun")
 
     def disc(path):
@@ -417,14 +434,14 @@ def make_sun(D, w):
         return a, float(xs.mean()), float(ys.mean()), float(np.sqrt(mask.sum() / np.pi))
 
     def square(path):
-        """The disc of a picture of the Sun, cropped to a square of 2048 pixels, with a mean of 1; what lies outside the disc
+        """The disc of a picture of the Sun, cropped to a square of `side` pixels, with a mean of 1; what lies outside the disc
         repeats its edge, so that the limb has no dark fringe when it is sampled."""
         a, cx, cy, r = disc(path)
         half = r * 1.03
         crop = cv2.getRectSubPix(a, (int(2 * half), int(2 * half)), (cx, cy))
-        pic = resize(crop, 2048, 2048)
-        yy, xx = np.mgrid[0:2048, 0:2048]
-        rho = np.hypot(xx - 1023.5, yy - 1023.5) / (2048 / 2 / 1.03)
+        pic = resize(crop, side, side)
+        yy, xx = np.mgrid[0:side, 0:side]
+        rho = np.hypot(xx - (side - 1) / 2.0, yy - (side - 1) / 2.0) / (side / 2 / 1.03)
         pic = fill_nearest(pic, rho < 0.995, blur=3.0)
         return pic / max(float(pic[rho < 0.9].mean()), 1e-9)
 
@@ -974,23 +991,28 @@ def make_galilean(D, w, body, path, size, signed, mean_vis, nir_ratio, uv_ratio,
     w.reflectance(body, "uv", derived(vis, uv_ratio, 1.2, from_blue=rgb and tint is None), "derived from the visible map", False)
 
 
-def make_io(D, w):
-    make_galilean(D, w, "io", os.path.join(D, "bodies/io/galileo_voyager_clrmerge_1km.tif"), (4096, 2048), True, 0.60, 0.95, 0.35)
+def make_io(D, w, size=(4096, 2048)):
+    make_galilean(D, w, "io", os.path.join(D, "bodies/io/galileo_voyager_clrmerge_1km.tif"), size, True, 0.60, 0.95, 0.35)
 
 
-def make_europa(D, w):
-    make_galilean(D, w, "europa", os.path.join(D, "bodies/europa/voyager_galileo_500m.tif"), (4096, 2048), False, 0.67, 0.90, 0.45, tint=(1.0, 0.97, 0.90), rgb=False)
+def make_europa(D, w, size=(4096, 2048)):
+    make_galilean(D, w, "europa", os.path.join(D, "bodies/europa/voyager_galileo_500m.tif"), size, False, 0.67, 0.90, 0.45, tint=(1.0, 0.97, 0.90), rgb=False)
 
 
-def make_ganymede(D, w):
-    make_galilean(D, w, "ganymede", os.path.join(D, "bodies/ganymede/voyager_galileo_clr_1435m.tif"), (4096, 2048), False, 0.43, 0.90, 0.40)
+def make_ganymede(D, w, size=(4096, 2048)):
+    make_galilean(D, w, "ganymede", os.path.join(D, "bodies/ganymede/voyager_galileo_clr_1435m.tif"), size, False, 0.43, 0.90, 0.40)
 
 
-def make_callisto(D, w):
-    make_galilean(D, w, "callisto", os.path.join(D, "bodies/callisto/voyager_galileo_1km.tif"), (4096, 2048), False, 0.17, 1.20, 0.55, tint=(1.0, 0.93, 0.85), rgb=False)
+def make_callisto(D, w, size=(4096, 2048)):
+    make_galilean(D, w, "callisto", os.path.join(D, "bodies/callisto/voyager_galileo_1km.tif"), size, False, 0.17, 1.20, 0.55, tint=(1.0, 0.93, 0.85), rgb=False)
 
 
-def make_titan(D, w):
+def make_titan(D, w, radar=(4096, 2048), surface=True):
+    sar = os.path.join(D, "bodies/titan/cassini_sar_hisar_128ppd.tif")
+    if not surface:
+        if have(sar):
+            make_titan_radar(w, sar, radar)
+        return
     g, ok = gdal_small(os.path.join(D, "bodies/titan/cassini_iss_938nm_4km.tif"), 4096, 2048)
     g = roll_to_signed(fill_nearest(g[0] / 255.0, ok[0] if ok.ndim == 3 else ok, blur=3.0))
     base = g ** GAMMA
@@ -1000,14 +1022,17 @@ def make_titan(D, w):
     vis = haze[None, None, :] * (1.0 + 0.04 * (base - 1.0))[..., None]
     w.reflectance("titan", "vis", vis, "the orange haze, the surface hardly shows", False)
     w.reflectance("titan", "uv", 0.03 * (1.0 + 0.02 * (base - 1.0)), "the haze absorbs the ultraviolet", False)
-    sar = os.path.join(D, "bodies/titan/cassini_sar_hisar_128ppd.tif")
     if have(sar):
-        # the Cassini RADAR swaths (SAR and HiSAR to T104, about half of Titan); what they did not see takes the mean
-        a, ok = gdal_small(sar, 4096, 2048)
-        a, ok = roll_to_signed(a[0]), roll_to_signed(ok & (a[0] > 0))
-        w.reflectance("titan", "radar", fill_unseen(lin(a), ok, reach=6.0), "Cassini RADAR SAR / HiSAR mosaic to T104 (USGS); unseen ground at the mean", True)
+        make_titan_radar(w, sar, radar)
     else:
         skipped("titan", "radar", sar)
+
+
+def make_titan_radar(w, sar, size):
+    # the Cassini RADAR swaths (SAR and HiSAR to T104, about half of Titan); what they did not see takes the mean
+    a, ok = gdal_small(sar, size[0], size[1])
+    a, ok = roll_to_signed(a[0]), roll_to_signed(ok & (a[0] > 0))
+    w.reflectance("titan", "radar", fill_unseen(lin(a), ok, reach=6.0 * size[0] / 4096.0), "Cassini RADAR SAR / HiSAR mosaic to T104 (USGS); unseen ground at the mean", True)
 
 
 def fill_unseen(a, ok, reach=12.0):
@@ -1094,14 +1119,15 @@ RELIEF = {
 }
 
 
-def make_small(name):
+def make_small(name, size=None, relief=None):
+    """The maker of a small body; `size` and `relief` other sizes of its map and of its relief (for its finer copies)."""
     def make(D, w):
-        f, size, mean, tint, nir, uv, note, signed = SMALL[name]
+        f, base, mean, tint, nir, uv, note, signed = SMALL[name]
         # the map of Mimas has no frame of black: only its darkest shadows are that dark
-        small_body(D, w, name, usgs(D, name, f), size, mean, tint, nir, uv, note, signed=signed, black=3.0 if name == "mimas" else 40.0)
-        if name in RELIEF:
+        small_body(D, w, name, usgs(D, name, f), size or base, mean, tint, nir, uv, note, signed=signed, black=3.0 if name == "mimas" else 40.0)
+        if name in RELIEF and (size is None or relief is not None):
             rf, rnote, kw = RELIEF[name]
-            make_relief(D, w, name, os.path.join("bodies", name, rf), (2048, 1024) if name != "enceladus" else (720, 360), rnote, **kw)
+            make_relief(D, w, name, os.path.join("bodies", name, rf), relief or ((2048, 1024) if name != "enceladus" else (720, 360)), rnote, **kw)
     return make
 
 
@@ -1123,14 +1149,53 @@ MAKERS = {"sun": make_sun, "mercury": make_mercury, "venus": make_venus, "earth"
           "phoebe": make_phoebe, "triton": make_triton}
 MAKERS.update({n: make_small(n) for n in SMALL})
 
-# The finer copies of the maps of the bodies whose discs grow largest at the narrowest view of the cameras (one arc second:
-# a disc of D arc seconds needs pi * D * 640 pixels round, the Earth up to 92,000, the Moon 25,000, Mercury 14,000), as fine as
-# the data on this computer allow and a whole map in memory can be.
+# The finer copies of the maps of the bodies whose discs at the narrowest view of the cameras (one arc second over the widest
+# picture, 2048 pixels: a disc of D arc seconds is pi * D * 2048 pixels round) outgrow their maps: the Earth up to 300,000 pixels,
+# the Moon 82,000, Mercury 47,000, Ganymede 14,000, Callisto 13,000, Io 9,800, Vesta 9,600, Ceres 9,400, Europa 8,400, Titan
+# 6,200, the large moons of Saturn 1,300 to 1,800, and the Sun more than any picture of it (its map is the picture of its disc).
+# Each is as fine as that, or as the data on this computer allow, and a whole map in memory can be (16384 pixels round).
 FINE = {
     "earth": lambda D, w: make_earth(D, w, W=16384, fine=True),
     "mercury": lambda D, w: make_mercury(D, w, size=(16384, 8192), relief=(16384, 8192)),
     "moon": lambda D, w: make_moon(D, w, size=(8192, 4096), radar=(11520, 5760), relief=False),
+    "sun": lambda D, w: make_sun(D, w, side=4096),
+    "io": lambda D, w: make_io(D, w, size=(10240, 5120)),
+    "europa": lambda D, w: make_europa(D, w, size=(9216, 4608)),
+    "ganymede": lambda D, w: make_ganymede(D, w, size=(11520, 5760)),
+    "callisto": lambda D, w: make_callisto(D, w, size=(13312, 6656)),
+    "titan": lambda D, w: make_titan(D, w, radar=(8192, 4096), surface=False),
+    "ceres": make_small("ceres", size=(7680, 3840), relief=(10240, 5120)),
+    "vesta": make_small("vesta", size=(10240, 5120), relief=(10240, 5120)),
+    "tethys": make_small("tethys", size=(2048, 1024)),
+    "dione": make_small("dione", size=(2048, 1024)),
+    "rhea": make_small("rhea", size=(2048, 1024)),
+    "iapetus": make_small("iapetus", size=(2048, 1024)),
 }
+
+
+RAW = (".tif", ".tiff", ".nc", ".img")
+GDAL_HINT = "install the GDAL command-line tools with NetCDF support (Debian/Ubuntu: apt install gdal-bin; Fedora: dnf install gdal; FreeBSD: pkg install gdal; macOS: brew install gdal)"
+
+
+def gdal_problem(data, names):
+    """Why the pictures of these bodies cannot be read, or None: the rasters still in their downloaded form (GeoTIFF, PDS,
+    NetCDF; not those stored as JPEG XL sets) are read with GDAL's gdal_translate and gdalinfo, and Akatsuki's NetCDF files
+    (Venus) need its NetCDF driver."""
+    raw = []
+    for n in names:
+        for root, _, files in os.walk(os.path.join(data, "bodies", n)):
+            raw += [os.path.join(root, f) for f in sorted(files) if f.lower().endswith(RAW)]
+    if not raw:
+        return None
+    missing = [t for t in ("gdal_translate", "gdalinfo") if shutil.which(t) is None]
+    if missing:
+        return "%s not found, needed to read %d downloaded rasters (%s%s): %s" % (" and ".join(missing), len(raw), os.path.relpath(raw[0], data), ", ..." if len(raw) > 1 else "", GDAL_HINT)
+    nc = [f for f in raw if f.lower().endswith(".nc")]
+    if nc:
+        formats = subprocess.run(["gdalinfo", "--formats"], capture_output=True, text=True).stdout
+        if "netcdf" not in formats.lower():
+            return "GDAL has no NetCDF driver, needed to read %s: %s" % (os.path.relpath(nc[0], data), GDAL_HINT)
+    return None
 
 
 def main():
@@ -1145,6 +1210,9 @@ def main():
     bad = [n for n in names if n not in MAKERS]
     if bad:
         sys.exit("unknown body: %s (one of %s)" % (", ".join(bad), " ".join(BODIES)))
+    problem = gdal_problem(args.data, names)
+    if problem:
+        sys.exit(problem)
     w = Writer(os.path.join(args.data, "bodies", "maps"))
     for n in names:
         print(n)

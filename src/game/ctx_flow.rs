@@ -1509,7 +1509,7 @@ fn an_orbiter_that_looks_closely_across_four_tiles_downloads_each_and_draws_thei
             if !g.render_camera(&probe) {
                 return None;
             }
-            let f = g.orbiter_fix()?.clone();
+            let f = *g.orbiter_fix()?;
             (enu(f.lon, f.lat).u.dot(f.sun) > 0.5 && f.lat.abs() < 60.0).then_some((g, f))
         })
         .expect("LMO flies over the day side within two hours and a half");

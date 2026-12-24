@@ -1810,78 +1810,6 @@ mod tests {
     use crate::ground::FnGround;
     use crate::sim::tests::*;
 
-    #[test]
-    #[ignore]
-    fn tmp_measure_fourteen_months() {
-        let Some(a) = astro() else { return };
-        let mut sim = flat_sim(&a, 77.0, 20.0, unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0), Chaos::deterministic());
-        for _ in 0..240 {
-            sim.update(0.5);
-        }
-        let n = (14.0 * 30.44 * 86400.0 / crate::telemetry::SAMPLE_PERIOD) as usize;
-        let grow = |h: &mut Vec<Stamped<[f32; NCH]>>| {
-            let last = h.last().unwrap().clone();
-            let t1 = last.t;
-            let mut v = Vec::with_capacity(n);
-            for k in 0..n {
-                let t = t1 - (n - k) as f64 * crate::telemetry::SAMPLE_PERIOD;
-                let mut s = last.clone();
-                s.t = t;
-                s.known = t + 700.0;
-                for (c, x) in s.v.iter_mut().enumerate() {
-                    *x += ((k as f32) * 0.001 * (c as f32 + 1.0)).sin();
-                }
-                v.push(s);
-            }
-            v.extend_from_slice(h);
-            *h = v;
-        };
-        grow(&mut sim.history);
-        for o in sim.orbiters.iter_mut() {
-            grow(&mut o.history);
-        }
-        let total = sim.history.len() + sim.orbiters.iter().map(|o| o.history.len()).sum::<usize>();
-        let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap()).join("mars-scratch/bigsave");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let disk = |slot: u32| std::fs::read_dir(slot_dir(&dir, slot)).unwrap().map(|e| e.unwrap().metadata().unwrap().len()).sum::<u64>();
-        let el = |t0: std::time::Instant| t0.elapsed().as_secs_f64();
-        let t0 = std::time::Instant::now();
-        let snap = snapshot(&sim, 1.0, None, &dir, 3, "big", "big");
-        let t_snap1 = el(t0);
-        let t0 = std::time::Instant::now();
-        let first = snap.write().unwrap();
-        let t_write1 = el(t0);
-        let d1 = disk(3);
-        for _ in 0..120 {
-            sim.update(0.5);
-        }
-        let t0 = std::time::Instant::now();
-        let snap = snapshot(&sim, 1.0, Some(&first.blocks), &dir, 3, "big", "big");
-        let t_snap2 = el(t0);
-        let t0 = std::time::Instant::now();
-        let second = snap.write().unwrap();
-        let t_write2 = el(t0);
-        let t0 = std::time::Instant::now();
-        let other = snapshot(&sim, 1.0, None, &dir, 4, "big", "big").write().unwrap();
-        let t_other = el(t0);
-        let t0 = std::time::Instant::now();
-        let (st, blocks) = load_slot_blocks(&dir, 3).unwrap();
-        let t_load = el(t0);
-        let t0 = std::time::Instant::now();
-        let b = Sim::restore(a.clone(), Arc::new(Catalog::builtin()), Arc::new(FnGround::flat(77.0, 20.0, 0.0)), st).unwrap();
-        let t_restore = el(t0);
-        let plain_len = plain(&sim.state()).len();
-        eprintln!("MEASURE {} samples ({} per vehicle), plain v10 {:.0} MB", total, n, plain_len as f64 / 1e6);
-        eprintln!("MEASURE first save: snapshot {:.3} s, write {:.2} s, {} blocks, wrote {:.0} MB, slot on disk {:.0} MB", t_snap1, t_write1, first.blocks.iter().map(|l| l.len()).sum::<usize>(), first.bytes as f64 / 1e6, d1 as f64 / 1e6);
-        eprintln!("MEASURE second save: snapshot {:.3} s, write {:.2} s, wrote {:.2} MB", t_snap2, t_write2, second.bytes as f64 / 1e6);
-        eprintln!("MEASURE save into another slot (links): {:.2} s, wrote {:.2} MB", t_other, other.bytes as f64 / 1e6);
-        eprintln!("MEASURE load (read+check+decompress) {:.2} s, restore {:.2} s; restored {} rover samples", t_load, t_restore, b.history.len());
-        assert_eq!(blocks, second.blocks);
-        assert_eq!(b.history.len(), sim.history.len());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     fn temp_dir(name: &str) -> PathBuf {
         let d = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/_work").join(name);
         let _ = std::fs::remove_dir_all(&d);
@@ -2061,25 +1989,6 @@ mod tests {
         let left: Vec<_> = std::fs::read_dir(&blocked).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
         assert_eq!(left, vec!["save.lock"]);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    #[ignore]
-    fn tmp_time_one_save() {
-        let Some(a) = astro() else { return };
-        let mut sim = flat_sim(&a, 77.0, 0.0, unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0), Chaos::new(0.5, 1));
-        for _ in 0..1500 {
-            sim.update(0.5);
-        }
-        let st = sim.state();
-        let dir = temp_dir("save_time");
-        for k in 0..6 {
-            let t0 = std::time::Instant::now();
-            let enc = encode(&st);
-            let t1 = t0.elapsed();
-            save_state(&st, &dir, 5, "t").unwrap();
-            eprintln!("save {}: encode {:?} ({} bytes, plain {}), whole save {:?}", k, t1, enc.len(), plain(&st).len(), t0.elapsed() - t1);
-        }
     }
 
     #[test]

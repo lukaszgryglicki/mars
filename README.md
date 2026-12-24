@@ -115,14 +115,14 @@ software window is the fallback).
   body is a disc from about two pixels across and a point of light below that, so nothing changes at the usual fields of view. Where the
   map of a body is coarser than the pixels of its disc, its **finer copy** takes over once it is read (a moment later, in the background;
   the map stands in until then, and the light is the same): the Earth 16384 pixels round (2.4 km a pixel; the VIIRS layers of 21 June 2021
-  in four quarters of 8192 x 4096 and the 21600-pixel Blue Marble), Mercury 16384 (the 665 m MESSENGER mosaic and its relief), the Moon
+  in four quarters of 8192 x 4096 and the 21600-pixel Blue Marble; its relief 21600, all of ETOPO 2022), Mercury 23040 (all of the 665 m
+  MESSENGER mosaic and of its relief), the Moon
   8192 (LROC colour) and 11520 for its radar (Mini-RF at its full 32 pixels a degree), Callisto 13312, Ganymede 11520 (all of its
   mosaic), Io 10240, Europa 9216, Vesta 10240 (and its relief), Ceres 7680 (all of its mosaic; its relief 10240), Titan's radar 8192,
   Tethys, Dione, Rhea and Iapetus 2048, and the Sun a picture of 4096 across (all of the SDO frames); Venus' radar has its full 18775
   (Magellan) and Phobos 14400. Each is as fine as the largest disc of its body needs at one arc second over the widest picture (2048
-  pixels: Io 9,200 pixels round, Vesta 6,000, Titan 6,200, Rhea 1,800), or as its data are, or as a whole map in memory can be (16384
-  round). Finer than that the data on this computer do not go, or a whole map would not fit in memory, and the pixels of the map are
-  drawn bigger (the Earth fills the picture far beyond 16384 pixels round at one arc second: up to 300,000 at its closest; Jupiter's HST
+  pixels: Io 9,200 pixels round, Vesta 6,000, Titan 6,200, Rhea 1,800), or as its data are: no map is made smaller than its data
+  for the memory. Finer than that the data on this computer do not go, and the pixels of the map are drawn bigger (the Earth fills the picture far beyond 16384 pixels round at one arc second: up to 300,000 at its closest; Jupiter's HST
   maps are 3600; a test checks every map against its largest disc from 2025 to 2041 and its data). Each camera has a
   map of its own: the visible and the low-light camera the colour map, the near-infrared camera a near-infrared one (the oceans of Earth are black in it), the
   ultraviolet camera an ultraviolet one (Earth is a violet haze with bright clouds, Venus has its cloud pattern), the multispectrum picture all
@@ -1146,8 +1146,11 @@ blocks of 65,536 samples (about 7.6 days), each a file `seg-<hash>.bin` named af
 blocks that are new and the rest of the game into `state.bin`, so the second save of a fourteen-month game writes a few
 megabytes, not gigabytes; a save into another slot links to the blocks a slot holds already instead of copying them; the
 blocks no save of the slot needs any more are removed, and deleting a slot removes its blocks. Loading reads the blocks on
-all the cores. zstd rather than xz: about as small on these numbers, and many times faster to write, which matters for an
-autosave of gigabytes. Saves of version 10 and older (one `state.bin`, not compressed) load as they were.
+all the cores. Measured with fourteen months of the rover and both orbiters (11 million samples, 1.9 GB as numbers): the first
+save takes the game in 0.8 s and writes 668 MB in about 40 s (in the background for an autosave), the next one takes it in a
+millisecond and writes 5 MB in 2 s, and loading takes 2 s, the game running again 0.3 s later. zstd rather than xz: about as
+small on these numbers, and many times faster to write, which matters for an autosave of gigabytes. Saves of version 10 and
+older (one `state.bin`, not compressed) load as they were.
 
 ## Data
 
@@ -1217,13 +1220,13 @@ highest zoom and 1.9 GB of sky survey tiles, which the game can do without), and
 | NAIF SPICE: `de440s`, `mar099s`, leap seconds, constants | 0.1 GB | as it is (kernels) | positions of the planets, Phobos and Deimos, Earth | NASA/JPL NAIF |
 | AT-HYG v4.0 star catalogue | 0.2 GB | as it is (catalogue) | stars | astronexus/athyg (CC BY-SA 4.0), from Hipparcos, Yale BSC, Gliese |
 | Milky Way 2020, 16k | 0.4 GB | lossy JPEG XL, 38 MB | the Milky Way | NASA Scientific Visualization Studio, Gaia (ESA/DPAC), Hipparcos/Tycho |
-| Milky Way 2020, 64k in galactic coordinates | 3.2 GB | lossy JPEG XL, 1.2 GB, and a quarter-size set of 94 MB made from it | the Milky Way zoomed in (79" and 19.8" a pixel) | NASA Scientific Visualization Studio, Gaia (ESA/DPAC), Hipparcos/Tycho |
+| Milky Way 2020, 64k in galactic coordinates | 3.2 GB | lossy JPEG XL, 1.2 GB: every pixel of the 65536 x 32768 picture, in 1024 tiles of 2048 x 1024; and a quarter-size copy of 94 MB (16384 x 8192) made from it for the wider views | the Milky Way zoomed in (the copy from 316" to 79" a pixel, the whole picture from 79" to 19.8") | NASA Scientific Visualization Studio, Gaia (ESA/DPAC), Hipparcos/Tycho |
 | Human hardware on Mars and the real rover traverses | 4 MB | as it is (tables) | objects | azmth.space (CC BY 4.0), from NASA/JPL, HiRISE, NSSDCA, ESA, CNSA |
 | NAIF SPICE: `jup365`, `sat441` (the moons of Jupiter and of Saturn) | 1.8 GB | as it is (kernels) | Io, Europa, Ganymede, Callisto and Titan in the sky | NASA/JPL NAIF |
-| Pictures of the Sun, the planets and their larger moons (about 65 files, see below; the four VIIRS layers of the Earth also in 16 quarters of 8192 x 4096 for its finer maps, 0.2 GB) | 2.7 GB | JPEG XL sets, 2.9 GB with the maps made from them (`bodies/maps`, 0.90 GB, the finer copies 0.61 GB of it) | the faces of the bodies at the highest zoom, in the bands of the cameras | NASA, USGS Astrogeology, STScI/MAST, ESA, see [License](#license) |
+| Pictures of the Sun, the planets and their larger moons (about 65 files, see below; the four VIIRS layers of the Earth also in 16 quarters of 8192 x 4096 for its finer maps, 0.2 GB) | 2.7 GB | JPEG XL sets, 3.1 GB with the maps made from them (`bodies/maps`, 1.14 GB, the finer copies 0.95 GB of it) | the faces of the bodies at the highest zoom, in the bands of the cameras | NASA, USGS Astrogeology, STScI/MAST, ESA, see [License](#license) |
 | Sky surveys to HiPS order 4 (2MASS, GALEX, AllWISE W3; Haslam 408 MHz to order 2; NVSS and SUMSS from order 2), `marsrover sky-fetch` | 1.9 GB, 20,592 tiles (17,040 of them, the other 3,552 outside a survey) | JPEG XL, lossless from the JPEG and PNG tiles | the near infrared, ultraviolet, thermal and radio sky | CDS HiPS, see [License](#license) |
 | Finer sky survey tiles (DSS2 to order 9, Pan-STARRS to 11, the others to 6 to 9) | on demand | JPEG XL, lossless from the tiles | the sky zoomed in, down to 0.2" a pixel | CDS HiPS, see [License](#license) |
-| Global CTX mosaic V01, 5 m | on demand | lossy JPEG XL chunks, about 300 MB a tile (140 to 580) | detail from orbit | Caltech Murray Lab; images by MRO CTX, Malin Space Science Systems, NASA/JPL; Earth and Space Science, doi:10.1029/2024EA003555 |
+| Global CTX mosaic V01, 5 m | on demand | lossy JPEG XL chunks, about 300 MB a tile (140 to 580): every 5 m pixel, with a quarter-size copy (20 m) and the 1/16 overview (80 m) for the views whose pixels are coarser | detail from orbit and from the orbiters' close looks | Caltech Murray Lab; images by MRO CTX, Malin Space Science Systems, NASA/JPL; Earth and Space Science, doi:10.1029/2024EA003555 |
 
 The THEMIS night mosaic only reaches 60 degrees of latitude: further out the night infrared map shows no data and the
 ground gets no thermal correction from it. The licence of every data set is listed under [License](#license) at the end.
@@ -1281,6 +1284,16 @@ earlier version made of such a file is not trusted. A set is never made over a c
 The quarter-size copy of the 64k Milky Way (`*_quarter.jxlset`) records the set it was made from (`quarter_of.json`) and is never made over
 a set of another file; when memory makes the converter cut the 16k Milky Way into tiles, the game's 4k picture is made from those tiles.
 
+**No pixel is thrown away.** Every set keeps every pixel of its original, at its full size: a picture too big for the memory is
+kept in tiles (the 64k Milky Way in 1024 of them, a 5 m CTX tile in chunks of 2048 pixels; `check-data --verify` decodes them
+all), and the original is deleted only after the proof above (every part decoded and compared with its source). The
+smaller copies (the quarter of the 64k Milky Way, the quarter and the 1/16 overview of each CTX tile, the base maps of the
+bodies beside their finer copies) are only added, like the mip-maps of a texture: a view takes the coarsest copy whose pixels
+are not coarser than its own, and the full size as soon as the zoom needs it, down to the original pixels. A test checks that
+the 64k Milky Way is whole (65536 x 32768, every tile) and drawn from it at every zoom finer than 79" a pixel, another every body
+map against its data: Mercury (23040) and the relief of the Earth (21600) were cut to 16384 by an old limit and are now made at
+the full size of their data.
+
 The colour mosaic and the 5 m imagery are pictures, and stored lossy although the game derives the albedo, the surface class and, through them, an estimate of the thermal inertia from their
 brightness (the THEMIS infrared maps that the thermal model also reads are lossless): the error is far below what those estimates tell apart (a mean error of 0.96 on a scale of 255
 for the colour mosaic), and a lossless set would be roughly three to five times as big and need every original fetched again. That is a decision, kept in one place (`policy` in `src/convert.rs`, the colour mosaic
@@ -1325,7 +1338,11 @@ What a tile goes through, and what the game sees of it:
 
 Crossing a border again and again asks for the tile once (one job serves every crossing); a failed download is asked for again 10
 minutes later (the page says when); several tiles can be queued, the one under the rover jumps the queue, and the others
-are fetched one at a time in no fixed order. A game that is paused takes nothing in, and the clocks stand still. Leaving a game, saving or
+are fetched one at a time in no fixed order. **The orbiters** use the 5 m tiles too, at their full resolution: a close look from
+orbit (pixels of 100 m or finer, down to the narrowest field of one arc second) draws every tile here at once, across the whole
+picture, and asks for every missing tile under its fine pixels, the one under the middle of the picture first (it jumps the
+queue) and the others after it. An orbiter moves fast, so it may queue many: the queue has no limit, and the tiles still waiting
+when the game ends are dropped. To watch one place while its tile comes, lock onto it with C: the camera follows it as the orbiter flies over (F stops and resumes that). A game that is paused takes nothing in, and the clocks stand still. Leaving a game, saving or
 loading it does not touch a download (the job belongs to the store, not to the game: loading a game that starts on a tile that
 is being fetched waits for the same job). **Quitting while a tile is being made**, or while tiles of the sky surveys are being downloaded (Q, the window's close button, or Save and quit), asks
 first: ENTER (the default) finishes the tile that is being downloaded, unpacked or converted and the sky tiles on their way, drops the tiles that wait for their turn
@@ -1411,7 +1428,7 @@ current already), `marsrover prepare-overview --rebuild` makes it again even the
   older literature); the level starts at 100 % and is shown with seven decimals, and the electric output (52 kW when new) with
   ten significant digits on the system and sensor pages, so that both go down visibly within a minute (about 13 microwatts a
   second). A chart's "latest" value has at least the decimals of its grid labels, so a day of the RTG output reads 51.9979 kW, not 52.0.
-* Saves are folders `saves/slotN/` (`meta.txt` is readable, `state.bin` is checksummed, `save.lock` keeps two running programs from writing one slot at the same time); `saves/prefs.txt` keeps units, picture settings, chart scales and the randomness, radio level and climb ability that the New game form starts with.
+* Saves are folders `saves/slotN/` (`meta.txt` is readable, `state.bin` is checksummed and compressed with zstd, the settled history is in blocks `seg-<hash>.bin` written once and checked against their hash when read, `save.lock` keeps two running programs from writing one slot at the same time); `saves/prefs.txt` keeps units, picture settings, chart scales and the randomness, radio level and climb ability that the New game form starts with.
 * 5 m imagery that arrives while you drive: every game owns its tiles (`ctx::GameTiles`, made by `begin` for a new game or `resume` for a
   saved one), and a ground is built from a *view* of them (`ctx::TileSet`: the tiles and where each arrival counts from), not from whatever is in
   the folder, so a tile that another thread or program finishes never changes a ground that is already built, and a game being prepared (or left
@@ -1446,10 +1463,10 @@ current already), `marsrover prepare-overview --rebuild` makes it again even the
   * At one arc second over the widest picture the maps of some bodies stay coarser than the pixels of their discs and their pixels are
     drawn bigger: the Earth (16384 pixels round of up to 300,000; the GIBS layers of one day, the Blue Marble of 21600 under the gaps),
     the Moon (8192 of up to 81,000: the LROC colour map; the 100 m WAC mosaic is shaded by its own low sun and is not used), Mercury
-    (16384 of 45,000: kept to that for memory; its 665 m mosaic of 23040 would take 1.8 GB for its three bands), Venus' clouds (2880), the giant planets (the HST maps,
+    (23040 of 45,000: all of its 665 m mosaic), Venus' clouds (2880), the giant planets (the HST maps,
     3600 for Jupiter), Ganymede (11520 of 13,300) and Ceres (7680 of 8,900), the latter two all their data, and Phobos and Deimos seen
     from an orbiter (all of their Viking maps). A finer copy, once read, stays in memory.
-  * `make bodies` needs Python 3 with numpy, OpenCV, Pillow and SciPy, and the GDAL command-line tools (`gdal_translate`, `gdalinfo`, with NetCDF) for the pictures not yet stored as JPEG XL; with all the maps loaded the game holds about 2.1 GB more, and up to 5.5 GB more with every finer copy (a copy is read only for a body whose disc its map is too coarse for, and stays: a close look at one body in one camera adds 0.01 to 0.54 GB).
+  * `make bodies` needs Python 3 with numpy, OpenCV, Pillow and SciPy, and the GDAL command-line tools (`gdal_translate`, `gdalinfo`, with NetCDF) for the pictures not yet stored as JPEG XL; with all the maps loaded the game holds about 2.1 GB more, and up to 6.6 GB more with every finer copy (a copy is read only for a body whose disc its map is too coarse for, and stays: a close look at one body in one camera adds 0.01 to 0.80 GB, the most Mercury in colour; its relief, 0.53 GB, is read by the radar, the lidar and the 3D views).
 
 ## Source layout
 

@@ -7,9 +7,11 @@ one light time ago. Real Mars data is used wherever it exists (elevation, colour
 the planets' real positions, the stars, the machines that landed there); where there is no data the game
 interpolates and invents plausible detail.
 
-Written in Rust. The 3D view is a software renderer; SDL2 only opens the window (an 800x600 canvas, shown in a window from
-400x300 to 1024x768 or in full screen) and the picture is shown through one fixed-function OpenGL textured quad (no shaders,
-OpenGL 1.x/2.1 compatibility; a plain software window is the fallback).
+Written in Rust. The 3D view is a software renderer; SDL2 only opens the window (an 800x600 layout, shown in a window from
+400x300 to 2048x1536 or in full screen; a window larger than 800x600 gets a canvas of its own pixels, the text drawn in an outline
+font, DejaVu Sans Mono through `fontdue`, and the camera picture at its own resolution up to 2048x1075, so nothing is enlarged)
+and the picture is shown through one fixed-function OpenGL textured quad (no shaders, OpenGL 1.x/2.1 compatibility; a plain
+software window is the fallback).
 
 ## What you get
 
@@ -1266,7 +1268,8 @@ This application's source (`src/`, `tests/`, `tools/`, the `Makefile` and the do
 [AGPL-3.0-only](LICENSE), the same licence as the author's `dng-monochrome`; `Cargo.toml` says the same. The source files carry no
 per-file headers. Dependencies retain their respective licences, and the application's AGPL licence does not relicense
 them: the Rust crates in `Cargo.lock` that `cargo metadata` shows for a normal build are all permissive (MIT, Apache-2.0,
-BSD-2-Clause, BSD-3-Clause, Zlib, 0BSD, Unlicense, Unicode-3.0; none is copyleft), SDL2 is zlib-licensed, and `cjxl` / `djxl` (libjxl,
+BSD-2-Clause, BSD-3-Clause, Zlib, 0BSD, Unlicense, Unicode-3.0; none is copyleft), the DejaVu Sans Mono font built into the
+game (`src/fonts`) keeps its own free licence (`src/fonts/DejaVu-LICENSE.txt`), SDL2 is zlib-licensed, and `cjxl` / `djxl` (libjxl,
 BSD-3-Clause) and `curl` are only run as separate programs. Distributing a built binary means observing those notices.
 
 **The data is not part of this repository and is not covered by the AGPL.** It is downloaded from the original publishers

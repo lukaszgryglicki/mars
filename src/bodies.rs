@@ -778,4 +778,137 @@ mod tests {
         assert_eq!(lib.map_for(Body::Moon, Band::Vis, 1e6).unwrap().size(), (8, 4));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// The sources of the maps (`tools/make_bodies.py`) and how many pixels round they are, whole (a GIBS layer of the Earth is
+    /// in four quarters, of which the first is named); the bands derived from the visible map are with it.
+    const SOURCES: &[(Body, &[Band], &str, usize)] = {
+        const V: &[Band] = &[Band::Vis, Band::Nir, Band::Uv];
+        &[
+            (Body::Sun, &[Band::Vis, Band::Nir], "sun/sdo_hmi_continuum_4096.jxlset", 4096),
+            (Body::Sun, &[Band::Uv], "sun/sdo_aia_1700_4096.jxlset", 4096),
+            (Body::Mercury, V, "mercury/messenger_md3_color_665m.jxlset", 23040),
+            (Body::Mercury, &[Band::Elev], "mercury/dem_messenger_665m.jxlset", 23040),
+            (Body::Venus, &[Band::Radar], "venus/magellan_c3mdir_radar_2025m.jxlset", 18775),
+            (Body::Venus, &[Band::Elev], "venus/dem_magellan_gtdr_4641m.jxlset", 8192),
+            (Body::Venus, &[Band::Uv], "venus/akatsuki_uvi_20160505_151714.nc", 2880),
+            (Body::Venus, &[Band::TDay, Band::TNight], "venus/akatsuki_lir_20160115_104625.nc", 1440),
+            (Body::Earth, &[Band::Vis, Band::Uv], "earth/gibs_viirs_truecolor_20210621_16k_q0.jxlset", 16384),
+            (Body::Earth, &[Band::Nir], "earth/gibs_viirs_swir_nir_red_20210621_16k_q0.jxlset", 16384),
+            (Body::Earth, &[Band::TDay], "earth/gibs_viirs_bt_i5_day_20210621_16k_q0.jxlset", 16384),
+            (Body::Earth, &[Band::TNight], "earth/gibs_viirs_bt_i5_night_20210621_16k_q0.jxlset", 16384),
+            (Body::Earth, &[Band::Elev], "earth/dem_etopo_2022_60s.tif", 21600),
+            (Body::Moon, V, "moon/lroc_color_poles_8k.jxlset", 8192),
+            (Body::Moon, &[Band::Radar], "moon/minirf_s1_32ppd.img", 11520),
+            (Body::Moon, &[Band::Elev], "moon/dem_lola_ldem_16.img", 5760),
+            (Body::Phobos, V, "phobos/viking_mosaic_40ppd.jxlset", 14400),
+            (Body::Phobos, &[Band::Elev], "phobos/dem_me_hrsc_2ppd.jxlset", 699),
+            (Body::Deimos, V, "deimos/nasa3d_viking_deimos.jxlset", 1440),
+            (Body::Jupiter, V, "jupiter/opal_2017a_f631n.jxlset", 3600),
+            (Body::Io, V, "io/galileo_voyager_clrmerge_1km.jxlset", 11445),
+            (Body::Europa, V, "europa/voyager_galileo_500m.jxlset", 19631),
+            (Body::Ganymede, V, "ganymede/voyager_galileo_clr_1435m.jxlset", 11520),
+            (Body::Callisto, V, "callisto/voyager_galileo_1km.jxlset", 15138),
+            (Body::Saturn, V, "saturn/opal_2018a_f631n.jxlset", 1800),
+            (Body::Titan, V, "titan/cassini_iss_938nm_4km.jxlset", 4040),
+            (Body::Titan, &[Band::Radar], "titan/cassini_sar_hisar_128ppd.jxlset", 46080),
+            (Body::Uranus, V, "uranus/opal_2014a_f547m.jxlset", 721),
+            (Body::Neptune, V, "neptune/opal_2016a_f547m.jxlset", 721),
+            (Body::Ceres, V, "ceres/dawn_fc_dlr_global_20ppd.jxlset", 7383),
+            (Body::Ceres, &[Band::Elev], "ceres/dem_dawn_hamo_60ppd.jxlset", 21600),
+            (Body::Vesta, V, "vesta/dawn_fc_hamo_global_74ppd.jxlset", 26704),
+            (Body::Vesta, &[Band::Elev], "vesta/dem_dawn_hamo_48ppd.tif", 17280),
+            (Body::Pluto, V, "pluto/new_horizons_global_300m.jxlset", 24888),
+            (Body::Pluto, &[Band::Elev], "pluto/dem_new_horizons_300m.jxlset", 24888),
+            (Body::Charon, V, "charon/new_horizons_global_300m.jxlset", 12693),
+            (Body::Charon, &[Band::Elev], "charon/dem_new_horizons_300m.jxlset", 12693),
+            (Body::Mimas, V, "mimas/cassini_pia17214.jxlset", 5760),
+            (Body::Enceladus, V, "enceladus/cassini_global_110m.jxlset", 14401),
+            (Body::Enceladus, &[Band::Elev], "enceladus/dem_cassini_bland_2019.tif", 720),
+            (Body::Tethys, V, "tethys/cassini_global_293m.jxlset", 11520),
+            (Body::Dione, V, "dione/cassini_voyager_global_154m.jxlset", 23040),
+            (Body::Rhea, V, "rhea/cassini_voyager_global_417m.jxlset", 11520),
+            (Body::Iapetus, V, "iapetus/cassini_voyager_global_783m.jxlset", 5760),
+            (Body::Phoebe, V, "phoebe/cassini_pia07775.jxlset", 3228),
+            (Body::Ariel, V, "ariel/voyager_jpl_1440.jxlset", 1440),
+            (Body::Umbriel, V, "umbriel/voyager_jpl_1440.jxlset", 1440),
+            (Body::Titania, V, "titania/voyager_jpl_1440.jxlset", 1440),
+            (Body::Oberon, V, "oberon/voyager_jpl_1440.jxlset", 1440),
+            (Body::Miranda, V, "miranda/voyager_jpl_1440.jxlset", 1440),
+            (Body::Triton, V, "triton/voyager_jpl_1440.jxlset", 1440),
+        ]
+    };
+
+    /// How many pixels round a map is (its JPEG XL set, else its PNG), not read.
+    fn width_of(dir: &Path, name: &str) -> usize {
+        let path = dir.join(name);
+        if let Some((_, index)) = mosaic::whole_set(&path) {
+            return index.layout.width;
+        }
+        let head = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {}", path.display(), e));
+        u32::from_be_bytes([head[16], head[17], head[18], head[19]]) as usize
+    }
+
+    /// Every map of real data is as fine as the largest disc of its body in the sky of Mars needs, at the narrowest view of the
+    /// cameras (one arc second) over their widest picture (2048 pixels), or as the data it is made of are, or as a whole map
+    /// in memory can be (16384 pixels round): the map itself or its finer copy, which the disc takes when the map is too
+    /// coarse for it. The largest discs are those of 2025 to 2041 (every 4 days; the orbiters are as far as the ground from all
+    /// but the moons of Mars, whose maps are their whole data); the Sun's map is the picture of its disc, as wide as it.
+    #[test]
+    fn every_map_is_as_fine_as_the_largest_disc_of_its_body_or_its_data_allow() {
+        let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data");
+        let lib = Library::open(&data);
+        let Ok(astro) = crate::astro::Astro::open(&data.join("spice")) else {
+            eprintln!("SKIP: the SPICE kernels are not on this computer");
+            return;
+        };
+        if lib.meta.is_empty() {
+            eprintln!("SKIP: the maps of the bodies are not made");
+            return;
+        }
+        // the sources are those of the table, as wide as it says
+        let src = data.join("bodies");
+        let mut have = Vec::new();
+        for &(body, bands, file, whole) in SOURCES {
+            let path = src.join(file);
+            if !path.exists() {
+                eprintln!("note: {} is not on this computer", file);
+                continue;
+            }
+            if file.ends_with(".jxlset") {
+                let w = mosaic::Index::read(&path).unwrap().layout.width * if file.contains("_16k_q") { 2 } else { 1 };
+                assert_eq!(w, whole, "{}", file);
+            }
+            have.extend(bands.iter().map(|&b| (body, b, whole)));
+        }
+        for (&(body, band), m) in &lib.meta {
+            assert!(!m.real || SOURCES.iter().any(|s| s.0 == body && s.1.contains(&band)), "the source of the real {} map of {} is in the table", band.key(), body.name());
+        }
+        // the largest discs
+        let site = crate::env::Site { lon: 0.0, lat: 0.0, alt_m: 0.0 };
+        let e = crate::astro::enu(site.lon, site.lat);
+        let mut largest: HashMap<Body, f64> = HashMap::new();
+        let (from, to) = (crate::clock::unix_from_ymdhms(2025, 1, 1, 0, 0, 0.0), crate::clock::unix_from_ymdhms(2041, 1, 1, 0, 0, 0.0));
+        let mut t = from;
+        while t < to {
+            let snap = astro.snapshot(crate::clock::et_from_unix(t)).unwrap();
+            for g in crate::sky::SkyModel::space(&site, &snap, &e, true, 1).globes {
+                let a = largest.entry(g.body).or_insert(0.0);
+                *a = a.max(g.angular_radius());
+            }
+            t += 4.0 * 86_400.0;
+        }
+        let px_per_rad = crate::game::RESOLUTIONS.iter().map(|r| r.0).max().unwrap() as f64 / crate::game::CameraView::FOV_MIN.to_radians();
+        let mut report = Vec::new();
+        for (body, band, whole) in have {
+            let Some(m) = lib.meta(body, band) else { continue };
+            let a = *largest.get(&body).unwrap_or_else(|| panic!("{} is in the sky", body.name()));
+            let need = if body == Body::Sun { 2.0 * crate::globe::SUN_PICTURE_REACH * a } else { std::f64::consts::TAU * a } * px_per_rad;
+            let finest = width_of(&lib.dir, &m.file).max(lib.fine.get(&(body, band)).map_or(0, |f| width_of(&lib.dir, f)));
+            let want = need.min(whole as f64).min(16384.0);
+            report.push(format!("{} {}: need {:.0}, data {}, map {}", body.name(), band.key(), need, whole, finest));
+            assert!(finest as f64 >= 0.97 * want, "the {} map of {} is {} pixels round: its largest disc needs {:.0}, its data have {}", band.key(), body.name(), finest, need, whole);
+        }
+        eprintln!("{}", report.join("\n"));
+    }
+
 }

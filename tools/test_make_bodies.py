@@ -225,6 +225,49 @@ class FineCopies(unittest.TestCase):
                 back = e["kmin"] + (e["kmax"] - e["kmin"]) * v / 65535.0
                 self.assertTrue(np.abs(back - a).max() < 0.01, "%s reads back its heights" % name)
 
+    def test_the_finer_picture_of_the_sun_is_in_the_scale_of_its_picture_or_widens_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = make_bodies.Writer(d)
+            w.pattern("sun", "vis", np.ones((8, 8), np.float32), "picture", True)
+            fine = make_bodies.FineWriter(w)
+            fine.pattern("sun", "vis", np.full((32, 32), 0.5, np.float32), "copy", True)
+            e = w.meta["sun"]["vis"]
+            self.assertEqual((e["file"], e["fine"], e["rmax"], e["mean"]), ("sun_vis.png", "sun_fine_vis.png", 1.02, 1.0))
+            v = self.read(d, "sun_fine_vis.png")
+            self.assertEqual(v.shape, (32, 32))
+            self.assertAlmostEqual(float((v[0, 0] / 255.0) ** 2.2 * e["rmax"]), 0.5, places=2)
+            # a copy with brighter spots than the picture: both in its wider scale
+            pat = np.ones((32, 32), np.float32)
+            pat[:8] = 3.0
+            fine.pattern("sun", "vis", pat, "copy", True)
+            e = w.meta["sun"]["vis"]
+            self.assertEqual((e["rmax"], e["fine"]), (3.06, "sun_fine_vis.png"))
+            self.assertAlmostEqual(float((self.read(d, "sun_vis.png")[0, 0] / 255.0) ** 2.2 * e["rmax"]), 1.0, delta=0.01)
+            self.assertEqual(int(self.read(d, "sun_fine_vis.png")[0, 0]), 253)
+            with self.assertRaises(ValueError):
+                fine.pattern("sun", "uv", pat, "no picture", True)
+
+    def test_the_finer_copies_cover_the_bodies_whose_discs_outgrow_their_maps_and_a_small_body_takes_its_size(self):
+        for name in ("sun", "io", "europa", "ganymede", "callisto", "titan", "ceres", "vesta", "tethys", "dione", "rhea", "iapetus"):
+            self.assertIn(name, make_bodies.FINE)
+        made = []
+
+        def small_body(D, w, name, path, size, *a, **kw):
+            made.append(("map", name, size))
+
+        def make_relief(D, w, name, rel, size, note, **kw):
+            made.append(("relief", name, size))
+        old = (make_bodies.small_body, make_bodies.make_relief)
+        make_bodies.small_body, make_bodies.make_relief = small_body, make_relief
+        try:
+            make_bodies.MAKERS["vesta"]("D", None)
+            make_bodies.FINE["vesta"]("D", None)
+            make_bodies.FINE["rhea"]("D", None)
+        finally:
+            make_bodies.small_body, make_bodies.make_relief = old
+        self.assertEqual(made, [("map", "vesta", (2048, 1024)), ("relief", "vesta", (2048, 1024)), ("map", "vesta", (10240, 5120)),
+                                ("relief", "vesta", (10240, 5120)), ("map", "rhea", (2048, 1024))])
+
 
 @unittest.skipIf(MISSING, "the converter's dependencies are missing: %s" % MISSING)
 class GdalCheck(unittest.TestCase):

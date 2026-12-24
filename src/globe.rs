@@ -19,7 +19,7 @@ const MINNAERT_K: f32 = 0.9;
 const RING_INNER: f64 = 74_658.0;
 const RING_OUTER: f64 = 136_775.0;
 /// The picture of the Sun reaches this far (in solar radii) from its middle to its edge (`tools/make_bodies.py`).
-const SUN_PICTURE_REACH: f64 = 1.03;
+pub(crate) const SUN_PICTURE_REACH: f64 = 1.03;
 /// The limb darkening of the Sun in the visible light and the near infrared (the picture of the ultraviolet has it already).
 const SUN_LIMB: f64 = 0.6;
 /// The limb darkening of the Sun in the thermal infrared (8 to 14 micrometres), far weaker than in the visible light.
@@ -1043,6 +1043,40 @@ mod tests {
         paint_sun(&g, &mut buf, &proj, &Look { lib: &lib, band: Band::Vis, extinction: 1.0 }, 1000.0, [1.0, 1.0, 1.0]);
         let (left, right) = (buf[50 * 200 + 100 - (r * 0.5) as usize][0], buf[50 * 200 + 100 + (r * 0.5) as usize][0]);
         assert!(right > 50.0 * left.max(1e-3), "{} {}", left, right);
+    }
+
+    /// The picture of the Sun is of its disc: a disc wider than the picture takes the finer copy of it in the visible light,
+    /// in the thermal camera and in the radar (from the ultraviolet picture); a smaller one the picture.
+    #[test]
+    fn a_sun_wider_than_its_picture_is_painted_from_the_finer_copy_in_every_camera() {
+        let proj = view(1.0);
+        let even = || Map::new(64, 64, 1, vec![128; 64 * 64], true, 2.0, 0.0);
+        let halves = || Map::new(1024, 1024, 1, (0..1024 * 1024).map(|i| if i % 1024 < 512 { 255 } else { 0 }).collect(), true, 2.0, 0.0);
+        let lib = Library::from_maps(vec![(Body::Sun, Band::Vis, meta(2.0, 1.0), even()), (Body::Sun, Band::Uv, meta(2.0, 1.0), even())])
+            .with_fine(Body::Sun, Band::Vis, halves())
+            .with_fine(Body::Sun, Band::Uv, halves());
+        // east (left in the picture, the solar west to the right) against west, in the three paints
+        let sides = |radius: f64| {
+            let mut g = globe(Body::Sun, &proj, radius, -proj.fwd);
+            g.lux = 0.0;
+            let r = g.px_radius(&proj);
+            let at = |buf: &[[f32; 3]], s: f64| buf[50 * 200 + (100.0 + s * 0.5 * r) as usize][0];
+            let mut v = vec![[0.0f32; 3]; 200 * 100];
+            paint_sun(&g, &mut v, &proj, &Look { lib: &lib, band: Band::Vis, extinction: 1.0 }, 1000.0, [1.0, 1.0, 1.0]);
+            let mut t = vec![[0.0f32; 3]; 200 * 100];
+            paint_thermal(&g, &mut t, &proj, &lib);
+            let mut a = vec![[f32::NAN; 3]; 200 * 100];
+            paint_active(&g, &mut a, &proj, &lib, Active::Radar);
+            [(at(&v, -1.0), at(&v, 1.0)), (at(&t, -1.0), at(&t, 1.0)), (at(&a, -1.0), at(&a, 1.0))]
+        };
+        // 40 pixels round its middle is a picture of 82 pixels across: more than the 64 of the picture
+        for (k, (left, right)) in sides(40.0).into_iter().enumerate() {
+            assert!(left > 1.5 * right.max(1e-3), "camera {}: the finer copy shows its halves ({} {})", k, left, right);
+        }
+        // 20 pixels: 41 across, the picture is fine enough
+        for (k, (left, right)) in sides(20.0).into_iter().enumerate() {
+            assert!((left - right).abs() <= 0.02 * left.abs().max(1e-3), "camera {}: the even picture ({} {})", k, left, right);
+        }
     }
 
     #[test]

@@ -446,6 +446,67 @@ impl Pool {
     }
 }
 
+/// Checks a ready tile in `dir` to the last pixel (`check-data --verify`): every chunk of its grid is there and decodes,
+/// the chunks fit together (all `CHUNK` square but the last column and row, which share their width and height), the
+/// overview decodes to the size of the whole over `OV_FACTOR` and shows some ground, and the size is that of the
+/// manifest when there is one (the tiles of earlier versions have none). Gives the width and height of the tile, or
+/// what is wrong with it. `threads` decoders run at once.
+pub fn verify_tile(dir: &Path, threads: usize) -> Result<(usize, usize), String> {
+    let mut cells = HashSet::new();
+    for e in fs::read_dir(dir).map_err(|e| format!("cannot read {}: {}", dir.display(), e))? {
+        let name = e.map_err(|e| e.to_string())?.file_name().to_string_lossy().to_string();
+        let cell = name.strip_prefix("c_").and_then(|n| n.strip_suffix(".jxl")).and_then(|n| n.split_once('_')).and_then(|(r, c)| Some((r.parse::<usize>().ok()?, c.parse::<usize>().ok()?)));
+        if let Some(cell) = cell {
+            cells.insert(cell);
+        }
+    }
+    let rows = cells.iter().map(|c| c.0 + 1).max().ok_or("no chunks")?;
+    let cols = cells.iter().map(|c| c.1 + 1).max().unwrap_or(0);
+    if cells.len() != rows * cols {
+        return Err(format!("{} of the {} chunks of its {} x {} grid are there", cells.len(), rows * cols, rows, cols));
+    }
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads.max(1)).build().map_err(|e| e.to_string())?;
+    let cells: Vec<(usize, usize)> = cells.into_iter().collect();
+    let sizes: Vec<Result<((usize, usize), (usize, usize)), String>> = pool.install(|| {
+        use rayon::prelude::*;
+        cells
+            .par_iter()
+            .map(|&(r, c)| {
+                let path = dir.join(format!("c_{}_{}.jxl", r, c));
+                jxl::decode_gray(&path).map(|(w, h, _)| ((r, c), (w, h))).map_err(|e| format!("chunk c_{}_{} does not decode: {}", r, c, e))
+            })
+            .collect()
+    });
+    let mut size = HashMap::new();
+    for s in sizes {
+        let (cell, wh) = s?;
+        size.insert(cell, wh);
+    }
+    let (last_w, last_h) = (size[&(0, cols - 1)].0, size[&(rows - 1, 0)].1);
+    for (&(r, c), &(w, h)) in &size {
+        let want = (if c + 1 == cols { last_w } else { CHUNK }, if r + 1 == rows { last_h } else { CHUNK });
+        if (w, h) != want || w == 0 || h == 0 || w > CHUNK || h > CHUNK {
+            return Err(format!("chunk c_{}_{} is {} x {}, not {} x {}", r, c, w, h, want.0, want.1));
+        }
+    }
+    let (width, height) = ((cols - 1) * CHUNK + last_w, (rows - 1) * CHUNK + last_h);
+    let (ow, oh, ov) = jxl::decode_gray(&dir.join("ov.jxl")).map_err(|e| format!("the overview does not decode: {}", e))?;
+    if (ow, oh) != (width.div_ceil(OV_FACTOR), height.div_ceil(OV_FACTOR)) {
+        return Err(format!("the overview is {} x {}, not 1/{} of {} x {}", ow, oh, OV_FACTOR, width, height));
+    }
+    if !ov.iter().any(|&v| v > 2) {
+        return Err("the overview has no ground, only no-data".to_string());
+    }
+    if let Ok(text) = fs::read_to_string(dir.join(MANIFEST)) {
+        let m: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{}: {}", MANIFEST, e))?;
+        let (mw, mh) = (m["width"].as_u64().unwrap_or(0) as usize, m["height"].as_u64().unwrap_or(0) as usize);
+        if (mw, mh) != (width, height) {
+            return Err(format!("the chunks make {} x {}, the manifest says {} x {}", width, height, mw, mh));
+        }
+    }
+    Ok((width, height))
+}
+
 /// The manifest of a tile that this program made: where it came from, how it was converted, and that every chunk was
 /// read back and compared with its source. A tile counts as ready by its overview alone (the tiles of earlier versions
 /// have no manifest).
@@ -2039,6 +2100,53 @@ mod tests {
         convert_tiff(&tif, &part, &data_dir.join("_work"), &ConvertParams::default(), &Progress::new()).unwrap();
         fs::rename(&part, data_dir.join("ctx").join(&name)).unwrap();
         let _ = fs::remove_file(&tif);
+    }
+
+    /// `check-data --verify`: a whole tile of 2 x 2 chunks passes with its size, and each kind of damage is found: a chunk
+    /// missing, one that does not decode, one of another size, an overview of another size, a manifest of another size,
+    /// a tile of nothing but no-data.
+    #[test]
+    fn a_tile_is_verified_to_the_last_chunk() {
+        if !jxl::tools_available() {
+            eprintln!("skipped: cjxl/djxl missing");
+            return;
+        }
+        let dir = scratch("verify_tile");
+        let (w, h) = (CHUNK + 52, CHUNK + 12);
+        flat_tile(&dir, TileId { lon0: 8, lat0: 0 }, w, h, 100);
+        flat_tile(&dir, TileId { lon0: 8, lat0: 4 }, 40, 30, 1);
+        let whole = dir.join("ctx").join("E008_N00");
+        assert_eq!(verify_tile(&whole, 4), Ok((w, h)));
+        let damaged = |what: &dyn Fn(&Path)| {
+            let copy = dir.join("ctx").join("copy");
+            let _ = fs::remove_dir_all(&copy);
+            fs::create_dir_all(&copy).unwrap();
+            for e in fs::read_dir(&whole).unwrap() {
+                let e = e.unwrap();
+                fs::copy(e.path(), copy.join(e.file_name())).unwrap();
+            }
+            what(&copy);
+            verify_tile(&copy, 4).unwrap_err()
+        };
+        let e = damaged(&|d| fs::remove_file(d.join("c_1_1.jxl")).unwrap());
+        assert!(e.contains("3 of the 4 chunks"), "{}", e);
+        let e = damaged(&|d| fs::write(d.join("c_0_1.jxl"), b"not a picture").unwrap());
+        assert!(e.contains("c_0_1 does not decode"), "{}", e);
+        let e = damaged(&|d| {
+            fs::copy(d.join("c_1_1.jxl"), d.join("c_0_0.jxl")).unwrap();
+        });
+        assert!(e.contains("c_0_0 is 52 x 12, not 2048 x 2048"), "{}", e);
+        let e = damaged(&|d| {
+            fs::copy(d.join("c_1_1.jxl"), d.join("ov.jxl")).unwrap();
+        });
+        assert!(e.contains("the overview is 52 x 12"), "{}", e);
+        let e = damaged(&|d| fs::write(d.join(MANIFEST), format!("{{\"width\": {}, \"height\": {}}}", w + 1, h)).unwrap());
+        assert!(e.contains("the manifest says"), "{}", e);
+        fs::write(whole.join(MANIFEST), format!("{{\"width\": {}, \"height\": {}}}", w, h)).unwrap();
+        assert_eq!(verify_tile(&whole, 4), Ok((w, h)), "with a manifest that agrees");
+        let e = verify_tile(&dir.join("ctx").join("E008_N04"), 1).unwrap_err();
+        assert!(e.contains("no ground"), "{}", e);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

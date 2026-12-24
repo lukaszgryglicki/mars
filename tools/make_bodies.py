@@ -442,7 +442,7 @@ def make_sun(D, w, side=2048):
         pic = resize(crop, side, side)
         yy, xx = np.mgrid[0:side, 0:side]
         rho = np.hypot(xx - (side - 1) / 2.0, yy - (side - 1) / 2.0) / (side / 2 / 1.03)
-        pic = fill_nearest(pic, rho < 0.995, blur=3.0)
+        pic = fill_nearest(pic, rho < 0.995, blur=3.0 * side / 2048.0)
         return pic / max(float(pic[rho < 0.9].mean()), 1e-9)
 
     vis = square(os.path.join(src, "sdo_hmi_continuum_4096.jpg"))
@@ -978,7 +978,7 @@ def make_galilean(D, w, body, path, size, signed, mean_vis, nir_ratio, uv_ratio,
         a, ok = gdal_small(path, size[0], size[1])
         pic = (a[0] / 255.0)[..., None] * np.ones(3, np.float32)
     ok = ok & (pic.sum(axis=-1) > 0.02)
-    pic = fill_nearest(pic, ok, blur=4.0)
+    pic = fill_nearest(pic, ok, blur=4.0 * size[0] / 4096.0)
     if not signed:
         pic = roll_to_signed(pic)
     vis = lin(pic * 255.0)
@@ -1032,31 +1032,33 @@ def make_titan_radar(w, sar, size):
     # the Cassini RADAR swaths (SAR and HiSAR to T104, about half of Titan); what they did not see takes the mean
     a, ok = gdal_small(sar, size[0], size[1])
     a, ok = roll_to_signed(a[0]), roll_to_signed(ok & (a[0] > 0))
-    w.reflectance("titan", "radar", fill_unseen(lin(a), ok, reach=6.0 * size[0] / 4096.0), "Cassini RADAR SAR / HiSAR mosaic to T104 (USGS); unseen ground at the mean", True)
+    k = size[0] / 4096.0
+    w.reflectance("titan", "radar", fill_unseen(lin(a), ok, reach=6.0 * k, sigma=4.0 * k), "Cassini RADAR SAR / HiSAR mosaic to T104 (USGS); unseen ground at the mean", True)
 
 
-def fill_unseen(a, ok, reach=12.0):
+def fill_unseen(a, ok, reach=12.0, sigma=4.0):
     """What was never observed takes the mean of what was: the nearest observed ground only next to it (fading over `reach`
-    pixels), so that a hemisphere in the dark is an even grey and not streaks drawn out from the edge of the data."""
+    pixels, smoothed over `sigma`), so that a hemisphere in the dark is an even grey and not streaks drawn out from the edge of
+    the data (a finer copy of a map takes both times as many pixels)."""
     if ok.all():
         return a
     idx = ndimage.distance_transform_edt(~ok, return_distances=False, return_indices=True)
     dist = ndimage.distance_transform_edt(~ok)
     near = a[idx[0], idx[1]]
     modes = ["nearest", "wrap"] + ["nearest"] * (a.ndim - 2)
-    near = ndimage.gaussian_filter(near, sigma=(4.0, 4.0) + (0,) * (a.ndim - 2), mode=modes)
+    near = ndimage.gaussian_filter(near, sigma=(sigma, sigma) + (0,) * (a.ndim - 2), mode=modes)
     mean = a[ok].mean(axis=0)
     t = np.exp(-dist / reach)
     t = t if a.ndim == 2 else t[..., None]
     return np.where(ok if a.ndim == 2 else ok[..., None], a, t * near + (1.0 - t) * mean)
 
 
-def small_body(D, w, body, path, size, mean, tint, nir_ratio, uv_ratio, note, signed=True, crop=None, flip=False, black=40.0):
+def small_body(D, w, body, path, size, mean, tint, nir_ratio, uv_ratio, note, signed=True, crop=None, flip=False, black=40.0, k=1.0):
     """A grey (or colour) global map of a small airless body: the visible map tinted to the body's colour and scaled to its geometric
     albedo `mean`, the near infrared and the ultraviolet derived from it. A georeferenced TIFF is area averaged by GDAL, its NoData
     left out; a JPEG or PNG is taken as it is (`crop` the map's frame in it: top, bottom, left, right; its black, with the noise of
     the JPEG, is what was not seen). What was never observed takes the mean of what was (`fill_unseen`). `signed`: the map is
-    -180..180 east, else 0..360; `flip`: its south is up."""
+    -180..180 east, else 0..360; `flip`: its south is up; `k`: how many times finer than the map this is (a finer copy)."""
     if path.endswith(".tif"):
         a, ok = gdal_small(path, size[0], size[1])
         pic = np.repeat(a[0][..., None], 3, axis=2)
@@ -1073,9 +1075,9 @@ def small_body(D, w, body, path, size, mean, tint, nir_ratio, uv_ratio, note, si
         pic, ok = roll_to_signed(pic), roll_to_signed(ok)
     if tint is None:
         # a colour map: its own colours
-        vis = scale_to_mean(fill_unseen(lin(pic), ok), mean)
+        vis = scale_to_mean(fill_unseen(lin(pic), ok, reach=12.0 * k, sigma=4.0 * k), mean)
     else:
-        base = fill_unseen(lin(lum(pic)), ok)
+        base = fill_unseen(lin(lum(pic)), ok, reach=12.0 * k, sigma=4.0 * k)
         base = base / max(float(base.mean()), 1e-6)
         vis = scale_to_mean(base[..., None] * np.array(tint, np.float32)[None, None, :], mean)
     w.reflectance(body, "vis", vis, note + ("" if tint is None else ", tinted to the colour of the body"), True)
@@ -1124,7 +1126,8 @@ def make_small(name, size=None, relief=None):
     def make(D, w):
         f, base, mean, tint, nir, uv, note, signed = SMALL[name]
         # the map of Mimas has no frame of black: only its darkest shadows are that dark
-        small_body(D, w, name, usgs(D, name, f), size or base, mean, tint, nir, uv, note, signed=signed, black=3.0 if name == "mimas" else 40.0)
+        small_body(D, w, name, usgs(D, name, f), size or base, mean, tint, nir, uv, note, signed=signed, black=3.0 if name == "mimas" else 40.0,
+                   k=(size or base)[0] / base[0])
         if name in RELIEF and (size is None or relief is not None):
             rf, rnote, kw = RELIEF[name]
             make_relief(D, w, name, os.path.join("bodies", name, rf), relief or ((2048, 1024) if name != "enceladus" else (720, 360)), rnote, **kw)

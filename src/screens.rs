@@ -6,7 +6,7 @@ use crate::fx;
 use crate::gfx::*;
 use crate::pages::{big, hms, txt, utc, ROVER_CLOCK_X};
 use crate::rover::SLOPE_DEFAULT_DEG;
-use crate::save::{SlotInfo, MAX_SLOT};
+use crate::save::{self, SlotInfo, MAX_SLOT};
 use crate::session::{Job, LOAD_STEPS};
 use crate::setup::*;
 use crate::sim::Blackout;
@@ -369,14 +369,33 @@ pub enum SaveMode {
 
 pub const SLOT_ROWS: usize = MAX_SLOT as usize + 1;
 
+/// The rows of the saves screen, by slot: the autosaves there are (each game's and the old shared one, the newest first),
+/// then the manual slots 1..=MAX_SLOT.
+pub fn save_rows(slots: &[SlotInfo]) -> Vec<u32> {
+    let mut autos: Vec<&SlotInfo> = slots.iter().filter(|s| save::is_auto(s.slot)).collect();
+    autos.sort_by(|a, b| b.saved.cmp(&a.saved).then(a.slot.cmp(&b.slot)));
+    autos.iter().map(|s| s.slot).chain(1..=MAX_SLOT).collect()
+}
+
+/// The first of the `rows` shown, so that the selected slot `sel` is on the screen (in the middle of a long list).
+pub fn save_rows_top(rows: &[u32], sel: usize) -> usize {
+    let pos = rows.iter().position(|r| *r as usize == sel).unwrap_or(0);
+    pos.saturating_sub(SLOT_ROWS / 2).min(rows.len().saturating_sub(SLOT_ROWS))
+}
+
 pub fn saves(c: &mut Canvas, ui: &mut Ui, mode: SaveMode, slots: &[SlotInfo], sel: usize, message: &str, armed: bool) {
     c.clear(pal::BG);
     big(c, 12, 4, if mode == SaveMode::Save { "SAVE GAME" } else { "LOAD GAME" }, pal::AMBER, 2, Align::Left);
     for (x, head) in [(12, "SLOT"), (52, "NAME"), (202, "GAME TIME (UTC)"), (340, "PLACE"), (574, "DISTANCE"), (640, "HEALTH"), (690, "SAVED")] {
         txt(c, x, 41, head, pal::DIM);
     }
-    for slot in 0..=MAX_SLOT {
-        let y = 54 + slot as i32 * 24;
+    let rows = save_rows(slots);
+    let top = save_rows_top(&rows, sel);
+    if rows.len() > SLOT_ROWS {
+        c.text_aligned(794, 14, &format!("{}-{} of {} (Up, Down, PgUp, PgDn)", top + 1, top + SLOT_ROWS, rows.len()), pal::DIM, &SMALL, 1, Align::Right);
+    }
+    for (k, &slot) in rows.iter().enumerate().skip(top).take(SLOT_ROWS) {
+        let y = 54 + (k - top) as i32 * 24;
         let r = Rect::new(6, y, 788, 22);
         let info = slots.iter().find(|s| s.slot == slot);
         if slot as usize == sel {
@@ -386,8 +405,9 @@ pub fn saves(c: &mut Canvas, ui: &mut Ui, mode: SaveMode, slots: &[SlotInfo], se
             c.fill_rect(r.x, r.y, r.w, r.h, pal::PANEL);
         }
         ui.add(r, Act::Row(LIST_SLOT, slot as usize));
-        let name = if slot == 0 { "auto".to_string() } else { slot.to_string() };
-        txt(c, 12, y + 5, &format!("{:>4}", name), if slot == 0 { pal::CYAN } else { pal::TEXT });
+        let auto = save::is_auto(slot);
+        let name = if auto { "auto".to_string() } else { slot.to_string() };
+        txt(c, 12, y + 5, &format!("{:>4}", name), if auto { pal::CYAN } else { pal::TEXT });
         match info {
             Some(i) => {
                 let col = if i.dead { pal::RED } else { pal::TEXT };
@@ -399,12 +419,15 @@ pub fn saves(c: &mut Canvas, ui: &mut Ui, mode: SaveMode, slots: &[SlotInfo], se
                 txt(c, 690, y + 5, i.saved.get(..16).unwrap_or(""), pal::DIM);
             }
             None => {
-                txt(c, 52, y + 5, if mode == SaveMode::Save && slot > 0 { "(empty)" } else { "-" }, pal::DIM);
+                txt(c, 52, y + 5, if mode == SaveMode::Save && !auto { "(empty)" } else { "-" }, pal::DIM);
             }
         }
     }
     if !message.is_empty() {
         txt(c, 12, 562, &ellipsize(message, 70), if armed { pal::RED } else { pal::AMBER });
+    } else if let Some(game) = slots.iter().find(|s| s.slot as usize == sel).map(|s| &s.game).filter(|g| !g.is_empty()) {
+        // the whole name of the game of the selected save, which the NAME column cuts short
+        txt(c, 12, 562, &ellipsize(&format!("game: {}", game), 70), pal::TEXT);
     }
     let enter = if mode == SaveMode::Save { "ENTER  SAVE HERE" } else { "ENTER  LOAD" };
     ui.button(c, Rect::new(470, 558, 120, 20), enter, Act::Key(Key::Enter, Mods::NONE), true);
@@ -469,7 +492,7 @@ pub struct PauseItem {
     pub key: char,
 }
 
-pub const PAUSE_ITEMS: [PauseItem; 7] = [
+pub const PAUSE_ITEMS: [PauseItem; 8] = [
     PauseItem { label: "R  RESUME", key: 'r' },
     PauseItem { label: "S  SAVE GAME", key: 's' },
     PauseItem { label: "L  LOAD GAME", key: 'l' },
@@ -477,6 +500,7 @@ pub const PAUSE_ITEMS: [PauseItem; 7] = [
     PauseItem { label: "N  NEW GAME", key: 'n' },
     PauseItem { label: "M  MAIN MENU", key: 'm' },
     PauseItem { label: "Q  SAVE AND QUIT", key: 'q' },
+    PauseItem { label: "X  QUIT WITHOUT SAVING", key: 'x' },
 ];
 
 pub fn pause_menu(c: &mut Canvas, ui: &mut Ui, sel: usize, msg: &str) {
@@ -486,7 +510,7 @@ pub fn pause_menu(c: &mut Canvas, ui: &mut Ui, sel: usize, msg: &str) {
     c.frame(p.x, p.y, p.w, p.h, pal::AMBER);
     big(c, 400, p.y + 14, "PAUSED", pal::AMBER, 2, Align::Center);
     for (i, it) in PAUSE_ITEMS.iter().enumerate() {
-        ui.button(c, Rect::new(p.x + 30, p.y + 56 + i as i32 * 38, p.w - 60, 30), it.label, key(it.key), i == sel);
+        ui.button(c, Rect::new(p.x + 30, p.y + 56 + i as i32 * 34, p.w - 60, 30), it.label, key(it.key), i == sel);
     }
     if !msg.is_empty() {
         let lines = wrap(msg, 90);
@@ -761,11 +785,44 @@ mod tests {
         }
     }
 
+    /// The saves list has the autosave of every game, the newest first, then the manual slots; a list longer than the
+    /// screen shows the part with the selected row, whose game is named in full under the list.
+    #[test]
+    fn the_saves_list_has_every_autosave_first_and_scrolls_to_the_selected_row() {
+        let info = |slot: u32, saved: &str, game: &str| SlotInfo { slot, label: game.into(), game: game.into(), saved: saved.into(), game_time: "2021-03-10 12:00:00".into(), lon: 137.4, lat: -4.6, odometer_km: 0.0, health: 100.0, level: 1.0, dead: false };
+        let mut slots = vec![info(0, "2026-12-01 10:00:00", ""), info(3, "2026-12-24 09:00:00", "Gale crater, Curiosity lands, started 2026-12-24 08:00:00.0 UTC")];
+        for k in 0..30 {
+            slots.push(info(save::AUTO_FIRST + k, &format!("2026-12-{:02} 10:00:00", 2 + k % 22), &format!("game {}", k)));
+        }
+        let rows = save_rows(&slots);
+        assert_eq!(rows.len(), 31 + MAX_SLOT as usize, "every autosave, then the 20 slots");
+        assert_eq!(rows[31..], (1..=MAX_SLOT).collect::<Vec<_>>()[..]);
+        let saved = |slot: u32| slots.iter().find(|s| s.slot == slot).unwrap().saved.clone();
+        assert!(rows[..31].windows(2).all(|w| saved(w[0]) >= saved(w[1])), "the newest autosave first");
+        assert_eq!(*rows.get(30).unwrap(), 0, "the old shared autosave is the oldest here");
+        let mut c = Canvas::new(W, H);
+        for sel in [rows[0], 0, 3, MAX_SLOT] {
+            let mut ui = Ui::default();
+            c.marks = Some(Vec::new());
+            saves(&mut c, &mut ui, SaveMode::Load, &slots, sel as usize, "", false);
+            let shown: Vec<usize> = ui.hits.iter().filter_map(|h| match h.act { Act::Row(LIST_SLOT, s) => Some(s), _ => None }).collect();
+            assert_eq!(shown.len(), SLOT_ROWS);
+            assert!(shown.contains(&(sel as usize)), "slot {} is on the screen", sel);
+            let marks = c.marks.take().unwrap();
+            assert!(crate::gfx::layout_faults(&marks).is_empty(), "slot {}: {:?}", sel, crate::gfx::layout_faults(&marks));
+            let texts: Vec<String> = marks.into_iter().filter_map(|m| m.text).collect();
+            assert!(texts.iter().any(|t| t.contains(" of 51 ")), "the list says it scrolls: {:?}", texts);
+            if sel == 3 {
+                assert!(texts.iter().any(|t| t == "game: Gale crater, Curiosity lands, started 2026-12-24 08:00:00.0 UTC"), "{:?}", texts);
+            }
+        }
+    }
+
     #[test]
     fn saves_and_help_and_overlays_draw() {
         let mut c = Canvas::new(W, H);
         let mut ui = Ui::default();
-        let slots = vec![SlotInfo { slot: 0, label: "autosave".into(), saved: "2026-12-21 20:00:00".into(), game_time: "2021-03-10 12:00:00".into(), lon: 137.4, lat: -4.6, odometer_km: 3.2, health: 99.0, level: 1.0, dead: false }];
+        let slots = vec![SlotInfo { slot: 0, label: "autosave".into(), game: String::new(), saved: "2026-12-21 20:00:00".into(), game_time: "2021-03-10 12:00:00".into(), lon: 137.4, lat: -4.6, odometer_km: 3.2, health: 99.0, level: 1.0, dead: false }];
         saves(&mut c, &mut ui, SaveMode::Load, &slots, 0, "", false);
         assert_eq!(ui.hits.iter().filter(|h| matches!(h.act, Act::Row(LIST_SLOT, _))).count(), SLOT_ROWS);
         ui.clear();

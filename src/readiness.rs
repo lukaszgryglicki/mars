@@ -120,6 +120,7 @@ pub fn check(data: &Path, find: &dyn Fn(&str) -> Option<PathBuf>) -> Report {
     let store = crate::ctx::CtxStore::new(data);
     let tiles = std::fs::read_dir(data.join("ctx")).into_iter().flatten().flatten().filter_map(|e| crate::ctx::TileId::parse(&e.file_name().to_string_lossy())).filter(|t| store.is_ready(*t)).count();
     let _ = writeln!(text, "\n5 m CTX imagery: {} tiles of 4 x 4 degrees on this computer; a tile you play in is downloaded then (about 1.8 GB, 4 to 30 minutes)", tiles);
+    let _ = writeln!(text, "{}", places_ready(&store));
     let kept = crate::skymaps::kept_tiles();
     let here = kept
         .iter()
@@ -142,6 +143,18 @@ pub fn check(data: &Path, find: &dyn Fn(&str) -> Option<PathBuf>) -> Report {
         writeln!(text, "\nstate: complete")
     };
     Report { text, can_start, complete }
+}
+
+/// How many places of the New game list are ready to play with their 5 m tile (a place beyond the mosaic, at a pole, needs none).
+fn places_ready(store: &crate::ctx::CtxStore) -> String {
+    let places = &crate::setup::PRESETS;
+    let ready = places.iter().filter(|p| crate::ctx::TileId::containing(p.lon, p.lat).is_none_or(|t| store.is_ready(t))).count();
+    let missing = crate::setup::tiles_of_places(places.len()).into_iter().filter(|t| !store.is_ready(*t)).count();
+    if missing == 0 {
+        format!("places of the New game list: all {} ready to play with their 5 m tiles", places.len())
+    } else {
+        format!("places of the New game list: {} of {} ready to play with their 5 m tiles; `marsrover ctx-fetch all-places` gets the other {} tiles", ready, places.len(), missing)
+    }
 }
 
 #[cfg(test)]
@@ -193,6 +206,26 @@ mod tests {
         assert!(r.can_start && !r.complete && r.text.contains("MISSING  curl"), "{}", r.text);
         let r = check(&dir, &|_: &str| None);
         assert!(r.text.contains("MISSING  cjxl, djxl") && r.text.contains("the 232 m colour map is used"), "{}", r.text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_check_counts_the_places_of_the_new_game_list_whose_tiles_are_here() {
+        let dir = folder("places");
+        let all = crate::setup::tiles_of_places(crate::setup::PRESETS.len());
+        let gale = crate::ctx::TileId::containing(137.4417, -4.5895).unwrap();
+        put(&dir, &format!("ctx/{}/ov.jxl", gale.name()));
+        // the places on Gale's tile, and those at the poles beyond the mosaic, which need none
+        let here = crate::setup::PRESETS.iter().filter(|p| crate::ctx::TileId::containing(p.lon, p.lat).is_none_or(|t| t == gale)).count();
+        assert!(here >= 3, "{}", here);
+        let r = check(&dir, &|_: &str| None);
+        let want = format!("places of the New game list: {} of {} ready to play with their 5 m tiles; `marsrover ctx-fetch all-places` gets the other {} tiles", here, crate::setup::PRESETS.len(), all.len() - 1);
+        assert!(r.text.contains(&want), "{}", r.text);
+        for t in &all {
+            put(&dir, &format!("ctx/{}/ov.jxl", t.name()));
+        }
+        let r = check(&dir, &|_: &str| None);
+        assert!(r.text.contains(&format!("places of the New game list: all {} ready to play with their 5 m tiles", crate::setup::PRESETS.len())), "{}", r.text);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

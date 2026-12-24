@@ -469,7 +469,8 @@ fn every_body_at_the_highest_magnification_shows_a_face_in_every_camera_from_the
         if light && f.shown > 0.5 && f.mean > 235.0 {
             bad.push(format!("blown out: {}", what));
         }
-        if light && *name == "Sun" && f.spread < 2.0 {
+        // (the ultraviolet picture is of a higher layer, whose granulation has half the contrast: `globe::paint_sun`)
+        if light && *name == "Sun" && f.spread < if *mode == CamMode::Uv { 1.5 } else { 2.0 } {
             bad.push(format!("the Sun without its granulation: {}", what));
         }
         // a disc of 20 pixels and more that the picture holds much of (not a few kilometres of a moon of Mars, as even in

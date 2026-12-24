@@ -13,7 +13,7 @@ use crate::pages::*;
 use crate::panels::*;
 use crate::prefs::Prefs;
 use crate::radio;
-use crate::save::{self, SlotInfo, MAX_SLOT};
+use crate::save::{self, SlotInfo};
 use crate::screens::{self, SaveMode, MenuItem, LIST_FIELD, LIST_PRESET, LIST_SLOT, LIST_WHEN, PAUSE_ITEMS};
 use crate::session::{self, Assets, Job, Loaded, Request};
 use crate::setup::{self, Preview, Setup, F_DATE, F_LON, FIELDS};
@@ -45,6 +45,13 @@ pub fn interrupted_tiles(root: &Path) -> Vec<crate::ctx::TileId> {
     let mut v: Vec<crate::ctx::TileId> = text.lines().filter_map(|l| crate::ctx::TileId::parse(l.trim())).collect();
     v.dedup();
     v
+}
+
+/// The name of a game (its autosave's): where it started (a place of the list, else its coordinates), when (a moment of
+/// the list, else the date), and when it was started, `started` (UTC to a tenth of a second).
+pub fn game_name(place: &str, moment: &str, started: f64) -> String {
+    let tenths = (started * 10.0).floor() as i64;
+    format!("{}, {}, started {}.{} UTC", place, moment, clock::format_utc(tenths.div_euclid(10) as f64), tenths.rem_euclid(10))
 }
 
 /// Writes the tiles to finish at the next start (none: the file goes).
@@ -143,6 +150,15 @@ pub struct App {
     last_slot: Option<u32>,
     /// Slot of the saved game that is being loaded (becomes `last_slot` when it is installed).
     pending_slot: Option<u32>,
+    /// The name of the game on the console (`game_name`): its autosave is the slot that holds that name (`save::auto_slot`),
+    /// and its manual saves carry it, so that a game loaded from one goes on with the same autosave.
+    game_name: String,
+    /// The name of the game that is being prepared (becomes `game_name` when it is installed; without one, a name is made).
+    pending_name: Option<String>,
+    /// X in the pause menu asked once to quit without saving, and the next X quits.
+    discard_armed: bool,
+    /// The program ends without saving the game (X X in the pause menu); a quit that is called off clears it.
+    discard: bool,
     /// Radio level of the game that is being prepared (becomes `prefs.radio` when it is installed): the one of the new
     /// game form, or the one a saved game carries. A game that is cancelled or fails changes nothing.
     pending_radio: Option<f32>,
@@ -209,6 +225,10 @@ impl App {
             lost_seen: false,
             last_slot: None,
             pending_slot: None,
+            game_name: String::new(),
+            pending_name: None,
+            discard_armed: false,
+            discard: false,
             pending_radio: None,
             autosave: true,
             autosave_at: 0.0,
@@ -295,7 +315,10 @@ impl App {
         match (self.quitting, k) {
             (Some(Quitting::Ask), Key::Enter | Key::Char('f')) => self.finish_download_and_quit(),
             (Some(_), Key::Char('s')) => self.stop_downloads_and_quit(),
-            (Some(Quitting::Ask), Key::Escape | Key::Char('b')) => self.quitting = None,
+            (Some(Quitting::Ask), Key::Escape | Key::Char('b')) => {
+                self.quitting = None;
+                self.discard = false;
+            }
             _ => {}
         }
     }
@@ -425,7 +448,15 @@ impl App {
         self.user_pause = false;
         self.lost_seen = false;
         self.autosave_at = 0.0;
+        self.discard = false;
         self.last_slot = self.pending_slot.take();
+        self.game_name = match self.pending_name.take() {
+            Some(name) => name,
+            None => {
+                let g = self.game.as_ref().expect("installed");
+                game_name(&self.place_label(), &format!("{} UTC", clock::format_utc(g.sim.earth_time())), clock::now_unix())
+            }
+        };
         if let Some(r) = self.pending_radio.take() {
             self.prefs.radio = radio::clamp_level(r);
         }
@@ -473,7 +504,8 @@ impl App {
                 }
                 if self.autosave && !g.paused && g.sim.blackout().is_none() && g.sim.game_over().is_none() && g.play_t - self.autosave_at >= AUTOSAVE_S {
                     self.autosave_at = g.play_t;
-                    let r = save::save_slot(&g.sim, self.prefs.radio, &self.root, 0, "autosave");
+                    let slot = save::auto_slot(&self.root, &self.game_name);
+                    let r = save::save_game(&g.sim, self.prefs.radio, &self.root, slot, &self.game_name, &self.game_name);
                     if let Err(e) = r {
                         g.say(&format!("autosave failed: {}", e));
                     }
@@ -531,13 +563,20 @@ impl App {
         self.slots = save::list_slots(&self.root);
     }
 
-    /// Saves the running game into slot 0 and the preferences; called when the program ends.
+    /// Writes the game on the console (one that is not over) into its own autosave slot (`save::auto_slot`), named after it.
+    fn autosave_game(&self) -> Result<(), String> {
+        match self.game.as_ref().filter(|g| g.sim.game_over().is_none()) {
+            Some(g) => save::save_game(&g.sim, self.prefs.radio, &self.root, save::auto_slot(&self.root, &self.game_name), &self.game_name, &self.game_name),
+            None => Ok(()),
+        }
+    }
+
+    /// Saves the running game into its autosave (unless the player quit without saving) and the preferences; called when
+    /// the program ends.
     pub fn shutdown(&mut self) {
-        if let Some(g) = self.game.as_ref() {
-            if g.sim.game_over().is_none() {
-                if let Err(e) = save::save_slot(&g.sim, self.prefs.radio, &self.root, 0, "autosave") {
-                    eprintln!("autosave failed: {}", e);
-                }
+        if !self.discard {
+            if let Err(e) = self.autosave_game() {
+                eprintln!("autosave failed: {}", e);
             }
         }
         if let Err(e) = self.prefs.save(&self.root) {
@@ -687,7 +726,9 @@ impl App {
                 self.after_when_change();
             }
             LIST_SLOT => {
-                self.slot_sel = i.min(MAX_SLOT as usize);
+                if screens::save_rows(&self.slots).contains(&(i as u32)) {
+                    self.slot_sel = i;
+                }
                 self.delete_armed = false;
             }
             LIST_ENTRY => {
@@ -1022,6 +1063,12 @@ impl App {
                     if choice.spec.mast_m > 0.0 { format!("   camera mast {} m", setup::mast_text(choice.spec.mast_m)) } else { String::new() }
                 );
                 self.begin(Request::New { spec: choice.spec, chaos: choice.chaos }, title, Screen::Setup, None, Some(choice.radio));
+                let place = setup::PRESETS
+                    .get(self.setup.preset)
+                    .filter(|p| (p.lon - choice.spec.lon).abs() < 1e-4 && (p.lat - choice.spec.lat).abs() < 1e-4)
+                    .map_or_else(|| format!("{} {}", setup::lat_text(choice.spec.lat), setup::lon_text(choice.spec.lon)), |p| p.name.to_string());
+                let moment = self.setup.when_selected().map_or_else(|| format!("{} UTC", clock::format_utc(choice.spec.unix)), |i| setup::WHENS[i].name.to_string());
+                self.pending_name = Some(game_name(&place, &moment, now));
             }
             Err(e) => self.setup.message = e,
         }
@@ -1068,18 +1115,21 @@ impl App {
     }
 
     fn saves_key(&mut self, k: Key) {
-        let last = MAX_SLOT as usize;
+        // the keys move along the rows of the list (`screens::save_rows`): the autosaves, then the slots 1..=MAX_SLOT
+        let rows = screens::save_rows(&self.slots);
+        let at = rows.iter().position(|r| *r as usize == self.slot_sel).unwrap_or(0);
+        let mut go = |to: usize| self.slot_sel = rows[to.min(rows.len() - 1)] as usize;
         match k {
             Key::Escape => {
                 self.screen = self.back;
                 self.delete_armed = false;
             }
-            Key::Up => self.slot_sel = self.slot_sel.saturating_sub(1),
-            Key::Down => self.slot_sel = (self.slot_sel + 1).min(last),
-            Key::PageUp => self.slot_sel = self.slot_sel.saturating_sub(5),
-            Key::PageDown => self.slot_sel = (self.slot_sel + 5).min(last),
-            Key::Home => self.slot_sel = 0,
-            Key::End => self.slot_sel = last,
+            Key::Up => go(at.saturating_sub(1)),
+            Key::Down => go(at + 1),
+            Key::PageUp => go(at.saturating_sub(5)),
+            Key::PageDown => go(at + 5),
+            Key::Home => go(0),
+            Key::End => go(rows.len() - 1),
             Key::Enter => {
                 self.delete_armed = false;
                 let slot = self.slot_sel as u32;
@@ -1136,8 +1186,8 @@ impl App {
     }
 
     fn save_to(&mut self, slot: u32) {
-        if slot == 0 {
-            self.save_msg = "slot 0 holds the automatic saves: pick slot 1 to 20".to_string();
+        if !save::is_manual(slot) {
+            self.save_msg = "the autosaves are written by the game itself: pick slot 1 to 20".to_string();
             return;
         }
         let label = self.place_label();
@@ -1145,7 +1195,7 @@ impl App {
             self.save_msg = "there is no game to save".to_string();
             return;
         };
-        match save::save_slot(&g.sim, self.prefs.radio, &self.root, slot, &label) {
+        match save::save_game(&g.sim, self.prefs.radio, &self.root, slot, &label, &self.game_name) {
             Ok(()) => {
                 self.last_slot = Some(slot);
                 self.refresh_slots();
@@ -1161,9 +1211,11 @@ impl App {
         match save::load_slot(&self.root, slot) {
             Ok(state) => {
                 let radio = state.radio;
+                // the game goes on under its name (with its autosave); a save of the versions before names gets a new one
+                let game = save::list_slots(&self.root).into_iter().find(|s| s.slot == slot).map(|s| s.game).filter(|g| !g.is_empty());
                 let title = format!(
                     "saved game {}: {} {}   {}\nrandomness {:.3}   radio level {:.3}   max slope {}°",
-                    if slot == 0 { "autosave".to_string() } else { format!("slot {}", slot) },
+                    if save::is_auto(slot) { "autosave".to_string() } else { format!("slot {}", slot) },
                     setup::lat_text(state.lat),
                     setup::lon_text(state.lon),
                     clock::format_utc(state.earth),
@@ -1171,7 +1223,8 @@ impl App {
                     radio.unwrap_or(self.prefs.radio),
                     setup::slope_text(state.max_slope)
                 );
-                self.begin(Request::Resume(Box::new(state)), title, back, (slot > 0).then_some(slot), radio);
+                self.begin(Request::Resume(Box::new(state)), title, back, save::is_manual(slot).then_some(slot), radio);
+                self.pending_name = game;
             }
             Err(e) => {
                 self.save_msg = format!("cannot load slot {}: {}", slot, e);
@@ -1185,6 +1238,10 @@ impl App {
 
     fn pause_key(&mut self, k: Key) {
         let n = PAUSE_ITEMS.len();
+        if self.discard_armed && !matches!(k, Key::Char('x') | Key::Enter) {
+            self.discard_armed = false;
+            self.pause_msg.clear();
+        }
         match k {
             Key::Escape | Key::Char('r') => {
                 self.modal = Modal::None;
@@ -1208,18 +1265,31 @@ impl App {
                 self.screen = Screen::Menu;
             }
             Key::Char('q') => self.save_and_quit(),
+            Key::Char('x') => self.quit_without_saving(),
             _ => {}
         }
     }
 
     /// "Save and quit": the program ends only once the game is on disk; when it cannot be saved the menu says why.
     fn save_and_quit(&mut self) {
-        if let Some(g) = self.game.as_ref().filter(|g| g.sim.game_over().is_none()) {
-            if let Err(e) = save::save_slot(&g.sim, self.prefs.radio, &self.root, 0, "autosave") {
-                self.pause_msg = format!("NOT SAVED, SO NOT QUITTING: {}", e);
-                return;
-            }
+        if let Err(e) = self.autosave_game() {
+            self.pause_msg = format!("NOT SAVED, SO NOT QUITTING: {}", e);
+            return;
         }
+        self.request_quit();
+    }
+
+    /// "Quit without saving": the first X asks, the second quits, and the program's end writes no autosave (the saves
+    /// that are on disk stay as they are).
+    fn quit_without_saving(&mut self) {
+        if !self.discard_armed {
+            self.discard_armed = true;
+            self.pause_msg = "press X again to quit without saving: what happened since the last save is lost".to_string();
+            return;
+        }
+        self.discard_armed = false;
+        self.pause_msg.clear();
+        self.discard = true;
         self.request_quit();
     }
 
@@ -1411,14 +1481,14 @@ impl App {
     }
 
     fn quick_save(&mut self) {
-        let slot = self.last_slot.filter(|s| *s > 0).or_else(|| save::next_free_slot(&self.root));
+        let slot = self.last_slot.filter(|s| save::is_manual(*s)).or_else(|| save::next_free_slot(&self.root));
         let label = self.place_label();
         let Some(g) = self.game.as_mut() else { return };
         let Some(slot) = slot else {
             g.say("all slots are used: choose one to overwrite in the save screen (Esc, S)");
             return;
         };
-        match save::save_slot(&g.sim, self.prefs.radio, &self.root, slot, &label) {
+        match save::save_game(&g.sim, self.prefs.radio, &self.root, slot, &label, &self.game_name) {
             Ok(()) => {
                 g.say(&format!("quick saved to slot {}", slot));
                 self.last_slot = Some(slot);
@@ -2149,7 +2219,7 @@ mod tests {
         assert_eq!(a.screen, Screen::Game, "{:?}", a.job_error);
         assert_eq!(a.game().unwrap().sim.cmds.len(), 1, "the loaded game keeps its commands");
         // Save and quit does not quit when the game cannot be saved, and says why
-        let blocker = dir.path().join("slot0");
+        let blocker = save::slot_dir(dir.path(), save::auto_slot(dir.path(), &a.game_name));
         let _ = std::fs::remove_dir_all(&blocker);
         std::fs::write(&blocker, b"a file where the slot's directory belongs").unwrap();
         press(&mut a, Escape);
@@ -2160,11 +2230,12 @@ mod tests {
         std::fs::remove_file(&blocker).unwrap();
         press(&mut a, Char('q'));
         assert!(a.quit, "saved, so it quits");
-        assert!(save::list_slots(dir.path()).iter().any(|s| s.slot == 0), "and the game is in slot 0");
+        let own = |a: &App| save::list_slots(dir.path()).into_iter().filter(|s| save::is_auto(s.slot) && s.game == a.game_name && s.label == a.game_name).count();
+        assert_eq!(own(&a), 1, "and the game is in its own autosave");
         a.quit = false;
         // quitting writes the autosave
         a.shutdown();
-        assert!(save::list_slots(dir.path()).iter().any(|s| s.slot == 0));
+        assert_eq!(own(&a), 1);
         assert!(dir.path().join("prefs.txt").exists());
     }
 
@@ -2192,7 +2263,7 @@ mod tests {
             Err(failure.clone())
         });
         assert_eq!(result, Err(failure), "the failure is still reported");
-        assert!(save::list_slots(dir.path()).iter().any(|s| s.slot == 0), "the game is in slot 0");
+        assert!(save::list_slots(dir.path()).iter().any(|s| save::is_auto(s.slot) && s.game == a.game_name), "the game is in its autosave");
         assert!(dir.path().join("prefs.txt").exists());
     }
 
@@ -2327,7 +2398,7 @@ mod tests {
 
         // the autosave of the program's end and the saves screen write the level of the game that runs
         a.shutdown();
-        assert_eq!(saved(0), Some(Some(0.5)));
+        assert_eq!(saved(save::auto_slot(dir.path(), &a.game_name)), Some(Some(0.5)));
         press(&mut a, Escape);
         press(&mut a, Char('s'));
         a.slot_sel = 3;
@@ -2336,6 +2407,111 @@ mod tests {
         // and the next run's form starts with the last level used
         a.prefs.save(dir.path()).unwrap();
         assert_eq!(Prefs::load(dir.path()).radio, 0.5);
+    }
+
+    /// Every game has its own autosave, named after where and when it started and when it was started: "Save and quit" of
+    /// one game does not overwrite another's, a game loaded from its autosave or from a manual save goes on with its own,
+    /// the old shared autosave (slot 0) still loads and is never written again, and X X in the pause menu quits without
+    /// saving.
+    #[test]
+    fn every_game_keeps_its_own_autosave_and_x_quits_without_saving() {
+        let Some((mut a, dir)) = app() else { return };
+        let tile = crate::ctx::TileId::containing(setup::PRESETS[0].lon, setup::PRESETS[0].lat).unwrap();
+        if !a.assets.geo.ctx.is_ready(tile) {
+            eprintln!("SKIP: the Gale CTX tile is not on this computer");
+            return;
+        }
+        a.assets.geo.ctx.set_offline(true);
+        let autos = || save::list_slots(dir.path()).into_iter().filter(|s| save::is_auto(s.slot)).collect::<Vec<_>>();
+        let loaded = |a: &mut App| {
+            wait_for_game(a, 240.0);
+            assert_eq!(a.screen, Screen::Game, "{:?}", a.job_error);
+        };
+        // game A: a moment of the dates list, with its place
+        a.open_setup(Screen::Menu);
+        a.setup.apply_when(setup::WHENS.iter().position(|w| w.name == "Curiosity lands").unwrap());
+        a.setup.level.set("0");
+        press(&mut a, Enter);
+        loaded(&mut a);
+        let game_a = a.game_name.clone();
+        let started = game_a.strip_prefix("Gale crater, Curiosity lands, started ").and_then(|s| s.strip_suffix(" UTC")).unwrap_or_else(|| panic!("{}", game_a));
+        assert!(started.len() == 21 && clock::parse_utc(&started[..19]).is_some() && started[19..20] == *"." && started[20..].parse::<u8>().is_ok(), "{}", game_a);
+        assert!((clock::parse_utc(&started[..19]).unwrap() - clock::now_unix()).abs() < 300.0, "started now: {}", game_a);
+        press(&mut a, Escape);
+        press(&mut a, Char('q'));
+        assert!(a.quit);
+        a.quit = false;
+        let first = autos();
+        assert_eq!(first.iter().map(|s| (s.slot, s.label.clone(), s.game.clone())).collect::<Vec<_>>(), vec![(save::AUTO_FIRST, game_a.clone(), game_a.clone())]);
+
+        // game B: a typed date; its "Save and quit" leaves A's autosave as it was
+        a.open_setup(Screen::Menu);
+        a.setup.apply_preset(0);
+        a.setup.date.set("2021-03-10 20:42:00");
+        a.setup.level.set("0");
+        press(&mut a, Enter);
+        loaded(&mut a);
+        let game_b = a.game_name.clone();
+        assert!(game_b.starts_with(&format!("{}, 2021-03-10 20:42:00 UTC, started ", setup::PRESETS[0].name)) && game_b != game_a, "{}", game_b);
+        press(&mut a, Escape);
+        press(&mut a, Char('q'));
+        assert!(a.quit);
+        a.quit = false;
+        let both = autos();
+        assert_eq!(both.len(), 2);
+        assert_eq!(both.iter().find(|s| s.slot == save::AUTO_FIRST).map(|s| (s.game.clone(), s.game_time.clone(), s.saved.clone())), Some((game_a.clone(), first[0].game_time.clone(), first[0].saved.clone())), "A's autosave is as A left it");
+        assert!(both.iter().any(|s| s.slot == save::AUTO_FIRST + 1 && s.game == game_b));
+        a.refresh_slots();
+        let rows = screens::save_rows(&a.slots);
+        assert!(rows[..2].iter().all(|s| save::is_auto(*s)) && rows[2] == 1, "the load list: both autosaves, then the slots: {:?}", rows);
+
+        // a manual save carries the name of its game
+        press(&mut a, Escape);
+        press(&mut a, F(9));
+        assert_eq!(save::list_slots(dir.path()).into_iter().find(|s| s.slot == 1).map(|s| s.game), Some(game_b.clone()));
+
+        // A loaded from its autosave goes on under its name and with that autosave; F9 does not write into it
+        press(&mut a, Escape);
+        press(&mut a, Char('l'));
+        a.slot_sel = save::AUTO_FIRST as usize;
+        press(&mut a, Enter);
+        loaded(&mut a);
+        assert_eq!((a.game_name.clone(), a.last_slot), (game_a.clone(), None));
+        a.shutdown();
+        assert_eq!(autos().len(), 2);
+        // B loaded from its manual save goes on with B's autosave
+        a.load_slot(1, Screen::Menu);
+        loaded(&mut a);
+        assert_eq!((a.game_name.clone(), a.last_slot), (game_b.clone(), Some(1)));
+        assert_eq!(save::auto_slot(dir.path(), &a.game_name), save::AUTO_FIRST + 1);
+
+        // X asks first, another key calls it off, X X quits and the end of the program writes no autosave
+        save::delete_slot(dir.path(), save::AUTO_FIRST + 1).unwrap();
+        press(&mut a, Escape);
+        press(&mut a, Char('x'));
+        assert!(!a.quit && a.pause_msg.contains("press X again"), "{}", a.pause_msg);
+        press(&mut a, Down);
+        assert!(a.pause_msg.is_empty());
+        press(&mut a, Char('x'));
+        assert!(!a.quit, "Down called it off: this X asks again");
+        press(&mut a, Char('x'));
+        assert!(a.quit);
+        a.quit = false;
+        a.shutdown();
+        assert_eq!(autos().iter().map(|s| s.game.clone()).collect::<Vec<_>>(), vec![game_a.clone()], "B's autosave was not written, A's stays");
+
+        // the shared autosave of the versions before names: listed, loaded under a new name, never written
+        let legacy = save::slot_dir(dir.path(), 0);
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::copy(save::slot_dir(dir.path(), save::AUTO_FIRST).join("state.bin"), legacy.join("state.bin")).unwrap();
+        let meta = "label=autosave\nsaved=2026-01-01 00:00:00\n";
+        std::fs::write(legacy.join("meta.txt"), meta).unwrap();
+        a.load_slot(0, Screen::Menu);
+        loaded(&mut a);
+        assert!(a.game_name != game_a && a.game_name.contains(", started ") && a.last_slot.is_none(), "{}", a.game_name);
+        a.shutdown();
+        assert_eq!(std::fs::read_to_string(legacy.join("meta.txt")).unwrap(), meta, "slot 0 is not written");
+        assert!(autos().iter().any(|s| s.slot > save::AUTO_FIRST && s.game == a.game_name));
     }
 
     /// An app with a game running at Gale, or `None` when the data or the Gale tile is not on this computer.

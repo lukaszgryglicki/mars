@@ -44,6 +44,8 @@ USAGE
   marsrover check-data [--all]     say which data files and tools are there, what the game does without the missing ones and
                                    how much is still to download; exit status 1 when the game cannot start (--all: when
                                    anything at all is missing)
+  marsrover saves [--delete-all]   list the saved games of the saves folder (the autosave of every game, slots 1 to 20);
+                                   --delete-all deletes them all (the preferences stay)
   marsrover help
 
 PLAY OPTIONS
@@ -190,6 +192,7 @@ pub fn main(args: &[String]) -> i32 {
         Some("play") => play(&args[1..]),
         Some("screenshot") => screenshot(&args[1..]),
         Some("selftest") => selftest(&args[1..]),
+        Some("saves") => saves(&args[1..]),
         Some("help") | Some("--help") | Some("-h") => {
             print!("{}", USAGE);
             Ok(())
@@ -208,6 +211,29 @@ pub fn main(args: &[String]) -> i32 {
 
 fn play(args: &[String]) -> Result<(), String> {
     runner::play(play_options(args)?)
+}
+
+/// `marsrover saves`: lists the saved games of the saves folder, or deletes them all (`--delete-all`; the preferences stay).
+fn saves(args: &[String]) -> Result<(), String> {
+    let f = Flags::parse(args, &["saves"], &["delete-all"])?;
+    let (_, root) = dirs(&f);
+    let slots = crate::save::list_slots(&root);
+    if f.has("delete-all") {
+        for s in &slots {
+            crate::save::delete_slot(&root, s.slot)?;
+        }
+        println!("{} saved games deleted from {} (the preferences stay)", slots.len(), root.display());
+        return Ok(());
+    }
+    if slots.is_empty() {
+        println!("no saved games in {}", root.display());
+    }
+    for s in &slots {
+        let slot = if crate::save::is_auto(s.slot) { "auto".to_string() } else { format!("slot {}", s.slot) };
+        let game = if s.game.is_empty() || s.game == s.label { String::new() } else { format!("  (game: {})", s.game) };
+        println!("{:>7}  saved {}  game time {}  {}{}", slot, s.saved, s.game_time, s.label, game);
+    }
+    Ok(())
 }
 
 fn play_options(args: &[String]) -> Result<Options, String> {
@@ -814,6 +840,31 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// `marsrover saves` lists the saved games of the folder and `--delete-all` deletes every one of them, autosaves and
+    /// manual slots, but not the preferences.
+    #[test]
+    fn the_saves_command_lists_and_deletes_every_saved_game_but_not_the_preferences() {
+        let dir = std::env::temp_dir().join(format!("marsrover_saves_cmd_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (slot, game) in [(0, ""), (1, "a"), (crate::save::AUTO_FIRST, "a"), (crate::save::AUTO_LAST, "b")] {
+            let d = crate::save::slot_dir(&dir, slot);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("state.bin"), b"x").unwrap();
+            std::fs::write(d.join("meta.txt"), format!("label=x\ngame={}\n", game)).unwrap();
+        }
+        std::fs::write(dir.join("prefs.txt"), b"system=metric\n").unwrap();
+        let at = dir.to_string_lossy().to_string();
+        assert_eq!(main(&args(&["saves", "--saves", &at])), 0);
+        assert_eq!(crate::save::list_slots(&dir).len(), 4);
+        assert_eq!(main(&args(&["saves", "--saves", &at, "--everything"])), 1, "an unknown option deletes nothing");
+        assert_eq!(crate::save::list_slots(&dir).len(), 4);
+        assert_eq!(main(&args(&["saves", "--saves", &at, "--delete-all"])), 0);
+        assert!(crate::save::list_slots(&dir).is_empty());
+        assert_eq!(std::fs::read(dir.join("prefs.txt")).unwrap(), b"system=metric\n");
+        assert!(USAGE.contains("marsrover saves [--delete-all]"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

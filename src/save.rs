@@ -20,8 +20,22 @@ use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"MARSSAVE";
 const VERSION: u32 = 10;
-/// Slot 0 is the autosave; the manual slots are 1..=MAX_SLOT.
+/// The manual slots are 1..=MAX_SLOT. Slot 0 is the one autosave of the versions before every game had its own: it is
+/// still listed and loaded, never written.
 pub const MAX_SLOT: u32 = 20;
+/// The autosaves, one per game (`auto_slot`): the most recent games keep theirs.
+pub const AUTO_FIRST: u32 = 101;
+pub const AUTO_LAST: u32 = 199;
+
+/// Whether a slot is one that the player saves into (1..=MAX_SLOT).
+pub fn is_manual(slot: u32) -> bool {
+    (1..=MAX_SLOT).contains(&slot)
+}
+
+/// Whether a slot holds an autosave: the old shared one (0) or that of a game.
+pub fn is_auto(slot: u32) -> bool {
+    slot == 0 || (AUTO_FIRST..=AUTO_LAST).contains(&slot)
+}
 const REASONS: [&str; 6] = ["SOLAR CONJUNCTION", "EARTH BELOW HORIZON, NO RELAY IN VIEW", "TERRAIN MASKS EARTH, NO RELAY IN VIEW", "NO SIGNAL", "EARTH TOO LOW, NO RELAY IN VIEW", crate::comms::BLINDED_REASON];
 
 /// Everything needed to resume a game.
@@ -1186,6 +1200,8 @@ pub fn decode(bytes: &[u8]) -> Res<SimState> {
 pub struct SlotInfo {
     pub slot: u32,
     pub label: String,
+    /// The name of the game the save belongs to (empty in the saves of the versions before games had names).
+    pub game: String,
     /// Wall-clock time of the save (UTC text).
     pub saved: String,
     /// Earth date of the game at the time of the save.
@@ -1202,10 +1218,11 @@ pub fn slot_dir(root: &Path, slot: u32) -> PathBuf {
     root.join(format!("slot{}", slot))
 }
 
-fn meta_text(s: &SimState, label: &str) -> String {
+fn meta_text(s: &SimState, label: &str, game: &str) -> String {
     format!(
-        "label={}\nsaved={}\ngame_time={}\nlon={:.6}\nlat={:.6}\nodometer_km={:.3}\nhealth={:.1}\nlevel={}\nseed={}\ncommands={}\ndead={}\n",
+        "label={}\ngame={}\nsaved={}\ngame_time={}\nlon={:.6}\nlat={:.6}\nodometer_km={:.3}\nhealth={:.1}\nlevel={}\nseed={}\ncommands={}\ndead={}\n",
         label.replace('\n', " "),
+        game.replace('\n', " "),
         crate::clock::format_utc(crate::clock::now_unix()),
         crate::clock::format_utc(s.earth),
         s.lon,
@@ -1221,9 +1238,28 @@ fn meta_text(s: &SimState, label: &str) -> String {
 
 /// Saves a game into a slot. `radio` is the radio level that goes with it.
 pub fn save_slot(sim: &Sim, radio: f32, root: &Path, slot: u32, label: &str) -> Result<(), String> {
+    save_game(sim, radio, root, slot, label, "")
+}
+
+/// Saves a game into a slot with the name of the game it belongs to (`game`), which a load gives back (`SlotInfo::game`)
+/// so that the game goes on with its own autosave.
+pub fn save_game(sim: &Sim, radio: f32, root: &Path, slot: u32, label: &str, game: &str) -> Result<(), String> {
     let mut state = sim.state();
     state.radio = Some(crate::radio::clamp_level(radio));
-    save_state(&state, root, slot, label)
+    save_state_of(&state, root, slot, label, game)
+}
+
+/// The autosave slot of the game named `game`: the one that holds it already, else a free one, else the one saved the
+/// longest ago (another game's: only the most recent games keep their autosave).
+pub fn auto_slot(root: &Path, game: &str) -> u32 {
+    let autos: Vec<SlotInfo> = list_slots(root).into_iter().filter(|s| s.slot >= AUTO_FIRST).collect();
+    if let Some(s) = autos.iter().find(|s| s.game == game) {
+        return s.slot;
+    }
+    if let Some(free) = (AUTO_FIRST..=AUTO_LAST).find(|n| !autos.iter().any(|s| s.slot == *n)) {
+        return free;
+    }
+    autos.iter().min_by(|a, b| a.saved.cmp(&b.saved)).map_or(AUTO_FIRST, |s| s.slot)
 }
 
 static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1297,14 +1333,19 @@ impl SlotLock {
     }
 }
 
+#[cfg(test)]
 fn save_state(state: &SimState, root: &Path, slot: u32, label: &str) -> Result<(), String> {
-    if slot > MAX_SLOT {
-        return Err(format!("slot {} does not exist (0..{})", slot, MAX_SLOT));
+    save_state_of(state, root, slot, label, "")
+}
+
+fn save_state_of(state: &SimState, root: &Path, slot: u32, label: &str, game: &str) -> Result<(), String> {
+    if !is_manual(slot) && !is_auto(slot) {
+        return Err(format!("slot {} does not exist (0..{}, {}..{})", slot, MAX_SLOT, AUTO_FIRST, AUTO_LAST));
     }
     let dir = slot_dir(root, slot);
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
     let _lock = SlotLock::take(&dir)?;
-    replace_files(&dir, &[("state.bin", &encode(state)[..]), ("meta.txt", meta_text(state, label).as_bytes())])
+    replace_files(&dir, &[("state.bin", &encode(state)[..]), ("meta.txt", meta_text(state, label, game).as_bytes())])
 }
 
 pub fn load_slot(root: &Path, slot: u32) -> Result<SimState, String> {
@@ -1358,9 +1399,10 @@ pub fn delete_slot(root: &Path, slot: u32) -> Result<(), String> {
     failed.map_or(Ok(()), Err)
 }
 
+/// The saved games: the manual slots and the autosaves (0 and AUTO_FIRST..=AUTO_LAST), by slot.
 pub fn list_slots(root: &Path) -> Vec<SlotInfo> {
     let mut out = Vec::new();
-    for slot in 0..=MAX_SLOT {
+    for slot in (0..=MAX_SLOT).chain(AUTO_FIRST..=AUTO_LAST) {
         let dir = slot_dir(root, slot);
         if !dir.join("state.bin").exists() {
             continue;
@@ -1371,6 +1413,7 @@ pub fn list_slots(root: &Path) -> Vec<SlotInfo> {
         out.push(SlotInfo {
             slot,
             label: get("label"),
+            game: get("game"),
             saved: get("saved"),
             game_time: get("game_time"),
             lon: num("lon"),
@@ -1414,6 +1457,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// A game finds its own autosave by its name; a new game takes a free autosave slot, and when all are taken the one
+    /// saved the longest ago. Manual saves and the old shared autosave (slot 0) are no game's autosave.
+    #[test]
+    fn every_game_has_its_own_autosave_slot_and_the_oldest_goes_when_all_are_taken() {
+        let dir = temp_dir("auto_slots");
+        let put = |slot: u32, game: &str, saved: &str| {
+            let d = slot_dir(&dir, slot);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("state.bin"), b"x").unwrap();
+            std::fs::write(d.join("meta.txt"), format!("label={}\ngame={}\nsaved={}\n", game, game, saved)).unwrap();
+        };
+        assert_eq!(auto_slot(&dir, "a"), AUTO_FIRST);
+        put(AUTO_FIRST, "a", "2026-12-01 10:00:00");
+        put(0, "b", "2026-11-01 10:00:00");
+        put(1, "b", "2026-12-02 10:00:00");
+        assert_eq!((auto_slot(&dir, "a"), auto_slot(&dir, "b")), (AUTO_FIRST, AUTO_FIRST + 1));
+        put(AUTO_FIRST + 1, "b", "2026-12-02 11:00:00");
+        for (k, slot) in (AUTO_FIRST + 2..=AUTO_LAST).enumerate() {
+            put(slot, &format!("g{}", k), &format!("2026-12-{:02} 1{}:00:00", 3 + k % 20, k % 10));
+        }
+        assert_eq!(auto_slot(&dir, "g5"), AUTO_FIRST + 7, "its own");
+        assert_eq!(auto_slot(&dir, "new"), AUTO_FIRST, "all taken: the one saved the longest ago");
+        let listed = list_slots(&dir);
+        assert_eq!(listed.len(), 2 + (AUTO_LAST - AUTO_FIRST + 1) as usize, "slots 0, 1 and every autosave");
+        assert_eq!(listed.iter().find(|s| s.slot == AUTO_LAST).map(|s| s.game.as_str()), Some(format!("g{}", AUTO_LAST - AUTO_FIRST - 2).as_str()));
+        assert!(is_manual(1) && is_manual(MAX_SLOT) && !is_manual(0) && !is_manual(AUTO_FIRST));
+        assert!(is_auto(0) && is_auto(AUTO_FIRST) && is_auto(AUTO_LAST) && !is_auto(MAX_SLOT + 1) && !is_auto(AUTO_LAST + 1));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

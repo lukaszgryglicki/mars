@@ -65,7 +65,7 @@ pub struct Preset {
 
 /// Interesting places (east longitude, planetocentric latitude). The first `CORE_PLACES` are the ones that
 /// `marsrover ctx-fetch presets` downloads the 5 m tiles of (`all-places` takes all of them); the start screen lists them all.
-pub const PRESETS: [Preset; 44] = [
+pub const PRESETS: [Preset; 89] = [
     Preset { name: "Gale crater", lon: 137.4417, lat: -4.5895, note: "Curiosity's plains below Mount Sharp" },
     Preset { name: "Jezero crater", lon: 77.4509, lat: 18.4447, note: "river delta, Perseverance" },
     Preset { name: "Meridiani Planum", lon: -5.5265, lat: -1.9462, note: "flat hematite plain, Opportunity" },
@@ -115,6 +115,56 @@ pub const PRESETS: [Preset; 44] = [
     Preset { name: "Nili Patera", lon: 67.3, lat: 8.9, note: "dark dunes on a volcano, Syrtis Major" },
     Preset { name: "Airy-0", lon: 0.0, lat: -5.07, note: "the crater that defines longitude zero" },
     Preset { name: "Acidalia Planitia", lon: -21.0, lat: 49.0, note: "a dark northern plain, 4.9 km down" },
+    // where the rovers went, and one more lander
+    Preset { name: "Mount Sharp", lon: 137.85, lat: -5.08, note: "the layered mountain in Gale, 5 km over its floor" },
+    Preset { name: "Endeavour crater", lon: -5.23, lat: -2.28, note: "Opportunity's last crater, 22 km wide" },
+    Preset { name: "Victoria crater", lon: -5.5, lat: -2.05, note: "the scalloped crater Opportunity circled" },
+    Preset { name: "Home Plate", lon: 175.53, lat: -14.64, note: "Spirit's volcanic plateau, Columbia Hills" },
+    Preset { name: "Mars 6", lon: -19.42, lat: -23.9, note: "the lander that fell silent landing, 1974" },
+    // craters
+    Preset { name: "Holden crater", lon: -34.0, lat: -26.0, note: "lake beds behind a breached rim" },
+    Preset { name: "Mawrth Vallis", lon: -19.0, lat: 24.0, note: "layers of clay along an old channel" },
+    Preset { name: "Huygens crater", lon: 55.6, lat: -13.9, note: "a 470 km crater of the highlands" },
+    Preset { name: "Schiaparelli crater", lon: 16.77, lat: -2.71, note: "a 460 km crater on the equator" },
+    Preset { name: "Becquerel crater", lon: -8.0, lat: 21.9, note: "rhythmic layered rock in a crater" },
+    Preset { name: "Danielson crater", lon: -7.0, lat: 7.9, note: "layers in Arabia Terra, worn by wind" },
+    Preset { name: "Hale crater", lon: -36.4, lat: -35.7, note: "gullies and dark streaks on its walls" },
+    Preset { name: "Newton crater", lon: -158.1, lat: -40.8, note: "dark streaks on its warm slopes" },
+    Preset { name: "Russell crater dunes", lon: 12.9, lat: -54.4, note: "a megadune with gullies, frosted in winter" },
+    Preset { name: "Richardson crater", lon: 179.4, lat: -72.4, note: "dunes that defrost in spots in spring" },
+    Preset { name: "Galle crater", lon: -30.9, lat: -50.9, note: "the crater with a smiling face" },
+    Preset { name: "Tooting crater", lon: -152.2, lat: 23.2, note: "a young crater on the lava plains" },
+    Preset { name: "Zunil crater", lon: 166.2, lat: 7.7, note: "a young crater of countless secondaries" },
+    Preset { name: "Mojave crater", lon: -33.0, lat: 7.5, note: "a young crater with fans down its walls" },
+    Preset { name: "Lomonosov crater", lon: -9.3, lat: 65.0, note: "a 150 km crater in the northern plains" },
+    Preset { name: "Terby crater", lon: 74.1, lat: -27.9, note: "layered deposits on the rim of Hellas" },
+    // volcanoes
+    Preset { name: "Olympus Mons scarp", lon: -128.9, lat: 18.65, note: "the foot of the cliff round the volcano" },
+    Preset { name: "Tharsis Tholus", lon: -90.8, lat: 13.4, note: "a broken volcano among the giants" },
+    Preset { name: "Hecates Tholus", lon: 150.2, lat: 32.1, note: "a volcano with young glacial deposits" },
+    Preset { name: "Albor Tholus", lon: 150.4, lat: 18.8, note: "a volcano with a deep caldera" },
+    Preset { name: "Tyrrhenus Mons", lon: 106.5, lat: -21.4, note: "an old volcano, worn into valleys" },
+    Preset { name: "Hadriacus Mons", lon: 91.8, lat: -32.1, note: "a low volcano on the rim of Hellas" },
+    // channels, canyons and chaos
+    Preset { name: "Kasei Valles", lon: -65.0, lat: 24.6, note: "the largest outflow channel" },
+    Preset { name: "Echus Chasma", lon: -79.9, lat: 1.0, note: "the head of Kasei, under 4 km cliffs" },
+    Preset { name: "Hebes Chasma", lon: -75.59, lat: -1.38, note: "the floor of a closed canyon, a mesa in it" },
+    Preset { name: "Ophir Chasma", lon: -72.15, lat: -3.48, note: "a canyon floor below layered mounds" },
+    Preset { name: "Juventae Chasma", lon: -61.5, lat: -4.3, note: "hills of sulphate in a canyon" },
+    Preset { name: "Eos Chasma", lon: -40.0, lat: -12.0, note: "the eastern end of Valles Marineris" },
+    Preset { name: "Aram Chaos", lon: -21.0, lat: 2.6, note: "jumbled blocks in a crater" },
+    Preset { name: "Nanedi Valles", lon: -48.4, lat: 5.1, note: "a winding canyon cut by water" },
+    Preset { name: "Nirgal Vallis", lon: -42.0, lat: -28.0, note: "a valley sapped by groundwater" },
+    Preset { name: "Ma'adim Vallis", lon: 177.19, lat: -22.42, note: "the long valley that fed Gusev" },
+    Preset { name: "Mangala Valles", lon: -151.2, lat: -11.4, note: "an outflow channel off the lava plains" },
+    Preset { name: "Athabasca Valles", lon: 155.4, lat: 9.0, note: "the youngest flood channel, lava-paved" },
+    Preset { name: "Cerberus Fossae", lon: 166.4, lat: 11.3, note: "the faults the marsquakes come from" },
+    Preset { name: "Medusae Fossae", lon: -163.0, lat: -3.2, note: "wind-carved ridges of soft rock" },
+    Preset { name: "Gorgonum Chaos", lon: -170.6, lat: -37.4, note: "a basin of gullies and blocks" },
+    // the high latitudes
+    Preset { name: "Chasma Boreale", lon: -47.0, lat: 84.0, note: "a canyon cut into the north polar cap" },
+    Preset { name: "Inca City", lon: -63.6, lat: -81.3, note: "ridges of the far south, spiders in spring" },
+    Preset { name: "Louth crater", lon: 103.2, lat: 70.5, note: "a crater with a mound of water ice" },
 ];
 
 /// How many of the first places `marsrover ctx-fetch presets` fetches the 5 m tiles of (a tile is about 2 GB).
@@ -151,7 +201,7 @@ pub struct When {
 /// is the geometry of the ephemeris and the storms of the environment model (both are checked by tests). The moments of
 /// the relay orbiters are five minutes before their event as the operator sees it (one light time after it happens),
 /// to have time to get ready: O looks through an orbiter, K finds the other vehicles.
-pub const WHENS: [When; 37] = [
+pub const WHENS: [When; 42] = [
     When { name: "Viking 1 lands", utc: "1976-07-20 11:53:06", place: Some("Chryse Planitia"), note: "the first lander that sent pictures from the ground" },
     When { name: "Viking 2 lands", utc: "1976-09-03 22:37:50", place: Some("Viking 2"), note: "Utopia Planitia, where frost later covered the stones" },
     When { name: "Pathfinder lands", utc: "1997-07-04 16:56:55", place: Some("Pathfinder"), note: "airbags, and the first rover, Sojourner" },
@@ -182,6 +232,11 @@ pub const WHENS: [When; 37] = [
     When { name: "Ls 180, northern autumn", utc: "2025-11-29 12:07:00", place: None, note: "autumn equinox: the dusty season is about to start" },
     When { name: "Ls 251, perihelion", utc: "2026-03-26 03:23:00", place: None, note: "closest to the Sun: the season of the dust storms" },
     When { name: "Ls 270, southern summer", utc: "2026-04-25 03:50:00", place: None, note: "southern summer solstice: the Sun never sets at the south pole" },
+    When { name: "North polar night", utc: "2026-04-25 03:50:00", place: Some("North Pole"), note: "midwinter: the Sun 25 degrees down all sol, the stars, a link via MPO (X: two exposures)" },
+    When { name: "South polar night", utc: "2025-05-30 10:33:00", place: Some("South Pole"), note: "midwinter on the CO2 cap: stars all sol long and a link via MPO (X: two exposures)" },
+    When { name: "Polar night at Louth", utc: "2026-04-25 19:52:00", place: Some("Louth crater"), note: "the ice mound at midnight in the polar winter, the Sun 43 degrees down, a link via MPO" },
+    When { name: "Polar day at Chasma Boreale", utc: "2025-05-29 23:01:00", place: Some("Chasma Boreale"), note: "northern midsummer: the Sun circles the canyon in the cap all sol, Earth in view" },
+    When { name: "Polar day at Inca City", utc: "2026-04-25 03:50:00", place: Some("Inca City"), note: "southern midsummer: the Sun never sets over the ridges, Earth in view" },
     When { name: "MPO closest to Mars", utc: "2026-02-01 16:53:36", place: None, note: "3350 km over Tharsis in full sun, 5 minutes after the start (O looks through MPO)" },
     When { name: "MPO farthest from Mars", utc: "2026-10-27 20:35:37", place: None, note: "23 580 km up over Valles Marineris: the whole lit disc, 5 minutes after the start (O)" },
     When { name: "MPO over the north cap", utc: "2026-11-17 07:15:58", place: Some("Phoenix"), note: "63.4 N, the farthest north it flies, over the spring frost, the pole in view, in 5 minutes (O)" },
@@ -713,6 +768,23 @@ mod tests {
         }
     }
 
+    /// Every place of the New game list is ready to play on this computer: the 5 m tile it stands on is here, as stored JPEG
+    /// XL (`marsrover ctx-fetch all-places`), so no start in the list waits for a download.
+    #[test]
+    fn every_place_of_the_list_has_its_5_m_tile_on_this_computer() {
+        let data = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data");
+        if !data.join("ctx").is_dir() {
+            eprintln!("SKIP: no 5 m CTX tiles on this computer");
+            return;
+        }
+        let store = crate::ctx::CtxStore::new(&data);
+        let missing: Vec<String> = PRESETS
+            .iter()
+            .filter_map(|p| crate::ctx::TileId::containing(p.lon, p.lat).filter(|t| !store.is_ready(*t)).map(|t| format!("{} ({})", p.name, t.name())))
+            .collect();
+        assert!(missing.is_empty(), "not ready to play (marsrover ctx-fetch all-places): {}", missing.join(", "));
+    }
+
     #[test]
     fn the_places_and_the_dates_are_listed_once_fit_their_rows_and_are_dates_a_game_can_start_at() {
         let mut seen = std::collections::HashSet::new();
@@ -869,6 +941,17 @@ mod tests {
             let apart = |t: f64| (fix(&astro, t, Node::Lmo).unwrap().pos - fix(&astro, t, Node::Mpo).unwrap().pos).norm();
             assert!((apart(at("LMO and MPO closest", &apart)) - 2957.0).abs() < 5.0);
         }
+        // the polar nights and days: at their place the Sun stays down (under the twilight at the start, so the stars are
+        // out) or up for the whole sol, and the link works from the start for the next 40 minutes
+        for (name, night) in [("North polar night", true), ("South polar night", true), ("Polar night at Louth", true), ("Polar day at Chasma Boreale", false), ("Polar day at Inca City", false)] {
+            let w = WHENS.iter().find(|w| w.name == name).unwrap();
+            let p = PRESETS.iter().find(|p| Some(p.name) == w.place).unwrap();
+            let t = moment(name);
+            let sun = |t: f64| preview(&astro, p.lon, p.lat, t, None).unwrap().sun_el_deg;
+            assert!(if night { sun(t) < -18.0 } else { sun(t) > 5.0 }, "{}: the Sun at {:.1} degrees", name, sun(t));
+            assert!((0..50).all(|k| (sun(t + k as f64 * 1_800.0) < 0.0) == night), "{}: the Sun crosses the horizon within a sol", name);
+            assert!((0..=8).all(|k| preview(&astro, p.lon, p.lat, t + k as f64 * 300.0, None).unwrap().link.up()), "{}: no link", name);
+        }
         // the seasons: the solar longitude of the name
         for (name, ls) in [("Ls 0, northern spring", 0.0), ("Ls 90, northern summer", 90.0), ("Ls 180, northern autumn", 180.0), ("Ls 251, perihelion", 251.0), ("Ls 270, southern summer", 270.0)] {
             let got = astro.ls_deg(clock::et_from_unix(moment(name))).unwrap();
@@ -932,6 +1015,24 @@ mod tests {
             ("Planum Australe", 4_685.0),
             ("Airy-0", -2_360.0),
             ("Oxia Planum", -3_125.0),
+            ("Endeavour crater", -1_730.0),
+            ("Mars 6", -390.0),
+            ("Holden crater", -2_230.0),
+            ("Becquerel crater", -4_360.0),
+            ("Tooting crater", -4_800.0),
+            ("Lomonosov crater", -6_420.0),
+            ("Terby crater", -5_070.0),
+            ("Olympus Mons scarp", 2_380.0),
+            ("Hecates Tholus", 3_950.0),
+            ("Tyrrhenus Mons", 2_590.0),
+            ("Echus Chasma", -890.0),
+            ("Hebes Chasma", -4_190.0),
+            ("Ophir Chasma", -4_810.0),
+            ("Eos Chasma", -3_890.0),
+            ("Ma'adim Vallis", -1_020.0),
+            ("Athabasca Valles", -2_580.0),
+            ("Chasma Boreale", -4_140.0),
+            ("Louth crater", -3_650.0),
         ] {
             let p = PRESETS.iter().find(|p| p.name == name).unwrap_or_else(|| panic!("no place called {}", name));
             let h = geo.height(p.lon, p.lat).unwrap_or(f32::NAN) as f64;
@@ -1446,4 +1547,7 @@ mod tests {
             assert!(at.sky.sun_el > 5.0 * DEG, "{} {}: sun {:.1} deg at {}", lon, lat, at.sky.sun_el / DEG, s.date.text);
         }
     }
+
+
+
 }

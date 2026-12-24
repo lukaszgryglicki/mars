@@ -253,7 +253,7 @@ class FineCopies(unittest.TestCase):
         made = []
 
         def small_body(D, w, name, path, size, *a, **kw):
-            made.append(("map", name, size))
+            made.append(("map", name, size, kw["k"]))
 
         def make_relief(D, w, name, rel, size, note, **kw):
             made.append(("relief", name, size))
@@ -265,8 +265,22 @@ class FineCopies(unittest.TestCase):
             make_bodies.FINE["rhea"]("D", None)
         finally:
             make_bodies.small_body, make_bodies.make_relief = old
-        self.assertEqual(made, [("map", "vesta", (2048, 1024)), ("relief", "vesta", (2048, 1024)), ("map", "vesta", (10240, 5120)),
-                                ("relief", "vesta", (10240, 5120)), ("map", "rhea", (2048, 1024))])
+        # the unseen ground of a finer copy is filled over as many more pixels as it is finer
+        self.assertEqual(made, [("map", "vesta", (2048, 1024), 1.0), ("relief", "vesta", (2048, 1024)), ("map", "vesta", (10240, 5120), 5.0),
+                                ("relief", "vesta", (10240, 5120)), ("map", "rhea", (2048, 1024), 2.0)])
+
+    def test_unseen_ground_is_filled_over_as_many_more_pixels_as_a_copy_is_finer(self):
+        def strip(n):
+            a = np.zeros((n, 2 * n), np.float32)
+            ok = np.zeros_like(a, bool)
+            ok[:, : n // 2] = True
+            a[:, : n // 2] = np.where((np.arange(n) // (n // 8)) % 2 == 0, 1.0, 0.0)[:, None]
+            return a, ok
+        (a, ok), (b, okb) = strip(64), strip(128)
+        coarse = make_bodies.fill_unseen(a, ok)
+        fine = make_bodies.fill_unseen(b, okb, reach=24.0, sigma=8.0)
+        # the same ground at the same place: the copy is the map at twice its pixels
+        self.assertTrue(np.abs(fine[::2, ::2] - coarse).max() < 0.06, np.abs(fine[::2, ::2] - coarse).max())
 
 
 @unittest.skipIf(MISSING, "the converter's dependencies are missing: %s" % MISSING)

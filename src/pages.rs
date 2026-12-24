@@ -435,7 +435,11 @@ fn camera_overlay(d: &mut Draw, g: &mut Game, reading: &Option<Reading>, pic: Re
         c.vline(x, pic.y + if t.major { 11 } else { 14 }, if t.major { 7 } else { 4 }, pal::TEXT);
         if t.major {
             let (label, compass) = tape_label(t.bearing, g.cam.fov);
-            c.text_aligned(x, pic.y + 1, &label, if compass { pal::AMBER } else { pal::TEXT }, &SMALL, 1, Align::Center);
+            // a label centred on a tick at the edge would run off the picture: the tick alone says where it is
+            let w = SMALL.width_of(&label, 1) as i32;
+            if x - w / 2 >= pic.x && x - w / 2 + w <= pic.x + pic.w {
+                c.text_aligned(x, pic.y + 1, &label, if compass { pal::AMBER } else { pal::TEXT }, &SMALL, 1, Align::Center);
+            }
         }
     }
     c.fill_rect(pic.x + pic.w / 2 - 1, pic.y + 14, 3, 5, pal::AMBER);

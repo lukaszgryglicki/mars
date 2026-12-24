@@ -158,12 +158,19 @@ const FIELD_HINTS: [&str; FIELDS] = [
     "0 = ideal link, no quality loss, 1 = default, 2 = rescue mode; e.g. 0.5",
     "loose-sand climb, degrees: 4 (hard) .. 14 (default) .. 60 (extreme)",
     "camera mast, metres: 0 (on the rover) .. 150; later a command moves it",
-    "a whole number repeats a game; empty = a new random game",
+    "a whole number repeats a game; empty = random",
+    "minutes: 0 off, 10+",
 ];
-const FIELD_NAMES: [&str; FIELDS] = ["Longitude", "Latitude", "Date and time", "Randomness", "Radio level", "Max slope", "Camera mast", "Random seed"];
+const FIELD_NAMES: [&str; FIELDS] = ["Longitude", "Latitude", "Date and time", "Randomness", "Radio level", "Max slope", "Camera mast", "Random seed", "Autosave"];
+
+/// The autosave field is beside the seed, at the right of the form, with its name before it and its hint under both.
+const AUTOSAVE_LABEL_X: i32 = 480;
 
 /// The rows of the form: a field, and under it its hint (`FIELD_HINTS`) before the next one.
 pub fn field_rect(i: usize) -> Rect {
+    if i == F_AUTOSAVE {
+        return Rect::new(AUTOSAVE_LABEL_X + 54, field_rect(F_SEED).y, 52, 22);
+    }
     Rect::new(170, 70 + i as i32 * 39, 300, 22)
 }
 
@@ -232,10 +239,11 @@ pub fn setup(c: &mut Canvas, ui: &mut Ui, s: &Setup, preview: Option<&Preview>, 
     txt(c, 20, 54, "Choose where and when the rover starts. Leave a field empty or type 'random' for a random choice.", pal::DIM);
     for i in 0..FIELDS {
         let r = field_rect(i);
-        txt(c, 20, r.y + 5, FIELD_NAMES[i], if s.focus == i { pal::AMBER } else { pal::TEXT });
+        let (label_x, hint_x) = if i == F_AUTOSAVE { (AUTOSAVE_LABEL_X, AUTOSAVE_LABEL_X) } else { (20, r.x) };
+        txt(c, label_x, r.y + 5, FIELD_NAMES[i], if s.focus == i { pal::AMBER } else { pal::TEXT });
         s.field_ref(i).draw(c, r, s.focus == i, s.valid(i));
         ui.add(r, Act::Row(LIST_FIELD, i));
-        txt(c, r.x, r.y + 25, FIELD_HINTS[i], if s.valid(i) { pal::DIM } else { pal::RED });
+        txt(c, hint_x, r.y + 25, FIELD_HINTS[i], if s.valid(i) { pal::DIM } else { pal::RED });
     }
     // buttons beside the fields
     ui.button(c, Rect::new(480, field_rect(F_LON).y, 120, 22), "F2 RANDOM PLACE", fkey(2), false);

@@ -19,10 +19,17 @@ use crate::session::{self, Assets, Job, Loaded, Request};
 use crate::setup::{self, Preview, Setup, F_DATE, F_LON, FIELDS};
 use crate::ui::*;
 use crate::util::*;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub const AUTOSAVE_S: f64 = 300.0;
+/// An autosave being written in the background (`App::autosave_min`).
+struct AutosaveJob {
+    slot: u32,
+    /// The game it saves (`App::game_no`).
+    game_no: u64,
+    handle: std::thread::JoinHandle<Result<save::Written, String>>,
+}
 /// The tiles of the 5 m imagery whose making was stopped at the last quit (one name a line, in the saves folder): the next
 /// start finishes them before a game begins (`App::resume`).
 pub const INTERRUPTED_FILE: &str = "interrupted.txt";
@@ -162,8 +169,20 @@ pub struct App {
     /// Radio level of the game that is being prepared (becomes `prefs.radio` when it is installed): the one of the new
     /// game form, or the one a saved game carries. A game that is cancelled or fails changes nothing.
     pending_radio: Option<f32>,
+    /// Tools that only look at the game write no autosave while it runs (`set_autosave`).
     autosave: bool,
+    /// Minutes of play between two autosaves, written in the background while the game goes on (0: none; the game is still
+    /// saved when the program ends). From `--autosave` or the AUTOSAVE field of the new game form, for the rest of the run.
+    autosave_min: u32,
     autosave_at: f64,
+    autosave_job: Option<AutosaveJob>,
+    /// The blocks of history that each slot holds of the game on the console (`save::snapshot`): a save into the slot
+    /// writes only what is new.
+    blocks: HashMap<u32, save::Blocks>,
+    /// Those of the slot of the game being loaded (they become `blocks` when it is installed).
+    pending_blocks: Option<(u32, save::Blocks)>,
+    /// Counts the games put on the console: an autosave of a game that is gone keeps nothing for the next one.
+    game_no: u64,
     t: f64,
     frame: u32,
     /// Set while the program asks or waits before it closes (a tile of the 5 m imagery was being made).
@@ -231,7 +250,12 @@ impl App {
             discard: false,
             pending_radio: None,
             autosave: true,
+            autosave_min: 0,
             autosave_at: 0.0,
+            autosave_job: None,
+            blocks: HashMap::new(),
+            pending_blocks: None,
+            game_no: 0,
             t: 0.0,
             frame: 0,
             quitting: None,
@@ -394,6 +418,13 @@ impl App {
         self.autosave = on;
     }
 
+    /// Autosaves every `minutes` of play in the background (0: none; else at least `setup::AUTOSAVE_MIN_MINUTES`), and
+    /// the new game form says so.
+    pub fn set_autosave_minutes(&mut self, minutes: u32) {
+        self.autosave_min = minutes;
+        self.setup.autosave.set(&minutes.to_string());
+    }
+
     /// The game being prepared, for tests that act at the steps of its loading.
     #[cfg(test)]
     pub(crate) fn loading_job(&self) -> Option<Arc<Job>> {
@@ -443,6 +474,8 @@ impl App {
         g.page = Page::Camera;
         g.share_views(self.prefs.share_vehicles, &mut self.prefs);
         self.game = Some(g);
+        self.game_no += 1;
+        self.blocks = self.pending_blocks.take().into_iter().collect();
         self.screen = Screen::Game;
         self.modal = Modal::None;
         self.user_pause = false;
@@ -502,12 +535,14 @@ impl App {
                 if g.sim.game_over().is_some() && self.modal == Modal::None && !self.lost_seen && self.screen == Screen::Game {
                     self.modal = Modal::Lost;
                 }
-                if self.autosave && !g.paused && g.sim.blackout().is_none() && g.sim.game_over().is_none() && g.play_t - self.autosave_at >= AUTOSAVE_S {
+                // the game is taken now and written in the background while it goes on (one autosave at a time)
+                if self.autosave && self.autosave_min > 0 && self.autosave_job.is_none() && !g.paused && g.sim.blackout().is_none() && g.sim.game_over().is_none() && g.play_t - self.autosave_at >= self.autosave_min as f64 * 60.0 {
                     self.autosave_at = g.play_t;
                     let slot = save::auto_slot(&self.root, &self.game_name);
-                    let r = save::save_game(&g.sim, self.prefs.radio, &self.root, slot, &self.game_name, &self.game_name);
-                    if let Err(e) = r {
-                        g.say(&format!("autosave failed: {}", e));
+                    let snap = save::snapshot(&g.sim, self.prefs.radio, self.blocks.get(&slot), &self.root, slot, &self.game_name, &self.game_name);
+                    match std::thread::Builder::new().name("autosave".to_string()).spawn(move || snap.write()) {
+                        Ok(handle) => self.autosave_job = Some(AutosaveJob { slot, game_no: self.game_no, handle }),
+                        Err(e) => g.say(&format!("autosave failed: {}", e)),
                     }
                 }
                 if self.screen == Screen::Game {
@@ -520,6 +555,57 @@ impl App {
         };
         if let Ok(mut s) = self.sound.lock() {
             *s = sound;
+        }
+        // an autosave that is done says only what went wrong
+        if self.autosave_job.as_ref().is_some_and(|j| j.handle.is_finished()) {
+            if let Some(Err(e)) = self.finish_autosave() {
+                self.say(&format!("autosave failed: {}", e));
+            }
+        }
+    }
+
+    /// Waits for the autosave being written in the background, if there is one, and keeps the blocks it wrote for the next
+    /// save into its slot (unless another game is on the console now). How it went: the bytes written, or why it failed.
+    fn finish_autosave(&mut self) -> Option<Result<u64, String>> {
+        let job = self.autosave_job.take()?;
+        let r = job.handle.join().unwrap_or_else(|_| Err("the autosave stopped".to_string()));
+        let ours = job.game_no == self.game_no;
+        Some(match r {
+            Ok(w) => {
+                if ours {
+                    self.blocks.insert(job.slot, w.blocks);
+                }
+                Ok(w.bytes)
+            }
+            Err(e) => {
+                if ours {
+                    self.blocks.remove(&job.slot);
+                }
+                Err(e)
+            }
+        })
+    }
+
+    /// Saves the game on the console into a slot now, after the autosave being written in the background (the two never
+    /// write a slot at once, nor the older one last). The blocks of history the slot holds already are not written again;
+    /// a save that fails with them is made again whole.
+    fn save_now(&mut self, slot: u32, label: &str) -> Result<(), String> {
+        self.finish_autosave();
+        let Some(g) = self.game.as_ref() else { return Err("there is no game to save".to_string()) };
+        let have = self.blocks.get(&slot);
+        let mut r = save::snapshot(&g.sim, self.prefs.radio, have, &self.root, slot, label, &self.game_name).write();
+        if r.is_err() && have.is_some() {
+            r = save::snapshot(&g.sim, self.prefs.radio, None, &self.root, slot, label, &self.game_name).write();
+        }
+        match r {
+            Ok(w) => {
+                self.blocks.insert(slot, w.blocks);
+                Ok(())
+            }
+            Err(e) => {
+                self.blocks.remove(&slot);
+                Err(e)
+            }
         }
     }
 
@@ -551,6 +637,7 @@ impl App {
             return;
         }
         self.job = Some(session::start(self.assets.clone(), req));
+        self.pending_blocks = None;
         self.job_title = title;
         self.job_error = None;
         self.job_back = back;
@@ -564,16 +651,24 @@ impl App {
     }
 
     /// Writes the game on the console (one that is not over) into its own autosave slot (`save::auto_slot`), named after it.
-    fn autosave_game(&self) -> Result<(), String> {
-        match self.game.as_ref().filter(|g| g.sim.game_over().is_none()) {
-            Some(g) => save::save_game(&g.sim, self.prefs.radio, &self.root, save::auto_slot(&self.root, &self.game_name), &self.game_name, &self.game_name),
-            None => Ok(()),
+    fn autosave_game(&mut self) -> Result<(), String> {
+        if self.game.as_ref().is_none_or(|g| g.sim.game_over().is_some()) {
+            return Ok(());
         }
+        let name = self.game_name.clone();
+        self.save_now(save::auto_slot(&self.root, &name), &name)
     }
 
     /// Saves the running game into its autosave (unless the player quit without saving) and the preferences; called when
     /// the program ends.
     pub fn shutdown(&mut self) {
+        // an autosave being written is finished first, whatever comes next
+        if self.autosave_job.is_some() {
+            eprintln!("finishing the autosave...");
+        }
+        if let Some(Err(e)) = self.finish_autosave() {
+            eprintln!("autosave failed: {}", e);
+        }
         if !self.discard {
             if let Err(e) = self.autosave_game() {
                 eprintln!("autosave failed: {}", e);
@@ -1048,19 +1143,21 @@ impl App {
         let now = clock::now_unix();
         match self.setup.choice(now, Some(&*self.assets.astro)) {
             Ok(choice) => {
+                self.autosave_min = choice.autosave_min;
                 self.prefs.level = choice.chaos.level();
                 self.prefs.slope = choice.spec.max_slope_deg;
                 self.prefs.mast = choice.spec.mast_m;
                 let _ = self.prefs.save(&self.root);
                 let title = format!(
-                    "{} {}   {}\nrandomness {:.3}   radio level {:.3}   max slope {}°{}",
+                    "{} {}   {}\nrandomness {:.3}   radio level {:.3}   max slope {}°{}{}",
                     setup::lat_text(choice.spec.lat),
                     setup::lon_text(choice.spec.lon),
                     clock::format_utc(choice.spec.unix),
                     choice.chaos.level(),
                     choice.radio,
                     setup::slope_text(choice.spec.max_slope_deg),
-                    if choice.spec.mast_m > 0.0 { format!("   camera mast {} m", setup::mast_text(choice.spec.mast_m)) } else { String::new() }
+                    if choice.spec.mast_m > 0.0 { format!("   camera mast {} m", setup::mast_text(choice.spec.mast_m)) } else { String::new() },
+                    if choice.autosave_min > 0 { format!("   autosave every {} min", choice.autosave_min) } else { String::new() }
                 );
                 self.begin(Request::New { spec: choice.spec, chaos: choice.chaos }, title, Screen::Setup, None, Some(choice.radio));
                 let place = setup::PRESETS
@@ -1191,11 +1288,11 @@ impl App {
             return;
         }
         let label = self.place_label();
-        let Some(g) = self.game.as_ref() else {
+        if self.game.is_none() {
             self.save_msg = "there is no game to save".to_string();
             return;
-        };
-        match save::save_game(&g.sim, self.prefs.radio, &self.root, slot, &label, &self.game_name) {
+        }
+        match self.save_now(slot, &label) {
             Ok(()) => {
                 self.last_slot = Some(slot);
                 self.refresh_slots();
@@ -1208,8 +1305,8 @@ impl App {
     }
 
     fn load_slot(&mut self, slot: u32, back: Screen) {
-        match save::load_slot(&self.root, slot) {
-            Ok(state) => {
+        match save::load_slot_blocks(&self.root, slot) {
+            Ok((state, blocks)) => {
                 let radio = state.radio;
                 // the game goes on under its name (with its autosave); a save of the versions before names gets a new one
                 let game = save::list_slots(&self.root).into_iter().find(|s| s.slot == slot).map(|s| s.game).filter(|g| !g.is_empty());
@@ -1225,6 +1322,7 @@ impl App {
                 );
                 self.begin(Request::Resume(Box::new(state)), title, back, save::is_manual(slot).then_some(slot), radio);
                 self.pending_name = game;
+                self.pending_blocks = Some((slot, blocks));
             }
             Err(e) => {
                 self.save_msg = format!("cannot load slot {}: {}", slot, e);
@@ -1488,13 +1586,13 @@ impl App {
             g.say("all slots are used: choose one to overwrite in the save screen (Esc, S)");
             return;
         };
-        match save::save_game(&g.sim, self.prefs.radio, &self.root, slot, &label, &self.game_name) {
+        match self.save_now(slot, &label) {
             Ok(()) => {
-                g.say(&format!("quick saved to slot {}", slot));
+                self.say(&format!("quick saved to slot {}", slot));
                 self.last_slot = Some(slot);
                 self.refresh_slots();
             }
-            Err(e) => g.say(&e),
+            Err(e) => self.say(&e),
         }
     }
 

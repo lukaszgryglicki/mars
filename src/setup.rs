@@ -254,7 +254,20 @@ pub const F_RADIO: usize = 4;
 pub const F_SLOPE: usize = 5;
 pub const F_MAST: usize = 6;
 pub const F_SEED: usize = 7;
-pub const FIELDS: usize = 8;
+pub const F_AUTOSAVE: usize = 8;
+pub const FIELDS: usize = 9;
+
+/// The shortest time between two autosaves in the background, minutes (`--autosave`, the AUTOSAVE field of the form).
+pub const AUTOSAVE_MIN_MINUTES: u32 = 10;
+const AUTOSAVE_CHARS: usize = 7;
+
+/// Minutes of play between two autosaves as typed: 0 for none, else a whole number from `AUTOSAVE_MIN_MINUTES` on.
+pub fn parse_autosave(text: &str) -> Result<u32, String> {
+    match text.trim().parse::<u32>() {
+        Ok(m) if m == 0 || m >= AUTOSAVE_MIN_MINUTES => Ok(m),
+        _ => Err(format!("autosave: 0 (none) or a whole number of minutes from {} on", AUTOSAVE_MIN_MINUTES)),
+    }
+}
 
 /// A game ready to be started.
 #[derive(Clone, Copy, Debug)]
@@ -263,6 +276,8 @@ pub struct Choice {
     pub chaos: Chaos,
     /// The radio level of the game (see `radio`): not part of the simulation, so not part of `spec`.
     pub radio: f32,
+    /// Minutes of play between two autosaves in the background (0: none).
+    pub autosave_min: u32,
 }
 
 pub struct Setup {
@@ -275,6 +290,8 @@ pub struct Setup {
     /// How high the camera mast is raised at the start, metres (the game can move it later: a command like any other).
     pub mast: TextField,
     pub seed: TextField,
+    /// Minutes of play between two autosaves in the background, 0 for none (`parse_autosave`).
+    pub autosave: TextField,
     pub focus: usize,
     pub preset: usize,
     /// The first row of the places list and of the dates list that is shown (both scroll), and the date picked last.
@@ -350,6 +367,7 @@ impl Setup {
             slope: TextField::new(&slope_text(slope), SLOPE_CHARS),
             mast: TextField::new("0", MAST_CHARS),
             seed: TextField::new("", 20),
+            autosave: TextField::new("0", AUTOSAVE_CHARS),
             focus: F_LON,
             preset: 0,
             place_top: 0,
@@ -373,6 +391,7 @@ impl Setup {
             F_RADIO => &mut self.radio,
             F_SLOPE => &mut self.slope,
             F_MAST => &mut self.mast,
+            F_AUTOSAVE => &mut self.autosave,
             _ => &mut self.seed,
         }
     }
@@ -386,6 +405,7 @@ impl Setup {
             F_RADIO => &self.radio,
             F_SLOPE => &self.slope,
             F_MAST => &self.mast,
+            F_AUTOSAVE => &self.autosave,
             _ => &self.seed,
         }
     }
@@ -553,6 +573,7 @@ impl Setup {
             F_RADIO => self.radio_value().is_ok(),
             F_SLOPE => self.slope_value().is_ok(),
             F_MAST => self.mast_value().is_ok(),
+            F_AUTOSAVE => parse_autosave(&self.autosave.text).is_ok(),
             _ => self.seed.text.trim().is_empty() || is_word(&self.seed.text, &["random", "r"]) || {
                 let t = self.seed.text.trim();
                 t.parse::<u64>().is_ok() || t.strip_prefix("0x").is_some_and(|h| u64::from_str_radix(h, 16).is_ok())
@@ -597,12 +618,13 @@ impl Setup {
         let radio = self.radio_value()?;
         let max_slope_deg = self.slope_value()?;
         let mast_m = self.mast_value()?;
+        let autosave_min = parse_autosave(&self.autosave.text)?;
         let seed = explicit.unwrap_or_else(Chaos::entropy_seed);
         // the heading follows from the start itself: level 0 (and any typed seed) repeats the same game
         let hseed = if level <= 0.0 { 0 } else { seed };
         let mut h = Rng::new(hseed ^ lon.to_bits().rotate_left(13) ^ lat.to_bits().rotate_left(29) ^ unix.to_bits().rotate_left(47));
         let heading = h.range(0.0, 360.0).floor();
-        Ok(Choice { spec: StartSpec { lon, lat, unix, heading_deg: heading, max_slope_deg, mast_m }, chaos: Chaos::new(level, seed), radio })
+        Ok(Choice { spec: StartSpec { lon, lat, unix, heading_deg: heading, max_slope_deg, mast_m }, chaos: Chaos::new(level, seed), radio, autosave_min })
     }
 }
 

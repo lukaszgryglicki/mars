@@ -2410,6 +2410,25 @@ pub(crate) mod tests {
         assert_eq!((equator.rover().frost, equator.rover().thaw), (0.0, 0.0));
     }
 
+    /// The console keeps every line of a game however long it goes on (a save holds them all): the first is still there
+    /// after thousands more, and the newest are the ones shown.
+    #[test]
+    fn the_console_log_keeps_every_line_of_a_long_game() {
+        let Some(a) = astro() else { return };
+        let mut sim = flat_sim(&a, 77.0, 0.0, unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0), Chaos::deterministic());
+        let before = sim.log.len();
+        for k in 0..20_000 {
+            sim.say_local(Level::Info, format!("LINE {}", k));
+        }
+        assert_eq!(sim.log.len(), before + 20_000);
+        assert!(sim.log[0].v.text.starts_with("GAME START"), "{}", sim.log[0].v.text);
+        let mut recent: Vec<&str> = sim.log_recent(2).iter().map(|l| l.v.text.as_str()).collect();
+        recent.sort();
+        assert_eq!(recent, ["LINE 19998", "LINE 19999"]);
+        let back = crate::save::decode(&crate::save::encode(&sim.state())).unwrap();
+        assert_eq!(back.log.len(), sim.log.len());
+    }
+
     #[test]
     fn a_jet_far_away_is_reported_a_close_one_hurts_and_stops_the_rover_and_a_strong_one_under_it_ends_the_game() {
         let Some(a) = astro() else { return };

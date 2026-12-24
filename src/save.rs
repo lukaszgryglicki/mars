@@ -2051,6 +2051,25 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
+    fn tmp_time_one_save() {
+        let Some(a) = astro() else { return };
+        let mut sim = flat_sim(&a, 77.0, 0.0, unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0), Chaos::new(0.5, 1));
+        for _ in 0..1500 {
+            sim.update(0.5);
+        }
+        let st = sim.state();
+        let dir = temp_dir("save_time");
+        for k in 0..6 {
+            let t0 = std::time::Instant::now();
+            let enc = encode(&st);
+            let t1 = t0.elapsed();
+            save_state(&st, &dir, 5, "t").unwrap();
+            eprintln!("save {}: encode {:?} ({} bytes, plain {}), whole save {:?}", k, t1, enc.len(), plain(&st).len(), t0.elapsed() - t1);
+        }
+    }
+
+    #[test]
     fn deleting_a_slot_removes_its_own_files_only() {
         let dir = temp_dir("save_delete");
         let slot = slot_dir(&dir, 3);
@@ -2357,7 +2376,7 @@ mod tests {
         let dir = temp_dir("save_blocks");
         let first = snapshot(&sim, 1.0, None, &dir, 3, "long", "a long game").write().unwrap();
         assert_eq!(first.blocks.iter().map(|b| b.len()).collect::<Vec<_>>(), [1, 1, 1], "the settled blocks of the rover and of each orbiter");
-        assert_eq!(blocks_in(&dir).len(), 3);
+        assert_eq!(blocks_in(&slot_dir(&dir, 3)).len(), 3);
         let state_bytes = std::fs::metadata(slot_dir(&dir, 3).join("state.bin")).unwrap().len();
         assert!(first.bytes > state_bytes + 3 * 1000, "{} {}", first.bytes, state_bytes);
         // the next save takes only the samples after the blocks, writes no block and keeps them all
@@ -2366,7 +2385,8 @@ mod tests {
         let names = blocks_in(&slot_dir(&dir, 3));
         let again = snap.write().unwrap();
         assert_eq!((again.blocks.clone(), blocks_in(&slot_dir(&dir, 3))), (first.blocks.clone(), names.clone()));
-        assert!(again.bytes < first.bytes / 3, "{} of {}", again.bytes, first.bytes);
+        let state_len = |slot: u32| std::fs::metadata(slot_dir(&dir, slot).join("state.bin")).unwrap().len();
+        assert_eq!(again.bytes, state_len(3), "only the state is written");
         // the held samples are sent: their block is added, the others stay
         for s in &mut sim.history[SEG * 3 / 2..SEG * 5 / 2] {
             s.known = s.t + 700.0;
@@ -2389,17 +2409,17 @@ mod tests {
         // a save into another slot links to the blocks this one holds, and writes only its state
         let other = snapshot(&sim, 1.0, None, &dir, 4, "copy", "a long game").write().unwrap();
         assert_eq!(other.blocks, later.blocks);
-        assert!(other.bytes < first.bytes / 3, "{}", other.bytes);
+        assert_eq!(other.bytes, state_len(4));
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             let name = seg_name(later.blocks[0][0].hash);
             assert_eq!(std::fs::metadata(slot_dir(&dir, 4).join(&name)).unwrap().ino(), std::fs::metadata(slot_dir(&dir, 3).join(&name)).unwrap().ino());
         }
-        // a game whose history is no longer the one of the blocks (another branch) writes its own, and the slot keeps only
-        // those
+        // a game whose history is no longer the one of the blocks (its samples are at other times) writes its own, and the
+        // slot keeps only those
         let mut branch = busy_sim(&a);
-        older_samples(&mut branch.history, SEG * 5 / 2, 300.0);
+        older_samples(&mut branch.history, SEG * 5 / 2 + 1, 300.0);
         let own = snapshot(&branch, 1.0, Some(&later.blocks), &dir, 3, "branch", "a branch").write().unwrap();
         assert_eq!(own.blocks.iter().map(|b| b.len()).collect::<Vec<_>>(), [2, 0, 0]);
         let mut expect: Vec<String> = own.blocks.iter().flatten().map(|b| seg_name(b.hash)).collect();

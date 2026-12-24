@@ -26,10 +26,13 @@ run: release
 selftest: release
 	./$(BINARY) selftest --out shots/selftest
 
-# Downloads the planetary data (about 72 GB, 66 GB of it what the game cannot do well without) into ./data (or $MARS_DATA) and stores every raster image as JPEG XL (lossy for the
-# pictures, lossless for the measurements; the original is deleted once its set is proven to give it back), which needs the game:
-# 5 m CTX tiles are fetched later, on demand, while playing. make data ARGS="--list" shows what is there and what is missing;
-# ARGS="--data DIR" picks the folder; ARGS="--no-convert" keeps the rasters as they are downloaded; run it again to resume.
+# Everything the game needs, from a fresh clone: downloads the planetary data (about 72 GB, 66 GB of it what the game cannot do well
+# without) into ./data (or $MARS_DATA) and stores every raster image as JPEG XL (lossy for the pictures, lossless for the measurements;
+# the original is deleted once its set is proven to give it back), which needs the game; then makes the maps of the bodies when they
+# are not there (as make bodies), downloads the 5 m CTX tiles of the 89 places of the New game list (81 tiles, about 1.8 GB each to
+# download, 0.3 GB each kept) and ends with check-data. Run it again at any time: it only fetches and makes what is missing.
+# make data ARGS="--list" shows what is there and what is missing; ARGS="--data DIR" picks the folder; ARGS="--no-convert" keeps the
+# rasters as they are downloaded; ARGS="dem sky" fetches only those files (without the maps and the tiles).
 data: release
 	$(PYTHON) tools/fetch_data.py $(ARGS)
 
@@ -47,6 +50,27 @@ convert: release
 # Which data files and tools are on this computer, what the game does without the missing ones, and how much is still to download.
 check-data: release
 	./$(BINARY) check-data $(ARGS)
+
+# Whether the data is all there and sound: check-data --all (every file, the maps of the bodies, the 5 m tiles of every place of
+# the New game list) and --verify (every chunk of every 5 m tile on this computer decoded). Fails on anything missing or damaged
+# and says how to get it again.
+data-validation: release
+	./$(BINARY) check-data --all --verify
+
+# Deletes the whole data folder ($MARS_DATA or ./data), so that make data fetches and makes it all again: asks for CONFIRM=yes.
+clean-data:
+	@d="$(MARS_DATA)"; d="$${d:-data}"; \
+	case "$$d" in /|/*/..|..|.) echo "refusing to delete $$d"; exit 1;; esac; \
+	if [ "$(CONFIRM)" != "yes" ]; then du -sh "$$d" 2>/dev/null; echo "this deletes all of $$d (make data downloads it all again): make clean-data CONFIRM=yes"; exit 1; fi; \
+	echo "rm -rf $$d"; rm -rf "$$d"
+
+# The saved games of ./saves (or $MARS_SAVES; ARGS="--saves DIR" for another folder): the autosave of every game and the slots 1-20.
+saves: release
+	./$(BINARY) saves $(ARGS)
+
+# Deletes every saved game (the autosaves and the slots 1-20); the preferences stay.
+clean-saves: release
+	./$(BINARY) saves --delete-all $(ARGS)
 
 # All the tests, with a summary that tells the passes that checked something from the ones that were skipped for a missing
 # prerequisite (the data, the libjxl tools, curl) and from the ignored ones. make test FILTER="ctx::" runs the tests with that in their name.
@@ -69,4 +93,4 @@ lint:
 clean:
 	PATH="$(BUILD_PATH)" $(CARGO) clean
 
-.PHONY: all build release debug run selftest data bodies convert check-data test test-real-data test-tools lint clean
+.PHONY: all build release debug run selftest data bodies convert check-data data-validation clean-data saves clean-saves test test-real-data test-tools lint clean

@@ -229,13 +229,15 @@ pub fn run_cli() {
         }
         Some("check-data") => {
             let all = args[1..].iter().any(|a| a == "--all");
-            if let Some(other) = args[1..].iter().find(|a| *a != "--all") {
+            let verify = args[1..].iter().any(|a| a == "--verify");
+            if let Some(other) = args[1..].iter().find(|a| *a != "--all" && *a != "--verify") {
                 eprintln!("check-data: unknown option {}\n\n{}", other, cli::USAGE);
                 std::process::exit(2);
             }
             let report = readiness::check(std::path::Path::new(&data), &jxl::find_tool);
             print!("{}", report.text);
-            if !report.can_start || (all && !report.complete) {
+            let bad = if verify { readiness::verify_tiles(std::path::Path::new(&data)) } else { 0 };
+            if !report.can_start || (all && !report.complete) || bad > 0 {
                 std::process::exit(1);
             }
         }

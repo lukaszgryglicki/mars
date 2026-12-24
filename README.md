@@ -374,16 +374,22 @@ software window is the fallback).
   (`marsrover check-data` says so), and without `cjxl` a new 5 m tile cannot be made: the 232 m colour map is used instead.
 * `python3` (3.7 or newer) and `curl` to download the data, and room for it: about 69 GB to download (63 GB the core set, 6 GB the pictures of the
   planets, moons and small bodies, the kernels of their orbits and the catalogue of galaxies), of which about 28 GB stay once
-  everything is stored as JPEG XL (each original is deleted as soon as its replacement is proven), plus about 300 MB for every 5 m tile you play on (see Data below).
+  everything is stored as JPEG XL (each original is deleted as soon as its replacement is proven), plus the 5 m tiles of the 89
+  places of the New game list that `make data` fetches too (81 tiles, about 146 GB to download, about 24 GB kept) and about 300 MB
+  for every other 5 m tile you play on (see Data below).
+* For the maps of the bodies that `make data` makes (as `make bodies`): Python 3 with numpy, OpenCV, Pillow and SciPy, and the GDAL
+  command-line tools (`gdal_translate`, `gdalinfo`, with NetCDF support).
 
 From a bare machine to a first start:
 
 ```bash
-pkg install rust sdl2 pkgconf libjxl curl python3 git                                     # FreeBSD (or Rust from rustup)
-sudo apt install build-essential pkg-config libsdl2-dev libjxl-tools curl python3 git     # Debian, Ubuntu (Rust from rustup.rs)
+pkg install rust sdl2 pkgconf libjxl curl python3 git py312-numpy py312-pillow py312-scipy opencv gdal                  # FreeBSD (or Rust from rustup)
+sudo apt install build-essential pkg-config libsdl2-dev libjxl-tools curl python3 git python3-numpy python3-opencv \
+    python3-pil python3-scipy gdal-bin                                                                                # Debian, Ubuntu (Rust from rustup.rs)
 
 git clone https://github.com/lukaszgryglicki/mars && cd mars
-make data           # downloads the planetary data, see Data below; resumable, run it again after an interruption
+make data           # everything the game needs: the planetary data, the maps of the bodies, the 5 m tiles of every place of the
+                    # New game list (see Data below); resumable, run it again after an interruption or to fill in what is missing
 make check-data     # what is on this computer, what the game does without the rest, what is still to download
 make run            # builds the optimized binary, then plays
 ```
@@ -394,7 +400,9 @@ elevation model; `make check-data` says what each file that is still missing wou
 ## Build and run
 
 ```bash
-make data       # first time only: download the planetary data (about 69 GB) into ./data, see Data below
+make data       # everything the game needs, from a fresh clone: the planetary data (about 67 GB to download), the maps of the bodies and the
+                # 5 m tiles of the 89 places of the New game list (81 tiles, about 146 GB to download); run it again at any time: it only
+                # fetches and makes what is missing, then says what is there (check-data). See Data below
 make release    # only compile the final optimized binary: target/release/marsrover (make build is the same); then ./target/release/marsrover play
 make            # tests, then the release build
 make run        # build if needed, then play: target/release/marsrover play
@@ -402,6 +410,10 @@ make run ARGS="--new --lon 137.4417 --lat -4.5895 --date best --random-level 0.7
 make selftest   # walk through the menus, console pages, camera modes, map layers and a blackout without a window; check and time them, pictures in shots/selftest
 make lint       # cargo clippy --all-targets
 make check-data # which data files and tools are on this computer, what the game does without the missing ones, what is still to download
+make data-validation  # check-data --all --verify: fails when anything is missing, and decodes every chunk of every 5 m tile to find damaged ones
+make clean-data CONFIRM=yes   # deletes the whole data folder, so that make data fetches and makes it all again (without CONFIRM=yes it only says how big it is)
+make saves      # lists the saved games (the autosave of every game, the slots 1 to 20)
+make clean-saves  # deletes every saved game; the preferences stay
 make test       # all the tests, with a summary of how many really checked something and which were skipped for a missing prerequisite
 make test-real-data   # the same on a computer that has the whole data set and the libjxl tools: fails when a test had to skip
 make test-tools # the tests of the Python tools (the body-map converter's skip themselves without numpy, OpenCV, Pillow and SciPy)
@@ -443,7 +455,7 @@ and the orbiters (O to LMO, its view from orbit and a close look, O to MPO and i
 Nothing waits for you and nothing is faster than light: the clock runs one second per second, and a command takes minutes to
 reach the rover and its news as long to come back. A first drive, in about a quarter of an hour:
 
-1. **Start.** `make run`, then New game: F7 / F8 pick a place (Gale is a fine first one; 44 are listed), Shift+F7 / F8 a moment of
+1. **Start.** `make run`, then New game: F7 / F8 pick a place (Gale is a fine first one; 89 are listed), Shift+F7 / F8 a moment of
    history (a landing day, a dust storm, a solar conjunction ...), F4 a good date (a working radio link
    and an afternoon sun), Enter starts. Or at once: `./target/release/marsrover play --new --lon 137.4417 --lat -4.5895 --date best`.
 2. **Look** (F1). Arrows turn the camera, + / - or the wheel zoom, Tab changes the picture (visible, night, infrared ...). It is the
@@ -468,9 +480,10 @@ to exactly 90 north or south; a date is UTC (`2026-04-25T03:50:00Z`, `2026-04-25
 `random` or `best`. The New game screen has the same places (F7 / F8) and moments (Shift+F7 / F8), and every value can be typed
 into its field. The dates were chosen with the real start of a game: all of them begin with a working radio link (direct, or
 through a relay) except the landing of Curiosity (Earth is still below the horizon) and the three solar conjunctions (the Sun is
-in the way), which start in a blackout and wait, as the real mission would. Where a 5 m tile of the ground is not on this
-computer the game downloads it in the background while you play (when it is online) and uses the 232 m map until it arrives;
-`marsrover ctx-fetch all-places` gets the tiles of all the places of the New game list beforehand.
+in the way), which start in a blackout and wait, as the real mission would. `make data` fetches the 5 m tiles of all the 89 places of
+the New game list, so each of them starts at once; anywhere else, where a 5 m tile of the ground is not on this computer, the game
+downloads it in the background while you play (when it is online) and uses the 232 m map until it arrives (`marsrover ctx-fetch
+all-places` fetches the tiles of the list on its own).
 
 ### Landing days
 
@@ -510,6 +523,9 @@ computer the game downloads it in the background while you play (when it is onli
 
 # Zhurong, the first Chinese rover, on the plains of Utopia (May 2021)
 ./target/release/marsrover play --new --lon 109.925 --lat 25.066 --date 2021-05-14T23:00:00Z
+
+# Mars 6 falls silent as it lands in Samara Valles, the first lander to send data from the descent (12 March 1974)
+./target/release/marsrover play --new --lon -19.42 --lat -23.9 --date 1974-03-12T09:11:05Z
 
 # The day the Mars Polar Lander was lost, at 76 S near the south pole (3 December 1999)
 ./target/release/marsrover play --new --lon 165 --lat -76 --date 1999-12-03T20:15:00Z
@@ -553,6 +569,18 @@ computer the game downloads it in the background while you play (when it is onli
 
 # Sojourner at Barnacle Bill, the first rock read on Mars (July 1997)
 ./target/release/marsrover play --new --lon -33.22 --lat 19.13 --date 1997-07-08T03:10:00Z
+
+# Mount Sharp in the X12 flare of 20 May 2024: the highest dose since Curiosity landed (F2, radiation)
+./target/release/marsrover play --new --lon 137.85 --lat -5.08 --date 2024-05-20T07:45:00Z
+
+# Endeavour crater on the day Opportunity landed (it reached the rim seven years later)
+./target/release/marsrover play --new --lon -5.23 --lat -2.28 --date 2004-01-25T04:54:00Z
+
+# Home Plate on the day Spirit landed, two years before it drove up onto it
+./target/release/marsrover play --new --lon 175.53 --lat -14.64 --date 2004-01-04T04:25:00Z
+
+# Ma'adim Vallis, the valley that fed Gusev, on the day Spirit landed at its mouth
+./target/release/marsrover play --new --lon 177.19 --lat -22.42 --date 2004-01-04T04:25:00Z
 ```
 
 ### Volcanoes and the high ground
@@ -584,6 +612,20 @@ computer the game downloads it in the background while you play (when it is onli
 
 # Apollinaris Mons, a volcano beside Gusev (a moment of the past year, with a link and an afternoon sun)
 ./target/release/marsrover play --new --lon 173.6 --lat -8.92 --date best
+
+# The foot of the Olympus Mons scarp, the cliff of up to 8 km round the volcano
+./target/release/marsrover play --new --lon -128.9 --lat 18.65 --date best
+
+# Tharsis Tholus at noon in northern summer (Ls 90), under the aphelion cloud belt
+./target/release/marsrover play --new --lon -90.8 --lat 13.4 --date 2025-05-29T23:01:00Z
+
+# Hecates Tholus at sunrise in northern summer: a volcano with young glacial deposits
+./target/release/marsrover play --new --lon 150.2 --lat 32.1 --date 2025-05-29T23:01:00Z
+
+# Albor Tholus and its deep caldera, Tyrrhenus Mons worn into valleys, Hadriacus Mons on the rim of Hellas
+./target/release/marsrover play --new --lon 150.4 --lat 18.8 --date best
+./target/release/marsrover play --new --lon 106.5 --lat -21.4 --date best
+./target/release/marsrover play --new --lon 91.8 --lat -32.1 --date best
 ```
 
 ### Basins and canyons
@@ -636,6 +678,81 @@ computer the game downloads it in the background while you play (when it is onli
 
 # Airy-0, the little crater that defines longitude zero
 ./target/release/marsrover play --new --lon 0 --lat -5.07 --date 2024-04-04T11:30:00Z
+
+# Hebes Chasma, a closed canyon with a mesa in it, and Ophir Chasma below its layered mounds
+./target/release/marsrover play --new --lon -75.59 --lat -1.38 --date best
+./target/release/marsrover play --new --lon -72.15 --lat -3.48 --date best
+
+# Juventae Chasma in the solar particle storm of September 2017: two to three times the dose of the cosmic rays (F2)
+./target/release/marsrover play --new --lon -61.5 --lat -4.3 --date 2017-09-11T08:00:00Z
+
+# Eos Chasma, the eastern end of Valles Marineris, in the global dust storm of 2001
+./target/release/marsrover play --new --lon -40 --lat -12 --date 2001-07-31T00:00:00Z
+
+# Echus Chasma under its 4 km cliffs, the head of Kasei Valles
+./target/release/marsrover play --new --lon -79.9 --lat 1.0 --date best
+
+# Kasei Valles, the largest outflow channel, at dusk at perihelion (Ls 251)
+./target/release/marsrover play --new --lon -65 --lat 24.6 --date 2026-03-26T03:23:00Z
+
+# Aram Chaos, Nanedi Valles, Nirgal Vallis and Mangala Valles: blocks, a winding canyon, a sapped valley, an outflow channel
+./target/release/marsrover play --new --lon -21 --lat 2.6 --date best
+./target/release/marsrover play --new --lon -48.4 --lat 5.1 --date best
+./target/release/marsrover play --new --lon -42 --lat -28 --date best
+./target/release/marsrover play --new --lon -151.2 --lat -11.4 --date best
+
+# Athabasca Valles, the youngest flood channel, on the day of the closest approach of 2020
+./target/release/marsrover play --new --lon 155.4 --lat 9.0 --date 2020-10-06T23:48:00Z
+
+# Cerberus Fossae, the faults InSight's marsquakes came from
+./target/release/marsrover play --new --lon 166.4 --lat 11.3 --date best
+
+# Medusae Fossae, ridges of soft rock carved by the wind; Gorgonum Chaos in southern summer (Ls 270)
+./target/release/marsrover play --new --lon -163 --lat -3.2 --date best
+./target/release/marsrover play --new --lon -170.6 --lat -37.4 --date 2026-04-25T03:50:00Z
+```
+
+### Craters, layers, gullies and dunes
+
+```bash
+# Holden crater's lake beds and Mawrth Vallis's clays, two landing sites that were almost chosen
+./target/release/marsrover play --new --lon -34 --lat -26 --date best
+./target/release/marsrover play --new --lon -19 --lat 24 --date best
+
+# Huygens and Schiaparelli, two craters of some 460 km of the highlands
+./target/release/marsrover play --new --lon 55.6 --lat -13.9 --date best
+./target/release/marsrover play --new --lon 16.77 --lat -2.71 --date best
+
+# Becquerel's rhythmic layers and Danielson's layers worn by the wind, in Arabia Terra
+./target/release/marsrover play --new --lon -8 --lat 21.9 --date best
+./target/release/marsrover play --new --lon -7 --lat 7.9 --date best
+
+# Hale crater's gullies before dawn in the global dust storm of 2018
+./target/release/marsrover play --new --lon -36.4 --lat -35.7 --date 2018-07-05T00:00:00Z
+
+# Newton crater in southern summer (Ls 270), when the dark streaks grow on its warm slopes
+./target/release/marsrover play --new --lon -158.1 --lat -40.8 --date 2026-04-25T03:50:00Z
+
+# The Russell crater megadune: bare in southern summer (Ls 270), frosted in southern winter (Ls 90)
+./target/release/marsrover play --new --lon 12.9 --lat -54.4 --date 2026-04-25T15:20:00Z
+./target/release/marsrover play --new --lon 12.9 --lat -54.4 --date 2025-05-30T14:21:00Z
+
+# Richardson crater's dunes at the southern spring equinox (Ls 180), when they start to defrost in spots
+./target/release/marsrover play --new --lon 179.4 --lat -72.4 --date 2025-11-30T04:07:00Z
+
+# Galle, the crater with the smiling face, in southern summer
+./target/release/marsrover play --new --lon -30.9 --lat -50.9 --date 2026-04-25T18:30:00Z
+
+# Lomonosov, a 150 km crater of the northern plains, at noon at the northern spring equinox (Ls 0)
+./target/release/marsrover play --new --lon -9.3 --lat 65 --date 2024-11-12T09:32:00Z
+
+# Terby crater's layers on the rim of Hellas, at night in the global dust storm of 2001
+./target/release/marsrover play --new --lon 74.1 --lat -27.9 --date 2001-07-31T00:00:00Z
+
+# Tooting, Zunil and Mojave: young craters on lava plains, with countless secondaries, with fans down the walls
+./target/release/marsrover play --new --lon -152.2 --lat 23.2 --date best
+./target/release/marsrover play --new --lon 166.2 --lat 7.7 --date best
+./target/release/marsrover play --new --lon -33 --lat 7.5 --date best
 ```
 
 ### The poles and the ice caps (up to exactly 90 degrees)
@@ -676,6 +793,54 @@ computer the game downloads it in the background while you play (when it is onli
 
 # 86 N in the northern autumn: the first starry night of the polar winter, with a link
 ./target/release/marsrover play --new --lon 45 --lat 86 --date 2026-01-29T15:40:00Z
+
+# The polar nights and days of the dates list (Shift+F7 / F8), each with a link from the start; at night X takes two exposures,
+# the sky as if the ground were not in the picture
+# North polar night: midwinter at the pole, the Sun 25 degrees down all sol, the stars, the link via MPO
+./target/release/marsrover play --new --lon 0 --lat 90 --date 2026-04-25T03:50:00Z
+# South polar night: midwinter on the CO2 cap of the south pole
+./target/release/marsrover play --new --lon 0 --lat -90 --date 2025-05-30T10:33:00Z
+# Polar night at Louth crater: its mound of water ice at midnight, the Sun 43 degrees down
+./target/release/marsrover play --new --lon 103.2 --lat 70.5 --date 2026-04-25T19:52:00Z
+# Polar day at Chasma Boreale: the Sun circles the canyon in the north polar cap all sol
+./target/release/marsrover play --new --lon -47 --lat 84 --date 2025-05-29T23:01:00Z
+# Polar day at Inca City: the Sun never sets over the ridges of the far south
+./target/release/marsrover play --new --lon -63.6 --lat -81.3 --date 2026-04-25T03:50:00Z
+
+# Louth crater at northern midsummer: the midnight sun, 7 degrees up at 01:40 local time, over the ice mound
+./target/release/marsrover play --new --lon 103.2 --lat 70.5 --date 2025-05-29T23:01:00Z
+
+# Inca City at the southern spring equinox (Ls 180): the season of the dark spiders on the ice
+./target/release/marsrover play --new --lon -63.6 --lat -81.3 --date 2025-11-29T16:27:00Z
+```
+
+### The relay orbiters' moments
+
+Each starts five minutes before its event as you see it (one light time after it happens on Mars), with a link at the place:
+**O** looks through the orbiter (Shift+O back), **K** picks the rover or the other orbiter (C locks the camera on it, F follows
+it), **G** looks the way the orbiter flies. They are in the dates list too (Shift+F7 / F8).
+
+```bash
+# MPO closest to Mars: 3350 km over Tharsis in full sun (the rover at the foot of the Olympus Mons scarp)
+./target/release/marsrover play --new --lon -128.9 --lat 18.65 --date 2026-02-01T16:53:36Z
+
+# MPO farthest from Mars: 23 580 km up over Valles Marineris, the whole lit disc in view (the rover in Ophir Chasma)
+./target/release/marsrover play --new --lon -72.15 --lat -3.48 --date 2026-10-27T20:35:37Z
+
+# MPO over the north cap: 63.4 N, the farthest north it flies (its orbit is inclined 63.4 degrees, so no pole), from Phoenix
+./target/release/marsrover play --new --lon -125.75 --lat 68.22 --date 2026-11-17T07:15:58Z
+
+# MPO over the south cap: 63.4 S, the spring frost and the pole in view, from the Mars Polar Lander region
+./target/release/marsrover play --new --lon 165 --lat -76 --date 2025-12-20T13:25:11Z
+
+# LMO right above the summit of Pavonis Mons, 393 km up, in the sun
+./target/release/marsrover play --new --lon -113.06 --lat 0.02 --date 2026-06-01T19:17:53Z
+
+# LMO over Opportunity's plains of Meridiani
+./target/release/marsrover play --new --lon -5.5265 --lat -1.9462 --date 2026-06-01T11:23:02Z
+
+# LMO and MPO closest to each other: 2957 km apart over the equator, each sees the other close up (from Gale)
+./target/release/marsrover play --new --lon 137.4417 --lat -4.5895 --date 2026-06-30T23:29:18Z
 ```
 
 ### Dust storms and the seasons
@@ -925,7 +1090,7 @@ once for a game; with `--allow-params-edit` the SETTINGS page (F8) can change th
 
 | Where | Keys |
 |---|---|
-| everywhere | F1 camera, F2 sensors, F3 map, F4 charts, F5 commands, F6 system, F7 objects, F8 settings; Esc menu; P pause; **R recover (the panic key; in the pause menu R resumes)**; F9 quick save; F10 help; F11 full screen; F12 screenshot (`shots/`); `,` quieter, `.` louder, `/` mute; **Shift makes the step of any number a big one, Ctrl a tiny one; E types the number of the page** (camera aim, map scale, chart window, speed limit). The top bar has buttons for MENU, PAUSE, the volume and SHOT; a red R RECOVER button shows above the message line when a slope has stopped the rover |
+| everywhere | F1 camera, F2 sensors, F3 map, F4 charts, F5 commands, F6 system, F7 objects, F8 settings; Esc menu (R resume, S save, L load, H help, N new game, M main menu, Q save and quit, X X quit without saving); P pause; **R recover (the panic key; in the pause menu R resumes)**; F9 quick save; F10 help; F11 full screen; F12 screenshot (`shots/`); `,` quieter, `.` louder, `/` mute; **Shift makes the step of any number a big one, Ctrl a tiny one; E types the number of the page** (camera aim, map scale, chart window, speed limit). The top bar has buttons for MENU, PAUSE, the volume and SHOT; a red R RECOVER button shows above the message line when a slope has stopped the rover |
 | camera | arrows turn, + / - or wheel zoom (one arc second to 180 degrees: 3 % a press, Shift 15 %, Ctrl 0.6 %), drag with the mouse, Tab or 1..9 and 0 pick the picture (11 of them: visible, night, near infrared, thermal, ultraviolet, radar, lidar, multispectrum, thermal triple, 3D elevation, 3D slope; 0 goes from one 3D view to the other), E types the azimuth, elevation and field of view, H home, N north, B back, U look at the zenith, Shift+U look down (an orbiter's nadir), K / Shift+K point at the next / previous sky body (the other vehicles first, with their distances, then the Sun, moons, planets, Earth) and follow it as the sky turns until a key, a drag or an aim moves the camera (zooming does not), C lock what is under the cross (a place, a body, the stars) as the target and follow it, F stop / start following the target, G forward view on / off (the camera looks the way the vehicle goes, the rover's heading or an orbiter's ground track, and turns with it; arrows or a drag turn it off to a side and it keeps that; C, F, K and A end it), L name the sky bodies, A auto camera on / off on the rover and the orbiters (it looks around by itself; a key, a drag or the wheel holds it for 20 s), W add a waypoint ahead, D distance ahead, Enter send, S stop, T reductor on / off |
 | map | click adds a waypoint, drag or arrows pan (a cross marks the middle of a moved map: W adds a waypoint there), wheel or + / - zoom (from the whole planet to 30 m across), E types the scale, right click removes, 1..5 layers, G global, C follow the rover, Backspace undo, Delete clear |
 | commands | Enter send the plan, V send a speed limit, [ and ] change it (E types it), S stop, X cancel the selected command, T reductor on / off (with one waypoint planned it sends the drive too), R recover, ; and ' the height of the camera mast (Shift+E types it), M send it |
@@ -947,16 +1112,19 @@ save it first if you want to keep it.
 
 | To | Do |
 |---|---|
-| Save at once | **F9** while playing (quick save). It writes into the slot this game was last saved to or loaded from, or, in a new game, into the first free slot of 1 to 20 (and keeps using that one), so one game never overwrites another; a "quick saved to slot N" message appears |
+| Save at once | **F9** while playing (quick save). It writes into the slot of 1 to 20 this game was last saved to or loaded from, or, in a new game (or one loaded from its autosave), into the first free one (and keeps using that one), so one game never overwrites another; a "quick saved to slot N" message appears |
 | Save into a slot you choose | **Esc** (the pause menu; the game pauses), then **S**. Pick a slot with Up/Down, PgUp/PgDn, Home/End or a click, and press **Enter** (button ENTER SAVE HERE); a game already in that slot is replaced. **N** saves into the first free slot, **D** twice deletes the selected slot, **Esc** goes back |
-| Load | **Esc**, then **L** (in the main menu: L LOAD A SAVED GAME). The list opens on the newest save; pick a slot and press **Enter**. A "PREPARING THE ROVER" screen reads the maps, then the game goes on from the saved moment |
+| Load | **Esc**, then **L** (in the main menu: L LOAD A SAVED GAME, or C CONTINUE for the newest save). The list has the autosave of every game first (`auto` in cyan, the newest at the top), then the slots 1 to 20; it scrolls with Up/Down, PgUp/PgDn and Home/End, opens on the newest save, and under it names the whole game of the selected one. Press **Enter**: a "PREPARING THE ROVER" screen reads the maps, then the game goes on from the saved moment |
 | Save or load from the settings | **F8**, the **Save game** and **Load game** rows: **Enter** (or a click, Space) opens the same slot list as above |
-| Autosave | slot 0, shown as `autosave` in cyan: written every 5 minutes of play (not while paused, in a blackout, or after the rover is lost) and when the program ends (closing the window, or **Esc**, **Q** SAVE AND QUIT). It loads like any slot; by hand only slots 1 to 20 can be written |
+| Autosave | every game has its own, named after where and when it started and when you started it: `<place>, <moment>, started <YYYY-MM-DD HH:MM:SS.S> UTC`, for example `Gale crater, Curiosity lands, started 2026-12-24 11:25:03.4 UTC` (the place is the name from the list, or the coordinates; the moment is the name from the dates list, or the date). It is written every 5 minutes of play (not while paused, in a blackout, or after the rover is lost) and when the program ends (closing the window, or **Esc**, **Q** SAVE AND QUIT), and never into another game's: start a new game, save and quit, and the first game's autosave is still there. A game loaded from its autosave or from one of its saves in the slots goes on with that same autosave (every save carries the name of its game). The 99 most recent games keep theirs; a hundredth game takes the autosave written the longest ago. The single autosave of older versions (slot 0) is listed and loads, and is never written again. By hand only slots 1 to 20 can be written |
+| Quit without saving | **Esc**, then **X** QUIT WITHOUT SAVING, and **X** again to confirm (any other key calls it off): the program ends and writes no autosave; the saves on disk stay as they were |
+| See or delete the saves from the shell | `make saves` (or `marsrover saves`) lists them; `make clean-saves` (`marsrover saves --delete-all`) deletes every saved game, the autosaves and the slots; `saves/prefs.txt`, the preferences, stays. `ARGS="--saves DIR"` for another folder. A single save: **D** twice in the list |
 
 A quick test: press F9, let the game run (or turn the camera, or send a command), then Esc, **L**, Enter: the clocks and the rover are back
 at the moment of the save.
 
-The saves are folders `saves/slotN/` (`meta.txt` is a readable summary, `state.bin` the checksummed state), and `saves/prefs.txt` keeps
+The saves are folders `saves/slotN/`, N from 1 to 20 for the slots and from 101 to 199 for the autosaves of the games (`meta.txt`
+is a readable summary with the name of the game, `state.bin` the checksummed state), and `saves/prefs.txt` keeps
 the units, picture, sound and window settings, the log scales of the charts and the randomness, radio level and max slope that the New game form
 starts with (the ones of the last game). Saves of an older version
 load as they were made: a game saved before the max slope existed has the default 14 degrees and the normal gear, and one saved before the radio level was
@@ -971,10 +1139,23 @@ history.** A fresh clone has no data (the game says so and points to `make data`
 
 ```bash
 git clone <this repository> mars && cd mars
-make data       # about 67 GB to download, about 26 GB kept as JPEG XL (see below); resumable: run it again after an interruption
-make bodies     # optional: the maps of the Sun, the planets and the moons for the highest zoom (see Data), made from the pictures that make data fetched
+make data       # everything, see below: about 213 GB to download, about 50 GB kept; resumable: run it again after an interruption
 make run
 ```
+
+`make data` is the one command for a fresh clone, and the same command fills in whatever is missing later: after the files of the
+table below (about 67 GB to download, about 26 GB kept as JPEG XL) it makes the maps of the bodies when they are not there yet
+(as `make bodies`, about 30 minutes; it needs Python 3 with numpy, OpenCV, Pillow and SciPy), downloads the 5 m tiles of the 89
+places of the New game list that are not here yet (`marsrover ctx-fetch all-places`: 81 tiles, about 1.8 GB each to download and
+0.3 GB each kept, a few hours in all) and ends with what `marsrover check-data` says (`state: complete` when all is there). Then
+every place of the list starts at once. With words (`ARGS="dem sky"`), `--list` or `--no-convert` it only does the files.
+
+To be sure the data is sound, `make data-validation` (`marsrover check-data --all --verify`) fails when anything at all is
+missing and decodes every chunk of every 5 m tile on the computer: a damaged tile is named, with the command that fetches it again
+(remove its folder from `data/ctx` first). The JPEG XL sets of the files are checked against their index whenever they are opened
+(every tile there, at the size it was made with) and were read back and compared with the original before it was deleted. To start
+again from nothing, `make clean-data CONFIRM=yes` deletes the whole data folder (`$MARS_DATA` or `./data`) and `make data` fetches
+and makes it all again (it only reports the size of the folder without `CONFIRM=yes`).
 
 `make data` runs `tools/fetch_data.py`. It knows where every file comes from (the table below), puts it into the right
 subfolder of the data folder (`spice/`, `sky/`, `dem/`, `imagery/`, `objects/`, `bodies/`), fetches the big files in several parallel
@@ -993,7 +1174,8 @@ time, size, SHA-256 and URL of every file in `data/MANIFEST.tsv`. After each dow
 | `make convert` | `marsrover convert-data` on the data folder: stores every raster image as JPEG XL, proves it, deletes the original; `make convert ARGS="--list"` only says what it would do |
 | `make bodies` | makes the maps of the Sun, the planets and the larger moons (`data/bodies/maps`, 166 sets, 0.90 GB: 117 maps and the finer copies of 49 of them, for the Sun, the Earth, Mercury, the Moon, the four large moons of Jupiter, Titan's radar, Ceres, Vesta, Tethys, Dione, Rhea and Iapetus) from the pictures that `make data` fetched into `data/bodies`; `make bodies ARGS="earth jupiter"` only those, `ARGS="--no-fine"` without the finer copies (making the copies of the Earth takes about 25 GB of memory). It needs Python 3 with numpy, OpenCV, Pillow and SciPy, and for the pictures still in their downloaded form (GeoTIFF; Akatsuki's NetCDF files of Venus always) the GDAL command-line tools `gdal_translate` and `gdalinfo` with NetCDF support (`gdal-bin` on Debian/Ubuntu, `gdal` on FreeBSD, Fedora and Homebrew; it says so before it makes anything); it is optional: without the maps the bodies stay discs without a face |
 
-The game makes the rest of `data/` itself: `ctx/` (the 5 m tiles as lossy JPEG XL, fetched on demand, see below),
+The game makes the rest of `data/` itself: `ctx/` (the 5 m tiles as lossy JPEG XL: those of the places of the New game list by
+`make data`, the others on demand, see below),
 `overview/` (the global map cache), `_work/` (scratch files of downloads and conversions) and the star caches in `sky/`.
 
 `marsrover check-data` (or `make check-data`) says which of this is on the computer, in three groups: **required**, without which
@@ -1139,7 +1321,7 @@ another program puts into `data/ctx/`. The real tiles of the Murray Lab were reg
 perfectly across a tile border (a few pixels, measured on six borders of this computer's data): that is the data, not the game.
 
 To fetch tiles ahead of time: `marsrover ctx-fetch presets` (the tiles of the first 14 places of the New game list, the classic ones),
-`marsrover ctx-fetch all-places` (the tiles of every place of the list: 41 tiles, about 13 GB when converted) or `marsrover ctx-fetch E136_N-08 ...`;
+`marsrover ctx-fetch all-places` (the tiles of every place of the list: 81 tiles, about 24 GB when converted; `make data` does it) or `marsrover ctx-fetch E136_N-08 ...`;
 tiles downloaded by hand are imported with `marsrover ctx-import ZIP...`.
 
 Below the resolution of the maps (a few metres) the terrain is invented: rocks, sand ripples, pebbles and small craters

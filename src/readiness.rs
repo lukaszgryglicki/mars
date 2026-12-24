@@ -120,7 +120,12 @@ pub fn check(data: &Path, find: &dyn Fn(&str) -> Option<PathBuf>) -> Report {
     let store = crate::ctx::CtxStore::new(data);
     let tiles = std::fs::read_dir(data.join("ctx")).into_iter().flatten().flatten().filter_map(|e| crate::ctx::TileId::parse(&e.file_name().to_string_lossy())).filter(|t| store.is_ready(*t)).count();
     let _ = writeln!(text, "\n5 m CTX imagery: {} tiles of 4 x 4 degrees on this computer; a tile you play in is downloaded then (about 1.8 GB, 4 to 30 minutes)", tiles);
-    let _ = writeln!(text, "{}", places_ready(&store));
+    let (places, missing) = places_ready(&store);
+    let _ = writeln!(text, "{}", places);
+    if missing > 0 {
+        complete = false;
+        to_download += missing as f64 * CTX_TILE_GB;
+    }
     let kept = crate::skymaps::kept_tiles();
     let here = kept
         .iter()
@@ -145,16 +150,55 @@ pub fn check(data: &Path, find: &dyn Fn(&str) -> Option<PathBuf>) -> Report {
     Report { text, can_start, complete }
 }
 
-/// How many places of the New game list are ready to play with their 5 m tile (a place beyond the mosaic, at a pole, needs none).
-fn places_ready(store: &crate::ctx::CtxStore) -> String {
+/// The download of one 5 m tile, GB.
+const CTX_TILE_GB: f64 = 1.8;
+
+/// How many places of the New game list are ready to play with their 5 m tile (a place beyond the mosaic, at a pole, needs
+/// none), and how many tiles they still lack: the data is complete only with all of them (`make data` fetches them).
+fn places_ready(store: &crate::ctx::CtxStore) -> (String, usize) {
     let places = &crate::setup::PRESETS;
     let ready = places.iter().filter(|p| crate::ctx::TileId::containing(p.lon, p.lat).is_none_or(|t| store.is_ready(t))).count();
     let missing = crate::setup::tiles_of_places(places.len()).into_iter().filter(|t| !store.is_ready(*t)).count();
-    if missing == 0 {
+    let text = if missing == 0 {
         format!("places of the New game list: all {} ready to play with their 5 m tiles", places.len())
     } else {
         format!("places of the New game list: {} of {} ready to play with their 5 m tiles; `marsrover ctx-fetch all-places` gets the other {} tiles", ready, places.len(), missing)
+    };
+    (text, missing)
+}
+
+/// `check-data --verify`: decodes every chunk of every 5 m tile on this computer (`ctx::verify_tile`), prints each tile
+/// and what is wrong with the damaged ones, and how to make them again. Gives the number of damaged tiles.
+pub fn verify_tiles(data: &Path) -> usize {
+    if crate::jxl::find_tool("djxl").is_none() {
+        println!("
+--verify: djxl is not installed, so the 5 m tiles cannot be decoded");
+        return 1;
     }
+    let store = crate::ctx::CtxStore::new(data);
+    let mut tiles: Vec<crate::ctx::TileId> = std::fs::read_dir(data.join("ctx")).into_iter().flatten().flatten().filter_map(|e| crate::ctx::TileId::parse(&e.file_name().to_string_lossy())).filter(|t| store.is_ready(*t)).collect();
+    tiles.sort_by_key(|t| t.name());
+    tiles.dedup();
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
+    println!("
+verifying the {} 5 m tiles: every chunk and overview decoded ({} at once)", tiles.len(), threads);
+    let mut bad = Vec::new();
+    for t in &tiles {
+        match crate::ctx::verify_tile(&store.tile_dir(*t), threads) {
+            Ok((w, h)) => println!("  ok       {} ({} x {})", t.name(), w, h),
+            Err(e) => {
+                println!("  DAMAGED  {}: {}", t.name(), e);
+                bad.push(t.name());
+            }
+        }
+    }
+    if bad.is_empty() {
+        println!("5 m tiles: all {} whole", tiles.len());
+    } else {
+        println!("5 m tiles: {} of {} damaged; make them again by removing their folders from {} and fetching them:", bad.len(), tiles.len(), data.join("ctx").display());
+        println!("  marsrover ctx-fetch {}", bad.join(" "));
+    }
+    bad.len()
 }
 
 #[cfg(test)]
@@ -199,6 +243,12 @@ mod tests {
             .chain(["spice/plu060.bsp", "spice/ura184_part-3.bsp", "spice/nep097.bsp", "spice/codes_300ast_20100725.bsp", crate::stars::NGC_CSV, crate::gravity::FILE])
         {
             put(&dir, f);
+        }
+        // and the 5 m tiles of the places of the New game list, without which the data is not complete
+        let r = check(&dir, &tools);
+        assert!(r.can_start && !r.complete && r.text.contains("ctx-fetch all-places"), "{}", r.text);
+        for t in crate::setup::tiles_of_places(crate::setup::PRESETS.len()) {
+            put(&dir, &format!("ctx/{}/ov.jxl", t.name()));
         }
         let r = check(&dir, &tools);
         assert!(r.can_start && r.complete && r.text.contains("state: complete"), "{}", r.text);

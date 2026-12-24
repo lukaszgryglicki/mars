@@ -41,9 +41,11 @@ USAGE
                                    download the coarse maps of the infrared, ultraviolet, thermal and radio sky (2MASS,
                                    GALEX, WISE W3, Haslam 408 MHz, NVSS, SUMSS; about 20,600 tiles) now; their detailed
                                    maps and those of the visible sky (DSS2, Pan-STARRS) come when a view needs them
-  marsrover check-data [--all]     say which data files and tools are there, what the game does without the missing ones and
+  marsrover check-data [--all] [--verify]
+                                   say which data files and tools are there, what the game does without the missing ones and
                                    how much is still to download; exit status 1 when the game cannot start (--all: when
-                                   anything at all is missing)
+                                   anything at all is missing); --verify also decodes every chunk of every 5 m tile on this
+                                   computer and says which are damaged (exit status 1 then)
   marsrover saves [--delete-all]   list the saved games of the saves folder (the autosave of every game, slots 1 to 20);
                                    --delete-all deletes them all (the preferences stay)
   marsrover help
@@ -221,6 +223,14 @@ fn saves(args: &[String]) -> Result<(), String> {
     if f.has("delete-all") {
         for s in &slots {
             crate::save::delete_slot(&root, s.slot)?;
+        }
+        // a cleanup: the folders of the slots that hold nothing but their lock go too
+        for e in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+            let slot = e.file_name().to_string_lossy().strip_prefix("slot").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            let only_lock = std::fs::read_dir(e.path()).map(|d| d.flatten().all(|f| f.file_name() == "save.lock")).unwrap_or(false);
+            if slot && only_lock {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
         }
         println!("{} saved games deleted from {} (the preferences stay)", slots.len(), root.display());
         return Ok(());
@@ -863,6 +873,7 @@ mod tests {
         assert_eq!(main(&args(&["saves", "--saves", &at, "--delete-all"])), 0);
         assert!(crate::save::list_slots(&dir).is_empty());
         assert_eq!(std::fs::read(dir.join("prefs.txt")).unwrap(), b"system=metric\n");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no empty slot folders stay, only the preferences");
         assert!(USAGE.contains("marsrover saves [--delete-all]"));
         let _ = std::fs::remove_dir_all(&dir);
     }

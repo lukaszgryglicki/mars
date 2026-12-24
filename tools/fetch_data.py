@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download the Mars data set (about 69 GB) into ./data (resumable, several connections per file) and store its raster
+"""Download the Mars data set (about 69 GB; with the 5 m tiles of the places of the New game list about 215 GB) into ./data (resumable, several connections per file) and store its raster
 images as JPEG XL.
 
 The game itself needs about 63 GB of it (the files of spice/de440s, spice/mar099s, dem, imagery, sky, objects and gravity):
@@ -18,6 +18,10 @@ usage: tools/fetch_data.py [--data DIR] [--conns N] [--memory-cap GB] [--list] [
   --no-convert     keep the rasters as they were downloaded (see below)
   name-substring   only the files whose path contains one of these words (for example: dem sky spice bodies)
 Run it again after an interruption: finished files are skipped and partial ones are resumed.
+A whole run (no name-substring, no --list or --no-convert) then also makes the maps of the bodies when they are not there yet
+(tools/make_bodies.py, as `make bodies`), downloads the 5 m CTX tiles of every place of the New game list that are not here yet
+(`marsrover ctx-fetch all-places`) and ends with what `marsrover check-data` says: after it the game starts at once anywhere
+on that list. It is the same command to fill in whatever is missing later.
 The USGS host limits every connection to about 1 MB/s, so each big file is split in N ranges
 that are fetched in parallel with curl and written in place (sparse .part file + .state file).
 The pictures of the Sun, the planets and their moons (data/bodies, about 6 GB with the kernels)
@@ -486,6 +490,42 @@ def fetch_sky():
     return done
 
 
+def make_body_maps():
+    """The maps of the Sun, the planets and their moons at the highest zoom (tools/make_bodies.py, as `make bodies`), made from
+    data/bodies when they are not there yet. True when they are there, False when they could not be made."""
+    if os.path.isfile(os.path.join(DATA, "bodies", "maps", "bodies.json")):
+        return True
+    log("making the maps of the Sun, the planets and their moons from data/bodies (tools/make_bodies.py, about 30 minutes)")
+    env = dict(os.environ)
+    exe = jxlset.marsrover()
+    if exe:
+        env.setdefault("MARSROVER", exe)
+    if subprocess.run([sys.executable, os.path.join(ROOT, "tools", "make_bodies.py"), "--data", DATA], env=env).returncode != 0:
+        log("FAILED the maps of the bodies: tools/make_bodies.py needs Python 3 with numpy, OpenCV, Pillow and SciPy (see the README); "
+            "the bodies are plain discs until `make bodies` makes them")
+        return False
+    return True
+
+
+def fetch_places():
+    """The 5 m CTX tiles of every place of the New game list (marsrover ctx-fetch all-places; only the missing ones, about 1.8 GB
+    each to download), so that a game starts at once at any of them. True when they are all there, False when some failed,
+    None when it cannot be run (no build of the game, or no libjxl tools)."""
+    exe = jxlset.marsrover()
+    if exe is None or not jxlset.tools_available():
+        log("the 5 m tiles of the places: the game downloads each one when you play there (ctx-fetch needs the game, make release, and the libjxl tools)")
+        return None
+    log("downloading the 5 m CTX tiles of the places of the New game list that are not here yet (marsrover ctx-fetch all-places)")
+    return subprocess.run([exe, "ctx-fetch", "--data", DATA, "all-places"]).returncode == 0
+
+
+def check_data():
+    """What `marsrover check-data` says of the data folder now (nothing without a build of the game)."""
+    exe = jxlset.marsrover()
+    if exe is not None:
+        subprocess.run([exe, "check-data", "--data", DATA])
+
+
 def main():
     global DATA
     args = sys.argv[1:]
@@ -572,7 +612,13 @@ def main():
             if unconverted:
                 log("%d raster files could not be converted to JPEG XL and stay as they are: %s" % (len(unconverted), " ".join(unconverted)))
             sky = fetch_sky() if hips else True
-            return 1 if unconverted or not sky else 0
+            # a whole run (no words) leaves a folder to play with: the maps of the bodies and the 5 m tiles of every place too
+            whole = True
+            if not words and converting:
+                whole = make_body_maps()
+                whole = fetch_places() is not False and whole
+                check_data()
+            return 1 if unconverted or not sky or not whole else 0
         todo = failed
         log("pass %d finished, %d failed, retrying in 60 s" % (attempt, len(failed)))
         time.sleep(60)

@@ -324,8 +324,14 @@ fn cubic_weights(t: f32) -> [f32; 4] {
 pub struct Region {
     pub lon: f64,
     pub lat: f64,
+    /// How far from (`lon`, `lat`) the fine windows hold every place (m): the ground fades into the coarse ones before it
+    /// (`near_fade`).
+    pub near_m: f64,
     pub dem_near: Layer,
     pub dem_far: Layer,
+    /// The elevation model at the size of its own pixels over all of the far window, for the distant ground (not round a
+    /// pole, where its columns would be too many: the coarse window serves there).
+    pub dem_wide: Option<Layer>,
     pub rgb_near: Option<Layer>,
     pub rgb_far: Option<Layer>,
     pub night_near: Option<Layer>,
@@ -336,15 +342,70 @@ pub struct Region {
 
 type LayerJob<'s> = std::thread::ScopedJoinHandle<'s, io::Result<Option<Layer>>>;
 
-fn spawn_pair<'s, 'e>(s: &'s std::thread::Scope<'s, 'e>, r: Option<&'e GeoRaster>, lon: f64, lat: f64) -> (LayerJob<'s>, LayerJob<'s>) {
-    let near = s.spawn(move || r.map(|r| Layer::load(r, lon, lat, NEAR_HALF_M, 0.0)).transpose());
+fn spawn_pair<'s, 'e>(s: &'s std::thread::Scope<'s, 'e>, r: Option<&'e GeoRaster>, lon: f64, lat: f64, near_half: f64) -> (LayerJob<'s>, LayerJob<'s>) {
+    let near = s.spawn(move || r.map(|r| Layer::load(r, lon, lat, near_half, 0.0)).transpose());
     let far = s.spawn(move || r.map(|r| Layer::load(r, lon, lat, FAR_HALF_M, FAR_RES_M)).transpose());
     (near, far)
 }
 
-pub const NEAR_HALF_M: f64 = 60_000.0;
+/// Half the side of the fine windows (m): the distant ground that the rover's camera draws from cells of 128 m lies
+/// within them. Towards the poles, where a window of that size would have too many columns (`NEAR_MAX_CELLS`), they are
+/// smaller, but never less than `NEAR_MIN_HALF_M`.
+pub const NEAR_HALF_M: f64 = 160_000.0;
+const NEAR_MIN_HALF_M: f64 = 60_000.0;
+/// The most cells the fine window of one raster holds.
+const NEAR_MAX_CELLS: f64 = 16.0e6;
+/// The ground fades from the fine windows into the coarse ones over the `NEAR_FADE_M` before this much short of their edge.
+const NEAR_EDGE_M: f64 = 2_000.0;
+const NEAR_FADE_M: f64 = 12_000.0;
 pub const FAR_HALF_M: f64 = 420_000.0;
 pub const FAR_RES_M: f64 = 800.0;
+/// The most cells the window of the elevation model at its own pixels over the far window holds.
+const WIDE_MAX_CELLS: f64 = 40.0e6;
+
+/// The cells a window of `half_m` around a place at the latitude `lat` has in a raster of pixels `plon` x `plat` degrees
+/// that are merged `kx` at a time along the rows (`Layer::load`).
+fn window_cells(lat: f64, half_m: f64, plon: f64, plat: f64, kx: f64) -> f64 {
+    let half_lat = half_m / M_PER_DEG;
+    let rows = ((lat + half_lat).min(90.0) - (lat - half_lat).max(-90.0)) / plat;
+    let columns = if lat.abs() + half_lat >= 90.0 {
+        // round a pole: as many as the circle that far from it has cells as wide as high
+        std::f64::consts::TAU * R_MARS * ((90.0 - lat.abs()).max(half_lat).min(90.0) * DEG).sin() / (plat * M_PER_DEG)
+    } else {
+        2.0 * half_m / (kx * plon * M_PER_DEG * (lat.clamp(-87.5, 87.5) * DEG).cos())
+    };
+    rows * columns
+}
+
+/// Half the side of the fine windows around a place at the latitude `lat` (`NEAR_HALF_M`, or the most that keeps the
+/// window of the finest raster within `NEAR_MAX_CELLS`).
+fn near_half(geo: &Geo, lat: f64) -> f64 {
+    let rasters = [geo.dem.as_ref(), geo.mdim.as_ref(), geo.themis_night.as_ref(), geo.themis_day.as_ref()];
+    let pixels: Vec<(f64, f64)> = rasters.iter().flatten().map(|r| (r.pixel_deg().0.abs(), r.pixel_deg().1.abs())).collect();
+    near_half_of(&pixels, lat)
+}
+
+/// `near_half` for rasters of these pixels (degrees of longitude and of latitude).
+fn near_half_of(pixels: &[(f64, f64)], lat: f64) -> f64 {
+    let mut half = NEAR_HALF_M;
+    while half > NEAR_MIN_HALF_M && pixels.iter().any(|&(plon, plat)| window_cells(lat, half, plon, plat, 1.0) > NEAR_MAX_CELLS) {
+        half -= 10_000.0;
+    }
+    half.max(NEAR_MIN_HALF_M)
+}
+
+/// How far from the middle of a window of `half_m` around a place at the latitude `lat` every place is inside it (m): the
+/// window is cut along meridians, which are closer together on its side towards the pole, so the largest circle round
+/// its middle that they do not cut is a little smaller than the window.
+fn window_reach(lat: f64, half_m: f64) -> f64 {
+    let half_lat = half_m / M_PER_DEG;
+    if lat.abs() + half_lat >= 90.0 || lat.abs() > 87.5 {
+        return half_m;
+    }
+    let (phi, rho) = (lat.abs() * DEG, half_lat * DEG);
+    let worst = (0..=180).map(|t| (t as f64 * DEG).sin() * phi.cos() / (phi + rho * (t as f64 * DEG).cos()).cos()).fold(1.0, f64::max);
+    half_m / worst
+}
 /// The dark blot of the colour mosaic at the north pole.
 const POLE_BLOT_M: f64 = 6_000.0;
 /// Within this distance of a pole the relief of the elevation model fades out towards the pole (see `taper_pole_relief`).
@@ -356,17 +417,30 @@ impl Region {
     pub fn load(geo: &Geo, lon: f64, lat: f64) -> io::Result<Region> {
         let dem = geo.dem.as_ref().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "elevation model (DEM) is missing"))?;
         type Pair = (Option<Layer>, Option<Layer>);
+        let half = near_half(geo, lat);
+        // the elevation model at the size of its own pixels (its columns merged as the coarse windows merge theirs towards
+        // the poles) over the far window, where that is not round a pole and not too large
+        let (plon, plat) = (dem.pixel_deg().0.abs(), dem.pixel_deg().1.abs());
+        let merged = match lat.clamp(-87.5, 87.5).abs() {
+            a if a < 60.0 => 1.0,
+            a if a < 75.0 => 2.0,
+            a if a < 82.0 => 4.0,
+            _ => 8.0,
+        };
+        let wide_fits = lat.abs() + FAR_HALF_M / M_PER_DEG < 90.0 && window_cells(lat, FAR_HALF_M, plon, plat, merged) <= WIDE_MAX_CELLS;
         // every raster and both window sizes load on their own thread
-        let (dem_pair, rgb, night, day): (Pair, Pair, Pair, Pair) = std::thread::scope(|s| {
-            let handles = [spawn_pair(s, Some(dem), lon, lat), spawn_pair(s, geo.mdim.as_ref(), lon, lat), spawn_pair(s, geo.themis_night.as_ref(), lon, lat), spawn_pair(s, geo.themis_day.as_ref(), lon, lat)];
+        let (dem_pair, rgb, night, day, wide): (Pair, Pair, Pair, Pair, Option<Layer>) = std::thread::scope(|s| {
+            let handles = [spawn_pair(s, Some(dem), lon, lat, half), spawn_pair(s, geo.mdim.as_ref(), lon, lat, half), spawn_pair(s, geo.themis_night.as_ref(), lon, lat, half), spawn_pair(s, geo.themis_day.as_ref(), lon, lat, half)];
+            let wide = s.spawn(move || wide_fits.then(|| Layer::load(dem, lon, lat, FAR_HALF_M, plat * M_PER_DEG)).transpose());
             let mut out: Vec<Pair> = Vec::new();
             for (n, f) in handles {
                 let n = n.join().map_err(|_| io::Error::other("terrain loader thread panicked")).and_then(|r| r);
                 let f = f.join().map_err(|_| io::Error::other("terrain loader thread panicked")).and_then(|r| r);
                 out.push((n.map_err(|e| eprintln!("note: raster window failed: {}", e)).unwrap_or(None), f.map_err(|e| eprintln!("note: raster window failed: {}", e)).unwrap_or(None)));
             }
+            let wide = wide.join().map_err(|_| io::Error::other("terrain loader thread panicked")).and_then(|r| r);
             let mut it = out.into_iter();
-            (it.next().unwrap(), it.next().unwrap(), it.next().unwrap(), it.next().unwrap())
+            (it.next().unwrap(), it.next().unwrap(), it.next().unwrap(), it.next().unwrap(), wide.map_err(|e| eprintln!("note: raster window failed: {}", e)).unwrap_or(None))
         });
         let (Some(mut dem_near), Some(mut dem_far)) = dem_pair else {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "elevation window could not be read"));
@@ -375,6 +449,10 @@ impl Region {
         dem_far.fill_holes();
         dem_near.taper_pole_relief(POLE_TAPER_M, POLE_FLAT_M);
         dem_far.taper_pole_relief(POLE_TAPER_M, POLE_FLAT_M);
+        let dem_wide = wide.map(|mut l| {
+            l.fill_holes();
+            l
+        });
         let (mut rgb_near, mut rgb_far) = rgb;
         let (night_near, night_far) = night;
         let (day_near, day_far) = day;
@@ -384,7 +462,7 @@ impl Region {
             l.fill_holes();
             l.mend_pole_blot(POLE_BLOT_M);
         }
-        Ok(Region { lon, lat, dem_near, dem_far, rgb_near, rgb_far, night_near, night_far, day_near, day_far })
+        Ok(Region { lon, lat, near_m: window_reach(lat, half), dem_near, dem_far, dem_wide, rgb_near, rgb_far, night_near, night_far, day_near, day_far })
     }
 
     /// Elevation (m) from the finest window that covers the point.
@@ -392,8 +470,20 @@ impl Region {
         if self.dem_near.contains(lon, lat) {
             self.dem_near.sample_cubic(0, lon, lat)
         } else {
-            self.dem_far.sample_cubic(0, lon, lat)
+            self.dem_beyond(lon, lat).sample_cubic(0, lon, lat)
         }
+    }
+
+    /// The distances from the middle of the windows (m) between which the ground fades from the fine windows into the
+    /// coarse ones (`Generator::cell`): the fine ones hold every place nearer than the second.
+    pub fn near_fade(&self) -> (f64, f64) {
+        (self.near_m - NEAR_EDGE_M - NEAR_FADE_M, self.near_m - NEAR_EDGE_M)
+    }
+
+    /// The elevation beyond the fine window at a place: at the size of the model's own pixels where that window holds
+    /// the place, else the coarse window.
+    pub fn dem_beyond(&self, lon: f64, lat: f64) -> &Layer {
+        self.dem_wide.as_ref().filter(|l| l.contains(lon, lat)).unwrap_or(&self.dem_far)
     }
 }
 
@@ -402,7 +492,17 @@ impl Region {
     /// Level ground `h` metres high around (lon, lat) and no imagery: a terrain for tests that does not need the rasters.
     pub fn flat(lon: f64, lat: f64, h: f32) -> Region {
         let layer = || Layer { lon_c: lon, half_lon: 1.0, lat0: lat - 1.0, dlon: 0.5, dlat: 0.5, full: false, nx: 4, ny: 4, planes: vec![vec![h; 16]] };
-        Region { lon, lat, dem_near: layer(), dem_far: layer(), rgb_near: None, rgb_far: None, night_near: None, night_far: None, day_near: None, day_far: None }
+        Region { lon, lat, near_m: 60_000.0, dem_near: layer(), dem_far: layer(), dem_wide: None, rgb_near: None, rgb_far: None, night_near: None, night_far: None, day_near: None, day_far: None }
+    }
+
+    /// `flat` at the height 0 whose fine windows reach `near_m`, with the elevation `wide(lon, lat)` (m) in pixels of 0.004
+    /// degrees over 3 degrees to every side as the elevation model at its own pixels over the far window (`dem_wide`).
+    pub fn flat_with_wide(lon: f64, lat: f64, near_m: f64, wide: impl Fn(f64, f64) -> f32) -> Region {
+        let (n, d) = (1500usize, 0.004);
+        let half = n as f64 * d / 2.0;
+        let plane = (0..n * n).map(|k| wide(lon - half + ((k % n) as f64 + 0.5) * d, lat - half + ((k / n) as f64 + 0.5) * d)).collect();
+        let dem_wide = Some(Layer { lon_c: lon, half_lon: half, lat0: lat - half, dlon: d, dlat: d, full: false, nx: n, ny: n, planes: vec![plane] });
+        Region { near_m, dem_wide, ..Region::flat(lon, lat, 0.0) }
     }
 }
 
@@ -437,6 +537,68 @@ mod tests {
         let rgb = r.rgb_near.as_ref().unwrap();
         let red = rgb.sample(0, 137.4417, -4.5895);
         assert!(red > 20.0 && red < 255.0, "{}", red);
+    }
+
+    #[test]
+    fn the_fine_windows_are_160_km_to_every_side_and_smaller_only_where_their_columns_would_be_too_many() {
+        // the rasters of the game: pixels of 100 m (infrared), 200 m (elevation) and 232 m (colour) at the equator
+        let pixels: Vec<(f64, f64)> = [100.0, 200.0, 232.0].iter().map(|m| (m / M_PER_DEG, m / M_PER_DEG)).collect();
+        for lat in [0.0, 20.0, -35.0, 50.0] {
+            assert_eq!(near_half_of(&pixels, lat), NEAR_HALF_M, "{}", lat);
+        }
+        let mut last = NEAR_HALF_M;
+        for lat in [55.0, 60.0, 70.0, 80.0, 85.0, 87.0] {
+            let half = near_half_of(&pixels, lat);
+            assert!((NEAR_MIN_HALF_M..=last).contains(&half), "{} degrees: {} m", lat, half);
+            assert!(half == NEAR_MIN_HALF_M || window_cells(lat, half, pixels[0].0, pixels[0].1, 1.0) <= NEAR_MAX_CELLS, "{} degrees: {} m", lat, half);
+            last = half;
+        }
+        assert!(near_half_of(&pixels, 60.0) > 120_000.0 && near_half_of(&pixels, 85.0) == NEAR_MIN_HALF_M);
+        // rasters of coarse pixels never make them smaller
+        assert_eq!(near_half_of(&[(0.25, 0.25)], 80.0), NEAR_HALF_M);
+        // every place within the reach of a window is inside it: on a circle just inside the reach, in a window of that size
+        for (lat, half) in [(0.0, 160_000.0), (45.0, 160_000.0), (-60.0, 140_000.0), (80.0, 80_000.0), (86.0, 60_000.0)] {
+            let reach = window_reach(lat, half);
+            assert!(reach <= half && reach > 0.95 * half, "{} degrees: {} of {}", lat, reach, half);
+            let half_lon = half / (M_PER_DEG * (lat * DEG).cos());
+            for bearing in 0..72 {
+                let (lo, la) = destination(10.0, lat, bearing as f64 * 5.0, 0.999 * reach);
+                assert!(wrap180(lo - 10.0).abs() <= half_lon && (la - lat).abs() <= half / M_PER_DEG, "{} degrees, bearing {}", lat, bearing * 5);
+            }
+        }
+        assert_eq!(window_reach(89.5, 60_000.0), 60_000.0, "a window round a pole holds every longitude");
+    }
+
+    #[test]
+    fn the_windows_of_gale_hold_the_elevation_model_at_its_own_pixels_over_the_far_window_too() {
+        let Some(g) = geo() else { return };
+        let (lon, lat) = (137.4417, -4.5895);
+        let r = Region::load(&g, lon, lat).unwrap();
+        assert!((155_000.0..=NEAR_HALF_M).contains(&r.near_m), "{}", r.near_m);
+        let (from, to) = r.near_fade();
+        assert!(from < to && to < r.near_m && from > 140_000.0, "{} {}", from, to);
+        let wide = r.dem_wide.as_ref().expect("the elevation at its own pixels over the far window");
+        eprintln!("fine {}x{}, wide {}x{}, coarse {}x{}", r.dem_near.nx, r.dem_near.ny, wide.nx, wide.ny, r.dem_far.nx, r.dem_far.ny);
+        assert!(wide.nx > 3 * r.dem_far.nx && wide.ny > 3 * r.dem_far.ny, "it is finer than the coarse window");
+        // the same pixels as the fine window where both are; farther out it is what `dem_beyond` gives, and the coarse window beyond it
+        let (mut same, mut beyond) = (0, 0);
+        for k in 0..400 {
+            let (lo, la) = destination(lon, lat, 9.0 * k as f64, 1_000.0 + 1_000.0 * k as f64);
+            if r.dem_near.contains(lo, la) && wide.contains(lo, la) {
+                assert!((r.dem_near.sample_cubic(0, lo, la) - wide.sample_cubic(0, lo, la)).abs() < 0.01, "{} {}", lo, la);
+                same += 1;
+            } else if wide.contains(lo, la) {
+                assert!(std::ptr::eq(r.dem_beyond(lo, la), wide));
+                assert_eq!(r.elevation(lo, la), wide.sample_cubic(0, lo, la));
+                beyond += 1;
+            }
+        }
+        assert!(same > 100 && beyond > 100, "{} {}", same, beyond);
+        let (lo, la) = destination(lon, lat, 90.0, 900_000.0);
+        assert!(std::ptr::eq(r.dem_beyond(lo, la), &r.dem_far));
+        // round a pole the coarse window serves
+        let p = Region::load(&g, 0.0, 88.0).unwrap();
+        assert!(p.dem_wide.is_none() && p.near_m >= NEAR_MIN_HALF_M);
     }
 
     const DEM: usize = 0;

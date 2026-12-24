@@ -1,6 +1,7 @@
 //! Terrain: a clipmap of 13 toroidal height/attribute grids (cell 0.125 m .. 512 m) around the rover, filled from the
 //! real rasters (DEM, Viking colour, THEMIS, CTX) and extended below their resolution by seeded procedural detail
 //! (fractal relief, dunes and ripples, craters, boulders). The terrain is a pure function of position and `Chaos`.
+//! The three coarsest grids hold the distant ground as far as the camera draws it (`FAR_LEVEL`).
 //! Procedural detail is keyed on the metres of the `World` frame, which stays fixed for a game; the map windows
 //! (`Region`) are re-centred on the rover as it drives, without changing the ground. The brightness below the finest
 //! imagery of a place is keyed on the body itself, so that every ground model and every camera shows it alike.
@@ -13,14 +14,32 @@ use rayon::prelude::*;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 
+/// The cells along a side of the window of a level of the ground around the rover.
 pub const N: usize = 512;
-const MASK: i64 = (N as i64) - 1;
+/// The levels from this one on (cells of 128, 256 and 512 m) hold the distant ground: their windows have `FAR_N` cells
+/// along a side, so that the elevation model reaches the picture at about the size of its own pixels (200 m) for as far
+/// as its cells of 128 and 256 m go, and the ground is drawn as far as the windows of the rasters reach.
+pub const FAR_LEVEL: usize = 10;
+pub const FAR_N: usize = 2048;
 pub const LEVELS: usize = 13;
 pub const CELL0: f64 = 0.125;
 /// A level is re-centred when the camera is this many cells away from the middle of its window.
 const RECENTRE_CELLS: i64 = 48;
-/// Cells (from the camera) up to which a level is used for rendering.
+/// Cells (from the camera) up to which a level of the ground around the rover is used for rendering.
 pub const USE_CELLS: f64 = 160.0;
+/// How far from the camera (m) each level of the distant ground is used for rendering: inside its window wherever the
+/// camera is in it before it is re-centred, and the last inside the coarse windows of the rasters (`region::FAR_HALF_M`)
+/// wherever the rover is in them.
+const FAR_REACH_M: [f64; LEVELS - FAR_LEVEL] = [100_000.0, 230_000.0, 380_000.0];
+
+/// The cells along a side of the window of the level `k`.
+pub const fn level_n(k: usize) -> usize {
+    if k >= FAR_LEVEL {
+        FAR_N
+    } else {
+        N
+    }
+}
 
 pub const MAT_REGOLITH: u8 = 0;
 pub const MAT_SAND: u8 = 1;
@@ -523,14 +542,16 @@ impl Generator {
     pub fn cell(&self, x: f64, y: f64, cell_m: f64, sm: &mut Sampler) -> Cell {
         let (lon, lat) = self.world.to_lonlat(x, y);
         let reg = &self.region;
-        // the 200 m window serves the surroundings, the 800 m window the rest; they are cross-faded where they meet
-        // (measured from the centre of the windows, which need not be the origin of the frame)
+        // the fine windows serve the surroundings, the coarse ones the rest (the elevation model at its own pixels there
+        // too, where its wide window is); they are cross-faded where they meet (measured from the centre of the windows,
+        // which need not be the origin of the frame)
         let d_reg = {
             let dy = (lat - reg.lat) * M_PER_DEG;
             let dx = wrap180(lon - reg.lon) * M_PER_DEG * (0.5 * (lat + reg.lat) * DEG).cos();
             dx.hypot(dy)
         };
-        let w_far = sstep(46_000.0, 58_000.0, d_reg) as f32;
+        let (fade_from, fade_to) = reg.near_fade();
+        let w_far = sstep(fade_from, fade_to, d_reg) as f32;
         let fetch = |dem_l: &crate::region::Layer, rgb_l: Option<&crate::region::Layer>| {
             // base colour from the Viking mosaic
             let (mr, mg, mb) = match rgb_l {
@@ -542,9 +563,9 @@ impl Generator {
         let (dem, slope, mr, mg, mb) = if w_far <= 0.0 {
             fetch(&reg.dem_near, reg.rgb_near.as_ref())
         } else if w_far >= 1.0 {
-            fetch(&reg.dem_far, reg.rgb_far.as_ref())
+            fetch(reg.dem_beyond(lon, lat), reg.rgb_far.as_ref())
         } else {
-            let (a, b) = (fetch(&reg.dem_near, reg.rgb_near.as_ref()), fetch(&reg.dem_far, reg.rgb_far.as_ref()));
+            let (a, b) = (fetch(&reg.dem_near, reg.rgb_near.as_ref()), fetch(reg.dem_beyond(lon, lat), reg.rgb_far.as_ref()));
             (lerp(a.0, b.0, w_far), lerp(a.1, b.1, w_far), lerp(a.2, b.2, w_far), lerp(a.3, b.3, w_far), lerp(a.4, b.4, w_far))
         };
         let lin = |v: f32| (v / 255.0).clamp(0.0, 1.0).powi(2) * 1.12;
@@ -627,19 +648,24 @@ impl Generator {
 
 pub struct Level {
     pub cell: f64,
+    /// The cells along a side of the window (a power of two).
+    pub n: usize,
     /// Absolute index of the south-west cell of the window.
     pub ix0: i64,
     pub iy0: i64,
     pub cells: Vec<Cell>,
 }
 
-fn tidx(ix: i64, iy: i64) -> usize {
-    ((iy & MASK) as usize) * N + (ix & MASK) as usize
-}
-
 impl Level {
-    fn empty(cell: f64) -> Level {
-        Level { cell, ix0: 0, iy0: 0, cells: vec![Cell::default(); N * N] }
+    fn empty(cell: f64, n: usize) -> Level {
+        Level { cell, n, ix0: 0, iy0: 0, cells: vec![Cell::default(); n * n] }
+    }
+
+    /// Where the cell (ix, iy) (absolute indices) is in `cells`: the window goes round.
+    #[inline]
+    pub fn idx(&self, ix: i64, iy: i64) -> usize {
+        let mask = self.n as i64 - 1;
+        ((iy & mask) as usize) * self.n + (ix & mask) as usize
     }
 
     /// True when (x, y) is safely inside the window (two cells of margin for interpolation).
@@ -647,7 +673,7 @@ impl Level {
     pub fn covers(&self, x: f64, y: f64) -> bool {
         let u = x / self.cell - self.ix0 as f64;
         let v = y / self.cell - self.iy0 as f64;
-        u > 2.0 && v > 2.0 && u < (N - 2) as f64 && v < (N - 2) as f64
+        u > 2.0 && v > 2.0 && u < (self.n - 2) as f64 && v < (self.n - 2) as f64
     }
 
     #[inline]
@@ -655,10 +681,10 @@ impl Level {
         let (u, v) = (x / self.cell - 0.5, y / self.cell - 0.5);
         let (ix, iy) = (u.floor() as i64, v.floor() as i64);
         let (fx, fy) = ((u - ix as f64) as f32, (v - iy as f64) as f32);
-        let a = self.cells[tidx(ix, iy)].h;
-        let b = self.cells[tidx(ix + 1, iy)].h;
-        let c = self.cells[tidx(ix, iy + 1)].h;
-        let d = self.cells[tidx(ix + 1, iy + 1)].h;
+        let a = self.cells[self.idx(ix, iy)].h;
+        let b = self.cells[self.idx(ix + 1, iy)].h;
+        let c = self.cells[self.idx(ix, iy + 1)].h;
+        let d = self.cells[self.idx(ix + 1, iy + 1)].h;
         lerp(lerp(a, b, fx), lerp(c, d, fx), fy)
     }
 
@@ -667,7 +693,7 @@ impl Level {
         let (u, v) = (x / self.cell - 0.5, y / self.cell - 0.5);
         let (ix, iy) = (u.floor() as i64, v.floor() as i64);
         let (fx, fy) = ((u - ix as f64) as f32, (v - iy as f64) as f32);
-        let c = [self.cells[tidx(ix, iy)], self.cells[tidx(ix + 1, iy)], self.cells[tidx(ix, iy + 1)], self.cells[tidx(ix + 1, iy + 1)]];
+        let c = [self.cells[self.idx(ix, iy)], self.cells[self.idx(ix + 1, iy)], self.cells[self.idx(ix, iy + 1)], self.cells[self.idx(ix + 1, iy + 1)]];
         let w = [(1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy];
         let mut s = Sample::default();
         for (cell, w) in c.iter().zip(w) {
@@ -710,17 +736,17 @@ struct Patch {
     rects: Vec<Rect>,
 }
 
-/// Cell rectangles (absolute index, width, height) of the new window that the old one does not hold.
-fn new_rects(ox: i64, oy: i64, nx: i64, ny: i64) -> Vec<(i64, i64, usize, usize)> {
-    let n = N as i64;
+/// Cell rectangles (absolute index, width, height) of the new window of `size` cells a side that the old one does not hold.
+fn new_rects(ox: i64, oy: i64, nx: i64, ny: i64, size: usize) -> Vec<(i64, i64, usize, usize)> {
+    let n = size as i64;
     if (nx - ox).abs() >= n || (ny - oy).abs() >= n {
-        return vec![(nx, ny, N, N)];
+        return vec![(nx, ny, size, size)];
     }
     let mut v = Vec::new();
     if ny > oy {
-        v.push((nx, oy + n, N, (ny - oy) as usize));
+        v.push((nx, oy + n, size, (ny - oy) as usize));
     } else if ny < oy {
-        v.push((nx, ny, N, (oy - ny) as usize));
+        v.push((nx, ny, size, (oy - ny) as usize));
     }
     let (ry0, ry1) = (oy.max(ny), (oy + n).min(ny + n));
     if nx > ox {
@@ -745,13 +771,13 @@ fn fill_rect(gen: &Generator, cell: f64, ix: i64, iy: i64, w: usize, h: usize) -
     Rect { ix, iy, w, cells }
 }
 
-fn make_patch(gen: &Generator, cell: f64, old: (i64, i64), new: (i64, i64)) -> Patch {
-    let rects = new_rects(old.0, old.1, new.0, new.1).into_iter().map(|(ix, iy, w, h)| fill_rect(gen, cell, ix, iy, w, h)).collect();
+fn make_patch(gen: &Generator, cell: f64, size: usize, old: (i64, i64), new: (i64, i64)) -> Patch {
+    let rects = new_rects(old.0, old.1, new.0, new.1, size).into_iter().map(|(ix, iy, w, h)| fill_rect(gen, cell, ix, iy, w, h)).collect();
     Patch { ix0: new.0, iy0: new.1, rects }
 }
 
-fn origin_for(cam: f64, cell: f64) -> i64 {
-    let c = (cam / cell).floor() as i64 - (N / 2) as i64;
+fn origin_for(cam: f64, cell: f64, size: usize) -> i64 {
+    let c = (cam / cell).floor() as i64 - (size / 2) as i64;
     c.div_euclid(16) * 16
 }
 
@@ -773,9 +799,10 @@ impl Terrain {
         let mut levels = Vec::with_capacity(LEVELS);
         for k in 0..LEVELS {
             let cell = CELL0 * 2f64.powi(k as i32);
-            let (ix0, iy0) = (origin_for(cx, cell), origin_for(cy, cell));
-            let mut lv = Level::empty(cell);
-            let r = fill_rect(&gen, cell, ix0, iy0, N, N);
+            let n = level_n(k);
+            let (ix0, iy0) = (origin_for(cx, cell, n), origin_for(cy, cell, n));
+            let mut lv = Level::empty(cell, n);
+            let r = fill_rect(&gen, cell, ix0, iy0, n, n);
             lv.ix0 = ix0;
             lv.iy0 = iy0;
             write_rect(&mut lv, &r);
@@ -809,12 +836,12 @@ impl Terrain {
             }
             let lv = &self.levels[k];
             let (cix, ciy) = ((cx / lv.cell).floor() as i64, (cy / lv.cell).floor() as i64);
-            let half = (N / 2) as i64;
+            let half = (lv.n / 2) as i64;
             if (cix - (lv.ix0 + half)).abs() > RECENTRE_CELLS || (ciy - (lv.iy0 + half)).abs() > RECENTRE_CELLS {
-                let (old, new, cell, gen) = ((lv.ix0, lv.iy0), (origin_for(cx, lv.cell), origin_for(cy, lv.cell)), lv.cell, self.gen.clone());
+                let (old, new, cell, size, gen) = ((lv.ix0, lv.iy0), (origin_for(cx, lv.cell, lv.n), origin_for(cy, lv.cell, lv.n)), lv.cell, lv.n, self.gen.clone());
                 let (tx, rx) = channel();
                 std::thread::spawn(move || {
-                    let _ = tx.send(make_patch(&gen, cell, old, new));
+                    let _ = tx.send(make_patch(&gen, cell, size, old, new));
                 });
                 self.pending[k] = Some(Mutex::new(rx));
             }
@@ -828,8 +855,20 @@ impl Terrain {
 
     /// Finest level that is allowed to serve distance `d` (m) around the camera.
     pub fn level_for_distance(d: f64) -> usize {
-        let k = (d / (USE_CELLS * CELL0)).max(1.0).log2().ceil();
-        (k as usize).min(LEVELS - 1)
+        let k = (d / (USE_CELLS * CELL0)).max(1.0).log2().ceil() as usize;
+        if k < FAR_LEVEL {
+            return k;
+        }
+        (FAR_LEVEL..LEVELS - 1).find(|&k| d <= FAR_REACH_M[k - FAR_LEVEL]).unwrap_or(LEVELS - 1)
+    }
+
+    /// How far from the camera (m) the level `k` is used for rendering.
+    pub fn level_reach(k: usize) -> f64 {
+        if k >= FAR_LEVEL {
+            FAR_REACH_M[k - FAR_LEVEL]
+        } else {
+            USE_CELLS * CELL0 * (1u64 << k) as f64
+        }
     }
 
     /// Ground height under (x, y) from the finest level whose window holds the point.
@@ -863,28 +902,30 @@ impl Terrain {
 fn write_rect(lv: &mut Level, r: &Rect) {
     for (j, row) in r.cells.chunks(r.w).enumerate() {
         for (i, c) in row.iter().enumerate() {
-            lv.cells[tidx(r.ix + i as i64, r.iy + j as i64)] = *c;
+            let k = lv.idx(r.ix + i as i64, r.iy + j as i64);
+            lv.cells[k] = *c;
         }
     }
 }
 
-/// Hill-shaded colour picture of one level (for development and tests): returns RGB bytes, N x N.
+/// Hill-shaded colour picture of one level (for development and tests): returns RGB bytes, `lv.n` x `lv.n`.
 pub fn level_picture(lv: &Level, sun_az_deg: f64, sun_el_deg: f64) -> Vec<u8> {
     let (sa, ea) = (sun_az_deg * DEG, sun_el_deg * DEG);
     let l = (ea.cos() * sa.sin(), ea.cos() * sa.cos(), ea.sin());
-    let mut out = vec![0u8; N * N * 3];
-    for j in 0..N {
-        for i in 0..N {
-            let (ix, iy) = (lv.ix0 + i as i64, lv.iy0 + (N - 1 - j) as i64);
-            let c = lv.cells[tidx(ix, iy)];
-            let hx = (lv.cells[tidx(ix + 1, iy)].h - lv.cells[tidx(ix - 1, iy)].h) as f64 / (2.0 * lv.cell);
-            let hy = (lv.cells[tidx(ix, iy + 1)].h - lv.cells[tidx(ix, iy - 1)].h) as f64 / (2.0 * lv.cell);
+    let size = lv.n;
+    let mut out = vec![0u8; size * size * 3];
+    for j in 0..size {
+        for i in 0..size {
+            let (ix, iy) = (lv.ix0 + i as i64, lv.iy0 + (size - 1 - j) as i64);
+            let c = lv.cells[lv.idx(ix, iy)];
+            let hx = (lv.cells[lv.idx(ix + 1, iy)].h - lv.cells[lv.idx(ix - 1, iy)].h) as f64 / (2.0 * lv.cell);
+            let hy = (lv.cells[lv.idx(ix, iy + 1)].h - lv.cells[lv.idx(ix, iy - 1)].h) as f64 / (2.0 * lv.cell);
             let n = 1.0 / (hx * hx + hy * hy + 1.0).sqrt();
             let lit = ((-hx * l.0 - hy * l.1 + l.2) * n).max(0.0);
             let shade = 0.12 + 0.88 * lit;
             for ch in 0..3 {
                 let v = (dec_albedo(c.rgb[ch]) as f64 * 2.4 * shade).clamp(0.0, 1.0).powf(1.0 / 2.2);
-                out[(j * N + i) * 3 + ch] = (v * 255.0) as u8;
+                out[(j * size + i) * 3 + ch] = (v * 255.0) as u8;
             }
         }
     }
@@ -900,13 +941,15 @@ impl Terrain {
         let levels: Vec<Level> = (0..LEVELS)
             .map(|k| {
                 let cell = CELL0 * 2f64.powi(k as i32);
-                let (ix0, iy0) = (origin_for(0.0, cell), origin_for(0.0, cell));
-                let mut lv = Level::empty(cell);
+                let n = level_n(k);
+                let (ix0, iy0) = (origin_for(0.0, cell, n), origin_for(0.0, cell, n));
+                let mut lv = Level::empty(cell, n);
                 (lv.ix0, lv.iy0) = (ix0, iy0);
-                for j in 0..N as i64 {
-                    for i in 0..N as i64 {
+                for j in 0..n as i64 {
+                    for i in 0..n as i64 {
                         let (x, y) = ((ix0 + i) as f64 * cell + 0.5 * cell, (iy0 + j) as f64 * cell + 0.5 * cell);
-                        lv.cells[tidx(ix0 + i, iy0 + j)] = Cell { h: height(x, y), rgb: [130, 100, 80], ti: 50, ..Cell::default() };
+                        let at = lv.idx(ix0 + i, iy0 + j);
+                        lv.cells[at] = Cell { h: height(x, y), rgb: [130, 100, 80], ti: 50, ..Cell::default() };
                     }
                 }
                 lv
@@ -922,6 +965,60 @@ mod tests {
     use super::*;
     use crate::geo::Geo;
     use std::path::Path;
+
+    #[test]
+    fn the_levels_of_the_distant_ground_serve_the_camera_as_far_as_it_draws_and_stay_inside_their_windows() {
+        // the ground around the rover is on the levels it always was
+        for (d, k) in [(0.0, 0), (20.0, 0), (20.01, 1), (40.0, 1), (5000.0, 8), (10_240.0, 9)] {
+            assert_eq!(Terrain::level_for_distance(d), k, "{} m", d);
+        }
+        // beyond it: cells of 128 m (finer than the 200 m pixels of the elevation model) to 100 km, of 256 m to 230 km, of 512 m
+        for (d, k) in [(10_241.0, 10), (60_000.0, 10), (100_000.0, 10), (100_001.0, 11), (230_000.0, 11), (230_001.0, 12), (380_000.0, 12), (5.0e6, 12)] {
+            assert_eq!(Terrain::level_for_distance(d), k, "{} m", d);
+        }
+        for k in 0..LEVELS {
+            let (cell, n) = (CELL0 * 2f64.powi(k as i32), level_n(k));
+            assert!(n.is_power_of_two());
+            // the camera is up to `RECENTRE_CELLS` from the middle of a window, which snaps to 16 cells, and two cells at its
+            // edge are not used (`Level::covers`)
+            let inside = (n as i64 / 2 - RECENTRE_CELLS - 16 - 2) as f64 * cell;
+            assert!(Terrain::level_reach(k) <= inside, "level {}: used to {} m, {} m of it inside its window", k, Terrain::level_reach(k), inside);
+            assert!(k == 0 || Terrain::level_reach(k) > Terrain::level_reach(k - 1));
+            assert_eq!(Terrain::level_for_distance(Terrain::level_reach(k)), k);
+        }
+        // the camera draws no farther than the coarsest level goes, and that level stays inside the coarse windows of the
+        // rasters with the rover as far from their middle as it gets before they follow it (30 km)
+        assert!(crate::game::CAMERA_RANGE_M <= Terrain::level_reach(LEVELS - 1));
+        assert!(Terrain::level_reach(LEVELS - 1) + 30_000.0 < crate::region::FAR_HALF_M);
+        let t = Terrain::from_fn(0.0, 0.0, |_, _| 0.0);
+        for (k, lv) in t.levels.iter().enumerate() {
+            assert_eq!((lv.n, lv.cells.len()), (level_n(k), level_n(k) * level_n(k)), "level {}", k);
+        }
+        assert!(t.levels[LEVELS - 1].covers(0.0, 400_000.0) && !t.levels[9].covers(0.0, 20_000.0));
+    }
+
+    #[test]
+    fn ground_beyond_the_fine_windows_has_the_elevation_model_at_its_own_pixels_where_its_wide_window_is() {
+        let store = Arc::new(CtxStore::new(&std::env::temp_dir()));
+        // waves 2 km long and 300 m high in the elevation: pixels of 800 m (the coarse window, level here) do not hold them
+        let waves = |lon: f64, _: f64| (300.0 * (lon * M_PER_DEG / 2000.0 * std::f64::consts::TAU).sin()) as f32;
+        let model = |r: Region| Generator::new(World::new(10.0, 0.0), r, store.clone(), Chaos::deterministic());
+        let (with, without) = (model(Region::flat_with_wide(10.0, 0.0, 60_000.0, waves)), model(Region::flat(10.0, 0.0, 0.0)));
+        let mut sm = with.sampler();
+        // 100 to 120 km east of the middle of the windows, beyond the fine ones (which reach 60 km here)
+        let (mut seen, mut level) = (0.0f32, 0.0f32);
+        for k in 0..200 {
+            let x = 100_000.0 + 97.0 * k as f64;
+            let (lon, lat) = with.world.to_lonlat(x, 0.0);
+            let h = with.cell(x, 0.0, 512.0, &mut sm).h;
+            assert!((h - waves(lon, lat)).abs() < 15.0, "{} m at {} m east, where the model has {} m", h, x, waves(lon, lat));
+            seen = seen.max(h.abs());
+            level = level.max(without.cell(x, 0.0, 512.0, &mut sm).h.abs());
+        }
+        assert!(seen > 250.0 && level < 1.0, "{} {}", seen, level);
+        // inside the fine windows those serve
+        assert_eq!(with.cell(20_000.0, 0.0, 512.0, &mut sm).h, 0.0);
+    }
 
     #[test]
     fn world_projection_round_trips_and_keeps_distances() {
@@ -1050,19 +1147,21 @@ mod tests {
     #[test]
     fn window_shifts_only_regenerate_new_cells() {
         // moving right and up: a band of new rows plus a band of new columns in the retained rows
-        let r = new_rects(0, 0, 64, 32);
+        let r = new_rects(0, 0, 64, 32, N);
         assert_eq!(r, vec![(64, 512, 512, 32), (512, 32, 64, 480)]);
         let covered: i64 = r.iter().map(|&(_, _, w, h)| (w * h) as i64).sum();
         assert_eq!(covered, (N * N) as i64 - (N as i64 - 64) * (N as i64 - 32));
         // moving left and down
-        let r = new_rects(100, 100, 20, 150);
+        let r = new_rects(100, 100, 20, 150, N);
         let covered: i64 = r.iter().map(|&(_, _, w, h)| (w * h) as i64).sum();
         assert_eq!(covered, (N * N) as i64 - (N as i64 - 80) * (N as i64 - 50));
         // a jump larger than the window rebuilds everything
-        assert_eq!(new_rects(0, 0, 600, 0), vec![(600, 0, N, N)]);
-        assert_eq!(new_rects(5, 5, 5, 5), vec![]);
-        assert_eq!(origin_for(0.0, 1.0), -256);
-        assert_eq!(origin_for(1000.0, 1.0).rem_euclid(16), 0);
+        assert_eq!(new_rects(0, 0, 600, 0, N), vec![(600, 0, N, N)]);
+        assert_eq!(new_rects(5, 5, 5, 5, N), vec![]);
+        assert_eq!(new_rects(0, 0, 600, 0, FAR_N).iter().map(|r| (r.2 * r.3) as i64).sum::<i64>(), 600 * FAR_N as i64, "a larger window holds more of the old one");
+        assert_eq!(origin_for(0.0, 1.0, N), -256);
+        assert_eq!(origin_for(0.0, 1.0, FAR_N), -1024);
+        assert_eq!(origin_for(1000.0, 1.0, N).rem_euclid(16), 0);
     }
 
     fn gale() -> Option<(Arc<Generator>, Geo)> {

@@ -595,3 +595,86 @@ fn without_the_air_the_rover_sees_a_dark_sky_by_day_and_the_orbiters_no_glow_ove
         assert!((ground - ground2).abs() > 1.0, "{:?}: the haze over the ground is gone: {} against {}", n, ground2, ground);
     }
 }
+
+/// The made-up detail of a place is the same whichever ground model draws it: a model read around a place an orbiter looks
+/// at has the frame of the rover's ground (far from it, that of a fixed point of the planet), not one of its own centre.
+#[test]
+fn a_ground_model_read_again_around_another_centre_makes_up_the_same_detail_at_a_place() {
+    use super::vehicles::patch_world;
+    use crate::region::Region;
+    use crate::terrain::{Generator, World};
+    let rover = World::new(137.4417, -4.5895);
+    let same = |a: &World, b: &World| (a.lon0, a.lat0) == (b.lon0, b.lat0);
+    // near the rover's frame every model has it; far from it the frame is that of a fixed place, the same for centres near each other
+    for (lon, lat) in [(137.4417, -4.5895), (140.0, -2.0), (150.0, 10.0), (125.0, -20.0)] {
+        assert!(same(&patch_world(&rover, lon, lat), &rover), "{} {}", lon, lat);
+    }
+    for ((lon, lat), node) in [((10.0, 5.0), (0.0, 0.0)), ((10.03, 4.98), (0.0, 0.0)), ((-100.0, 52.0), (-120.0, 60.0)), ((33.0, 88.0), (0.0, 90.0)), ((-179.0, -20.0), (-180.0, -30.0)), ((179.0, -20.0), (-180.0, -30.0))] {
+        let w = patch_world(&rover, lon, lat);
+        assert!(same(&w, &World::new(node.0, node.1)), "{} {}: {} {}", lon, lat, w.lon0, w.lat0);
+        assert!(dist_bearing(w.lon0, w.lat0, lon, lat).0 < 1_500_000.0, "{} {}", lon, lat);
+    }
+    // two models of one region read around two centres (the review's: 10 E 5 N and 10.03 E 4.98 N), on level ground, at the
+    // extreme randomness: the cells and what a pixel finer than them shows are the same at every place, bit for bit
+    let store = Arc::new(crate::ctx::CtxStore::new(&std::env::temp_dir()));
+    for (level, frame) in [(2.0, rover), (1.0, rover), (2.0, World::new(120.0, 30.0))] {
+        let chaos = Chaos::new(level, 777);
+        let model = |lon: f64, lat: f64| Generator::new(patch_world(&frame, lon, lat), Region::flat(lon, lat, 0.0), store.clone(), chaos);
+        let centres = if same(&frame, &rover) { [(138.0, -4.0), (138.03, -4.02)] } else { [(10.0, 5.0), (10.03, 4.98)] };
+        let (a, b) = (model(centres[0].0, centres[0].1), model(centres[1].0, centres[1].1));
+        let (mut sa, mut sb) = (a.sampler(), b.sampler());
+        let mut differing = 0;
+        for k in 0..400 {
+            let (lon, lat) = (centres[0].0 + 0.01 + 1e-5 * (k % 20) as f64, centres[0].1 - 0.004 + 1e-5 * (k / 20) as f64);
+            let ((xa, ya), (xb, yb)) = (a.world.to_xy(lon, lat), b.world.to_xy(lon, lat));
+            for (cell, px) in [(8.0, 0.2), (0.2, 0.2), (128.0, 4.0)] {
+                let same_cell = a.cell(xa, ya, cell, &mut sa) == b.cell(xb, yb, cell, &mut sb);
+                let same_detail = a.detail(xa, ya, cell, px, 0.1, &mut sa) == b.detail(xb, yb, cell, px, 0.1, &mut sb);
+                differing += (!same_cell || !same_detail) as usize;
+            }
+        }
+        assert_eq!(differing, 0, "level {}: places where the two models differ", level);
+    }
+    // (a model in a frame of its own centre, as they were made, differs at most places)
+    let chaos = Chaos::new(2.0, 777);
+    let own = |lon: f64, lat: f64| Generator::new(World::new(lon, lat), Region::flat(lon, lat, 0.0), store.clone(), chaos);
+    let (a, b) = (own(10.0, 5.0), own(10.03, 4.98));
+    let (mut sa, mut sb) = (a.sampler(), b.sampler());
+    let differing = (0..400).filter(|k| {
+        let (lon, lat) = (10.01 + 1e-5 * (k % 20) as f64, 4.996 + 1e-5 * (k / 20) as f64);
+        let ((xa, ya), (xb, yb)) = (a.world.to_xy(lon, lat), b.world.to_xy(lon, lat));
+        a.detail(xa, ya, 8.0, 0.2, 0.1, &mut sa) != b.detail(xb, yb, 8.0, 0.2, 0.1, &mut sb)
+    }).count();
+    assert!(differing > 300, "{}", differing);
+}
+
+/// An orbiter that looks closely at a place far from the rover reads a ground model for it in the frame of the rover's ground.
+#[test]
+fn the_ground_model_of_a_place_an_orbiter_looks_at_closely_has_the_frame_of_the_rover_s_ground() {
+    let Some(mut g) = gale_game(morning()) else { return };
+    if !overview_ready(&g) {
+        return;
+    }
+    g.look_through(Node::Lmo);
+    assert!(g.render_camera(&prefs()));
+    let fix = *g.orbiter_fix().expect("where it is");
+    assert!(g.orbit_patch().is_none());
+    // straight down, with pixels of some 20 m: the 200 m windows of the place are read unless the rover's hold it
+    (g.cam.az, g.cam.el, g.cam.fov) = (0.0, -90.0, 2.0);
+    assert!(g.render_camera(&prefs()));
+    if crate::orbview::within_near(&g.terrain.gen, fix.lon, fix.lat) {
+        eprintln!("SKIP: LMO is over the rover's own ground at this moment");
+        return;
+    }
+    assert!(g.reading_patch(), "the windows of the place below are read");
+    let t0 = std::time::Instant::now();
+    while g.orbit_patch().is_none() {
+        assert!(t0.elapsed().as_secs() < 120, "the windows were not read");
+        g.poll_patch();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let patch = g.orbit_patch().unwrap();
+    let want = super::vehicles::patch_world(&g.terrain.gen.world, patch.region.lon, patch.region.lat);
+    assert_eq!((patch.world.lon0, patch.world.lat0), (want.lon0, want.lat0));
+    assert!((patch.region.lon, patch.region.lat) != (patch.world.lon0, patch.world.lat0), "the frame is not that of the windows' own centre");
+}

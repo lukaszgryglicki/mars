@@ -35,6 +35,28 @@ const PATCH_RETRY_S: f64 = 30.0;
 const AUTO_ORBIT_FP_M: f64 = 1.3 * orbview::GEN_FP_M;
 /// The data of an orbiter come in live while the newest sample on Earth is at most this much older than its moment (s).
 pub const LIVE_GAP_S: f64 = 2.0 * SAMPLE_PERIOD + 1.0;
+/// A ground model read around a place far from the rover shares the frame of the rover's ground (`World`, which the
+/// made-up detail is keyed on) within this distance of that frame's origin, where the frame is true to a few per cent.
+const PATCH_FRAME_M: f64 = 1_500_000.0;
+
+/// The frame of the made-up detail of a ground model read around (`lon`, `lat`) in a game whose ground has the frame
+/// `rover`: that frame within `PATCH_FRAME_M` of its origin, so that every ground model of the game makes up the same
+/// detail at a place, wherever its windows are centred and however often they are read again; farther away the frame of
+/// the nearest point of a fixed lattice over the planet (30 degrees apart, 60 in the high latitudes, and the poles).
+pub(super) fn patch_world(rover: &World, lon: f64, lat: f64) -> World {
+    if dist_bearing(rover.lon0, rover.lat0, lon, lat).0 <= PATCH_FRAME_M {
+        return *rover;
+    }
+    let node_lat = (lat / 30.0).round() * 30.0;
+    let step = if node_lat.abs() > 75.0 {
+        360.0
+    } else if node_lat.abs() > 45.0 {
+        60.0
+    } else {
+        30.0
+    };
+    World::new((lon / step).round() * step, node_lat)
+}
 
 /// The windows of the global rasters read in the background around a place an orbiter looks at closely.
 struct PatchJob {
@@ -427,9 +449,10 @@ impl Game {
     /// The 5 m imagery (CTX) of the ground that the rover's picture shows with pixels finer than the global maps give
     /// (`orbview::GEN_FP_M`) is downloaded in the background where it is not here, as for an orbiter's close look: the
     /// tile under the cross first (ahead of the tiles that wait, unless the rover's own tile is missing), then the others
-    /// that the points of a grid over the picture fall on. Only tiles that the game takes in (within
-    /// `ctx::TAKE_IN_RANGE_M` of the rover) are asked for, so a wide view asks for no distant ground and the picture shows
-    /// a tile once it is here; the ones the rover's drive asked for already are not asked for again (`ask_tile`).
+    /// that the points of a grid over the picture fall on, however far from the rover that ground is (a distant mountain
+    /// seen from the top of the mast). The game takes such a tile in when it is here (`view_tiles`,
+    /// `ctx::GameTiles::take_in_also`), so the picture shows it without the rover driving closer; the ones the rover's
+    /// drive asked for already are not asked for again (`ask_tile`).
     pub(super) fn want_view_imagery(&mut self) {
         let (Some(img), Some(shot)) = (self.picture.as_ref(), self.sky_shot.as_ref()) else { return };
         let Eye::Rover { lon, lat, .. } = shot.eye else { return };
@@ -452,8 +475,14 @@ impl Game {
         for (k, (i, j)) in points.enumerate() {
             let Some(((plon, plat), fp)) = ground(i, j) else { continue };
             match TileId::containing(plon, plat) {
-                Some(t) if fp <= orbview::GEN_FP_M && t.distance_m(lon, lat) <= crate::ctx::TAKE_IN_RANGE_M && !tiles.iter().any(|v| v.0 == t) => tiles.push((t, k == 0)),
+                Some(t) if fp <= orbview::GEN_FP_M && !tiles.iter().any(|v| v.0 == t) => tiles.push((t, k == 0)),
                 _ => {}
+            }
+        }
+        let have = self.tiles.view();
+        for (t, _) in &tiles {
+            if !have.contains(*t) && !self.view_tiles.contains(t) {
+                self.view_tiles.push(*t);
             }
         }
         let ctx = self.assets.geo.ctx.clone();
@@ -505,10 +534,12 @@ impl Game {
         self.orbit.job = None;
         match result {
             Some(Ok(r)) => {
-                // the ground model of the place (the rover's, with every tile of 5 m imagery that is here or comes)
+                // the ground model of the place (the rover's, with every tile of 5 m imagery that is here or comes), in the
+                // frame that gives the place the same made-up detail whenever it is read (`patch_world`)
                 let ctx = self.assets.geo.ctx.clone();
                 let tiles = ctx.view();
-                self.orbit.patch = Some(Arc::new(Generator::with_tiles(World::new(r.lon, r.lat), r, ctx, tiles, self.sim.chaos)));
+                let world = patch_world(&self.terrain.gen.world, r.lon, r.lat);
+                self.orbit.patch = Some(Arc::new(Generator::with_tiles(world, r, ctx, tiles, self.sim.chaos)));
                 self.dirty = true;
             }
             _ => self.orbit.patch_retry_at = self.real_t + PATCH_RETRY_S,
@@ -518,6 +549,12 @@ impl Game {
     /// Whether windows of the global rasters are being read for a close look of an orbiter.
     pub fn reading_patch(&self) -> bool {
         self.orbit.job.is_some()
+    }
+
+    /// The ground model read around the place an orbiter looked at closely, for the tests.
+    #[cfg(test)]
+    pub(super) fn orbit_patch(&self) -> Option<Arc<Generator>> {
+        self.orbit.patch.clone()
     }
 
     /// Where a place on the ground is in the orbiter's picture (on a screen rectangle of `w` x `h`) and how far it is (km).

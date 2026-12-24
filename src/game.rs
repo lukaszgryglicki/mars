@@ -64,7 +64,7 @@ const ORBIT_SURROUNDINGS_S: f64 = 0.5;
 /// Seconds in which the auto camera brings a picture that a hand turned about its line of sight upright again.
 const AUTO_ROLL_S: f64 = 3.0;
 /// How far the rover's camera draws the ground (m); the map draws the cone of its view this far, or to the edge of the map.
-pub const CAMERA_RANGE_M: f64 = 80_000.0;
+pub const CAMERA_RANGE_M: f64 = 380_000.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -417,6 +417,9 @@ pub struct Game {
     rebase_retry_at: f64,
     prefetch: HashMap<TileId, f64>,
     prefetch_at: f64,
+    /// The tiles of the 5 m imagery that the game has not taken in and whose ground the rover's camera showed with pixels
+    /// finer than the global maps: they are taken in when they are here, however far away (`want_view_imagery`).
+    view_tiles: Vec<TileId>,
     /// When the chunks of the 5 m imagery that failed to decode are tried again (`CtxStore::retry_failed`), and how many
     /// were readable after all when the ground was last asked to be built for them.
     ctx_retry_at: f64,
@@ -497,6 +500,7 @@ impl Game {
             rebase_retry_at: 0.0,
             prefetch: HashMap::new(),
             prefetch_at: -100.0,
+            view_tiles: Vec::new(),
             ctx_retry_at: crate::ctx::RETRY_DECODE.as_secs_f64(),
             ctx_recoveries,
             refresh_terrain: false,
@@ -890,7 +894,9 @@ impl Game {
         // the place the ground is going to be put in use at: the rover drives on while it is built
         let (alon, alat) = destination(p.lon, p.lat, p.heading as f64, p.speed as f64 * self.build_secs);
         let before = self.tiles.view();
-        let arrived = self.tiles.take_in(alon, alat);
+        let arrived = self.tiles.take_in_also(alon, alat, &self.view_tiles);
+        let have = self.tiles.view();
+        self.view_tiles.retain(|t| !have.contains(*t));
         // an arrival forgotten far behind the rover is forgotten by its ground too, while the rover is away: the tile
         // counts in full there when the rover comes back
         if !Arc::ptr_eq(&before, &self.tiles.view()) {

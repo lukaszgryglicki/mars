@@ -304,7 +304,7 @@ impl TView<'_> {
         let mut k = Terrain::level_for_distance(d);
         let mut t = 0.0f32;
         if k + 1 < LEVELS {
-            let b = USE_CELLS * CELL0 * (1u64 << k) as f64;
+            let b = Terrain::level_reach(k);
             let u = ((d - 0.8 * b) / (0.2 * b)).clamp(0.0, 1.0);
             t = (u * u * (3.0 - 2.0 * u)) as f32;
         }
@@ -647,8 +647,9 @@ impl March<'_> {
             prev = Some((d, el, h));
             let (k, _) = self.tv.pick(x, y, d);
             d += (0.6 * self.tv.lv[k].cell).max(0.002 * d);
+            // nothing farther rises into the rows that are left: the highest ground there is, sunk as the planet curves
             let el_top = g.e_hi - r_top as f64 * g.da;
-            if (self.ceiling - eye).atan2(d) < el_top {
+            if (self.ceiling - eye - sag(d)).atan2(d) < el_top {
                 break;
             }
         }
@@ -1762,10 +1763,10 @@ pub(crate) mod tests {
                 let lv = &terrain.levels[level];
                 let mut sm = gen.sampler();
                 let mut cells = lv.cells.clone();
-                for j in 0..N {
-                    for i in 0..N {
+                for j in 0..lv.n {
+                    for i in 0..lv.n {
                         let (ix, iy) = (lv.ix0 + i as i64, lv.iy0 + j as i64);
-                        let k = (iy.rem_euclid(N as i64) as usize) * N + ix.rem_euclid(N as i64) as usize;
+                        let k = lv.idx(ix, iy);
                         let mut c = gen.cell((ix as f64 + 0.5) * lv.cell, (iy as f64 + 0.5) * lv.cell, lv.cell, &mut sm);
                         c.h = 0.0;
                         cells[k] = c;
@@ -2084,6 +2085,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_mountain_far_beyond_the_horizon_is_drawn_and_distant_ground_keeps_the_detail_of_the_elevation_model() {
+        let shoot = |world: &Lookout, pitch: f64, fov: f64, range: f64| {
+            let scene = Scene { terrain: &world.terrain, sky: &world.sky, stars: None, milky: None, objects: &[], env: &world.env, thermal: &world.thermal, cloud_shift: (0.0, 0.0), crafts: vec![], bodies: None };
+            let cam = Camera { x: 0.0, y: 0.0, z: world.terrain.height(0.0, 0.0) as f64 + 150.0, yaw: 0.0, pitch: pitch * DEG, fov: fov * DEG };
+            render(&scene, &cam, &Settings { w: 640, h: 336, mode: CamMode::Elevation3d, gain: 1.0, frame: 1, speckle: 1.0, max_range: range, two_exposures: false })
+        };
+        let reach = crate::game::CAMERA_RANGE_M;
+        assert!(reach >= 300_000.0);
+        // a ridge across the north, 200 km away and 9 km high: the round planet has sunk it by 5.9 km there, and the top of the
+        // mast sees the rest of it over the horizon
+        let far = Lookout::new(|_, y| (9000.0 * (-((y - 200_000.0) / 20_000.0).powi(2)).exp()) as f32);
+        let pitch = look_at(9000.0, 150.0, 200_000.0);
+        let img = shoot(&far, pitch, 1.0, reach);
+        let middle: Vec<f32> = (0..img.h).map(|y| img.depth[y * img.w + 320]).collect();
+        assert!(middle[..100].iter().all(|d| d.is_infinite()), "the sky over the ridge");
+        assert!(middle[230..].iter().all(|d| (150_000.0..215_000.0).contains(d)), "the face of the ridge, some 190 km away: {:?}", &middle[230..236]);
+        // (a camera that reaches 80 km has nothing but the sky there)
+        assert!(shoot(&far, pitch, 1.0, 80_000.0).depth.iter().all(|d| d.is_infinite()));
+        // a ridge 60 km away with a notch 300 m wide and 40 m deep through its crest: the cells of 128 m that the ground is
+        // drawn from that far away hold it (cells of 512 m lose it), and the skyline dips some 40 pixels in it
+        let notched = Lookout::new(|x, y| ((2000.0 - if x.abs() < 150.0 { 40.0 } else { 0.0 }) * (-((y - 60_000.0) / 6_000.0).powi(2)).exp()) as f32);
+        assert_eq!(Terrain::level_for_distance(60_000.0), FAR_LEVEL);
+        let img = shoot(&notched, look_at(2000.0, 150.0, 60_000.0), 0.6, reach);
+        let skyline = |x: usize| (0..img.h).position(|y| img.depth[y * img.w + x].is_finite()).expect("the ridge is in the picture") as i64;
+        let (inside, beside) = (skyline(320), (skyline(65) + skyline(575)) / 2);
+        assert!(inside - beside >= 30, "the crest is at row {} in the notch and at row {} beside it", inside, beside);
+    }
+
+    #[test]
     fn without_the_air_the_fog_and_the_dust_leave_the_ground_as_clear_as_on_a_clear_day_and_the_sky_black() {
         let mut clear_day = Lookout::new(|_, y| (y * 0.02).sin() as f32 * 4.0);
         let mut foggy = Lookout::new(|_, y| (y * 0.02).sin() as f32 * 4.0);
@@ -2239,9 +2269,10 @@ pub(crate) mod tests {
     /// the east (`along_x`) or the north.
     fn striped(world: &mut Lookout, width: f64, along_x: bool) {
         for lv in &mut world.terrain.levels {
+            let n = lv.n;
             for (k, c) in lv.cells.iter_mut().enumerate() {
-                let (i, j) = ((k % N) as i64, (k / N) as i64);
-                let (ix, iy) = (lv.ix0 + (i - lv.ix0).rem_euclid(N as i64), lv.iy0 + (j - lv.iy0).rem_euclid(N as i64));
+                let (i, j) = ((k % n) as i64, (k / n) as i64);
+                let (ix, iy) = (lv.ix0 + (i - lv.ix0).rem_euclid(n as i64), lv.iy0 + (j - lv.iy0).rem_euclid(n as i64));
                 let at = if along_x { ix } else { iy } as f64 * lv.cell + 0.5 * lv.cell;
                 c.rgb = if (at / width).floor().rem_euclid(2.0) == 0.0 { [200; 3] } else { [40; 3] };
             }

@@ -1174,8 +1174,9 @@ pub const FRESH_FULL_M: f64 = 150.0;
 /// Farther from the rover than this the arrival of a tile is forgotten: the ground there has long taken it in.
 const FRESH_FORGET_M: f64 = 2_000.0;
 /// A tile that is ready is taken in by the running game when the rover is within this distance of it; one that is
-/// farther away cannot change the ground the rover sees or drives on, and waits until the rover is near (a tile that
-/// something else finished, such as a download of presets running beside the game, is no reason to build the ground again).
+/// farther away waits until the rover is near or its camera shows ground of it with pixels that need it
+/// (`GameTiles::take_in_also`): a tile that something else finished, such as a download of presets running beside the
+/// game, is no reason to build the ground again.
 pub const TAKE_IN_RANGE_M: f64 = 30_000.0;
 
 /// A tile that the running game took in after it began, and where the rover was then.
@@ -1285,9 +1286,15 @@ impl GameTiles {
     /// ground built from now on is made from. Returns those tiles (the ones within `TAKE_IN_RANGE_M` of the rover; the
     /// others wait); the arrival of a tile far behind the rover is forgotten (see `FRESH_FORGET_M`).
     pub fn take_in(&self, lon: f64, lat: f64) -> Vec<TileId> {
+        self.take_in_also(lon, lat, &[])
+    }
+
+    /// `take_in`, which also takes in the tiles of `shown` that are ready, however far from the rover they are: the ones
+    /// whose ground the rover's camera shows with pixels finer than the global maps (a distant mountain, zoomed in on).
+    pub fn take_in_also(&self, lon: f64, lat: f64, shown: &[TileId]) -> Vec<TileId> {
         let ready = self.store.ready_tiles();
         let mut v = self.view.lock().unwrap_or_else(|e| e.into_inner());
-        let new: Vec<TileId> = ready.into_iter().filter(|t| !v.tiles.contains(t) && t.distance_m(lon, lat) <= TAKE_IN_RANGE_M).collect();
+        let new: Vec<TileId> = ready.into_iter().filter(|t| !v.tiles.contains(t) && (t.distance_m(lon, lat) <= TAKE_IN_RANGE_M || shown.contains(t))).collect();
         let near = |f: &Fresh| dist_bearing(f.lon, f.lat, lon, lat).0 < FRESH_FORGET_M;
         if new.is_empty() && v.fresh.iter().all(near) {
             return new;

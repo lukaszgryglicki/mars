@@ -44,8 +44,9 @@ pub fn terrain_map(args: &[String], data: &Path) {
     for k in [0usize, 2, 4, 6, 8, 10, 12] {
         let img = level_picture(&t.levels[k], 315.0, 30.0);
         let path = std::path::PathBuf::from(format!("{}_L{}.png", prefix, k));
-        match write_png(&path, N, N, 3, &img) {
-            Ok(()) => println!("{} (cell {} m, {} m wide)", path.display(), t.levels[k].cell, t.levels[k].cell * N as f64),
+        let n = t.levels[k].n;
+        match write_png(&path, n, n, 3, &img) {
+            Ok(()) => println!("{} (cell {} m, {} m wide)", path.display(), t.levels[k].cell, t.levels[k].cell * n as f64),
             Err(e) => eprintln!("{}: {}", path.display(), e),
         }
     }
@@ -129,7 +130,7 @@ pub fn render_test(args: &[String], data: &Path) {
     let cam = Camera { x: 0.0, y: 0.0, z: ground.h as f64 + 2.0, yaw, pitch, fov };
     let modes: Vec<CamMode> = if which == "all" { CamMode::ALL.to_vec() } else { CamMode::ALL.iter().copied().filter(|m| m.label().to_lowercase().replace(' ', "").starts_with(&which.to_lowercase().replace(' ', ""))).collect() };
     for mode in modes {
-        let set = Settings { w, h, mode, gain: auto_gain(&cond.model, mode), frame: 1, speckle: 1.0, max_range: 80_000.0, two_exposures: false };
+        let set = Settings { w, h, mode, gain: auto_gain(&cond.model, mode), frame: 1, speckle: 1.0, max_range: crate::game::CAMERA_RANGE_M, two_exposures: false };
         let t0 = std::time::Instant::now();
         let img = render(&scene, &cam, &set);
         let dt = t0.elapsed().as_secs_f64();
@@ -138,7 +139,7 @@ pub fn render_test(args: &[String], data: &Path) {
         println!("{} {:.0} ms gain {:.3e}", path.display(), dt * 1000.0, set.gain);
     }
     // a second timing pass: the first one includes thread-pool start-up
-    let set = Settings { w, h, mode: CamMode::Visible, gain: auto_gain(&cond.model, CamMode::Visible), frame: 2, speckle: 1.0, max_range: 80_000.0, two_exposures: false };
+    let set = Settings { w, h, mode: CamMode::Visible, gain: auto_gain(&cond.model, CamMode::Visible), frame: 2, speckle: 1.0, max_range: crate::game::CAMERA_RANGE_M, two_exposures: false };
     let t0 = std::time::Instant::now();
     let _ = render(&scene, &cam, &set);
     println!("visible again: {:.0} ms", t0.elapsed().as_secs_f64() * 1000.0);

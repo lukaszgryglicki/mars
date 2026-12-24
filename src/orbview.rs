@@ -25,7 +25,7 @@ use crate::render::{active_of, analysis_sky, band_of, draw_crafts, hillshade, ir
 use crate::sky::{mix3, tint, Craft, Projector, Rgb, SkyBody, SkyModel, CRAFT_RADIUS_M};
 use crate::stars::{MilkyWay, StarCatalog};
 use crate::ctx::Sampler;
-use crate::terrain::{dec_albedo, Generator, Terrain, LEVELS};
+use crate::terrain::{dec_albedo, Generator, Terrain, FAR_LEVEL};
 use crate::util::*;
 use rayon::prelude::*;
 
@@ -217,8 +217,9 @@ impl<'a> Ground<'a> {
     fn pick(&self, lon: f64, lat: f64, fp_m: f64) -> Src<'a> {
         if fp_m <= 25.0 {
             if let Some(t) = self.terrain {
+                // where its cells are no coarser than the pixels of the elevation model
                 let (x, y) = t.gen.world.to_xy(lon, lat);
-                if t.levels[LEVELS - 1].covers(x, y) {
+                if t.levels[FAR_LEVEL].covers(x, y) {
                     return Src::Terrain(t);
                 }
             }
@@ -377,11 +378,8 @@ pub fn within_near(g: &Generator, lon: f64, lat: f64) -> bool {
     let r = &g.region;
     let dy = (lat - r.lat) * M_PER_DEG;
     let dx = wrap180(lon - r.lon) * M_PER_DEG * (0.5 * (lat + r.lat) * DEG).cos();
-    dx.hypot(dy) < NEAR_FADE_M && r.dem_near.contains(lon, lat)
+    dx.hypot(dy) < r.near_fade().0 && r.dem_near.contains(lon, lat)
 }
-
-/// Where the 200 m window of a ground model begins to fade into its 800 m one (`Generator::cell`).
-const NEAR_FADE_M: f64 = 46_000.0;
 
 /// Where a body-fixed point is: longitude, latitude (degrees) and its distance from the centre of Mars (km).
 fn lonlat(q: V3) -> (f64, f64, f64) {

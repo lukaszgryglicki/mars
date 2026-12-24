@@ -63,13 +63,18 @@ impl Fx {
 
     /// The little world, with a start (UTC) from which the link to Earth stays up for hours at (`lon`, `lat`).
     fn at(name: &str, lon: f64, lat: f64) -> Option<Fx> {
+        // sixteen waves round the planet: the elevation model is the same on both sides of the antimeridian
+        Fx::on(name, lon, lat, &|x, y| (3000.0 + 400.0 * (x as f64 * std::f64::consts::TAU * 16.0 / 1440.0).sin() * (y as f64 * 0.05).cos()) as u16)
+    }
+
+    /// `at` with the elevation model `metres(column, row)`: 1440 x 720 pixels, 180 degrees west at the left, the north at the top.
+    fn on(name: &str, lon: f64, lat: f64, metres: &dyn Fn(usize, usize) -> u16) -> Option<Fx> {
         let spice = tools_and_kernels()?;
         let turn = take_turn();
         let dir = scratch(name);
         std::os::unix::fs::symlink(&spice, dir.join("spice")).unwrap();
-        // sixteen waves round the planet: the elevation model is the same on both sides of the antimeridian
         let (w, h) = (1440usize, 720usize);
-        let metres: Vec<u8> = (0..w * h).flat_map(|i| ((3000.0 + 400.0 * ((i % w) as f64 * std::f64::consts::TAU * 16.0 / w as f64).sin() * ((i / w) as f64 * 0.05).cos()) as u16).to_le_bytes()).collect();
+        let metres: Vec<u8> = (0..w * h).flat_map(|i| metres(i % w, i / w).to_le_bytes()).collect();
         crate::geo::tests::write_global_raster(&dir.join(crate::geo::DEM_FILE), (w, h), 16, 1, &metres);
         Some(Fx::finish(dir, lon, lat, turn))
     }
@@ -1739,8 +1744,7 @@ fn drawn_and_now(g: &Game, lon: f64, lat: f64) -> (crate::terrain::Cell, crate::
     let (x, y) = gen.world.to_xy(lon, lat);
     let lv = g.terrain.levels.iter().find(|lv| lv.covers(x, y)).expect("the picture covers the place");
     let (ix, iy) = ((x / lv.cell).floor() as i64, (y / lv.cell).floor() as i64);
-    let n = crate::terrain::N as i64;
-    let drawn = lv.cells[(iy.rem_euclid(n) * n + ix.rem_euclid(n)) as usize];
+    let drawn = lv.cells[lv.idx(ix, iy)];
     (drawn, gen.cell((ix as f64 + 0.5) * lv.cell, (iy as f64 + 0.5) * lv.cell, lv.cell, &mut gen.sampler()))
 }
 
@@ -1886,7 +1890,7 @@ fn a_rover_that_zooms_onto_distant_ground_without_its_5_m_imagery_downloads_that
 }
 
 #[test]
-fn a_rover_view_asks_only_for_the_tiles_its_pixels_need_and_the_game_can_take_in() {
+fn a_rover_view_asks_for_the_tiles_its_pixels_need_however_far_they_are_and_for_no_others() {
     // 59 km south of the tiles of 4 degrees north, 12 km west of those of 4 degrees east
     let (lon, lat) = (3.8, 3.0);
     let Some(fx) = Fx::at("flow_rover_view_bounds", lon, lat) else { return };
@@ -1903,12 +1907,81 @@ fn a_rover_view_asks_only_for_the_tiles_its_pixels_need_and_the_game_can_take_in
         g.picture = Some(Image { w, h, rgb: vec![0; w * h * 3], depth: vec![d; w * h], mode: g.cam.mode, range: None, body_ranges: Vec::new() });
         g.want_view_imagery();
     };
-    // pixels of some 70 m on the tile to the north: finer than the global maps, but the tile is too far to be taken in
-    look(&mut g, -25.0, 70_000.0, 1024);
-    // pixels of some 200 m on the tile to the east: the global maps give as much
+    // pixels of some 200 m on the tile to the east, and of some 290 m on the one to the north: the global maps give as much
     look(&mut g, 90.0, 30_000.0, 160);
-    assert!(g.prefetch.is_empty(), "{:?}", g.prefetch.keys().collect::<Vec<_>>());
-    // pixels of some 50 m on it: asked for (offline, said so)
+    look(&mut g, -25.0, 70_000.0, 256);
+    assert!(g.prefetch.is_empty() && g.view_tiles.is_empty(), "{:?}", g.prefetch.keys().collect::<Vec<_>>());
+    // pixels of some 50 m on the tile to the east: asked for (offline, said so)
     look(&mut g, 90.0, 30_000.0, 640);
     assert!(g.prefetch.contains_key(&east) && !g.prefetch.contains_key(&north), "{:?}", g.prefetch.keys().collect::<Vec<_>>());
+    // pixels of some 70 m on the tile to the north, farther than the tiles the game takes in by itself: asked for as well
+    assert!(north.distance_m(lon, lat) > crate::ctx::TAKE_IN_RANGE_M);
+    look(&mut g, -25.0, 70_000.0, 1024);
+    assert!(g.prefetch.contains_key(&north), "{:?}", g.prefetch.keys().collect::<Vec<_>>());
+    assert_eq!(g.view_tiles, vec![east, north], "the game takes them in when they are here");
+}
+
+#[test]
+fn a_rover_that_zooms_onto_a_mountain_45_km_away_downloads_its_5_m_imagery_and_its_still_camera_shows_it_when_it_is_here() {
+    // level ground to 3.9 degrees east, then a slope that rises 1600 m a degree for two degrees: from the top of the mast it
+    // stands over the horizon
+    let (lon, lat) = (3.48, 1.0);
+    let ramp = |x: usize, _: usize| (3000.0 + 1600.0 * ((x as f64 + 0.5) * 0.25 - 180.0 - 3.9).clamp(0.0, 2.0)) as u16;
+    let Some(fx) = Fx::on("flow_rover_far_view", lon, lat, &ramp) else { return };
+    let here = TileId::containing(lon, lat).unwrap();
+    fx.have(here, &checker(70, 190, 3));
+    let spec = StartSpec { lon, lat, unix: fx.start, heading_deg: 90.0, max_slope_deg: 45.0, mast_m: 150.0 };
+    let loaded = session::load_blocking(fx.assets.clone(), Request::New { spec, chaos: Chaos::deterministic() }).unwrap();
+    let mut g = Game::new(fx.assets.clone(), loaded);
+    let (tlon, tlat) = destination(lon, lat, 90.0, 45_000.0);
+    let wanted = TileId::containing(tlon, tlat).unwrap();
+    assert_ne!(wanted, here);
+    assert!(wanted.distance_m(lon, lat) > crate::ctx::TAKE_IN_RANGE_M, "the tile is beyond what the game takes in by itself: {:.0} m", wanted.distance_m(lon, lat));
+    let n = fx.serve(wanted, &checker(60, 200, 4));
+    fx.server.set(wanted, Mode::Gate { after: n / 2 });
+    let (tx, ty) = g.terrain.gen.world.to_xy(tlon, tlat);
+    let h_m = g.terrain.height(tx, ty) as f64;
+    g.aim_at(g.target_dir(Target::Ground { lon: tlon, lat: tlat, h_m }).unwrap().0);
+    g.cam.fov = CameraView::FOV_MIN;
+    let prefs = Prefs { quality: 1, radio: 0.0, ..Prefs::default() };
+    assert!(g.render_camera(&prefs));
+    let Ok(Target::Ground { lon: hlon, lat: hlat, .. }) = g.under_cross() else { panic!("the cross is on the ground") };
+    assert_eq!(TileId::containing(hlon, hlat), Some(wanted), "the mountain is in view, not behind a ridge");
+    let far = dist_bearing(lon, lat, hlon, hlat).0;
+    assert!((40_000.0..50_000.0).contains(&far), "{}", far);
+    let say = g.toast_text().unwrap_or("").to_string();
+    assert!(say.contains(&wanted.name()) && say.contains("rover's camera"), "{:?}", say);
+    let job = fx.ctx().job(wanted).expect("the tile in view is asked for");
+    wait_for("the download is on its way", 60, &|| fx.server.gets(wanted) > 0);
+    assert!(g.downloads().iter().any(|(t, _)| *t == wanted), "the system page lists it");
+    let pose = |g: &Game| {
+        let p = g.sim.truth_pose();
+        [p.lon, p.lat, p.alt as f64, p.heading as f64, p.pitch as f64, p.roll as f64]
+    };
+    let first = pose(&g);
+    let before = g.picture.as_ref().unwrap().rgb.clone();
+    for _ in 0..12 {
+        g.update(0.5);
+        assert!(g.render_camera(&prefs));
+    }
+    assert!(!g.terrain.gen.tiles.contains(wanted));
+    assert_eq!(fx.server.gets(wanted), 1, "asked for once");
+    // it arrives: the game takes it in although the rover is far from it, and the camera that stood still shows it
+    fx.server.open(wanted);
+    assert!(
+        play_until(&mut g, 0.5, 180, |g| {
+            assert!(g.render_camera(&prefs));
+            g.terrain.gen.tiles.contains(wanted)
+        }),
+        "the tile arrives and is worked in: {:?}",
+        job.label()
+    );
+    assert!(g.view_tiles.is_empty(), "{:?}", g.view_tiles);
+    assert!(g.render_camera(&prefs));
+    assert_ne!(g.picture.as_ref().unwrap().rgb, before, "the picture shows the new imagery");
+    assert_eq!(pose(&g), first, "the rover stands where it stood");
+    assert_eq!(fx.server.gets(wanted), 1);
+    // and a game saved now and loaded has it too
+    let again = saved_and_loaded(&fx, &g, 3);
+    assert!(again.terrain.gen.tiles.contains(wanted));
 }

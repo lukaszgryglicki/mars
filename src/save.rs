@@ -1595,7 +1595,7 @@ fn read_block(dir: &Path, b: &SegRef) -> Res<Vec<Stamped<[f32; NCH]>>> {
     }
     let n = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
     let raw = zstd::stream::decode_all(&bytes[20..]).map_err(|_| bad())?;
-    if n != SEG || raw.len() != n * SAMPLE_BYTES {
+    if n != SEG || raw.len() != n * SAMPLE_BYTES || hash64(&raw) != b.hash {
         return Err(bad());
     }
     let samples = block_samples(&raw, n)?;
@@ -1844,27 +1844,40 @@ mod tests {
         let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap()).join("mars-scratch/bigsave");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let disk = |slot: u32| std::fs::read_dir(slot_dir(&dir, slot)).unwrap().map(|e| e.unwrap().metadata().unwrap().len()).sum::<u64>();
+        let el = |t0: std::time::Instant| t0.elapsed().as_secs_f64();
         let t0 = std::time::Instant::now();
-        let st = sim.state();
-        let t_state = t0.elapsed().as_secs_f64();
+        let snap = snapshot(&sim, 1.0, None, &dir, 3, "big", "big");
+        let t_snap1 = el(t0);
         let t0 = std::time::Instant::now();
-        let bytes = encode(&st);
-        let t_encode = t0.elapsed().as_secs_f64();
+        let first = snap.write().unwrap();
+        let t_write1 = el(t0);
+        let d1 = disk(3);
+        for _ in 0..120 {
+            sim.update(0.5);
+        }
         let t0 = std::time::Instant::now();
-        save_state_of(&st, &dir, 3, "big", "big").unwrap();
-        let t_save = t0.elapsed().as_secs_f64();
+        let snap = snapshot(&sim, 1.0, Some(&first.blocks), &dir, 3, "big", "big");
+        let t_snap2 = el(t0);
         let t0 = std::time::Instant::now();
-        let back = load_slot(&dir, 3).unwrap();
-        let t_load = t0.elapsed().as_secs_f64();
+        let second = snap.write().unwrap();
+        let t_write2 = el(t0);
         let t0 = std::time::Instant::now();
-        let b = Sim::restore(a.clone(), Arc::new(Catalog::builtin()), Arc::new(FnGround::flat(77.0, 20.0, 0.0)), back).unwrap();
-        let t_restore = t0.elapsed().as_secs_f64();
-        eprintln!("MEASURE {} samples ({} per vehicle): state {:.2} s, encode {:.2} s ({:.0} MB), save_state_of {:.2} s, load+decode {:.2} s, restore {:.2} s; restored {} rover samples", total, n, t_state, t_encode, bytes.len() as f64 / 1e6, t_save, t_load, t_restore, b.history.len());
+        let other = snapshot(&sim, 1.0, None, &dir, 4, "big", "big").write().unwrap();
+        let t_other = el(t0);
         let t0 = std::time::Instant::now();
-        let mut c = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
-        std::io::Write::write_all(&mut c, &bytes).unwrap();
-        let z = c.finish().unwrap();
-        eprintln!("MEASURE deflate fast {:.2} s -> {:.0} MB", t0.elapsed().as_secs_f64(), z.len() as f64 / 1e6);
+        let (st, blocks) = load_slot_blocks(&dir, 3).unwrap();
+        let t_load = el(t0);
+        let t0 = std::time::Instant::now();
+        let b = Sim::restore(a.clone(), Arc::new(Catalog::builtin()), Arc::new(FnGround::flat(77.0, 20.0, 0.0)), st).unwrap();
+        let t_restore = el(t0);
+        let plain_len = plain(&sim.state()).len();
+        eprintln!("MEASURE {} samples ({} per vehicle), plain v10 {:.0} MB", total, n, plain_len as f64 / 1e6);
+        eprintln!("MEASURE first save: snapshot {:.3} s, write {:.2} s, {} blocks, wrote {:.0} MB, slot on disk {:.0} MB", t_snap1, t_write1, first.blocks.iter().map(|l| l.len()).sum::<usize>(), first.bytes as f64 / 1e6, d1 as f64 / 1e6);
+        eprintln!("MEASURE second save: snapshot {:.3} s, write {:.2} s, wrote {:.2} MB", t_snap2, t_write2, second.bytes as f64 / 1e6);
+        eprintln!("MEASURE save into another slot (links): {:.2} s, wrote {:.2} MB", t_other, other.bytes as f64 / 1e6);
+        eprintln!("MEASURE load (read+check+decompress) {:.2} s, restore {:.2} s; restored {} rover samples", t_load, t_restore, b.history.len());
+        assert_eq!(blocks, second.blocks);
         assert_eq!(b.history.len(), sim.history.len());
         let _ = std::fs::remove_dir_all(&dir);
     }

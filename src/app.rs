@@ -2612,6 +2612,93 @@ mod tests {
         assert!(autos().iter().any(|s| s.slot > save::AUTO_FIRST && s.game == a.game_name));
     }
 
+    /// No autosave while the game runs unless one is asked for (the AUTOSAVE field of the form, `--autosave`), at least
+    /// every 10 minutes of play; then it is written in the background while the game goes on, and a save that ends the
+    /// game waits for it and writes the moment of the quit.
+    #[test]
+    fn the_autosave_runs_only_when_asked_for_in_the_background_while_the_game_goes_on() {
+        let Some((mut a, dir)) = app() else { return };
+        let tile = crate::ctx::TileId::containing(setup::PRESETS[0].lon, setup::PRESETS[0].lat).unwrap();
+        if !a.assets.geo.ctx.is_ready(tile) {
+            eprintln!("SKIP: the Gale CTX tile is not on this computer");
+            return;
+        }
+        a.assets.geo.ctx.set_offline(true);
+        a.open_setup(Screen::Menu);
+        a.setup.apply_preset(0);
+        a.setup.date.set("2021-03-10 20:42:00");
+        a.setup.level.set("0");
+        assert_eq!(a.setup.autosave.text, "0", "none unless asked for");
+        for (typed, ok) in [("5", false), ("9", false), ("10.5", false), ("x", false), ("10", true), ("90", true), ("0", true)] {
+            a.setup.autosave.set(typed);
+            assert_eq!(a.setup.valid(setup::F_AUTOSAVE), ok, "{}", typed);
+        }
+        a.setup.autosave.set("5");
+        press(&mut a, Enter);
+        assert_eq!(a.screen, Screen::Setup, "a game does not start with an autosave every 5 minutes: {}", a.setup.message);
+        a.setup.autosave.set("0");
+        press(&mut a, Enter);
+        wait_for_game(&mut a, 240.0);
+        assert_eq!(a.screen, Screen::Game, "{:?}", a.job_error);
+        let auto = |a: &App| save::list_slots(dir.path()).into_iter().find(|s| save::is_auto(s.slot) && s.game == a.game_name);
+        let play = |a: &mut App, s: f64| {
+            a.game_mut().unwrap().play_t += s;
+            a.update(0.05);
+        };
+        play(&mut a, 3.0 * 3600.0);
+        assert!(a.autosave_job.is_none() && auto(&a).is_none(), "three hours of play and no autosave");
+        // every ten minutes (as --autosave 10 has it): while another program holds the slot, the autosave waits for it
+        // and the game goes on
+        a.set_autosave_minutes(10);
+        assert_eq!(a.setup.autosave.text, "10", "the form says so");
+        let slot_dir = save::slot_dir(dir.path(), save::auto_slot(dir.path(), &a.game_name));
+        std::fs::create_dir_all(&slot_dir).unwrap();
+        let other = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(slot_dir.join("save.lock")).unwrap();
+        other.lock().unwrap();
+        play(&mut a, 1.0);
+        let taken = clock::format_utc(a.game().unwrap().sim.earth_time());
+        assert!(a.autosave_job.is_some(), "an autosave is on its way");
+        let t0 = std::time::Instant::now();
+        for _ in 0..10 {
+            a.update(0.1);
+        }
+        assert!(t0.elapsed().as_secs_f64() < 5.0 && a.autosave_job.is_some() && auto(&a).is_none(), "the game goes on while it waits: {:?}", t0.elapsed());
+        other.unlock().unwrap();
+        while a.autosave_job.is_some() && t0.elapsed().as_secs_f64() < 30.0 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            a.update(0.0);
+        }
+        let first = auto(&a).expect("the autosave is written");
+        assert_eq!(first.game_time, taken, "the moment it was taken, not the one it was written");
+        assert!(clock::format_utc(a.game().unwrap().sim.earth_time()) > taken, "the game went on meanwhile");
+        // the next one ten minutes of play later, not before
+        play(&mut a, 9.0 * 60.0);
+        assert!(a.autosave_job.is_none());
+        play(&mut a, 61.0);
+        assert!(a.autosave_job.is_some(), "ten minutes of play later");
+        while a.autosave_job.is_some() && t0.elapsed().as_secs_f64() < 60.0 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            a.update(0.0);
+        }
+        // a save that ends the game waits for the autosave on its way (held up by another program for a while) and then
+        // writes the moment of the quit
+        let other = std::fs::OpenOptions::new().read(true).write(true).open(slot_dir.join("save.lock")).unwrap();
+        other.lock().unwrap();
+        play(&mut a, 10.0 * 60.0);
+        assert!(a.autosave_job.is_some());
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            other.unlock().unwrap();
+        });
+        a.update(0.5);
+        let now = clock::format_utc(a.game().unwrap().sim.earth_time());
+        press(&mut a, Escape);
+        press(&mut a, Char('q'));
+        release.join().unwrap();
+        assert!(a.quit && a.autosave_job.is_none(), "{}", a.pause_msg);
+        assert_eq!(auto(&a).map(|s| s.game_time), Some(now));
+    }
+
     /// An app with a game running at Gale, or `None` when the data or the Gale tile is not on this computer.
     fn gale_app(level: &str) -> Option<(App, tempdir::Dir)> {
         gale_app_at(level, "2021-03-10 20:42:00")

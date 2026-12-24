@@ -1595,7 +1595,7 @@ fn read_block(dir: &Path, b: &SegRef) -> Res<Vec<Stamped<[f32; NCH]>>> {
     }
     let n = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
     let raw = zstd::stream::decode_all(&bytes[20..]).map_err(|_| bad())?;
-    if n != SEG || raw.len() != n * SAMPLE_BYTES || hash64(&raw) != b.hash {
+    if n != SEG || raw.len() != n * SAMPLE_BYTES {
         return Err(bad());
     }
     let samples = block_samples(&raw, n)?;
@@ -2434,6 +2434,18 @@ mod tests {
         bytes[mid] ^= 0x10;
         std::fs::remove_file(&path).unwrap();
         std::fs::write(&path, &bytes).unwrap();
+        assert!(load_slot(&dir, 4).unwrap_err().contains("is damaged"));
+        // a block that is whole as a file but holds other samples than its name says (one reading changed before it was
+        // compressed, its first and last times as they were) is damaged too
+        let mut good = bytes.clone();
+        good[mid] ^= 0x10;
+        let mut raw = zstd::stream::decode_all(&good[20..]).unwrap();
+        let mid = raw.len() / 2;
+        raw[mid] ^= 0x10;
+        let mut forged = good[..20].to_vec();
+        forged.extend(zstd::stream::encode_all(&raw[..], 3).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, &forged).unwrap();
         assert!(load_slot(&dir, 4).unwrap_err().contains("is damaged"));
         std::fs::remove_file(&path).unwrap();
         assert!(load_slot(&dir, 4).unwrap_err().contains("cannot read"));

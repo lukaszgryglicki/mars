@@ -718,6 +718,13 @@ mod tests {
         all.extend(layout_of(|c, ui| loading(c, ui, Some(&job), title, 0, 0.0, None)).into_iter().map(|f| format!("loading: {}", f)));
         all.extend(layout_of(|c, ui| loading(c, ui, None, title, 0, 0.0, Some(&"no such file or directory: data/mola/megt90n000eb.img. ".repeat(8)))).into_iter().map(|f| format!("loading error: {}", f)));
         all.extend(layout_of(|c, ui| game_over(c, ui, &"the rover drove into a crater wall far steeper than its wheels can climb. ".repeat(5), 0)));
+        // the new game form, with the longest autosave it takes and a wrong one
+        for autosave in ["1000000", "5"] {
+            let mut s = Setup::new(1.0, 1.6e9, None);
+            s.autosave.set(autosave);
+            s.seed.set("12345678901234567890");
+            all.extend(layout_of(|c, ui| setup(c, ui, &s, None, None)).into_iter().map(|f| format!("setup {}: {}", autosave, f)));
+        }
         assert!(all.is_empty(), "{} faults:\n{}", all.len(), all.join("\n"));
     }
 

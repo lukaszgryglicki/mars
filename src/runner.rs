@@ -48,6 +48,8 @@ pub struct Options {
     pub size: Option<u8>,
     /// Camera picture size, 0 auto, 1 low, 2 medium, 3 high (remembered like the choice in the settings).
     pub quality: Option<u8>,
+    /// Minutes of play between two autosaves in the background (`App::set_autosave_minutes`; none without it).
+    pub autosave: Option<u32>,
 }
 
 /// The modifier keys of an SDL key state.
@@ -219,6 +221,9 @@ fn run(sdl: &sdl2::Sdl, video: &sdl2::VideoSubsystem, app: &mut App, opts: &Opti
         app.prefs.radio = crate::radio::clamp_level(r);
         let radio = app.prefs.radio;
         app.setup_form().radio.set(&crate::prefs::level_text(radio));
+    }
+    if let Some(m) = opts.autosave {
+        app.set_autosave_minutes(m);
     }
     app.prefs.params_edit = opts.allow_params_edit;
     app.prefs.fullscreen = opts.fullscreen;

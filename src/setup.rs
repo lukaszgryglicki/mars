@@ -1503,7 +1503,7 @@ mod tests {
         for i in 0..FIELDS {
             s.field(i).set(&format!("{}", i + 10));
         }
-        let texts = [&s.lon.text, &s.lat.text, &s.date.text, &s.level.text, &s.radio.text, &s.slope.text, &s.mast.text, &s.seed.text];
+        let texts = [&s.lon.text, &s.lat.text, &s.date.text, &s.level.text, &s.radio.text, &s.slope.text, &s.mast.text, &s.seed.text, &s.autosave.text];
         assert_eq!(texts.len(), FIELDS);
         for (i, t) in texts.iter().enumerate() {
             assert_eq!(**t, format!("{}", i + 10), "field {}", i);

@@ -74,6 +74,9 @@ PLAY OPTIONS
                      1536x806, 1600x840 or 2048x1075; remembered
   --software         no OpenGL: copy the picture to the window
   --no-sound         silent: never open the sound system (no sound card needed)
+  --autosave N       autosave the game every N minutes of play, in the background while it goes on: 0 (none, default) or
+                     10 and more; the new game form starts with it (its AUTOSAVE field). The game is saved when the
+                     program ends either way
   --frames N         leave after N frames        --screenshot FILE   save the last frame as PNG
   --data DIR         data directory (default $MARS_DATA or ./data)
   --saves DIR        saved games and preferences (default $MARS_SAVES or ./saves)
@@ -248,7 +251,7 @@ fn saves(args: &[String]) -> Result<(), String> {
 
 fn play_options(args: &[String]) -> Result<Options, String> {
     let mut valued = COMMON.to_vec();
-    valued.extend(["frames", "screenshot", "size", "resolution"]);
+    valued.extend(["frames", "screenshot", "size", "resolution", "autosave"]);
     let f = Flags::parse(args, &valued, &["new", "fullscreen", "software", "no-sound", "allow-params-edit"])?;
     let (data, saves) = dirs(&f);
     Ok(Options {
@@ -271,6 +274,7 @@ fn play_options(args: &[String]) -> Result<Options, String> {
         no_sound: f.has("no-sound"),
         size: f.get("size").map(parse_size).transpose()?,
         quality: f.get("resolution").map(parse_resolution).transpose()?,
+        autosave: f.get("autosave").map(|t| crate::setup::parse_autosave(t).map_err(|e| format!("--{}", e))).transpose()?,
     })
 }
 
@@ -889,6 +893,20 @@ mod tests {
         assert!(play_options(&args(&["--no-sound=1"])).is_err());
         assert!(screenshot(&args(&["--out", "x.png", "--no-sound"])).is_err());
         assert!(USAGE.contains("--no-sound"));
+    }
+
+    #[test]
+    fn the_autosave_is_none_unless_asked_for_and_then_every_ten_minutes_or_more() {
+        assert_eq!(play_options(&args(&[])).unwrap().autosave, None);
+        for (text, m) in [("0", 0), ("10", 10), (" 45 ", 45), ("100000", 100_000)] {
+            assert_eq!(play_options(&args(&["--autosave", text])).unwrap().autosave, Some(m), "{}", text);
+        }
+        for bad in ["5", "9", "-1", "10.5", "often", ""] {
+            let e = play_options(&args(&["--autosave", bad])).err().unwrap_or_default();
+            assert!(e.contains("--autosave: 0 (none) or a whole number of minutes from 10 on"), "{}: {}", bad, e);
+        }
+        assert!(play_options(&args(&["--autosave"])).is_err());
+        assert!(USAGE.contains("--autosave N"));
     }
 
     #[test]

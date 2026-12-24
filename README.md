@@ -151,7 +151,13 @@ software window is the fallback).
   reached Earth, which is when the pictures showed its moment (a sample held on board while there was no way to Earth gets the
   camera of the moment it comes), so the charts draw how the mast, the zoom and the aim went over time, each vehicle its own;
   the samples from before the game was started have the mast but no camera, and a save keeps them all (saves before version 10
-  have none). Every reading has a line chart (one sample every 10 s, 2 h of pre-history, scrollable). **Log scale:** `L`
+  have none). Every reading has a line chart (one sample every 10 s, 2 h of pre-history, scrollable). **The whole history is
+  kept, however long the game** (months: a save holds every sample of the rover and of both orbiters, and every line of the
+  console): the window is 5 minutes to all of it (keys 1 to 7, + / - or E to type its length), Left / Right / Home move it
+  over the past, and E also types how many days before the newest sample it ends (0: the newest), so any day of a game of
+  fourteen months can be looked at, for the rover and for each orbiter. A long window draws in each pixel column the lowest
+  and the highest reading in it, with a line through their means: fourteen months (3.7 million samples a vehicle) draw in
+  about 20 ms, and at once while the window stays. **Log scale:** `L`
   (or the L LOG button) turns a chart into a logarithmic one, for every reading that is never negative: the light level, which
   falls from tens of thousands of lux at noon to 0.0003 lx under the stars, is a flat line near zero on a linear chart and a smooth
   S on a log one. A line at every power of ten (1, 2, 5 between them over a few decades, every digit over less than two), a
@@ -350,7 +356,8 @@ software window is the fallback).
   gets worse (the SETTINGS page draws them off, very light, light, normal or heavy; radio level 0 draws none, and below
   level 1 much less of them, a quarter at 0.5); wind and dust are heard through the rover's microphone. `,` makes it quieter, `.` louder (a percent a press,
   Shift: 5 %, Ctrl: a tenth of a percent), `/` mutes, and the buttons next to MENU and PAUSE at the top do the same; `--no-sound` never opens the sound system.
-* **Save and load at any time**: 20 slots plus an autosave (every 5 minutes of play and on exit); F9 saves at once, Esc then S / L
+* **Save and load at any time**: 20 slots plus an autosave of every game (on exit, and every N minutes of play in the
+  background when `--autosave N` or the AUTOSAVE field of the new game form asks for it); F9 saves at once, Esc then S / L
   opens the save and load lists, and the SETTINGS page (F8) has Save game and Load game rows (see Saving and loading).
 * **Fine steps and typed values everywhere.** Every key or click that changes a number makes a small step; Shift makes a big step
   (five to ten times more) and Ctrl a tiny one (a fifth to a tenth): the camera turn and zoom (the field of view goes down to 0.01
@@ -436,6 +443,7 @@ make test-tools # the tests of the Python tools (the body-map converter's skip t
 | `--size WxH` | window: 400x300, 512x384, 640x480, 800x600 (the default), 1024x768, 1600x1200 or 2048x1536 (the largest); remembered |
 | `--resolution R` | camera picture: `auto`, `low` 320x168, `medium` 480x252, `high` 640x336, 800x420, 1024x538, 1280x672, 1536x806, 1600x840 or 2048x1075 (the largest); remembered. `auto` grows up to the picture's pixels in the window (at least 640x336) while the frames are quick |
 | `--no-sound` | silent: the sound system is never opened (no sound card needed) |
+| `--autosave N` | autosave every N minutes of play, written in the background while the game goes on: 0 (none, the default) or 10 and more; the AUTOSAVE field of the new game form starts with it and sets it for the rest of the run. The game is saved when the program ends either way |
 | `--frames N --screenshot F.png` | leave after N frames and save the last picture |
 | `--data DIR`, `--saves DIR` | data and save folders (`$MARS_DATA`, `$MARS_SAVES`; default `./data` and `./saves`); `--data` also goes with `prepare-sky`, `prepare-overview`, `ctx-fetch`, `ctx-import`, `convert-data` and `check-data` |
 
@@ -1095,15 +1103,15 @@ once for a game; with `--allow-params-edit` the SETTINGS page (F8) can change th
 | map | click adds a waypoint, drag or arrows pan (a cross marks the middle of a moved map: W adds a waypoint there), wheel or + / - zoom (from the whole planet to 30 m across), E types the scale, right click removes, 1..5 layers, G global, C follow the rover, Backspace undo, Delete clear |
 | commands | Enter send the plan, V send a speed limit, [ and ] change it (E types it), S stop, X cancel the selected command, T reductor on / off (with one waypoint planned it sends the drive too), R recover, ; and ' the height of the camera mast (Shift+E types it), M send it |
 | sensors | Up/Down pick a reading, U change its unit (on the camera FOV: deg min sec / decimal degrees), S metric/imperial/SI, C coordinate style |
-| charts | Up/Down pick a channel, 1..7 window, + / - stretch or shrink it (E types its length), Left/Right scroll (Shift faster, Ctrl slower), Home oldest, End live, U change the unit, L log scale on / off (readings that are never negative) |
+| charts | Up/Down pick a channel, 1..7 window, + / - stretch or shrink it, Left/Right scroll (Shift faster, Ctrl slower), Home oldest, End live, **E types the length of the window (minutes, 0 for all the history) and how far back it ends (days before the newest sample, decimals for hours: 0.5 is 12 hours; 0 is the newest)**, U change the unit, L log scale on / off (readings that are never negative) |
 | objects | Up/Down, G drive next to it, M show on the map, C look at it |
 | settings | Up/Down pick a row, Left/Right, a click or Enter change it (Shift: big steps, Ctrl: tiny ones; E or the TYPE button types a number): unit system, coordinates, old-TV effect, random level, radio level and max slope (all three locked unless the game was started with `--allow-params-edit`), scan lines, camera resolution, volume, sound, window size, full screen, Save game and Load game (Enter opens the slot list), then every display unit |
-| new game | Tab / Up / Down pick a field, F2 random place, F3 random date, F4 best date, F5 / F6 randomness, **F1 / F12 radio level**, F9 / F10 max slope (Shift: big steps, Ctrl: tiny ones), F7 / F8 or PageUp / PageDown the 89 places (the wheel scrolls the list, a click picks), **Shift+F7 / F8 or Shift+PageUp / PageDown the 42 dates** (landing days with their places, dust storms, the strongest solar particle events, closest approaches, solar conjunctions, seasons, polar nights and polar days with a link, and moments of the relay orbiters five minutes before they happen), Enter starts |
+| new game | Tab / Up / Down pick a field (the last, AUTOSAVE, beside the random seed: minutes between two autosaves, 0 for none or 10 and more), F2 random place, F3 random date, F4 best date, F5 / F6 randomness, **F1 / F12 radio level**, F9 / F10 max slope (Shift: big steps, Ctrl: tiny ones), F7 / F8 or PageUp / PageDown the 89 places (the wheel scrolls the list, a click picks), **Shift+F7 / F8 or Shift+PageUp / PageDown the 42 dates** (landing days with their places, dust storms, the strongest solar particle events, closest approaches, solar conjunctions, seasons, polar nights and polar days with a link, and moments of the relay orbiters five minutes before they happen), Enter starts |
 
 ## Saving and loading
 
 A save holds the whole simulation: where the rover is, its heading, health, odometer and RTG level, both clocks, the commands in
-flight and in the queue (the gear and recover commands included), the sensor history behind the charts, the driven track, the message log, the
+flight and in the queue (the gear and recover commands included), the whole sensor history behind the charts (of the rover and of both orbiters, every sample however long the game), the driven track, the whole message log, the
 max slope and the gear (the reductor) of the rover, the radio level, and the seed and randomness level
 (terrain and weather are rebuilt from those). Loading brings back exactly the saved moment; nothing happens to the rover while the
 game is not running. The camera direction, zoom and mode, the map view and the selections on the pages are not saved and start at their
@@ -1116,7 +1124,7 @@ save it first if you want to keep it.
 | Save into a slot you choose | **Esc** (the pause menu; the game pauses), then **S**. Pick a slot with Up/Down, PgUp/PgDn, Home/End or a click, and press **Enter** (button ENTER SAVE HERE); a game already in that slot is replaced. **N** saves into the first free slot, **D** twice deletes the selected slot, **Esc** goes back |
 | Load | **Esc**, then **L** (in the main menu: L LOAD A SAVED GAME, or C CONTINUE for the newest save). The list has the autosave of every game first (`auto` in cyan, the newest at the top), then the slots 1 to 20; it scrolls with Up/Down, PgUp/PgDn and Home/End, opens on the newest save, and under it names the whole game of the selected one. Press **Enter**: a "PREPARING THE ROVER" screen reads the maps, then the game goes on from the saved moment |
 | Save or load from the settings | **F8**, the **Save game** and **Load game** rows: **Enter** (or a click, Space) opens the same slot list as above |
-| Autosave | every game has its own, named after where and when it started and when you started it: `<place>, <moment>, started <YYYY-MM-DD HH:MM:SS.S> UTC`, for example `Gale crater, Curiosity lands, started 2026-12-24 11:25:03.4 UTC` (the place is the name from the list, or the coordinates; the moment is the name from the dates list, or the date). It is written every 5 minutes of play (not while paused, in a blackout, or after the rover is lost) and when the program ends (closing the window, or **Esc**, **Q** SAVE AND QUIT), and never into another game's: start a new game, save and quit, and the first game's autosave is still there. A game loaded from its autosave or from one of its saves in the slots goes on with that same autosave (every save carries the name of its game). The 99 most recent games keep theirs; a hundredth game takes the autosave written the longest ago. The single autosave of older versions (slot 0) is listed and loads, and is never written again. By hand only slots 1 to 20 can be written |
+| Autosave | every game has its own, named after where and when it started and when you started it: `<place>, <moment>, started <YYYY-MM-DD HH:MM:SS.S> UTC`, for example `Gale crater, Curiosity lands, started 2026-12-24 11:25:03.4 UTC` (the place is the name from the list, or the coordinates; the moment is the name from the dates list, or the date). It is written when the program ends (closing the window, or **Esc**, **Q** SAVE AND QUIT) and, when asked for, every N minutes of play: `--autosave N` or the AUTOSAVE field of the new game form, N 10 or more (0, the default, for none; the value stays for the rest of the run, for loaded games too). That one is written in the background while the game goes on (the game is taken in a moment, then compressed and written on another thread; only a failure says something), not while paused, in a blackout, or after the rover is lost; a save that ends the game waits for it first. It never goes into another game's: start a new game, save and quit, and the first game's autosave is still there. A game loaded from its autosave or from one of its saves in the slots goes on with that same autosave (every save carries the name of its game). The 99 most recent games keep theirs; a hundredth game takes the autosave written the longest ago. The single autosave of older versions (slot 0) is listed and loads, and is never written again. By hand only slots 1 to 20 can be written |
 | Quit without saving | **Esc**, then **X** QUIT WITHOUT SAVING, and **X** again to confirm (any other key calls it off): the program ends and writes no autosave; the saves on disk stay as they were |
 | See or delete the saves from the shell | `make saves` (or `marsrover saves`) lists them; `make clean-saves` (`marsrover saves --delete-all`) deletes every saved game, the autosaves and the slots; `saves/prefs.txt`, the preferences, stays. `ARGS="--saves DIR"` for another folder. A single save: **D** twice in the list |
 
@@ -1124,11 +1132,22 @@ A quick test: press F9, let the game run (or turn the camera, or send a command)
 at the moment of the save.
 
 The saves are folders `saves/slotN/`, N from 1 to 20 for the slots and from 101 to 199 for the autosaves of the games (`meta.txt`
-is a readable summary with the name of the game, `state.bin` the checksummed state), and `saves/prefs.txt` keeps
+is a readable summary with the name of the game, `state.bin` the checksummed state, compressed with zstd, `seg-<hash>.bin` the
+blocks of the history), and `saves/prefs.txt` keeps
 the units, picture, sound and window settings, the log scales of the charts and the randomness, radio level and max slope that the New game form
 starts with (the ones of the last game). Saves of an older version
 load as they were made: a game saved before the max slope existed has the default 14 degrees and the normal gear, and one saved before the radio level was
 kept (saves of version 4 and older) leaves the radio level of the run as it is. `--saves DIR` or `MARS_SAVES` choose another folder; `saves/` is not part of the git history.
+
+**Long games.** A game of many months keeps every sample (one every 10 s per vehicle: 3.7 million a vehicle in fourteen
+months, about 650 MB each in memory). What no longer changes, the samples that reached Earth more than a day ago, goes in
+blocks of 65,536 samples (about 7.6 days), each a file `seg-<hash>.bin` named after its content, written once, compressed
+(zstd, column by column, every channel including the gravimeter), and checked when it is read back. A save writes only the
+blocks that are new and the rest of the game into `state.bin`, so the second save of a fourteen-month game writes a few
+megabytes, not gigabytes; a save into another slot links to the blocks a slot holds already instead of copying them; the
+blocks no save of the slot needs any more are removed, and deleting a slot removes its blocks. Loading reads the blocks on
+all the cores. zstd rather than xz: about as small on these numbers, and many times faster to write, which matters for an
+autosave of gigabytes. Saves of version 10 and older (one `state.bin`, not compressed) load as they were.
 
 ## Data
 

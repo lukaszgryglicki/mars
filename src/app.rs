@@ -3009,6 +3009,84 @@ mod tests {
     }
 
     #[test]
+    fn a_chart_of_fourteen_months_is_drawn_whole_in_good_time_and_its_window_goes_back_to_any_moment_typed() {
+        use crate::charts::visible_span;
+        use crate::telemetry::{ch, SAMPLE_PERIOD};
+        let Some((mut a, _dir)) = gale_app("0") else { return };
+        press(&mut a, F(4));
+        // fourteen months of readings before the two hours the game starts with: the temperature of the air is the day of
+        // the history (0, 1, 2, ...)
+        let n = (14.0 * 30.44 * 86400.0 / SAMPLE_PERIOD) as usize;
+        let (first, last) = {
+            let g = a.game_mut().unwrap();
+            let h = &mut g.sim.history;
+            let oldest = h[0].clone();
+            let mut older: Vec<_> = (0..n)
+                .map(|k| {
+                    let mut s = oldest.clone();
+                    s.t = oldest.t - (n - k) as f64 * SAMPLE_PERIOD;
+                    s.known = s.t + 800.0;
+                    s.v[ch::AIR_TEMP] = (k as f64 * SAMPLE_PERIOD / 86400.0).floor() as f32;
+                    s
+                })
+                .collect();
+            older.append(h);
+            *h = older;
+            g.chart.sel = ch::AIR_TEMP;
+            (h[0].t, g.sim.history_visible().last().unwrap().t)
+        };
+        press(&mut a, Char('7'));
+        let timed = |a: &mut App| {
+            let t0 = std::time::Instant::now();
+            a.draw();
+            t0.elapsed().as_secs_f64() * 1000.0
+        };
+        // the first draw goes over every sample, the next ones draw what it gathered
+        let (ms, again) = (timed(&mut a), timed(&mut a));
+        let (w0, w1, ..) = visible_span(a.game().unwrap()).unwrap();
+        eprintln!("the whole history ({} samples, {:.0} days) drawn in {:.0} ms, then in {:.1} ms", a.game().unwrap().sim.history_visible().len(), (last - first) / 86400.0, ms, again);
+        assert!((w0 - first).abs() < 1.0 && (w1 - last).abs() < 1.0, "All shows the whole history: {} {} of {} {}", w0, w1, first, last);
+        assert!(ms < 1500.0 && again < 50.0, "{:.0} ms, then {:.1} ms", ms, again);
+        let readings = |a: &App, w0: f64, w1: f64| crate::charts::samples(a.game().unwrap(), ch::AIR_TEMP, w0, w1).iter().filter(|p| p.1.is_finite()).count();
+        let drawn_n = |a: &App| a.game().unwrap().chart_cache.as_ref().map(|c| c.drawn());
+        assert_eq!(drawn_n(&a), Some(readings(&a, w0, w1)));
+        // the curve: the pixel columns of the plot that have some of it
+        let plot = crate::charts::PLOT;
+        let drawn = |a: &App| (plot.x + 2..plot.right() - 2).filter(|&x| (plot.y + 2..plot.bottom() - 2).any(|y| a.canvas.get(x, y) == pal::GREEN)).count() as f64 / (plot.w - 4) as f64;
+        assert!(drawn(&a) > 0.97, "the whole plot has the curve: {:.2}", drawn(&a));
+        // a day 100 days back, typed: the window ends where it was asked to, and the newest samples do not move it
+        press(&mut a, Char('e'));
+        type_text(&mut a, "1440");
+        press(&mut a, Tab);
+        type_text(&mut a, "100");
+        press(&mut a, Enter);
+        assert_eq!(a.modal, Modal::None, "{:?}", a.entry.as_ref().and_then(|e| e.error.clone()));
+        a.draw();
+        let (w0, w1, ..) = visible_span(a.game().unwrap()).unwrap();
+        assert!((last - 100.0 * 86400.0 - w1).abs() < 1.0 && (w1 - w0 - 86400.0).abs() < 1e-6, "a day ending 100 days back: {} {} (newest {})", w0, w1, last);
+        assert!(a.game().unwrap().toast_text().is_some_and(|t| t.contains("chart window 1d 00h, ending 100d 00h back")), "{:?}", a.game().unwrap().toast_text());
+        assert!(drawn(&a) > 0.97, "that day is drawn across the plot: {:.2}", drawn(&a));
+        let days: Vec<f64> = crate::charts::samples(a.game().unwrap(), ch::AIR_TEMP, w0, w1).iter().map(|p| p.1).collect();
+        let day = ((w1 - first) / 86400.0).floor();
+        assert!(days.iter().all(|d| *d == day || *d == day - 1.0) && days.len() >= 8640, "the readings of those days: {:?}", (days.first(), days.last(), days.len()));
+        assert_eq!(drawn_n(&a), Some(days.len()), "the chart drew that day, not what it drew before");
+        // the dialog shows the window as it is now
+        press(&mut a, Char('e'));
+        let typed: Vec<String> = a.entry.as_ref().unwrap().fields.iter().map(|f| f.text.text.clone()).collect();
+        assert_eq!(typed, ["1440", "100"]);
+        press(&mut a, Escape);
+        // Home goes to the oldest day, typed further back than the history also is the oldest
+        press(&mut a, Char('e'));
+        press(&mut a, Tab);
+        type_text(&mut a, "427");
+        press(&mut a, Enter);
+        a.draw();
+        let (w0, w1, ..) = visible_span(a.game().unwrap()).unwrap();
+        assert!((w0 - first).abs() < 1.0, "the oldest day: {} vs {}", w0, first);
+        assert_eq!(drawn_n(&a), Some(readings(&a, w0, w1)));
+    }
+
+    #[test]
     fn the_log_scale_of_a_chart_is_a_key_and_a_button_kept_for_the_next_run_and_refused_for_signed_readings() {
         use crate::charts::{log_on, log_scale_ok, PLOT};
         use crate::telemetry::{ch, NCH};

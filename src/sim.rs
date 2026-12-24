@@ -66,7 +66,6 @@ const FF_STEP_IDLE_S: f64 = 10.0;
 pub(crate) const FF_LIMIT_S: f64 = 21.0 * 86_400.0;
 /// Live play is simulated in steps of this size, whatever the frame rate.
 const STEP_S: f64 = 0.1;
-const LOG_KEEP: usize = 4000;
 
 /// A value together with the time it happened and the Earth time at which the operator can see it.
 #[derive(Clone, Debug, PartialEq)]
@@ -882,11 +881,6 @@ impl Sim {
         self.log.push(line);
         if sent && self.log_unsent == idx {
             self.log_unsent = idx + 1;
-        }
-        if self.log.len() > LOG_KEEP + 500 {
-            let cut = self.log.len() - LOG_KEEP;
-            self.log.drain(..cut);
-            self.log_unsent = self.log_unsent.saturating_sub(cut);
         }
     }
 

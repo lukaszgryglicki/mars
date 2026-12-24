@@ -1493,6 +1493,115 @@ fn an_orbiter_that_looks_closely_at_a_place_without_its_5_m_imagery_downloads_it
 }
 
 #[test]
+fn an_orbiter_that_looks_closely_across_four_tiles_downloads_each_and_draws_their_5_m_imagery_all_over_its_picture() {
+    use crate::astro::{az_el, enu, surface_radius};
+    let Some(fx) = Fx::new("flow_orbit_four") else { return };
+    // a start (every 5 minutes) at which the ground under LMO is in full daylight: in twilight the glow of the air outshines
+    // the ground and the imagery shows faintly
+    let probe = Prefs { quality: 1, ..Prefs::default() };
+    let (mut g, f) = (0..30)
+        .find_map(|k| {
+            let spec = StartSpec { lon: LON, lat: -4.0, unix: fx.start + 300.0 * k as f64, heading_deg: 0.0, max_slope_deg: 45.0, mast_m: 0.0 };
+            let loaded = session::load_blocking(fx.assets.clone(), Request::New { spec, chaos: Chaos::deterministic() }).expect("the game loads");
+            let mut g = Game::new(fx.assets.clone(), loaded);
+            g.look_through(Node::Lmo);
+            (g.cam.el, g.cam.roll, g.cam.fov) = (-90.0, 0.0, CameraView::ORBIT_FOV);
+            if !g.render_camera(&probe) {
+                return None;
+            }
+            let f = g.orbiter_fix()?.clone();
+            (enu(f.lon, f.lat).u.dot(f.sun) > 0.5 && f.lat.abs() < 60.0).then_some((g, f))
+        })
+        .expect("LMO flies over the day side within two hours and a half");
+    // the largest picture (2048 pixels across), no noise of the radio
+    let prefs = Prefs { quality: 9, radio: 0.0, ..Prefs::default() };
+    let overview = g.overview_map();
+    let ground_m = |lon: f64, lat: f64| overview.as_ref().map_or(0.0, |o| o.elevation(lon, lat) as f64);
+    // the camera turned to a place, zoomed to pixels of `fp_m` there
+    let look_at = |g: &mut Game, lon: f64, lat: f64, fp_m: f64| {
+        let q = enu(lon, lat).u * ((surface_radius(lat) + ground_m(lon, lat)) / 1000.0);
+        let (az, el) = az_el(enu(f.lon, f.lat).local((q - f.pos).unit()));
+        let w = g.resolution(&prefs).0 as f64;
+        (g.cam.az, g.cam.el, g.cam.fov) = (wrap360(az / DEG), el / DEG, fp_m * w / ((q - f.pos).norm() * 1000.0) / DEG);
+        assert!(g.render_camera(&prefs));
+        let (alon, alat, fp) = g.orbit_aim().expect("LMO looks at the ground");
+        assert!((fp / fp_m - 1.0).abs() < 0.2 && dist_bearing(alon, alat, lon, lat).0 < 3000.0, "{:.1} m at {} {} for {} {}", fp, alon, alat, lon, lat);
+    };
+    // the corner of four tiles nearest to the place under LMO
+    let (clon, clat) = ((f.lon / 4.0).round() * 4.0, (f.lat / 4.0).round() * 4.0);
+    let around = |dl: f64, dp: f64| TileId::containing(clon + dl, clat + dp).unwrap();
+    let four = [around(-0.1, -0.1), around(0.1, -0.1), around(-0.1, 0.1), around(0.1, 0.1)];
+    assert!(four.iter().all(|t| ![A, B, C, D].contains(t)), "far from the rover's tiles: {:?}", four);
+    for t in four {
+        fx.serve(t, &checker(60, 200, 8));
+    }
+    // a look of 90 m pixels at the corner: every tile under them is asked for, not only the one in the middle
+    look_at(&mut g, clon, clat, 90.0);
+    for t in four {
+        assert!(fx.ctx().job(t).is_some(), "{} is asked for: {:?}", t.name(), g.downloads());
+    }
+    let middle = TileId::containing(clon, clat).unwrap();
+    let say = g.toast_text().unwrap_or("").to_string();
+    assert!(say.contains(&middle.name()) && say.contains("close look of LMO"), "the line on show is of the tile in the middle: {:?}", say);
+    wait_for("the four tiles are made", 300, &|| four.iter().all(|t| fx.ctx().is_ready(*t)));
+    // the bright and the dark squares of each tile in the picture (a tile of the little world has pixels of some 900 m, its
+    // squares are some 7 km wide: they show in a look of 10 m pixels as the imagery a few pixels wide shows in a real one)
+    let store = fx.ctx();
+    let shown = |g: &Game, lon0: f64, lat0: f64| -> Vec<((f64, usize), (f64, usize))> {
+        let (w, h) = g.resolution(&prefs);
+        let pic = g.picture.as_ref().expect("a picture");
+        assert_eq!((pic.w, pic.h), (w, h));
+        let mut sm = store.sampler();
+        let mut v = vec![((0.0f64, 0usize), (0.0f64, 0usize)); 4];
+        let km_lon = M_PER_DEG / 1000.0 * (lat0 * DEG).cos();
+        for i in -30..=30 {
+            for j in -30..=30 {
+                let (lon, lat) = (lon0 + 0.5 * i as f64 / km_lon, lat0 + 0.5 * j as f64 * 1000.0 / M_PER_DEG);
+                let Some(k) = four.iter().position(|t| TileId::containing(lon, lat) == Some(*t)) else { continue };
+                let Some((x, y, _)) = g.orbit_project(lon, lat, ground_m(lon, lat), w, h) else { continue };
+                let Some(s) = sm.sample(lon, lat, 5.0) else { continue };
+                let p = (y as usize * w + x as usize) * 3;
+                let lum = pic.rgb[p..p + 3].iter().map(|&c| c as f64).sum::<f64>() / 3.0;
+                let into = match s {
+                    s if s <= 70.0 => &mut v[k].1,
+                    s if s >= 190.0 => &mut v[k].0,
+                    _ => continue,
+                };
+                into.0 += lum;
+                into.1 += 1;
+            }
+        }
+        v
+    };
+    let contrast = |what: &str, tiles: &[usize], v: &[((f64, usize), (f64, usize))]| {
+        for &k in tiles {
+            let (b, d) = v[k];
+            assert!(b.1 >= 10 && d.1 >= 10, "{} {}: {} bright and {} dark places in the picture", four[k].name(), what, b.1, d.1);
+            let (mb, md) = (b.0 / b.1 as f64, d.0 / d.1 as f64);
+            eprintln!("{} {}: the bright squares {:.1}, the dark ones {:.1} ({} and {} places)", four[k].name(), what, mb, md, b.1, d.1);
+            assert!(mb > md + 20.0, "{} {}: the 5 m imagery shows (bright {:.1}, dark {:.1})", four[k].name(), what, mb, md);
+        }
+    };
+    // a look of 10 m pixels at the corner, once the ground model of the place is read: the imagery of each tile shows
+    look_at(&mut g, clon, clat, 10.0);
+    let t0 = Instant::now();
+    while g.reading_patch() {
+        assert!(t0.elapsed() < Duration::from_secs(60), "the windows of the place are read");
+        std::thread::sleep(Duration::from_millis(20));
+        g.poll_patch();
+    }
+    assert!(g.render_camera(&prefs));
+    contrast("near the corner, in the ground model", &[0, 1, 2, 3], &shown(&g, clon, clat));
+    // the camera turned to a place 64 km from there: its first picture has no ground model of its own yet (it is read in
+    // the background), and the imagery shows all the same
+    let (plon, plat) = (clon + 1.0, clat + if clat >= 0.0 { 0.4 } else { -0.4 });
+    let k = four.iter().position(|t| TileId::containing(plon, plat) == Some(*t)).unwrap();
+    look_at(&mut g, plon, plat, 10.0);
+    assert!(dist_bearing(plon, plat, clon, clat).0 > 60_000.0 && g.reading_patch(), "a ground model is read for the new place");
+    contrast("64 km away, past the window of the ground model", &[k], &shown(&g, plon, plat));
+}
+
+#[test]
 fn an_arrival_forgotten_while_the_rover_was_away_never_lets_a_later_tile_change_the_ground_under_it_when_it_is_back() {
     let Some(fx) = Fx::new("flow_forgotten") else { return };
     fx.ctx().set_offline(true);

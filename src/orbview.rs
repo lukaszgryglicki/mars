@@ -312,6 +312,21 @@ impl<'a> Ground<'a> {
         (420.0 - 1100.0 * (lum(alb) - 0.1)).clamp(40.0, 700.0)
     }
 
+    /// The brightness detail of the 5 m imagery (CTX) at a pixel finer than `GEN_FP_M` that no ground model holds (past
+    /// the 200 m window of each): its brightness over the pixel against that over 90 m, as the ground models take it
+    /// (`Generator::cell`), for the albedo of the global maps there. None for a coarser pixel, where no tile is here, or
+    /// without a ground model (whose store of the imagery it reads, every tile that is here).
+    fn imagery_detail(&self, lon: f64, lat: f64, fp_m: f64, sm: &mut Option<Sampler<'a>>) -> Option<f32> {
+        if fp_m > GEN_FP_M {
+            return None;
+        }
+        let gen = *self.gens.first()?;
+        let sm = sm.get_or_insert_with(|| gen.ctx.sampler());
+        let v = sm.sample(lon, lat, fp_m.max(0.5))?;
+        let ov = sm.sample(lon, lat, 90.0)?;
+        Some((v / ov.max(8.0)).clamp(0.45, 2.1))
+    }
+
     /// The ground of a pixel finer than `GEN_FP_M` from the first ground model whose 200 m window holds it (None for a
     /// coarser pixel, or a place none of them holds).
     fn close(&self, lon: f64, lat: f64, fp_m: f64, sm: &mut Option<Sampler<'a>>) -> Option<Close> {
@@ -723,7 +738,13 @@ impl<'a> OrbitScene<'a> {
                     (cl.alb, cl.ti)
                 }
                 None => {
-                    let alb0 = self.ground.albedo(src, g.lon, g.lat);
+                    let mut alb0 = self.ground.albedo(src, g.lon, g.lat);
+                    // a close look past the windows of the ground models: the 5 m imagery where its tile is here
+                    if !matches!(src, Src::Terrain(_)) {
+                        if let Some(d) = self.ground.imagery_detail(g.lon, g.lat, g.fp_m, sm) {
+                            alb0 = alb0.map(|a| a * d);
+                        }
+                    }
                     (alb0, Ground::inertia(src, g.lon, g.lat, alb0))
                 }
             };
@@ -875,6 +896,23 @@ pub fn footprint(fix: &Fix, e: &Enu, cam: &OrbitCam, w: usize, h: usize, per_sid
                 let (lon, lat, _) = lonlat(fix.pos + d * tc);
                 (lon, lat, false)
             })
+        })
+        .collect()
+}
+
+/// Where the rays of a grid of `per_side` + 1 by `per_side` + 1 points over the picture of `cam` (`w` x `h`, its border
+/// included) meet the ground of the global map, and the size of a pixel there (m): longitude, latitude, size. The rays
+/// that miss Mars give nothing.
+pub fn ground_grid(fix: &Fix, e: &Enu, cam: &OrbitCam, w: usize, h: usize, per_side: usize, overview: Option<&Overview>) -> Vec<(f64, f64, f64)> {
+    let (w, h, n) = (w.max(1), h.max(1), per_side.max(1));
+    let proj = Projector::new(cam.yaw, cam.pitch, cam.fov, w, h).rolled(cam.roll);
+    let ground = Ground { overview, regions: Vec::new(), terrain: None, gens: Vec::new() };
+    let px_ang = (cam.fov / w as f64).max(1e-9);
+    (0..(n + 1) * (n + 1))
+        .filter_map(|k| {
+            let dl = proj.dir(w as f64 * (k % (n + 1)) as f64 / n as f64, h as f64 * (k / (n + 1)) as f64 / n as f64);
+            let d = (e.e * dl.x + e.n * dl.y + e.u * dl.z).unit();
+            cast(&ground, fix.pos, d, px_ang).hit.map(|g| (g.lon, g.lat, g.fp_m))
         })
         .collect()
 }

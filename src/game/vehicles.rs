@@ -25,6 +25,9 @@ const THERMAL_LS_DEG: f64 = 1.0;
 const THERMAL_TAU: f32 = 0.05;
 /// The windows of the global rasters around where an orbiter looks closely are read when a pixel there is smaller than this (m).
 const PATCH_FP_M: f64 = 2500.0;
+/// The orbiter's picture is cut into this many parts along each side: the places on the ground under their corners tell
+/// which tiles of the 5 m imagery its fine pixels need (`orbview::ground_grid`).
+const CLOSE_GRID: usize = 8;
 /// A window that could not be read is asked for again after this long (real seconds).
 const PATCH_RETRY_S: f64 = 30.0;
 /// The auto camera of an orbiter looks at the ground with pixels no finer than this (m): about what the global maps give
@@ -386,6 +389,7 @@ impl Game {
         let img = orbview::render(&scene, &cam, &set);
         let ms = t0.elapsed().as_secs_f32() * 1000.0;
         let aim = orbview::aim(&os.fix, &os.enu, &cam, w, overview.as_deref());
+        let fine = orbview::ground_grid(&os.fix, &os.enu, &cam, w, h, CLOSE_GRID, overview.as_deref());
         let bodies = os.bodies.clone();
         let eye = Eye::Orbit { pos: os.fix.pos, enu: os.enu };
         self.frame = set.frame;
@@ -397,17 +401,25 @@ impl Game {
         self.orbit.aim = aim;
         self.adapt_resolution(prefs);
         self.want_patch(aim);
-        self.want_close_imagery(aim);
+        self.want_close_imagery(aim, &fine);
         true
     }
 
-    /// The 5 m imagery (CTX) of the place the orbiter looks at closely is downloaded and made in the background when it is
-    /// not here: the best data for a pixel finer than the 200 m windows can give (`orbview::GEN_FP_M`).
-    fn want_close_imagery(&mut self, aim: Option<(f64, f64, f64)>) {
-        let Some((lon, lat, _)) = aim.filter(|a| a.2 <= orbview::GEN_FP_M) else { return };
-        if let Some(t) = TileId::containing(lon, lat) {
-            let why = format!("for the close look of {}", self.vehicle.short());
-            self.ask_tile(t, true, &why);
+    /// The 5 m imagery (CTX) under the pixels of the orbiter's picture finer than the 200 m windows can give
+    /// (`orbview::GEN_FP_M`) is downloaded and made in the background where it is not here: the tile in the middle of the
+    /// picture first, then the others that its fine pixels (`fine`, `orbview::ground_grid`) fall on, one after another.
+    /// The tiles wait for their turn however many there are; quitting drops the ones that wait. The console says what the
+    /// one in the middle is last, so that it is the line on show.
+    fn want_close_imagery(&mut self, aim: Option<(f64, f64, f64)>, fine: &[(f64, f64, f64)]) {
+        let why = format!("for the close look of {}", self.vehicle.short());
+        let middle = aim.filter(|a| a.2 <= orbview::GEN_FP_M).and_then(|a| TileId::containing(a.0, a.1));
+        let lead = middle.and_then(|t| self.ask_tile_unsaid(t, true, &why));
+        let mut more: Vec<TileId> = fine.iter().filter(|p| p.2 <= orbview::GEN_FP_M).filter_map(|p| TileId::containing(p.0, p.1)).filter(|t| Some(*t) != middle).collect();
+        more.sort();
+        more.dedup();
+        let said: Vec<String> = more.into_iter().filter_map(|t| self.ask_tile_unsaid(t, false, &why)).collect();
+        for m in said.iter().chain(&lead) {
+            self.say(m);
         }
     }
 

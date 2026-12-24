@@ -382,6 +382,8 @@ pub struct Game {
     pub cmd_sel: usize,
     pub sens_sel: usize,
     pub chart: ChartState,
+    /// What the chart drew last, kept while its window and samples stay (`charts::ChartCache`).
+    pub(crate) chart_cache: Option<crate::charts::ChartCache>,
     pub map: MapState,
     pub obj_sel: usize,
     pub set_sel: usize,
@@ -466,6 +468,7 @@ impl Game {
             cmd_sel: 0,
             sens_sel: 0,
             chart: ChartState::default(),
+            chart_cache: None,
             map: MapState::default(),
             obj_sel: 0,
             set_sel: 0,
@@ -902,17 +905,24 @@ impl Game {
     /// `PREFETCH_RETRY_S` ago; `first` puts it ahead of the tiles that wait for their turn (the one the rover stands on, the
     /// place an orbiter looks at closely). Offline it says once that nothing is downloaded. `why` ends the message.
     pub(crate) fn ask_tile(&mut self, t: TileId, first: bool, why: &str) {
+        if let Some(m) = self.ask_tile_unsaid(t, first, why) {
+            self.say(&m);
+        }
+    }
+
+    /// `ask_tile` that returns what it has to say rather than saying it.
+    pub(crate) fn ask_tile_unsaid(&mut self, t: TileId, first: bool, why: &str) -> Option<String> {
         let ctx = self.assets.geo.ctx.clone();
         let why = if why.is_empty() { String::new() } else { format!(" {}", why) };
         if ctx.is_ready(t) {
-            return;
+            return None;
         }
         if ctx.is_offline() {
             if !self.prefetch.contains_key(&t) {
                 self.prefetch.insert(t, self.real_t);
-                self.say(&format!("5 m imagery {} is not here and nothing is downloaded (offline): the 232 m map is used", t.name()));
+                return Some(format!("5 m imagery {} is not here and nothing is downloaded (offline): the 232 m map is used", t.name()));
             }
-            return;
+            return None;
         }
         let retry = match self.prefetch.get(&t) {
             None => true,
@@ -921,11 +931,12 @@ impl Game {
         if retry {
             self.prefetch.insert(t, self.real_t);
             let _ = if first { ctx.ensure_first(t) } else { ctx.ensure(t) };
-            self.say(&format!("downloading 5 m imagery {} in the background{}", t.name(), why));
+            return Some(format!("downloading 5 m imagery {} in the background{}", t.name(), why));
         } else if first {
             // asked for earlier, and wanted first now
             ctx.prioritize(t);
         }
+        None
     }
 
     /// Tiles that are fetched in the background, or that could not be, with what is going on.

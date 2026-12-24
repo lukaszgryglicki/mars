@@ -26,6 +26,7 @@ zip = { version = "3", default-features = false, features = ["deflate-flate2"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 rayon = "1"
 fontdue = { version = "0.9.3", default-features = false, features = ["std"] }
+zstd = "0.13"
 
 [profile.dev]
 opt-level = 1

@@ -59,6 +59,12 @@ impl YAxis {
     /// A log axis for the readings, or `None` when none of them is positive.
     pub fn log(values: &[f64]) -> Option<YAxis> {
         let (min, max) = values.iter().copied().filter(|v| *v > 0.0).fold((f64::MAX, 0.0f64), |(a, b), v| (a.min(v), b.max(v)));
+        YAxis::log_of(min, max, values.iter().any(|v| *v <= 0.0))
+    }
+
+    /// A log axis for readings whose smallest and largest positive values are `min` and `max` (`max` 0 when none is
+    /// positive: then `None`), some of which are zero or less when `zero_line`.
+    pub fn log_of(min: f64, max: f64, zero_line: bool) -> Option<YAxis> {
         if max <= 0.0 {
             return None;
         }
@@ -69,7 +75,6 @@ impl YAxis {
         }
         let pad = (hi - lo) * 0.08;
         (lo, hi) = (lo - pad, hi + pad);
-        let zero_line = values.iter().any(|v| *v <= 0.0);
         if zero_line {
             lo -= (hi - lo) * 0.12;
         }
@@ -251,12 +256,132 @@ pub fn history_s(g: &Game) -> f64 {
     }
 }
 
-/// (time, SI value) pairs of a channel inside a time span.
-pub fn samples(g: &Game, ch: usize, t0: f64, t1: f64) -> Vec<(f64, f64)> {
-    let h = g.history();
+/// The samples inside a time span, where they are.
+fn window_of<T>(h: &[crate::sim::Stamped<T>], t0: f64, t1: f64) -> &[crate::sim::Stamped<T>] {
     let a = h.partition_point(|s| s.t < t0);
     let b = h.partition_point(|s| s.t <= t1);
-    h[a..b].iter().map(|s| (s.t, s.v[ch] as f64)).collect()
+    &h[a..b]
+}
+
+/// (time, SI value) pairs of a channel inside a time span.
+pub fn samples(g: &Game, ch: usize, t0: f64, t1: f64) -> Vec<(f64, f64)> {
+    window_of(g.history(), t0, t1).iter().map(|s| (s.t, s.v[ch] as f64)).collect()
+}
+
+/// How long the chart keeps what it drew of a window that has not changed: the camera readings of a sample are filled in when
+/// they reach Earth.
+const CACHE_LIFE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What the chart drew last and what it was drawn from: going over millions of samples takes a good part of a frame, so it
+/// is done again only when the window, the channel, the unit or the samples in it change, and at least every `CACHE_LIFE`.
+pub struct ChartCache {
+    samples: Samples,
+    made: std::time::Instant,
+    /// The largest reading of the window and its smallest positive one, SI.
+    si: (f64, f64),
+    /// The unit, the log scale and the number of pixel columns `agg` was gathered for.
+    drawn: (String, bool, usize),
+    agg: Aggregate,
+}
+
+#[cfg(test)]
+impl ChartCache {
+    /// How many readings the chart drew.
+    pub fn drawn(&self) -> usize {
+        self.agg.n
+    }
+}
+
+/// The samples of a window of a chart: the vehicle, the channel, the span and the samples at its ends.
+#[derive(PartialEq)]
+struct Samples {
+    vehicle: crate::comms::Node,
+    sel: usize,
+    t0: f64,
+    t1: f64,
+    len: usize,
+    first: Option<(f64, f64)>,
+    last: Option<(f64, f64)>,
+}
+
+/// What a chart draws of the readings in its window, gathered in one pass over them: the extremes and the sum of the
+/// readings, the smallest and largest positive ones (for a log scale), the latest, the lowest, highest, sum and count in every
+/// pixel column, and the readings themselves while they are few enough to be drawn one by one. Readings that are not finite
+/// are left out.
+struct Aggregate {
+    n: usize,
+    lo: f64,
+    hi: f64,
+    sum: f64,
+    pos_lo: f64,
+    pos_hi: f64,
+    non_pos: bool,
+    latest: Option<(f64, f64)>,
+    cols: Vec<Option<(f64, f64, f64, u32)>>,
+    few: Vec<(f64, f64)>,
+}
+
+impl Aggregate {
+    /// The readings of a long window are gathered in parts on all the cores, joined in their order.
+    fn of<T: Sync>(win: &[crate::sim::Stamped<T>], value: impl Fn(&crate::sim::Stamped<T>) -> f64 + Sync, columns: usize, col_of: impl Fn(f64) -> usize + Sync, few_max: usize) -> Aggregate {
+        use rayon::prelude::*;
+        const PART: usize = 1 << 16;
+        if win.len() <= PART {
+            return Aggregate::of_part(win, &value, columns, &col_of, few_max);
+        }
+        let parts: Vec<Aggregate> = win.par_chunks(PART).map(|p| Aggregate::of_part(p, &value, columns, &col_of, few_max)).collect();
+        let mut parts = parts.into_iter();
+        let mut a = parts.next().expect("a long window has parts");
+        for b in parts {
+            a.join(b, few_max);
+        }
+        a
+    }
+
+    /// The readings of `b`, all later than those of `a`, added to `a`.
+    fn join(&mut self, b: Aggregate, few_max: usize) {
+        if b.n == 0 {
+            return;
+        }
+        (self.lo, self.hi, self.sum) = (self.lo.min(b.lo), self.hi.max(b.hi), self.sum + b.sum);
+        (self.pos_lo, self.pos_hi, self.non_pos) = (self.pos_lo.min(b.pos_lo), self.pos_hi.max(b.pos_hi), self.non_pos || b.non_pos);
+        self.latest = b.latest;
+        for (c, d) in self.cols.iter_mut().zip(b.cols) {
+            *c = match (*c, d) {
+                (Some((l, h, s, n)), Some((l2, h2, s2, n2))) => Some((l.min(l2), h.max(h2), s + s2, n + n2)),
+                (c, d) => c.or(d),
+            };
+        }
+        self.few.extend(b.few.into_iter().take(few_max.saturating_sub(self.n)));
+        self.n += b.n;
+    }
+
+    fn of_part<T>(win: &[crate::sim::Stamped<T>], value: &impl Fn(&crate::sim::Stamped<T>) -> f64, columns: usize, col_of: &impl Fn(f64) -> usize, few_max: usize) -> Aggregate {
+        let mut a = Aggregate { n: 0, lo: f64::MAX, hi: f64::MIN, sum: 0.0, pos_lo: f64::MAX, pos_hi: 0.0, non_pos: false, latest: None, cols: vec![None; columns], few: Vec::new() };
+        for s in win {
+            let v = value(s);
+            if !v.is_finite() {
+                continue;
+            }
+            a.n += 1;
+            (a.lo, a.hi, a.sum) = (a.lo.min(v), a.hi.max(v), a.sum + v);
+            if v > 0.0 {
+                (a.pos_lo, a.pos_hi) = (a.pos_lo.min(v), a.pos_hi.max(v));
+            } else {
+                a.non_pos = true;
+            }
+            a.latest = Some((s.t, v));
+            let i = col_of(s.t);
+            a.cols[i] = Some(match a.cols[i] {
+                None => (v, v, v, 1),
+                Some((l, h, sum, n)) => (l.min(v), h.max(v), sum + v, n + 1),
+            });
+            if a.n <= few_max {
+                a.few.push((s.t, v));
+            }
+        }
+        a
+    }
 }
 
 pub fn charts(d: &mut Draw, g: &mut Game) {
@@ -287,29 +412,46 @@ pub fn charts(d: &mut Draw, g: &mut Game) {
         return;
     };
     g.chart.back_s = (last - t1).max(0.0);
-    let pts: Vec<(f64, f64)> = samples(g, sel, t0, t1).into_iter().filter(|p| p.1.is_finite()).collect();
+    // the samples in the window are read where they are, twice, and never copied: fourteen months are 3.7 million of them
+    let cached = g.chart_cache.take();
+    let win = window_of(g.history(), t0, t1);
     let want_log = log_on(d.prefs, sel);
-    let (max_abs, min_pos) = pts.iter().fold((0.0f64, f64::MAX), |(m, p), s| (m.max(s.1.abs()), if s.1 > 0.0 { p.min(s.1) } else { p }));
+    let window = Samples { vehicle: g.vehicle, sel, t0, t1, len: win.len(), first: win.first().map(|s| (s.t, s.known)), last: win.last().map(|s| (s.t, s.known)) };
+    let cached = cached.filter(|c| c.samples == window && c.made.elapsed() < CACHE_LIFE);
+    // the largest reading and the smallest positive one choose the unit
+    let (max_abs, min_pos) = match &cached {
+        Some(c) => c.si,
+        None => {
+            use rayon::prelude::*;
+            let fold = |(m, p): (f64, f64), v: f64| (m.max(v.abs()), if v > 0.0 { p.min(v) } else { p });
+            win.par_iter().with_min_len(1 << 16).map(|s| s.v[sel] as f64).filter(|v| v.is_finite()).fold(|| (0.0f64, f64::MAX), fold).reduce(|| (0.0f64, f64::MAX), |a, b| (a.0.max(b.0), a.1.min(b.1)))
+        }
+    };
     let mut axis = def.q.map(|q| d.prefs.units.axis(q, max_abs));
     if let (true, Some(q)) = (want_log && min_pos < f64::MAX, def.q) {
         axis = Some(log_axis_unit(&d.prefs.units, q, max_abs, min_pos));
     }
     let conv = |v: f64| axis.as_ref().map_or(v, |a| a.apply(v));
     let unit = axis.as_ref().map_or(def.unit.to_string(), |a| a.symbol.clone());
-    let vals: Vec<(f64, f64)> = pts.iter().map(|p| (p.0, conv(p.1))).filter(|p| p.1.is_finite()).collect();
+    let span = t1 - t0;
+    let (pw, few_max) = (PLOT.w, (PLOT.w / 2) as usize);
+    let col_of = |t: f64| ((((t - t0) / span) * (pw - 1) as f64).round() as i32).clamp(0, pw - 1) as usize;
+    let drawn = (unit.clone(), want_log, pw as usize);
+    let cache = match cached {
+        Some(c) if c.drawn == drawn => c,
+        c => ChartCache { agg: Aggregate::of(win, |s| conv(s.v[sel] as f64), pw as usize, col_of, few_max), samples: window, drawn, si: (max_abs, min_pos), made: c.map_or_else(std::time::Instant::now, |c| c.made) },
+    };
+    let agg = &cache.agg;
 
     big(c, LIST.right() + 14, CONTENT_Y + 6, def.name, pal::AMBER, 1, Align::Left);
 
-    let (mut lo, mut hi) = vals.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.1), b.max(p.1)));
-    if vals.is_empty() {
-        (lo, hi) = (0.0, 1.0);
-    }
+    let (lo, hi) = if agg.n == 0 { (0.0, 1.0) } else { (agg.lo, agg.hi) };
     let (data_lo, data_hi) = (lo, hi);
     // a log scale that was asked for and has nothing positive to show is a linear one, and says so
-    let log_axis = if want_log { YAxis::log(&vals.iter().map(|p| p.1).collect::<Vec<_>>()) } else { None };
+    let log_axis = if want_log { YAxis::log_of(agg.pos_lo, agg.pos_hi, agg.non_pos) } else { None };
     let yax = log_axis.unwrap_or_else(|| YAxis::linear(lo, hi));
     // the latest reading is never rounder than the grid labels beside it (a reading that changes slowly, like the RTG's)
-    let now_text = vals.last().map_or("-".to_string(), |p| latest_text(axis.as_ref(), p.1, latest_decimals(def.decimals, &yax), &unit));
+    let now_text = agg.latest.map_or("-".to_string(), |p| latest_text(axis.as_ref(), p.1, latest_decimals(def.decimals, &yax), &unit));
     txt_r(c, W as i32 - 8, CONTENT_Y + 10, &format!("latest {}", now_text), pal::TEXT);
     if want_log {
         let (note, colour) = if yax.is_log() { (if yax.has_zero_line() { "LOG SCALE, 0 on the bottom line" } else { "LOG SCALE" }, pal::CYAN) } else { ("LOG SCALE: no positive reading here", pal::AMBER) };
@@ -326,7 +468,6 @@ pub fn charts(d: &mut Draw, g: &mut Game) {
         c.hline(px + 1, y, pw - 2, pal::PANEL2);
         txt_r(c, px - 4, y - 6, &label, pal::DIM);
     }
-    let span = t1 - t0;
     const TSTEPS: [f64; 19] = [10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1800.0, 3600.0, 7200.0, 10_800.0, 21_600.0, 43_200.0, 86_400.0, 172_800.0, 604_800.0, 1_209_600.0, 2_592_000.0, 7_776_000.0];
     let tstep = TSTEPS.iter().copied().find(|s| span / s <= 7.0).unwrap_or(7_776_000.0);
     let first_tick = (t0 / tstep).ceil();
@@ -351,24 +492,15 @@ pub fn charts(d: &mut Draw, g: &mut Game) {
     }
     // the curve: one min-max bar per pixel column, joined by a line through the means
     c.set_clip(px + 1, py + 1, pw - 2, ph - 2);
-    let col_of = |t: f64| (((t - t0) / span) * (pw - 1) as f64).round() as i32;
-    if vals.len() >= 2 && vals.len() as i32 <= pw / 2 {
-        let line: Vec<(i32, i32)> = vals.iter().map(|p| (xmap(p.0), ymap(p.1))).collect();
+    if agg.n >= 2 && agg.n <= few_max {
+        let line: Vec<(i32, i32)> = agg.few.iter().map(|p| (xmap(p.0), ymap(p.1))).collect();
         c.polyline(&line, pal::GREEN);
         for p in &line {
             c.fill_rect(p.0 - 1, p.1 - 1, 3, 3, pal::GREEN);
         }
     } else {
-        let mut cols: Vec<Option<(f64, f64, f64, u32)>> = vec![None; pw as usize];
-        for p in &vals {
-            let i = col_of(p.0).clamp(0, pw - 1) as usize;
-            cols[i] = Some(match cols[i] {
-                None => (p.1, p.1, p.1, 1),
-                Some((a, b, s, n)) => (a.min(p.1), b.max(p.1), s + p.1, n + 1),
-            });
-        }
         let mut prev: Option<(i32, i32)> = None;
-        for (i, col) in cols.iter().enumerate() {
+        for (i, col) in agg.cols.iter().enumerate() {
             if let Some((a, b, s, n)) = col {
                 let x = px + i as i32;
                 c.vline(x, ymap(*b), (ymap(*a) - ymap(*b)).max(0) + 1, pal::GREEN);
@@ -383,11 +515,17 @@ pub fn charts(d: &mut Draw, g: &mut Game) {
     c.reset_clip();
     // cursor
     let (mx, my) = d.ui.mouse;
-    if PLOT.contains(mx, my) && !vals.is_empty() {
-        let tt = t0 + (mx - px) as f64 / (pw - 1) as f64 * span;
-        let i = vals.partition_point(|p| p.0 < tt).min(vals.len() - 1);
-        let j = if i > 0 && (tt - vals[i - 1].0).abs() < (vals[i].0 - tt).abs() { i - 1 } else { i };
-        let (ts, vs) = vals[j];
+    let nearest = |tt: f64| {
+        let i = win.partition_point(|s| s.t < tt);
+        let value = |k: usize| Some((win[k].t, conv(win[k].v[sel] as f64))).filter(|p| p.1.is_finite());
+        let before = (0..i).rev().find_map(value);
+        let after = (i..win.len()).find_map(value);
+        match (before, after) {
+            (Some(b), Some(a)) => Some(if (tt - b.0).abs() < (a.0 - tt).abs() { b } else { a }),
+            (b, a) => b.or(a),
+        }
+    };
+    if let Some((ts, vs)) = PLOT.contains(mx, my).then(|| nearest(t0 + (mx - px) as f64 / (pw - 1) as f64 * span)).flatten() {
         let x = xmap(ts);
         c.vline(x, py + 1, ph - 2, pal::AMBER);
         c.disc(x, ymap(vs), 3, pal::AMBER);
@@ -425,10 +563,9 @@ pub fn charts(d: &mut Draw, g: &mut Game) {
     d.ui.button(c, Rect::new(bx + 424, y + 24, 24, 18), "+", Act::Key(Key::Char('+'), Mods::NONE), false);
     d.ui.button(c, Rect::new(bx + 452, y + 24, 68, 18), "E TYPE", Act::Key(Key::Char('e'), Mods::NONE), false);
     // statistics
-    if !vals.is_empty() {
-        let n = vals.len() as f64;
-        let mean = vals.iter().map(|p| p.1).sum::<f64>() / n;
-        let st = format!("min {}  max {}  mean {} {}   {} samples, one every 10 s", yax.fmt(data_lo), yax.fmt(data_hi), yax.fmt(mean), unit, vals.len());
+    if agg.n > 0 {
+        let mean = agg.sum / agg.n as f64;
+        let st = format!("min {}  max {}  mean {} {}   {} samples, one every 10 s", yax.fmt(data_lo), yax.fmt(data_hi), yax.fmt(mean), unit, agg.n);
         txt(c, LIST.right() + 14, y + 50, &st, pal::TEXT);
     }
     let back = (last - t1).max(0.0);
@@ -436,11 +573,12 @@ pub fn charts(d: &mut Draw, g: &mut Game) {
     for (i, line) in KEYS_HELP.iter().enumerate() {
         txt(c, LIST.right() + 14, y + 77 + i as i32 * 13, line, pal::DIM);
     }
+    g.chart_cache = Some(cache);
 }
 
 /// The lines of keys under the chart; the last stays short of the red button that can be on the right of it.
 const KEYS_HELP: [&str; 3] = [
-    "Up/Down: channel   1-7: window   +/-: shorter/longer window   E: type its length",
+    "Up/Down: channel   1-7: window   +/-: shorter/longer   E: type length, days back",
     "Left/Right: scroll   End: live   Home: oldest   Shift: big steps   Ctrl: the finest",
     "U: unit   L: log scale (not for signed readings)",
 ];
@@ -492,6 +630,23 @@ pub fn charts_key(g: &mut Game, prefs: &mut Prefs, k: Key, m: Mods) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_window_gathered_on_all_the_cores_is_what_one_pass_over_it_gathers() {
+        use crate::sim::Stamped;
+        let n = 300_017;
+        // whole numbers, so that sums do not depend on their order; some readings are missing, some negative or zero
+        let win: Vec<Stamped<[f32; 1]>> = (0..n).map(|k| Stamped { t: k as f64 * 10.0, known: 0.0, v: [if k % 97 == 5 { f32::NAN } else { (k % 1013) as f32 - 300.0 }] }).collect();
+        let (t0, t1) = (win[0].t, win[n - 1].t);
+        let col_of = |t: f64| (((t - t0) / (t1 - t0)) * 539.0).round() as usize;
+        let value = |s: &Stamped<[f32; 1]>| s.v[0] as f64 * 2.0;
+        let whole = Aggregate::of(&win, value, 540, col_of, 270);
+        let one = Aggregate::of_part(&win, &value, 540, &col_of, 270);
+        assert_eq!((whole.n, whole.lo, whole.hi, whole.sum, whole.pos_lo, whole.pos_hi, whole.non_pos, whole.latest), (one.n, one.lo, one.hi, one.sum, one.pos_lo, one.pos_hi, one.non_pos, one.latest));
+        assert_eq!(whole.cols, one.cols);
+        assert_eq!(whole.few, one.few);
+        assert_eq!((whole.n, whole.few.len(), whole.latest), ((0..n).filter(|k| k % 97 != 5).count(), 270, Some((t1, ((n - 1) % 1013) as f64 * 2.0 - 600.0))));
+    }
 
     #[test]
     fn tick_steps_are_round_numbers() {

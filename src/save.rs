@@ -1,7 +1,12 @@
 //! Saved games: any number of slots, each a folder `saves/slotN/` with `meta.txt` (readable summary for the slot
-//! list) and `state.bin` (the complete simulation state, checksummed). The world itself is not stored: terrain,
-//! weather and hazards are pure functions of the seed and randomness level, of the anchor of the local frame and of the
-//! 5 m imagery tiles the ground was made from, which are part of the state.
+//! list) and `state.bin` (the complete simulation state, compressed and checksummed). The world itself is not stored:
+//! terrain, weather and hazards are pure functions of the seed and randomness level, of the anchor of the local frame and
+//! of the 5 m imagery tiles the ground was made from, which are part of the state.
+//!
+//! The histories of the sensors are kept whole, however long the game: months of samples, one every 10 s per vehicle.
+//! What of them no longer changes (the samples that reached Earth more than a day before) goes in blocks of `SEG` samples,
+//! each a file of its own in the slot named after its content (`seg-<hash>.bin`), written once: a later save into the
+//! slot writes only the blocks that are new and the samples after them (`snapshot`, `Snapshot::write`).
 
 use crate::chaos::Chaos;
 use crate::comms::{LinkKind, Node};
@@ -19,7 +24,33 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"MARSSAVE";
-const VERSION: u32 = 10;
+const VERSION: u32 = 11;
+
+/// The samples of a history in a block (`SegRef`): about 7.6 days of them, one every 10 s.
+pub const SEG: usize = 1 << 16;
+/// A block holds only samples that reached Earth at least this long before the save: nothing changes them any more (the
+/// camera of a sample is written when it reaches Earth, the time it reaches Earth when it is sent).
+const SETTLED_S: f64 = 86_400.0;
+const SEG_MAGIC: &[u8; 8] = b"MARSSEG1";
+/// The zstd levels of the state, written at every save, and of a block, written once (on all the cores).
+const STATE_LEVEL: i32 = 3;
+const SEG_LEVEL: i32 = 3;
+
+/// A block of `SEG` samples of a history in a file of its own in the slot, named after the hash of its content
+/// (`seg_name`), with the times of its first and last samples.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SegRef {
+    pub hash: u64,
+    pub t0: f64,
+    pub t1: f64,
+}
+
+/// The blocks of each history of a game that a slot holds: the rover's, then each orbiter's in order.
+pub type Blocks = Vec<Vec<SegRef>>;
+
+fn seg_name(hash: u64) -> String {
+    format!("seg-{:016x}.bin", hash)
+}
 /// The manual slots are 1..=MAX_SLOT. Slot 0 is the one autosave of the versions before every game had its own: it is
 /// still listed and loaded, never written.
 pub const MAX_SLOT: u32 = 20;
@@ -136,6 +167,13 @@ pub struct Held {
 
 impl Sim {
     pub fn state(&self) -> SimState {
+        self.state_after(&[])
+    }
+
+    /// The state with the histories cut: `skip[0]` samples of the rover's and `skip[k]` of the k-th orbiter's are left
+    /// out (none of those without a number), the ones a slot holds already in blocks (`snapshot`).
+    pub fn state_after(&self, skip: &[usize]) -> SimState {
+        let after = |h: &[Stamped<[f32; NCH]>], k: usize| h[skip.get(k).copied().unwrap_or(0).min(h.len())..].to_vec();
         let (lon, lat) = self.ground.to_lonlat(self.rover.x, self.rover.y);
         SimState {
             level: self.chaos.level(),
@@ -158,7 +196,7 @@ impl Sim {
             exec: self.exec.map(|e| (e.cmd, e.wp)),
             speed_limit: self.speed_limit,
             next_cmd_id: self.next_cmd_id,
-            history: self.history.clone(),
+            history: after(&self.history, 0),
             next_sample_t: self.next_sample_t,
             ring: self.ring.iter().copied().collect(),
             last_pose_t: self.last_pose_t,
@@ -185,7 +223,7 @@ impl Sim {
             lag: Some((self.link.delay_s, self.lag_goal)),
             held: Some(Held { frost: self.rover.frost, thaw: self.rover.thaw, crust_cell: self.rover.crust_cell, jet_id: self.jet_id }),
             tiles: self.ground.generator().map(|g| (*g.tiles).clone()),
-            orbiters: Some(self.orbiters.iter().map(|o| OrbiterState { node: o.node, history: o.history.clone(), next_sample_t: o.next_sample_t, link_t: o.link_t, lag: (o.link.delay_s, o.lag_goal) }).collect()),
+            orbiters: Some(self.orbiters.iter().enumerate().map(|(k, o)| OrbiterState { node: o.node, history: after(&o.history, k + 1), next_sample_t: o.next_sample_t, link_t: o.link_t, lag: (o.link.delay_s, o.lag_goal) }).collect()),
             mast: Some((self.mast, self.mast_goal, self.mast_cmd)),
         }
     }
@@ -602,10 +640,58 @@ fn get_pose(r: &mut R) -> Res<RingPt> {
     Ok(RingPt { pose: Pose { t, lon, lat, alt, heading, pitch, roll, speed, link_up }, use_w, health, mast: 0.0 })
 }
 
+/// A save with every sample in it (no blocks).
 pub fn encode(s: &SimState) -> Vec<u8> {
+    encode_with(s, &[])
+}
+
+/// A save of the current version: the magic, the version, the length of the body and the body compressed (zstd), and
+/// the checksum of all that. The body is what version 10 held (`put_body`: the histories are the samples after their
+/// blocks) and then the blocks of each history (`put_blocks`).
+fn encode_with(s: &SimState, blocks: &[Vec<SegRef>]) -> Vec<u8> {
     let mut w = W(Vec::with_capacity(s.history.len() * 160 + s.ring.len() * 60 + 4096));
-    w.0.extend_from_slice(MAGIC);
-    w.u32(VERSION);
+    put_body(&mut w, s);
+    put_blocks(&mut w, blocks);
+    let mut out = Vec::with_capacity(w.0.len() / 3 + 64);
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&VERSION.to_le_bytes());
+    out.extend_from_slice(&(w.0.len() as u64).to_le_bytes());
+    zstd::stream::copy_encode(&w.0[..], &mut out, STATE_LEVEL).expect("compressing into memory cannot fail");
+    let sum = fnv64(&out);
+    out.extend_from_slice(&sum.to_le_bytes());
+    out
+}
+
+/// The blocks of each history (version 11): how many histories, then for each how many blocks and each block's hash and
+/// the times of its first and last samples.
+fn put_blocks(w: &mut W, blocks: &[Vec<SegRef>]) {
+    w.len(blocks.len());
+    for list in blocks {
+        w.len(list.len());
+        for b in list {
+            w.u64(b.hash);
+            w.f64(b.t0);
+            w.f64(b.t1);
+        }
+    }
+}
+
+fn get_blocks(r: &mut R) -> Res<Blocks> {
+    let n = r.len(4)?;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let m = r.len(24)?;
+        let mut list = Vec::with_capacity(m);
+        for _ in 0..m {
+            list.push(SegRef { hash: r.u64()?, t0: r.f64()?, t1: r.f64()? });
+        }
+        out.push(list);
+    }
+    Ok(out)
+}
+
+/// Everything a save of version 10 holds after its version, in the order of the versions that added it.
+fn put_body(w: &mut W, s: &SimState) {
     w.f32(s.level);
     w.u64(s.seed);
     for v in [s.start_e, s.earth, s.lon, s.lat, s.heading, s.speed, s.odometer, s.health, s.struggle, s.power_use_w, s.plan.0, s.plan.1, s.speed_limit, s.next_sample_t, s.last_pose_t, s.scan_t, s.link_t] {
@@ -668,7 +754,7 @@ pub fn encode(s: &SimState) -> Vec<u8> {
             match &e.v {
                 CmdEvent::State(st) => {
                     w.u8(0);
-                    put_state(&mut w, st);
+                    put_state(w, st);
                 }
                 CmdEvent::Reached(n) => {
                     w.u8(1);
@@ -697,7 +783,7 @@ pub fn encode(s: &SimState) -> Vec<u8> {
     }
     w.len(s.ring.len());
     for p in &s.ring {
-        put_pose(&mut w, p);
+        put_pose(w, p);
     }
     w.len(s.track.len());
     for t in &s.track {
@@ -797,12 +883,9 @@ pub fn encode(s: &SimState) -> Vec<u8> {
         }
         None => w.bool(false),
     }
-    put_orbiters(&mut w, &s.orbiters);
-    put_mast(&mut w, s);
-    put_cameras(&mut w, s);
-    let sum = fnv64(&w.0);
-    w.u64(sum);
-    w.0
+    put_orbiters(w, &s.orbiters);
+    put_mast(w, s);
+    put_cameras(w, s);
 }
 
 /// The camera mast (version 9): its height, its goal and its command, the height in every pose, and the horizon mask per 2
@@ -905,13 +988,13 @@ fn get_sample(r: &mut R) -> Res<[f32; NCH]> {
     Ok(v)
 }
 
-/// The gravimeter's reading of every sample of a history, from its position (see `telemetry::gravity_of`): what a save
-/// does not hold. A rover that stands still has many samples at one place; they are worked out once.
+/// The gravimeter's reading of every sample of a history that has none, from its position (see `telemetry::gravity_of`):
+/// a save holds it only in its blocks. A rover that stands still has many samples at one place; they are worked out once.
 fn regravitate(field: &crate::gravity::Field, gauge: crate::gravity::Gauge, history: &mut [Stamped<[f32; NCH]>]) {
     use rayon::prelude::*;
     history.par_chunks_mut(256).for_each(|part| {
         let mut last: Option<([u32; 3], f32)> = None;
-        for s in part.iter_mut() {
+        for s in part.iter_mut().filter(|s| s.v[ch::GRAVITY].is_nan()) {
             let key = [s.v[ch::LON].to_bits(), s.v[ch::LAT].to_bits(), s.v[ch::ALTITUDE].to_bits()];
             let g = match last {
                 Some((k, g)) if k == key => g,
@@ -923,7 +1006,16 @@ fn regravitate(field: &crate::gravity::Field, gauge: crate::gravity::Gauge, hist
     });
 }
 
+/// A save that has all its samples in it (`encode`).
 pub fn decode(bytes: &[u8]) -> Res<SimState> {
+    decode_with(bytes, &|_| Err("damaged save: its samples are in blocks of its slot".to_string())).map(|(s, _)| s)
+}
+
+/// The samples of a block, as `read_block` reads them.
+type BlockReader<'a> = dyn Fn(&SegRef) -> Res<Vec<Stamped<[f32; NCH]>>> + Sync + 'a;
+
+/// A save with the samples of its blocks (read by `block`) before the ones it holds, and its blocks.
+fn decode_with(bytes: &[u8], block: &BlockReader) -> Res<(SimState, Blocks)> {
     if bytes.len() < 28 || &bytes[..8] != MAGIC {
         return Err("not a saved game".to_string());
     }
@@ -931,11 +1023,22 @@ pub fn decode(bytes: &[u8]) -> Res<SimState> {
     if fnv64(body) != u64::from_le_bytes(tail.try_into().unwrap()) {
         return Err("damaged save: checksum mismatch".to_string());
     }
-    let mut r = R { b: body, i: 8 };
-    let version = r.u32()?;
+    let version = u32::from_le_bytes(body[8..12].try_into().unwrap());
     if !(1..=VERSION).contains(&version) {
         return Err(format!("save version {} is not supported", version));
     }
+    // from version 11 on the body is compressed
+    let inflated: Vec<u8>;
+    let mut r = if version >= 11 {
+        let raw = u64::from_le_bytes(body[12..20].try_into().unwrap());
+        inflated = zstd::stream::decode_all(&body[20..]).map_err(|_| "damaged save: it cannot be decompressed".to_string())?;
+        if inflated.len() as u64 != raw {
+            return Err("damaged save: truncated".to_string());
+        }
+        R { b: &inflated, i: 0 }
+    } else {
+        R { b: body, i: 12 }
+    };
     let level = r.f32()?;
     let seed = r.u64()?;
     let mut f = [0.0f64; 17];
@@ -1143,7 +1246,8 @@ pub fn decode(bytes: &[u8]) -> Res<SimState> {
             }
         }
     }
-    Ok(SimState {
+    let blocks = if version >= 11 { get_blocks(&mut r)? } else { Vec::new() };
+    let mut st = SimState {
         level,
         seed,
         start_e: f[0],
@@ -1190,7 +1294,37 @@ pub fn decode(bytes: &[u8]) -> Res<SimState> {
         tiles,
         orbiters,
         mast,
-    })
+    };
+    put_back_blocks(&mut st, &blocks, block)?;
+    Ok((st, blocks))
+}
+
+/// Puts the samples of the blocks of each history (read by `block`, all at once on all the cores) before the samples the
+/// save holds of it, and checks that they follow each other.
+fn put_back_blocks(st: &mut SimState, blocks: &[Vec<SegRef>], block: &BlockReader) -> Res<()> {
+    use rayon::prelude::*;
+    if blocks.iter().all(|b| b.is_empty()) {
+        return Ok(());
+    }
+    if blocks.len() != 1 + st.orbiters.as_ref().map_or(0, |o| o.len()) {
+        return Err("damaged save: the blocks are not those of its histories".to_string());
+    }
+    let all: Vec<&SegRef> = blocks.iter().flatten().collect();
+    let mut read = all.par_iter().map(|b| block(b)).collect::<Res<Vec<_>>>()?.into_iter();
+    let histories = std::iter::once(&mut st.history).chain(st.orbiters.iter_mut().flatten().map(|o| &mut o.history));
+    for (list, h) in blocks.iter().zip(histories) {
+        let mut whole = Vec::with_capacity(list.len() * SEG + h.len());
+        for _ in list {
+            whole.extend(read.next().expect("one read per block"));
+        }
+        whole.append(h);
+        // each block follows the one before it, and the samples after the last follow it
+        if (1..=list.len()).map(|k| k * SEG).any(|i| i < whole.len() && whole[i - 1].t >= whole[i].t) {
+            return Err("damaged save: the blocks of a history are not in order".to_string());
+        }
+        *h = whole;
+    }
+    Ok(())
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -1244,9 +1378,231 @@ pub fn save_slot(sim: &Sim, radio: f32, root: &Path, slot: u32, label: &str) -> 
 /// Saves a game into a slot with the name of the game it belongs to (`game`), which a load gives back (`SlotInfo::game`)
 /// so that the game goes on with its own autosave.
 pub fn save_game(sim: &Sim, radio: f32, root: &Path, slot: u32, label: &str, game: &str) -> Result<(), String> {
-    let mut state = sim.state();
+    snapshot(sim, radio, None, root, slot, label, game).write().map(|_| ())
+}
+
+/// A game taken for a save into a slot (`snapshot`), written by `Snapshot::write` on any thread.
+pub struct Snapshot {
+    state: SimState,
+    /// The blocks of each history that the slot holds already: `state` has the samples after them.
+    have: Blocks,
+    root: PathBuf,
+    slot: u32,
+    label: String,
+    game: String,
+}
+
+/// What a save wrote: the blocks of each history that the slot holds now, and the bytes that went to disk.
+#[derive(Clone, Debug)]
+pub struct Written {
+    pub blocks: Blocks,
+    pub bytes: u64,
+}
+
+/// Takes a game for a save into a slot, on the thread of the game. The blocks of its histories that the slot holds already
+/// (`have`: what the last save into it or the load from it gave, of this very game) are not copied, so that taking even a
+/// game of many months is quick; a block whose file is not in the slot any more, or whose samples are not the game's, is.
+pub fn snapshot(sim: &Sim, radio: f32, have: Option<&Blocks>, root: &Path, slot: u32, label: &str, game: &str) -> Snapshot {
+    let dir = slot_dir(root, slot);
+    let histories = std::iter::once(&sim.history).chain(sim.orbiters.iter().map(|o| &o.history));
+    let have: Blocks = histories
+        .enumerate()
+        .map(|(i, h)| {
+            let list = have.and_then(|b| b.get(i)).map_or(&[][..], |l| &l[..]);
+            let still = |j: usize, b: &SegRef| h.len() >= (j + 1) * SEG && h[j * SEG].t == b.t0 && h[(j + 1) * SEG - 1].t == b.t1 && dir.join(seg_name(b.hash)).is_file();
+            list.iter().enumerate().take_while(|(j, b)| still(*j, b)).map(|(_, b)| *b).collect()
+        })
+        .collect();
+    let skip: Vec<usize> = have.iter().map(|l| l.len() * SEG).collect();
+    let mut state = sim.state_after(&skip);
     state.radio = Some(crate::radio::clamp_level(radio));
-    save_state_of(&state, root, slot, label, game)
+    Snapshot { state, have, root: root.to_path_buf(), slot, label: label.to_string(), game: game.to_string() }
+}
+
+impl Snapshot {
+    /// A state to save whole (its histories have all their samples).
+    #[cfg(test)]
+    fn of_state(state: &SimState, root: &Path, slot: u32, label: &str, game: &str) -> Snapshot {
+        let n = 1 + state.orbiters.as_ref().map_or(0, |o| o.len());
+        Snapshot { state: state.clone(), have: vec![Vec::new(); n], root: root.to_path_buf(), slot, label: label.to_string(), game: game.to_string() }
+    }
+
+    pub fn slot(&self) -> u32 {
+        self.slot
+    }
+
+    /// Writes the save: the blocks of samples that settled since the slot's last save (or a link to the same block in
+    /// another slot), then the state and the summary, then removes the blocks no save of the slot needs any more.
+    pub fn write(self) -> Result<Written, String> {
+        use rayon::prelude::*;
+        let Snapshot { mut state, have, root, slot, label, game } = self;
+        if !is_manual(slot) && !is_auto(slot) {
+            return Err(format!("slot {} does not exist (0..{}, {}..{})", slot, MAX_SLOT, AUTO_FIRST, AUTO_LAST));
+        }
+        let dir = slot_dir(&root, slot);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+        let _lock = SlotLock::take(&dir)?;
+        if let Some(b) = have.iter().flatten().find(|b| !dir.join(seg_name(b.hash)).is_file()) {
+            return Err(format!("a block of the histories ({}) is not in {} any more", seg_name(b.hash), dir.display()));
+        }
+        // the full blocks of settled samples at the start of what was taken of each history
+        let settled = state.earth - SETTLED_S;
+        let histories: Vec<&Vec<Stamped<[f32; NCH]>>> = std::iter::once(&state.history).chain(state.orbiters.iter().flatten().map(|o| &o.history)).collect();
+        if histories.len() != have.len() {
+            return Err("the blocks of the save are not those of its histories".to_string());
+        }
+        let ready = |h: &[Stamped<[f32; NCH]>]| h.chunks_exact(SEG).take_while(|b| b.iter().all(|s| s.known.is_finite() && s.known <= settled)).count();
+        let counts: Vec<usize> = histories.iter().map(|h| ready(h)).collect();
+        let jobs: Vec<(usize, usize)> = counts.iter().enumerate().flat_map(|(i, &n)| (0..n).map(move |j| (i, j))).collect();
+        let made = jobs
+            .par_iter()
+            .map(|&(i, j)| {
+                let b = &histories[i][j * SEG..(j + 1) * SEG];
+                let raw = block_bytes(b);
+                let hash = hash64(&raw);
+                let bytes = write_block(&root, &dir, hash, &raw)?;
+                Ok((SegRef { hash, t0: b[0].t, t1: b[SEG - 1].t }, bytes))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let mut blocks = have;
+        let mut bytes = 0;
+        for (&(i, _), (b, n)) in jobs.iter().zip(made) {
+            blocks[i].push(b);
+            bytes += n;
+        }
+        let state_histories = std::iter::once(&mut state.history).chain(state.orbiters.iter_mut().flatten().map(|o| &mut o.history));
+        for (h, n) in state_histories.zip(&counts) {
+            h.drain(..n * SEG);
+        }
+        let bin = encode_with(&state, &blocks);
+        bytes += bin.len() as u64;
+        replace_files(&dir, &[("state.bin", &bin[..]), ("meta.txt", meta_text(&state, &label, &game).as_bytes())])?;
+        // the blocks of the earlier saves of the slot that this one does not hold (another game's, a branch's)
+        let keep: HashSet<String> = blocks.iter().flatten().map(|b| seg_name(b.hash)).collect();
+        if let Ok(list) = std::fs::read_dir(&dir) {
+            for e in list.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if is_block_name(&name) && !keep.contains(&name) {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+        Ok(Written { blocks, bytes })
+    }
+}
+
+/// Whether a file name is that of a block (`seg_name`).
+fn is_block_name(name: &str) -> bool {
+    name.strip_prefix("seg-").and_then(|r| r.strip_suffix(".bin")).is_some_and(|h| h.len() == 16 && h.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// A 64-bit hash of bytes, word by word (the name of a block, and the check of what is read back).
+fn hash64(data: &[u8]) -> u64 {
+    let mix = |mut h: u64| {
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        h ^ (h >> 33)
+    };
+    let mut h = 0x9e37_79b9_7f4a_7c15u64 ^ data.len() as u64;
+    let mut words = data.chunks_exact(8);
+    for w in &mut words {
+        h = (h ^ u64::from_le_bytes(w.try_into().unwrap())).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(31);
+    }
+    for &b in words.remainder() {
+        h = (h ^ b as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(31);
+    }
+    mix(h)
+}
+
+/// The bytes of a sample in a block: the time, the time it reached Earth and every channel.
+const SAMPLE_BYTES: usize = 16 + 4 * NCH;
+
+/// The samples of a block as bytes, column by column (the times, the times they reached Earth, then each channel), and in
+/// each column the first bytes of all its values, then the second bytes...: bytes next to each other are alike, and
+/// compress well.
+fn block_bytes(b: &[Stamped<[f32; NCH]>]) -> Vec<u8> {
+    let n = b.len();
+    let mut out = vec![0u8; n * SAMPLE_BYTES];
+    let column = |out: &mut [u8], width: usize, value: &dyn Fn(usize) -> u64| {
+        for i in 0..n {
+            let v = value(i);
+            for k in 0..width {
+                out[k * n + i] = (v >> (8 * k)) as u8;
+            }
+        }
+    };
+    let (times, rest) = out.split_at_mut(16 * n);
+    column(&mut times[..8 * n], 8, &|i| b[i].t.to_bits());
+    column(&mut times[8 * n..], 8, &|i| b[i].known.to_bits());
+    for (c, col) in rest.chunks_exact_mut(4 * n).enumerate() {
+        column(col, 4, &|i| b[i].v[c].to_bits() as u64);
+    }
+    out
+}
+
+/// The samples of the bytes of a block (`block_bytes`).
+fn block_samples(raw: &[u8], n: usize) -> Res<Vec<Stamped<[f32; NCH]>>> {
+    if raw.len() != n * SAMPLE_BYTES {
+        return Err("damaged save: a block of samples has the wrong size".to_string());
+    }
+    let get = |at: usize, width: usize, i: usize| (0..width).fold(0u64, |v, k| v | (raw[at + k * n + i] as u64) << (8 * k));
+    let mut out: Vec<Stamped<[f32; NCH]>> = (0..n).map(|i| Stamped { t: f64::from_bits(get(0, 8, i)), known: f64::from_bits(get(8 * n, 8, i)), v: [0.0; NCH] }).collect();
+    for c in 0..NCH {
+        let at = 16 * n + 4 * n * c;
+        for (i, s) in out.iter_mut().enumerate() {
+            s.v[c] = f32::from_bits(get(at, 4, i) as u32);
+        }
+    }
+    Ok(out)
+}
+
+/// Writes a block into the slot directory `dir` unless it is there; a block that another slot holds is linked to (a game
+/// saved into another slot), else it is compressed and written. The bytes written.
+fn write_block(root: &Path, dir: &Path, hash: u64, raw: &[u8]) -> Result<u64, String> {
+    let name = seg_name(hash);
+    let path = dir.join(&name);
+    if path.is_file() {
+        return Ok(0);
+    }
+    for slot in (0..=MAX_SLOT).chain(AUTO_FIRST..=AUTO_LAST) {
+        let other = slot_dir(root, slot).join(&name);
+        if other != path && other.is_file() && std::fs::hard_link(&other, &path).is_ok() {
+            return Ok(0);
+        }
+    }
+    let mut bytes = Vec::with_capacity(raw.len() / 3 + 32);
+    bytes.extend_from_slice(SEG_MAGIC);
+    bytes.extend_from_slice(&((raw.len() / SAMPLE_BYTES) as u32).to_le_bytes());
+    bytes.extend_from_slice(&hash.to_le_bytes());
+    zstd::stream::copy_encode(raw, &mut bytes, SEG_LEVEL).map_err(|e| format!("cannot compress {}: {}", name, e))?;
+    let tmp = write_beside(&path, &bytes)?;
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("cannot finish {}: {}", path.display(), e)
+    })?;
+    Ok(bytes.len() as u64)
+}
+
+/// The samples of a block of the slot directory `dir`, checked against its name and its place in the history.
+fn read_block(dir: &Path, b: &SegRef) -> Res<Vec<Stamped<[f32; NCH]>>> {
+    let path = dir.join(seg_name(b.hash));
+    let bytes = std::fs::read(&path).map_err(|e| format!("damaged save: cannot read {}: {}", path.display(), e))?;
+    let bad = || format!("damaged save: {} is damaged", path.display());
+    if bytes.len() < 20 || &bytes[..8] != SEG_MAGIC || u64::from_le_bytes(bytes[12..20].try_into().unwrap()) != b.hash {
+        return Err(bad());
+    }
+    let n = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let raw = zstd::stream::decode_all(&bytes[20..]).map_err(|_| bad())?;
+    if n != SEG || raw.len() != n * SAMPLE_BYTES || hash64(&raw) != b.hash {
+        return Err(bad());
+    }
+    let samples = block_samples(&raw, n)?;
+    if samples[0].t != b.t0 || samples[n - 1].t != b.t1 {
+        return Err(bad());
+    }
+    Ok(samples)
 }
 
 /// The autosave slot of the game named `game`: the one that holds it already, else a free one, else the one saved the
@@ -1338,24 +1694,25 @@ fn save_state(state: &SimState, root: &Path, slot: u32, label: &str) -> Result<(
     save_state_of(state, root, slot, label, "")
 }
 
+#[cfg(test)]
 fn save_state_of(state: &SimState, root: &Path, slot: u32, label: &str, game: &str) -> Result<(), String> {
-    if !is_manual(slot) && !is_auto(slot) {
-        return Err(format!("slot {} does not exist (0..{}, {}..{})", slot, MAX_SLOT, AUTO_FIRST, AUTO_LAST));
-    }
-    let dir = slot_dir(root, slot);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
-    let _lock = SlotLock::take(&dir)?;
-    replace_files(&dir, &[("state.bin", &encode(state)[..]), ("meta.txt", meta_text(state, label, game).as_bytes())])
+    Snapshot::of_state(state, root, slot, label, game).write().map(|_| ())
 }
 
 pub fn load_slot(root: &Path, slot: u32) -> Result<SimState, String> {
-    let path = slot_dir(root, slot).join("state.bin");
-    let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
-    decode(&bytes)
+    load_slot_blocks(root, slot).map(|(s, _)| s)
 }
 
-/// Whether a file of a slot directory is one of the game's own: the two files of a save, what an interrupted save
-/// left beside them (`state.bin.tmp-<process>-<number>`, see `write_beside`) and the lock.
+/// A saved game and the blocks of its histories that its slot holds (for the next save into it: `snapshot`).
+pub fn load_slot_blocks(root: &Path, slot: u32) -> Result<(SimState, Blocks), String> {
+    let dir = slot_dir(root, slot);
+    let path = dir.join("state.bin");
+    let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
+    decode_with(&bytes, &|b| read_block(&dir, b))
+}
+
+/// Whether a file of a slot directory is one of the game's own: the two files of a save, its blocks of samples, what an
+/// interrupted save left beside them (`state.bin.tmp-<process>-<number>`, see `write_beside`) and the lock.
 fn is_slot_file(name: &str) -> bool {
     let temporary = |base: &str| {
         name.strip_prefix(base).and_then(|r| r.strip_prefix(".tmp-")).is_some_and(|r| {
@@ -1363,7 +1720,8 @@ fn is_slot_file(name: &str) -> bool {
             parts.len() == 2 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()))
         })
     };
-    name == "state.bin" || name == "meta.txt" || name == LOCK_FILE || temporary("state.bin") || temporary("meta.txt")
+    let block_tmp = name.split_once(".tmp-").is_some_and(|(base, _)| is_block_name(base) && temporary(base));
+    name == "state.bin" || name == "meta.txt" || name == LOCK_FILE || temporary("state.bin") || temporary("meta.txt") || is_block_name(name) || block_tmp
 }
 
 pub fn delete_slot(root: &Path, slot: u32) -> Result<(), String> {
@@ -1451,6 +1809,65 @@ mod tests {
     use crate::clock::*;
     use crate::ground::FnGround;
     use crate::sim::tests::*;
+
+    #[test]
+    #[ignore]
+    fn tmp_measure_fourteen_months() {
+        let Some(a) = astro() else { return };
+        let mut sim = flat_sim(&a, 77.0, 20.0, unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0), Chaos::deterministic());
+        for _ in 0..240 {
+            sim.update(0.5);
+        }
+        let n = (14.0 * 30.44 * 86400.0 / crate::telemetry::SAMPLE_PERIOD) as usize;
+        let grow = |h: &mut Vec<Stamped<[f32; NCH]>>| {
+            let last = h.last().unwrap().clone();
+            let t1 = last.t;
+            let mut v = Vec::with_capacity(n);
+            for k in 0..n {
+                let t = t1 - (n - k) as f64 * crate::telemetry::SAMPLE_PERIOD;
+                let mut s = last.clone();
+                s.t = t;
+                s.known = t + 700.0;
+                for (c, x) in s.v.iter_mut().enumerate() {
+                    *x += ((k as f32) * 0.001 * (c as f32 + 1.0)).sin();
+                }
+                v.push(s);
+            }
+            v.extend_from_slice(h);
+            *h = v;
+        };
+        grow(&mut sim.history);
+        for o in sim.orbiters.iter_mut() {
+            grow(&mut o.history);
+        }
+        let total = sim.history.len() + sim.orbiters.iter().map(|o| o.history.len()).sum::<usize>();
+        let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap()).join("mars-scratch/bigsave");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let t0 = std::time::Instant::now();
+        let st = sim.state();
+        let t_state = t0.elapsed().as_secs_f64();
+        let t0 = std::time::Instant::now();
+        let bytes = encode(&st);
+        let t_encode = t0.elapsed().as_secs_f64();
+        let t0 = std::time::Instant::now();
+        save_state_of(&st, &dir, 3, "big", "big").unwrap();
+        let t_save = t0.elapsed().as_secs_f64();
+        let t0 = std::time::Instant::now();
+        let back = load_slot(&dir, 3).unwrap();
+        let t_load = t0.elapsed().as_secs_f64();
+        let t0 = std::time::Instant::now();
+        let b = Sim::restore(a.clone(), Arc::new(Catalog::builtin()), Arc::new(FnGround::flat(77.0, 20.0, 0.0)), back).unwrap();
+        let t_restore = t0.elapsed().as_secs_f64();
+        eprintln!("MEASURE {} samples ({} per vehicle): state {:.2} s, encode {:.2} s ({:.0} MB), save_state_of {:.2} s, load+decode {:.2} s, restore {:.2} s; restored {} rover samples", total, n, t_state, t_encode, bytes.len() as f64 / 1e6, t_save, t_load, t_restore, b.history.len());
+        let t0 = std::time::Instant::now();
+        let mut c = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut c, &bytes).unwrap();
+        let z = c.finish().unwrap();
+        eprintln!("MEASURE deflate fast {:.2} s -> {:.0} MB", t0.elapsed().as_secs_f64(), z.len() as f64 / 1e6);
+        assert_eq!(b.history.len(), sim.history.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let d = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/_work").join(name);
@@ -1892,6 +2309,120 @@ mod tests {
         Sim::restore(a.clone(), Arc::new(Catalog::builtin()), ground, st)
     }
 
+    /// Puts `n` samples before the oldest of a history, 10 s apart, every channel a value of its own (the gravity too),
+    /// sent to Earth 700 s after they were taken.
+    fn older_samples(h: &mut Vec<Stamped<[f32; NCH]>>, n: usize, seed: f32) {
+        let first = h[0].clone();
+        let mut older: Vec<_> = (0..n)
+            .map(|k| {
+                let mut s = first.clone();
+                s.t = first.t - (n - k) as f64 * SAMPLE_PERIOD;
+                s.known = s.t + 700.0;
+                for (c, x) in s.v.iter_mut().enumerate() {
+                    *x = seed + c as f32 + (k % 9973) as f32 * 1e-3;
+                }
+                s.v[ch::CAM_FOV] = if k % 5 == 0 { f32::NAN } else { 1.5 };
+                s
+            })
+            .collect();
+        older.append(h);
+        *h = older;
+    }
+
+    fn blocks_in(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| is_block_name(n)).collect();
+        v.sort();
+        v
+    }
+
+    fn bits(h: &[Stamped<[f32; NCH]>], gravity: bool) -> Vec<(u64, u64, Vec<u32>)> {
+        h.iter().map(|s| (s.t.to_bits(), s.known.to_bits(), s.v.iter().enumerate().filter(|(c, _)| gravity || *c != ch::GRAVITY).map(|(_, v)| v.to_bits()).collect())).collect()
+    }
+
+    /// Weeks of samples: what reached Earth more than a day ago goes in blocks written once into the slot, the next save
+    /// writes only what is new, a block that settles later is added, and the game comes back whole, the gravity and the
+    /// camera of every sample of a block as they were.
+    #[test]
+    fn a_long_game_is_saved_in_blocks_written_once_and_comes_back_whole() {
+        let Some(a) = astro() else { return };
+        let mut sim = busy_sim(&a);
+        older_samples(&mut sim.history, SEG * 5 / 2, 100.0);
+        for (k, o) in sim.orbiters.iter_mut().enumerate() {
+            older_samples(&mut o.history, SEG + SEG / 5, 200.0 + k as f32);
+        }
+        // the samples of the second block of the rover were held on board: not yet sent
+        for s in &mut sim.history[SEG * 3 / 2..SEG * 5 / 2] {
+            s.known = NEVER;
+        }
+        let dir = temp_dir("save_blocks");
+        let first = snapshot(&sim, 1.0, None, &dir, 3, "long", "a long game").write().unwrap();
+        assert_eq!(first.blocks.iter().map(|b| b.len()).collect::<Vec<_>>(), [1, 1, 1], "the settled blocks of the rover and of each orbiter");
+        assert_eq!(blocks_in(&dir).len(), 3);
+        let state_bytes = std::fs::metadata(slot_dir(&dir, 3).join("state.bin")).unwrap().len();
+        assert!(first.bytes > state_bytes + 3 * 1000, "{} {}", first.bytes, state_bytes);
+        // the next save takes only the samples after the blocks, writes no block and keeps them all
+        let snap = snapshot(&sim, 1.0, Some(&first.blocks), &dir, 3, "long", "a long game");
+        assert_eq!((snap.state.history.len(), snap.state.orbiters.as_ref().unwrap()[0].history.len()), (sim.history.len() - SEG, sim.orbiters[0].history.len() - SEG));
+        let names = blocks_in(&slot_dir(&dir, 3));
+        let again = snap.write().unwrap();
+        assert_eq!((again.blocks.clone(), blocks_in(&slot_dir(&dir, 3))), (first.blocks.clone(), names.clone()));
+        assert!(again.bytes < first.bytes / 3, "{} of {}", again.bytes, first.bytes);
+        // the held samples are sent: their block is added, the others stay
+        for s in &mut sim.history[SEG * 3 / 2..SEG * 5 / 2] {
+            s.known = s.t + 700.0;
+        }
+        let later = snapshot(&sim, 1.0, Some(&again.blocks), &dir, 3, "long", "a long game").write().unwrap();
+        assert_eq!(later.blocks.iter().map(|b| b.len()).collect::<Vec<_>>(), [2, 1, 1]);
+        assert_eq!(later.blocks[0][0], first.blocks[0][0]);
+        assert_eq!(blocks_in(&slot_dir(&dir, 3)).len(), 4);
+        // it comes back whole: every channel of every sample of a block as it was, the gravity of the others from their place
+        let (st, blocks) = load_slot_blocks(&dir, 3).unwrap();
+        assert_eq!(blocks, later.blocks);
+        let back = restore_state(&a, st).unwrap();
+        assert_eq!(bits(&back.history[..2 * SEG], true), bits(&sim.history[..2 * SEG], true));
+        assert_eq!(bits(&back.history, false), bits(&sim.history, false));
+        for (o, p) in back.orbiters.iter().zip(&sim.orbiters) {
+            assert_eq!(bits(&o.history[..SEG], true), bits(&p.history[..SEG], true), "{:?}", o.node);
+            assert_eq!(bits(&o.history, false), bits(&p.history, false), "{:?}", o.node);
+        }
+        assert!(back.history[2 * SEG].v[ch::GRAVITY] != sim.history[2 * SEG].v[ch::GRAVITY], "a sample after the blocks gets the gravity of its place");
+        // a save into another slot links to the blocks this one holds, and writes only its state
+        let other = snapshot(&sim, 1.0, None, &dir, 4, "copy", "a long game").write().unwrap();
+        assert_eq!(other.blocks, later.blocks);
+        assert!(other.bytes < first.bytes / 3, "{}", other.bytes);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let name = seg_name(later.blocks[0][0].hash);
+            assert_eq!(std::fs::metadata(slot_dir(&dir, 4).join(&name)).unwrap().ino(), std::fs::metadata(slot_dir(&dir, 3).join(&name)).unwrap().ino());
+        }
+        // a game whose history is no longer the one of the blocks (another branch) writes its own, and the slot keeps only
+        // those
+        let mut branch = busy_sim(&a);
+        older_samples(&mut branch.history, SEG * 5 / 2, 300.0);
+        let own = snapshot(&branch, 1.0, Some(&later.blocks), &dir, 3, "branch", "a branch").write().unwrap();
+        assert_eq!(own.blocks.iter().map(|b| b.len()).collect::<Vec<_>>(), [2, 0, 0]);
+        let mut expect: Vec<String> = own.blocks.iter().flatten().map(|b| seg_name(b.hash)).collect();
+        expect.sort();
+        assert_eq!(blocks_in(&slot_dir(&dir, 3)), expect);
+        assert_eq!(bits(&load_slot(&dir, 3).unwrap().history, false)[..2 * SEG], bits(&branch.history, false)[..2 * SEG]);
+        assert_eq!(blocks_in(&slot_dir(&dir, 4)).len(), 4, "the other slot keeps its own");
+        // a block that is damaged or gone is said, not guessed
+        let path = slot_dir(&dir, 4).join(seg_name(later.blocks[0][1].hash));
+        let mut bytes = std::fs::read(&path).unwrap();
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0x10;
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(load_slot(&dir, 4).unwrap_err().contains("is damaged"));
+        std::fs::remove_file(&path).unwrap();
+        assert!(load_slot(&dir, 4).unwrap_err().contains("cannot read"));
+        // deleting a slot removes its blocks
+        delete_slot(&dir, 4).unwrap();
+        assert!(blocks_in(&slot_dir(&dir, 4)).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A game on its way: two commands are in flight, the link is up.
     fn busy_sim(a: &Arc<crate::astro::Astro>) -> Sim {
         let (lon, lat) = (77.0, 0.0);
@@ -2006,6 +2537,16 @@ mod tests {
         assert_eq!(sim.earth_time(), b.earth_time());
     }
 
+    /// A save as version 10 wrote it: not compressed, with every sample in it.
+    fn plain(st: &SimState) -> Vec<u8> {
+        let mut w = W(MAGIC.to_vec());
+        w.u32(10);
+        put_body(&mut w, st);
+        let sum = fnv64(&w.0);
+        w.u64(sum);
+        w.0
+    }
+
     /// The bytes of a save as an older version wrote it: what the newer versions append to the body is cut off, and the
     /// version and the checksum are put right.
     fn as_version(current: &[u8], version: u32, cut: usize) -> Vec<u8> {
@@ -2036,7 +2577,10 @@ mod tests {
             o.history.last_mut().unwrap().v[ch::CAM_AZ] = 123.5;
         }
         assert!(st.history.iter().all(|s| s.v[ch::CAM_MAST] == 40.0 || s.v[ch::CAM_MAST] == 0.0));
-        let now = encode(&st);
+        // version 10 is version 11 not compressed and without the blocks
+        let now = plain(&st);
+        let (back11, back10) = (decode(&encode(&st)).unwrap(), decode(&now).unwrap());
+        assert_eq!(format!("{:?}", back11), format!("{:?}", back10), "version 11 holds what version 10 held");
         // what version 10 appends to version 9: the readings of the camera in every sample, with the length of each history
         let v10 = {
             let mut w = W(Vec::new());

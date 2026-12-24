@@ -65,7 +65,7 @@ impl Target {
             Target::Aim => "Where the camera looks and how wide: a narrow view is a telescope.",
             Target::Speed => "The limit of the next drive command (V sends it), the height of the next mast command (M).",
             Target::Map => "Kilometres across the height of the map, and the place at its centre.",
-            Target::Window => "How much time the chart shows.",
+            Target::Window => "How much time the chart shows, and how far before the newest sample it ends.",
         }
     }
 
@@ -301,7 +301,12 @@ pub fn open(target: Target, g: &Game, prefs: &Prefs) -> Result<Entry, String> {
             let all = crate::charts::history_s(g);
             let whole = g.chart.custom_s <= 0.0 && g.chart.window == crate::game::CHART_WINDOWS_S.len() - 1;
             let minutes = if whole { 0.0 } else { g.chart.window_s(all) / 60.0 };
-            vec![Field::number("WINDOW LENGTH", "minutes", minutes, 4, CHART_WINDOW_MIN_S / 60.0, CHART_WINDOW_MAX_S / 60.0).or_zero("all the history")]
+            // the window ends this far back (0: at the newest sample); a moment before the oldest shows the oldest window
+            let back_days = crate::charts::visible_span(g).map_or(0.0, |(_, end, _, last)| (last - end).max(0.0) / 86_400.0);
+            vec![
+                Field::number("WINDOW LENGTH", "minutes", minutes, 4, CHART_WINDOW_MIN_S / 60.0, CHART_WINDOW_MAX_S / 60.0).or_zero("all the history"),
+                Field::number("BACK FROM THE NEWEST", "days", back_days, 4, 0.0, (all / 86_400.0).ceil().max(1.0)).said(&format!("from 0 (the newest) to {} (the oldest)", trim_num((all / 86_400.0).ceil().max(1.0), 0))),
+            ]
         }
     };
     Ok(Entry::new(target, fields))
@@ -365,10 +370,13 @@ pub fn apply(e: &Entry, g: &mut Game, prefs: &mut Prefs) -> Result<String, Strin
         }
         Target::Window => {
             g.chart.set_window_s(v[0] * 60.0);
+            g.chart.back_s = v[1] * 86_400.0;
             if g.chart.custom_s <= 0.0 && g.chart.window == crate::game::CHART_WINDOWS_S.len() - 1 {
                 "chart window: all the history".to_string()
             } else {
-                format!("chart window {}", crate::units::fmt_duration(g.chart.window_s(0.0)))
+                let back = crate::charts::visible_span(g).map_or(0.0, |(_, end, _, last)| last - end);
+                let when = if back < 1.0 { "the newest samples".to_string() } else { format!("{} back", crate::units::fmt_duration(back)) };
+                format!("chart window {}, ending {}", crate::units::fmt_duration(g.chart.window_s(0.0)), when)
             }
         }
     })

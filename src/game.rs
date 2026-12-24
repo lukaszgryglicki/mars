@@ -421,6 +421,9 @@ pub struct Game {
     /// preference `sharevehicles`, off by default.
     pub shared_views: bool,
     orbit: vehicles::OrbitCache,
+    /// How many samples of each vehicle's history (in the order of `Node::ALL`) have the readings of its camera
+    /// (`Sim::note_camera`): the ones that had reached Earth before the game was started or loaded keep what they have.
+    cam_noted: [usize; 3],
 }
 
 impl Game {
@@ -430,6 +433,7 @@ impl Game {
         let heading = sim.view_pose().heading as f64;
         let seed = sim.chaos.seed ^ 0xA070_CA3D;
         let ctx_recoveries = assets.geo.ctx.recoveries();
+        let cam_noted = Node::ALL.map(|n| sim.history_of(n).len());
         Game {
             assets,
             sim,
@@ -483,6 +487,7 @@ impl Game {
             parked: [vehicles::Parked::new(CameraView::new(heading)), vehicles::Parked::new(CameraView::orbiter()), vehicles::Parked::new(CameraView::orbiter())],
             shared_views: false,
             orbit: vehicles::OrbitCache::default(),
+            cam_noted,
         }
     }
 
@@ -526,6 +531,7 @@ impl Game {
         }
         self.follow_target();
         self.drive_auto_camera(dt);
+        self.note_cameras();
     }
 
     /// Lets the auto camera move the camera of the vehicle on show, when it is on and there is something to see (not in a

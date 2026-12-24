@@ -134,13 +134,20 @@ OpenGL 1.x/2.1 compatibility; a plain software window is the fallback).
 * **Sensors and charts.** Pressure, air and ground temperature, wind speed and direction, gas composition,
   dust opacity, UV, cosmic radiation, light level (lux and LV), humidity, longitude, latitude, altitude, slope,
   pitch, roll, power, RTG level, light time, distance to Earth and Sun, Mars date (month, sol, time zone), sols
-  since the start. Every reading has a line chart (one sample every 10 s, 2 h of pre-history, scrollable). **Log scale:** `L`
+  since the start. **The camera is a reading too:** the height of the point of view on the mast (the rover's; `-` on an
+  orbiter), the field of view (in the style of the settings; `U` on its row switches deg min sec / decimal degrees), the heading
+  and the tilt of the camera of the vehicle on show, live as the pictures show them. Each sample keeps them as they were when it
+  reached Earth, which is when the pictures showed its moment (a sample held on board while there was no way to Earth gets the
+  camera of the moment it comes), so the charts draw how the mast, the zoom and the aim went over time, each vehicle its own;
+  the samples from before the game was started have the mast but no camera, and a save keeps them all (saves before version 10
+  have none). Every reading has a line chart (one sample every 10 s, 2 h of pre-history, scrollable). **Log scale:** `L`
   (or the L LOG button) turns a chart into a logarithmic one, for every reading that is never negative: the light level, which
   falls from tens of thousands of lux at noon to 0.0003 lx under the stars, is a flat line near zero on a linear chart and a smooth
   S on a log one. A line at every power of ten (1, 2, 5 between them over a few decades, every digit over less than two), a
   zero reading is drawn on a bottom line marked 0, and the unit keeps the smallest reading readable (0.0003 lx, not 3e-7 klx).
-  Temperatures, the altitude, the coordinates, the angles (wind direction, pitch, roll, sun elevation) and the LV, which is a
-  logarithm already, say `L n/a`. Each chart has its own scale, remembered in `saves/prefs.txt` (`chartlog`).
+  Temperatures, the altitude, the coordinates, the angles (wind direction, pitch, roll, sun elevation, the heading and the tilt
+  of the camera) and the LV, which is a logarithm already, say `L n/a`; the field of view of the camera, from 180 degrees down to
+  one second of arc, is the one that needs it most. Each chart has its own scale, remembered in `saves/prefs.txt` (`chartlog`).
 * **Commands with real delays.** Up to 10 waypoints per command (a leg is at most 2000 km), SEND, STOP, a speed limit, CANCEL, the
   reductor (T) and the panic key RECOVER (R), both described below. A
   command flies at the speed of light (up to about 22 minutes one way), waits at the rover while there is no
@@ -294,7 +301,7 @@ OpenGL 1.x/2.1 compatibility; a plain software window is the fallback).
   game form (remembered for the next game); in the game it is a command like a drive: the COMMANDS page sets it (`;` and `'`
   step it by a metre, Shift by ten, Ctrl by a tenth, Shift+E or its TYPE button types it), M sends it; it reaches the rover a light time later, the mast
   moves at 0.15 m/s (0 to 150 m in 1000 s) whether the rover drives or not, and the pictures show it a light time after that
-  (`MAST` after `ALT` on the line under the rover's picture is the height they show). A newer mast command replaces the one that has not finished, CANCEL stops the mast where it is. From 5 m up the camera turns
+  (`POV` after `ALT` on the line under the rover's picture is the height they show). A newer mast command replaces the one that has not finished, CANCEL stops the mast where it is. From 5 m up the camera turns
   straight down (Shift+U), below it 45 degrees down as on the rover. The radio relays need a **line of sight** from the top of the
   mast: a ridge or the wall of a crater that hides an orbiter or Earth from the rover may not from 150 m up (the terrain mask
   is worked out in 2-degree steps, as far as the horizon of the height).
@@ -900,7 +907,7 @@ once for a game; with `--allow-params-edit` the SETTINGS page (F8) can change th
 | camera | arrows turn, + / - or wheel zoom (one arc second to 180 degrees: 3 % a press, Shift 15 %, Ctrl 0.6 %), drag with the mouse, Tab or 1..9 and 0 pick the picture (11 of them: visible, night, near infrared, thermal, ultraviolet, radar, lidar, multispectrum, thermal triple, 3D elevation, 3D slope; 0 goes from one 3D view to the other), E types the azimuth, elevation and field of view, H home, N north, B back, U look at the zenith, Shift+U look down (an orbiter's nadir), K / Shift+K point at the next / previous sky body (the other vehicles first, with their distances, then the Sun, moons, planets, Earth) and follow it as the sky turns until a key, a drag or an aim moves the camera (zooming does not), C lock what is under the cross (a place, a body, the stars) as the target and follow it, F stop / start following the target, L name the sky bodies, A auto camera on / off on the rover and the orbiters (it looks around by itself; a key, a drag or the wheel holds it for 20 s), W add a waypoint ahead, D distance ahead, Enter send, S stop, T reductor on / off |
 | map | click adds a waypoint, drag or arrows pan (a cross marks the middle of a moved map: W adds a waypoint there), wheel or + / - zoom (from the whole planet to 30 m across), E types the scale, right click removes, 1..5 layers, G global, C follow the rover, Backspace undo, Delete clear |
 | commands | Enter send the plan, V send a speed limit, [ and ] change it (E types it), S stop, X cancel the selected command, T reductor on / off (with one waypoint planned it sends the drive too), R recover, ; and ' the height of the camera mast (Shift+E types it), M send it |
-| sensors | Up/Down pick a reading, U change its unit, S metric/imperial/SI, C coordinate style |
+| sensors | Up/Down pick a reading, U change its unit (on the camera FOV: deg min sec / decimal degrees), S metric/imperial/SI, C coordinate style |
 | charts | Up/Down pick a channel, 1..7 window, + / - stretch or shrink it (E types its length), Left/Right scroll (Shift faster, Ctrl slower), Home oldest, End live, U change the unit, L log scale on / off (readings that are never negative) |
 | objects | Up/Down, G drive next to it, M show on the map, C look at it |
 | settings | Up/Down pick a row, Left/Right, a click or Enter change it (Shift: big steps, Ctrl: tiny ones; E or the TYPE button types a number): unit system, coordinates, old-TV effect, random level, radio level and max slope (all three locked unless the game was started with `--allow-params-edit`), scan lines, camera resolution, volume, sound, window size, full screen, Save game and Load game (Enter opens the slot list), then every display unit |

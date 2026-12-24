@@ -293,5 +293,6 @@ fn a_game_saved_while_looking_through_an_orbiter_comes_back_on_the_rover_with_th
     back.look_through(Node::Lmo);
     assert!((back.view_time() - vt).abs() < 1e-6);
     assert_eq!(back.history().len(), history.len());
-    assert!(back.history().iter().zip(&history).all(|(a, b)| a.t == b.t && a.known == b.known && a.v == b.v));
+    // bit for bit: an orbiter has no mast (NaN), and a NaN is not equal to itself
+    assert!(back.history().iter().zip(&history).all(|(a, b)| a.t == b.t && a.known == b.known && a.v.map(f32::to_bits) == b.v.map(f32::to_bits)));
 }

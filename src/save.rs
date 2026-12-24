@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"MARSSAVE";
-const VERSION: u32 = 9;
+const VERSION: u32 = 10;
 /// Slot 0 is the autosave; the manual slots are 1..=MAX_SLOT.
 pub const MAX_SLOT: u32 = 20;
 const REASONS: [&str; 6] = ["SOLAR CONJUNCTION", "EARTH BELOW HORIZON, NO RELAY IN VIEW", "TERRAIN MASKS EARTH, NO RELAY IN VIEW", "NO SIGNAL", "EARTH TOO LOW, NO RELAY IN VIEW", crate::comms::BLINDED_REASON];
@@ -785,6 +785,7 @@ pub fn encode(s: &SimState) -> Vec<u8> {
     }
     put_orbiters(&mut w, &s.orbiters);
     put_mast(&mut w, s);
+    put_cameras(&mut w, s);
     let sum = fnv64(&w.0);
     w.u64(sum);
     w.0
@@ -811,6 +812,19 @@ fn put_mast(w: &mut W, s: &SimState) {
             }
         }
         None => w.bool(false),
+    }
+}
+
+/// The channels of the camera in every sample (version 10, `telemetry::CAMERA`): of the rover's history, then of the
+/// history of each orbiter in the order of `put_orbiters`, each with its length.
+fn put_cameras(w: &mut W, s: &SimState) {
+    for h in std::iter::once(&s.history).chain(s.orbiters.iter().flatten().map(|o| &o.history)) {
+        w.len(h.len());
+        for x in h {
+            for &v in &x.v[CAMERA] {
+                w.f32(v);
+            }
+        }
     }
 }
 
@@ -1101,6 +1115,20 @@ pub fn decode(bytes: &[u8]) -> Res<SimState> {
     } else {
         None
     };
+    // saves before version 10 have no readings of the camera: their samples have none
+    let mut orbiters = orbiters;
+    if version >= 10 {
+        for h in std::iter::once(&mut history).chain(orbiters.iter_mut().flatten().map(|o| &mut o.history)) {
+            if r.len(4 * CAMERA.len())? != h.len() {
+                return Err("damaged save: the readings of the camera".to_string());
+            }
+            for s in h.iter_mut() {
+                for v in &mut s.v[CAMERA] {
+                    *v = r.f32()?;
+                }
+            }
+        }
+    }
     Ok(SimState {
         level,
         seed,
@@ -1926,14 +1954,31 @@ mod tests {
         let mut st = sim.state();
         assert_eq!((st.max_slope, st.gear_low, st.radio), (40.0, true, None), "the simulation does not know the radio level");
         st.radio = Some(1.75);
+        // the camera of the operator in the samples that have reached Earth, the mast in every sample of the rover
+        let fov = |h: &[Stamped<[f32; NCH]>]| h.iter().map(|s| s.v[ch::CAM_FOV].to_bits()).collect::<Vec<_>>();
+        for (i, s) in st.history.iter_mut().enumerate() {
+            s.v[ch::CAM_FOV] = if i % 3 == 0 { f32::NAN } else { 0.25 + i as f32 };
+        }
+        for o in st.orbiters.iter_mut().flatten() {
+            o.history.last_mut().unwrap().v[ch::CAM_AZ] = 123.5;
+        }
+        assert!(st.history.iter().all(|s| s.v[ch::CAM_MAST] == 40.0 || s.v[ch::CAM_MAST] == 0.0));
         let now = encode(&st);
+        // what version 10 appends to version 9: the readings of the camera in every sample, with the length of each history
+        let v10 = {
+            let mut w = W(Vec::new());
+            put_cameras(&mut w, &st);
+            w.0.len()
+        };
+        let orbiter_samples: usize = st.orbiters.iter().flatten().map(|o| o.history.len()).sum();
+        assert_eq!(v10, 4 * 3 + 16 * (st.history.len() + orbiter_samples));
         // what version 9 appends to version 8: the camera mast, its height in every pose and the horizon per 2 degrees
-        let v9 = {
+        let v9 = v10 + {
             let mut w = W(Vec::new());
             put_mast(&mut w, &st);
             w.0.len()
         };
-        assert_eq!(v9, 16 + 1 + 8 + 4 + 4 * st.ring.len() + 1 + 4 + 4 * MASK_N);
+        assert_eq!(v9 - v10, 16 + 1 + 8 + 4 + 4 * st.ring.len() + 1 + 4 + 4 * MASK_N);
         // what version 8 appends to version 7: the records of the two orbiters
         let v8 = v9 + {
             let mut w = W(Vec::new());
@@ -1951,6 +1996,17 @@ mod tests {
         let same = decode(&now).unwrap();
         assert_eq!((same.max_slope, same.gear_low, same.radio, same.lag, same.held), (40.0, true, Some(1.75), st.lag, st.held));
         assert_eq!((same.mast, same.ring.last().unwrap().mast, same.mask.as_ref().map(|m| m.3)), (Some((40.0, 60.0, None)), 40.0, st.mask.as_ref().map(|m| m.3)));
+        let camera = |h: &[Stamped<[f32; NCH]>]| h.iter().map(|s| s.v[CAMERA].iter().map(|v| v.to_bits()).collect::<Vec<_>>()).collect::<Vec<_>>();
+        assert_eq!(camera(&same.history), camera(&st.history), "the camera and the mast of every sample come back, the missing ones too");
+        assert_eq!(fov(&same.history), fov(&st.history));
+        for (o, back) in st.orbiters.iter().flatten().zip(same.orbiters.iter().flatten()) {
+            assert_eq!(camera(&back.history), camera(&o.history));
+            assert_eq!(back.history.last().unwrap().v[ch::CAM_AZ], 123.5);
+        }
+        // version 9 is the current one without the camera: its samples have none, and the rest is all there
+        let back = decode(&as_version(&now, 9, v10)).unwrap();
+        assert!(back.history.iter().chain(back.orbiters.iter().flatten().flat_map(|o| &o.history)).all(|s| s.v[CAMERA].iter().all(|v| v.is_nan())));
+        assert_eq!((back.mast, back.history.len()), (same.mast, st.history.len()));
         // version 8 is the current one without the mast: it is down, in every pose too, and the horizon is the one per 10
         // degrees of the older versions
         let back = decode(&as_version(&now, 8, v9)).unwrap();
@@ -1994,7 +2050,15 @@ mod tests {
         assert!(decode(&as_version(&now, 6, v7 + 9)).is_err());
         assert!(decode(&as_version(&now, 7, v8 + 9)).is_err());
         assert!(decode(&as_version(&now, 8, v9 + 9)).is_err());
-        assert!(decode(&as_version(&now, 9, 9)).is_err());
+        assert!(decode(&as_version(&now, 9, v10 + 9)).is_err());
+        assert!(decode(&as_version(&now, 10, 9)).is_err());
+        // and so is one with a history of the camera longer than the history it belongs to
+        let mut long = now[..now.len() - 8 - v10].to_vec();
+        long.extend_from_slice(&(st.history.len() as u32 + 1).to_le_bytes());
+        long.extend(std::iter::repeat_n(0u8, 16 * (st.history.len() + 1) + v10));
+        let sum = fnv64(&long);
+        long.extend_from_slice(&sum.to_le_bytes());
+        assert_eq!(decode(&long).unwrap_err(), "damaged save: the readings of the camera");
     }
 
     #[test]

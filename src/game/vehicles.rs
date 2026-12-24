@@ -249,6 +249,16 @@ impl Game {
         self.view().0
     }
 
+    /// Writes the camera of each vehicle (the one on show, or as it was left) into its samples that have just reached
+    /// Earth: the channels `telemetry::ch::CAM_FOV`, `CAM_AZ` and `CAM_EL` of the sensors and the charts.
+    pub(super) fn note_cameras(&mut self) {
+        for (i, node) in Node::ALL.into_iter().enumerate() {
+            let cam = if node == self.vehicle { &self.cam } else { &self.parked[i].cam };
+            let values = [cam.fov as f32, cam.az as f32, cam.el as f32];
+            self.cam_noted[i] = self.sim.note_camera(node, self.cam_noted[i], values);
+        }
+    }
+
     /// The light time (and the delays of the relays) of the data of the vehicle on show.
     pub fn owlt(&self) -> f64 {
         self.sim.owlt_of(self.vehicle)

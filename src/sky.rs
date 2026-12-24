@@ -916,6 +916,19 @@ pub(crate) mod tests {
     use crate::chaos::Chaos;
     use crate::env::{orbit_r_au, sample_env, Surface};
 
+    /// The rover seen from MPO some 23 500 km away: where its sphere meets the ground, the depth of the picture, kept in f32
+    /// (2 m steps that far), can round to a little before the sphere; the sphere still shows there, while ground clearly in
+    /// front of it (a ridge 20 m nearer) hides it.
+    #[test]
+    fn a_vehicle_on_the_ground_is_not_lost_under_the_rounded_depth_of_a_far_picture() {
+        let near = 23_523_000.9;
+        let ground = (near + 0.05) as f32 as f64;
+        assert!(ground < near, "the depth of the ground behind the sphere rounds to {} in front of it", ground);
+        assert!(craft_in_front(near, ground));
+        assert!(craft_in_front(near, f64::INFINITY), "the sky is behind everything");
+        assert!(!craft_in_front(near, near - 20.0) && !craft_in_front(400_000.0, 399_999.0));
+    }
+
     /// Earth and the Moon turn as their IAU rotation elements say, and the Moon goes round Earth, as the real ephemeris has
     /// them: from above Gale the side of Earth in sight moves 15 degrees west in an hour, turned as it was when its light left
     /// it (minutes before); half a sidereal month later the Moon is on the far side of Earth and shows its own far side; and a

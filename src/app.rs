@@ -2836,7 +2836,8 @@ mod tests {
         let history = a.game().unwrap().sim.history_visible().to_vec();
         assert!(history.len() > 100);
         for s in &history {
-            for c in (0..NCH).filter(|c| log_scale_ok(*c)) {
+            // (the field of view of the operator's camera is in the samples that reach Earth after the start)
+            for c in (0..NCH).filter(|c| log_scale_ok(*c) && *c != ch::CAM_FOV) {
                 assert!(s.v[c] >= 0.0 && s.v[c].is_finite(), "channel {} is {} at {}", c, s.v[c], s.t);
             }
         }
@@ -3217,6 +3218,14 @@ mod tests {
         assert_eq!(a.prefs.mast, 75.0, "the next form starts with it");
         let g = a.game().unwrap();
         assert_eq!((g.sim.truth_mast(), g.sim.view_mast(), g.eye_m(), g.mast_m), ((75.0, 75.0), 75.0, crate::game::EYE_M + 75.0, 75.0));
+        // the line under the rover's picture has the height of the point of view next to the altitude; an orbiter's has none
+        open_page(&mut a, 1);
+        assert!(drawn(&mut a).iter().any(|t| t.contains("  ALT ") && t.ends_with("  POV 75.00 m")), "the point of view is next to the altitude");
+        press(&mut a, Char('o'));
+        assert!(drawn(&mut a).iter().all(|t| !t.contains("POV ")), "an orbiter has no mast");
+        press(&mut a, Char('o'));
+        press(&mut a, Char('o'));
+        assert_eq!(a.game().unwrap().vehicle, crate::comms::Node::Rover);
         open_page(&mut a, 5);
         press(&mut a, Char('e'));
         press(&mut a, Tab);
@@ -3232,6 +3241,92 @@ mod tests {
         let g = a.game().unwrap();
         assert_eq!(g.sim.cmds.last().map(|c| c.kind.clone()), Some(crate::sim::CmdKind::Mast(51.5)));
         assert_eq!(a.prefs.volume, volume);
+    }
+
+    /// The texts drawn now.
+    fn drawn(a: &mut App) -> Vec<String> {
+        a.canvas.marks = Some(Vec::new());
+        a.draw();
+        a.canvas.marks.take().unwrap().into_iter().filter_map(|m| m.text).collect()
+    }
+
+    /// Runs the game until a vehicle has `more` samples more that have reached Earth than `had`, and returns how many have.
+    fn run_samples(a: &mut App, node: crate::comms::Node, had: usize, more: usize) -> usize {
+        for _ in 0..400 {
+            let now = a.game().unwrap().sim.history_of(node).len();
+            if now >= had + more {
+                return now;
+            }
+            a.update(0.5);
+        }
+        panic!("no new samples of {:?} in 200 s", node);
+    }
+
+    #[test]
+    fn the_sensors_and_the_charts_have_the_camera_of_each_vehicle_its_point_of_view_on_the_mast_field_of_view_heading_and_tilt() {
+        use crate::comms::Node;
+        use crate::telemetry::ch;
+        let Some((mut a, _dir)) = gale_app("0") else { return };
+        let counts = |a: &App| Node::ALL.map(|n| a.game().unwrap().sim.history_of(n).len());
+        let cam = |a: &App, n: Node, from: usize| -> Vec<[f32; 4]> {
+            a.game().unwrap().sim.history_of(n)[from..].iter().map(|s| [s.v[ch::CAM_MAST], s.v[ch::CAM_FOV], s.v[ch::CAM_AZ], s.v[ch::CAM_EL]]).collect()
+        };
+        // the samples from before the start have the rover's mast but no camera of the operator, who was not there yet
+        let start = counts(&a);
+        let early = cam(&a, Node::Rover, 0);
+        assert!(early.len() > 100 && early[..start[0] - 5].iter().all(|v| v[0] == 0.0 && v[1].is_nan()), "{:?}", &early[..3]);
+        assert!(cam(&a, Node::Lmo, 0)[..start[1] - 5].iter().all(|v| v.iter().all(|x| x.is_nan())), "an orbiter has no mast");
+
+        // the rover's camera turns and zooms: every sample that reaches Earth from then on has it
+        let g = a.game_mut().unwrap();
+        (g.cam.fov, g.cam.az, g.cam.el) = (2.0, 100.25, 10.5);
+        let had = run_samples(&mut a, Node::Rover, start[0], 2);
+        let g = a.game_mut().unwrap();
+        (g.cam.fov, g.cam.az, g.cam.el) = (0.5, 200.0, -20.0);
+        let now = run_samples(&mut a, Node::Rover, had, 2);
+        let rover = cam(&a, Node::Rover, start[0]);
+        let (first, then) = rover.split_at(had - start[0]);
+        assert!(first.iter().all(|v| v[1..] == [2.0, 100.25, 10.5]), "{:?}", first);
+        assert!(then.len() >= 2 && then.iter().all(|v| v[1..] == [0.5, 200.0, -20.0] && v[0] == 0.0), "the newer have the new camera: {:?}", then);
+        assert_eq!(rover.len(), now - start[0]);
+
+        // the sensors show the camera now, in the style of the field of view of the settings, which U changes there
+        open_page(&mut a, 2);
+        click_row(&mut a, LIST_SENS, ch::CAM_FOV, 1);
+        a.game_mut().unwrap().cam.fov = 0.25;
+        let texts = drawn(&mut a);
+        for want in ["Camera POV height", "Camera FOV", "Camera heading", "Camera tilt", "0\u{b0}15'00.0\"", "200.000\u{b0} SSW", "-20.000\u{b0}", "0 m"] {
+            assert!(texts.iter().any(|t| t == want), "{} is not on the sensors page", want);
+        }
+        press(&mut a, Char('u'));
+        assert!(drawn(&mut a).iter().any(|t| t == "0.25000\u{b0}"), "U writes it in decimal degrees");
+        press(&mut a, Char('u'));
+
+        // the charts draw it over time
+        open_page(&mut a, 4);
+        click_row(&mut a, LIST_CHART, ch::CAM_FOV, 1);
+        assert!(drawn(&mut a).iter().any(|t| t == "latest 0.5000000 \u{b0}"), "{:?}", drawn(&mut a).iter().filter(|t| t.starts_with("latest")).collect::<Vec<_>>());
+        let g = a.game().unwrap();
+        let (t0, t1, ..) = crate::charts::visible_span(g).unwrap();
+        let fovs: Vec<f64> = crate::charts::samples(g, ch::CAM_FOV, t0, t1).into_iter().map(|p| p.1).filter(|v| v.is_finite()).collect();
+        assert!(fovs.contains(&2.0) && fovs.last() == Some(&0.5), "{:?}", fovs);
+
+        // an orbiter has a camera of its own (MPO: LMO has no way to Earth now and keeps its samples on board), and the
+        // rover's stays as it was left while the operator is away
+        press(&mut a, Char('o'));
+        press(&mut a, Char('o'));
+        assert_eq!(a.game().unwrap().vehicle, Node::Mpo);
+        let g = a.game_mut().unwrap();
+        (g.cam.fov, g.cam.az, g.cam.el) = (0.01, 33.0, -60.0);
+        let before = counts(&a);
+        run_samples(&mut a, Node::Mpo, before[2], 2);
+        let mpo = cam(&a, Node::Mpo, before[2]);
+        assert!(mpo.len() >= 2 && mpo.iter().all(|v| v[0].is_nan() && v[1..] == [0.01, 33.0, -60.0]), "{:?}", mpo);
+        let rover = cam(&a, Node::Rover, before[0]);
+        assert!(rover.len() >= 2 && rover.iter().all(|v| v[1..] == [0.25, 200.0, -20.0]), "zoomed in on the sensors page: {:?}", rover);
+        open_page(&mut a, 2);
+        let texts = drawn(&mut a);
+        assert!(texts.iter().any(|t| t == "-") && texts.iter().any(|t| t == "0\u{b0}00'36.0\""), "an orbiter has no mast");
     }
 
     #[test]

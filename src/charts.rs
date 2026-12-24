@@ -17,9 +17,10 @@ pub fn window_label(i: usize) -> &'static str {
 }
 
 /// Whether a channel can have a log scale: its readings are never negative. Temperatures, the altitude, coordinates and
-/// angles (a wind direction goes round, a pitch or a roll leans both ways) cannot, and neither can the LV, a logarithm already.
+/// angles (a wind direction or the heading of a camera goes round, a pitch, a roll or a tilt leans both ways) cannot, and
+/// neither can the LV, a logarithm already.
 pub fn log_scale_ok(channel: usize) -> bool {
-    channel < NCH && !matches!(channel, ch::AIR_TEMP | ch::GROUND_TEMP | ch::WIND_DIR | ch::LV | ch::ALTITUDE | ch::LON | ch::LAT | ch::PITCH | ch::ROLL | ch::SUN_ELEV)
+    channel < NCH && !matches!(channel, ch::AIR_TEMP | ch::GROUND_TEMP | ch::WIND_DIR | ch::LV | ch::ALTITUDE | ch::LON | ch::LAT | ch::PITCH | ch::ROLL | ch::SUN_ELEV | ch::CAM_AZ | ch::CAM_EL)
 }
 
 /// Whether the chart of a channel is drawn with a log scale.
@@ -550,9 +551,9 @@ mod tests {
     #[test]
     fn only_readings_that_are_never_negative_can_have_a_log_scale() {
         let no: Vec<usize> = (0..NCH).filter(|c| !log_scale_ok(*c)).collect();
-        assert_eq!(no, [ch::AIR_TEMP, ch::GROUND_TEMP, ch::WIND_DIR, ch::LV, ch::ALTITUDE, ch::LON, ch::LAT, ch::PITCH, ch::ROLL, ch::SUN_ELEV]);
+        assert_eq!(no, [ch::AIR_TEMP, ch::GROUND_TEMP, ch::WIND_DIR, ch::LV, ch::ALTITUDE, ch::LON, ch::LAT, ch::PITCH, ch::ROLL, ch::SUN_ELEV, ch::CAM_AZ, ch::CAM_EL]);
         assert!(!log_scale_ok(NCH) && !log_scale_ok(usize::MAX));
-        for c in [ch::LIGHT, ch::PRESSURE, ch::DUST, ch::RADIATION, ch::UV, ch::UV_BC, ch::WIND, ch::SPEED, ch::POWER_USE, ch::EARTH_DIST, ch::LINK_Q, ch::CO2] {
+        for c in [ch::LIGHT, ch::PRESSURE, ch::DUST, ch::RADIATION, ch::UV, ch::UV_BC, ch::WIND, ch::SPEED, ch::POWER_USE, ch::EARTH_DIST, ch::LINK_Q, ch::CO2, ch::CAM_MAST, ch::CAM_FOV] {
             assert!(log_scale_ok(c), "{}", CHANNELS[c].name);
         }
         assert!(NCH - no.len() > NCH / 2, "a log scale is there for most of the charts");

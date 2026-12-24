@@ -97,12 +97,24 @@ pub mod ch {
     pub const HEALTH: usize = 34;
     /// Worked out from the position of the sample (`gravity::Field::reading`), so a save does not hold it (`SAVED`).
     pub const GRAVITY: usize = 35;
+    /// How high the rover's cameras are on their mast (the point of view above the ground), as the rover reports it; an
+    /// orbiter has none (NaN).
+    pub const CAM_MAST: usize = 36;
+    /// The field of view, the heading (azimuth) and the tilt (elevation) of the operator's camera of the vehicle when the
+    /// sample reached Earth, which is when the pictures show the moment of the sample (`Sim::note_camera`); NaN before
+    /// that, and in the samples of a save older than version 10.
+    pub const CAM_FOV: usize = 37;
+    pub const CAM_AZ: usize = 38;
+    pub const CAM_EL: usize = 39;
 }
 
-pub const NCH: usize = 36;
-/// The channels a save holds of each sample: all but the last, the gravity, which is worked out again from the position
-/// when the save is loaded (the saves of every version hold these 35).
+pub const NCH: usize = 40;
+/// The channels a save holds of each sample in the place where the saves of every version hold them: the first 35. The
+/// gravity is worked out again from the position when the save is loaded, and the channels of the camera (`CAMERA`) are
+/// at the end of a save of version 10 or later.
 pub const SAVED: usize = 35;
+/// The channels of the camera: a save of version 10 or later holds them at its end.
+pub const CAMERA: std::ops::Range<usize> = ch::CAM_MAST..NCH;
 
 pub struct ChannelDef {
     pub name: &'static str,
@@ -153,6 +165,10 @@ pub static CHANNELS: [ChannelDef; NCH] = [
     d("Sun elevation", "°", None, 1),
     d("Rover health", "%", None, 0),
     d("Gravity", "m/s²", Some(Quantity::Gravity), 6),
+    d("Camera POV height", "m", Some(Quantity::Length), 2),
+    d("Camera FOV", "°", None, 7),
+    d("Camera heading", "°", None, 4),
+    d("Camera tilt", "°", None, 4),
 ];
 
 impl ChannelDef {
@@ -239,6 +255,9 @@ impl Reading {
         v[ch::SUN_ELEV] = self.sky.sun_el.to_degrees() as f32;
         v[ch::HEALTH] = self.health;
         v[ch::GRAVITY] = self.gravity;
+        for c in CAMERA {
+            v[c] = f32::NAN;
+        }
         v
     }
 }

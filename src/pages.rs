@@ -112,9 +112,13 @@ pub fn link_colour(kind: LinkKind) -> Color {
     }
 }
 
-/// Value of a telemetry channel as text in the operator's units (longitude and latitude in the chosen style).
+/// Value of a telemetry channel as text in the operator's units (longitude and latitude in the chosen style, the field of
+/// view too); "-" for one that has no value (the mast of an orbiter).
 pub fn channel_text(prefs: &Prefs, i: usize, v: f64) -> String {
     match i {
+        _ if v.is_nan() => "-".to_string(),
+        ch::CAM_FOV => prefs.units.fov(v),
+        ch::CAM_AZ | ch::CAM_EL => aim_text(i, v, 4),
         ch::LON => prefs.units.coord(v, false),
         ch::LAT => prefs.units.coord(v, true),
         ch::WIND_DIR => format!("{:03.0}\u{b0} {}", v, compass_point(v)),
@@ -122,6 +126,24 @@ pub fn channel_text(prefs: &Prefs, i: usize, v: f64) -> String {
         ch::LIGHT_TIME => fmt_duration(v),
         ch::POWER_RTG => prefs.units.fmt_sig(crate::units::Quantity::Power, v, crate::telemetry::RTG_OUTPUT_SIG),
         _ => CHANNELS[i].format(&prefs.units, v),
+    }
+}
+
+/// The heading (with its point of the compass) or the tilt of a camera, with `dec` decimals.
+fn aim_text(i: usize, v: f64, dec: usize) -> String {
+    if i == ch::CAM_AZ {
+        format!("{:.*}\u{b0} {}", dec, v, compass_point(v))
+    } else {
+        format!("{:+.*}\u{b0}", dec, v)
+    }
+}
+
+/// The next unit of a reading (U on the sensors page): of its quantity, or the style of the field of view.
+fn next_unit(prefs: &mut Prefs, i: usize) {
+    if let Some(q) = CHANNELS[i].q {
+        prefs.units.cycle(q);
+    } else if i == ch::CAM_FOV {
+        prefs.units.cycle_fov_style();
     }
 }
 
@@ -739,14 +761,14 @@ fn mark_at(cam: &CameraView, rel: V3, pic: Rect) -> Option<(i32, i32, f64)> {
     Some((sx as i32, sy as i32, dist))
 }
 
-/// The first line under the camera picture: where the camera and the rover point, how the rover moves (its speed and its
-/// altitude, in the chosen units). The aim has the decimals that the field of view needs: a narrow view moves in tiny steps.
-/// The first line under the rover's picture: where its camera points, how the rover stands and moves, how high the ground is
-/// and how high the cameras are above it on the mast (`mast_m`, as the pictures show it).
+/// The first line under the rover's picture: where its camera points, how the rover stands (its heading, pitch and roll) and
+/// moves, how high the ground is and how high the point of view of the cameras is above it on the mast (`mast_m`, as the
+/// pictures show it), in the chosen units. The aim has the decimals that the field of view needs: a narrow view moves in
+/// tiny steps.
 fn pose_line(cam: &CameraView, p: &Pose, mast_m: f64, u: &Units) -> String {
     let dec = cam.aim_decimals();
     format!(
-        "AZ {:0w$.d$}\u{b0} {}  EL {:+.d$}\u{b0}  FOV {}   ROVER HDG {:03.0}\u{b0}  PITCH {:+.1}\u{b0}  ROLL {:+.1}\u{b0}  SPEED {}  ALT {}  MAST {}",
+        "AZ {:0w$.d$}\u{b0} {}  EL {:+.d$}\u{b0}  FOV {}  HDG {:03.0}\u{b0}  PITCH {:+.1}\u{b0}  ROLL {:+.1}\u{b0}  SPEED {}  ALT {}  POV {}",
         cam.az,
         compass_point(cam.az),
         cam.el,
@@ -993,13 +1015,21 @@ pub fn sensors(d: &mut Draw, g: &mut Game) {
             _ => CHANNELS[i].name.to_string(),
         };
         txt(c, left.x + 8, y, &name, if i == g.sens_sel { pal::WHITE } else { pal::DIM });
-        // the RTG readings are shown at full precision, as on the system page: the stored sample would round their decay away
+        // the RTG readings are shown at full precision, as on the system page: the stored sample would round their decay away;
+        // the camera is the one of the pictures: its height on the mast as they show it, and where it looks now
         let v = match i {
             ch::POWER_RTG => r.rtg_w,
             ch::RTG_PCT => r.rtg_frac * 100.0,
+            ch::CAM_MAST if !g.on_orbiter() => g.sim.view_mast(),
+            ch::CAM_FOV => g.cam.fov,
+            ch::CAM_AZ => g.cam.az,
+            ch::CAM_EL => g.cam.el,
             _ => values[i] as f64,
         };
-        let text = channel_text(d.prefs, i, v);
+        let text = match i {
+            ch::CAM_AZ | ch::CAM_EL => aim_text(i, v, g.cam.aim_decimals()),
+            _ => channel_text(d.prefs, i, v),
+        };
         let colour = match i {
             ch::RADIATION if r.env.sep_event => pal::RED,
             ch::HEALTH if values[i] < 60.0 => pal::RED,
@@ -1104,11 +1134,7 @@ pub fn sensors_key(g: &mut Game, prefs: &mut Prefs, k: Key) -> bool {
         Key::Down => g.sens_sel = (g.sens_sel + 1) % NCH,
         Key::Home => g.sens_sel = 0,
         Key::End => g.sens_sel = NCH - 1,
-        Key::Char('u') | Key::Enter | Key::Space => {
-            if let Some(q) = CHANNELS[g.sens_sel].q {
-                prefs.units.cycle(q);
-            }
-        }
+        Key::Char('u') | Key::Enter | Key::Space => next_unit(prefs, g.sens_sel),
         Key::Char('s') => prefs.units.cycle_system(),
         Key::Char('c') => prefs.units.cycle_coord_style(),
         _ => return false,
@@ -1120,9 +1146,7 @@ pub fn row_click(g: &mut Game, prefs: &mut Prefs, list: u16, i: usize) -> bool {
     match list {
         LIST_SENS => {
             if g.sens_sel == i {
-                if let Some(q) = CHANNELS[i].q {
-                    prefs.units.cycle(q);
-                }
+                next_unit(prefs, i);
             }
             g.sens_sel = i;
             true
@@ -1235,11 +1259,12 @@ mod tests {
         let metric = Units::new();
         let cam = CameraView::new(144.0);
         let pose = Pose { t: 0.0, lon: 137.4417, lat: -4.5895, alt: -4469.0, heading: 144.0, pitch: 6.8, roll: 3.3, speed: 0.0, link_up: true };
-        let line = pose_line(&cam, &pose, &metric);
+        let line = pose_line(&cam, &pose, 0.0, &metric);
         eprintln!("{}", line);
-        assert!(line.contains("SPEED 0 km/h  ALT -4.469 km"), "{}", line);
+        assert!(line.contains("SPEED 0 km/h  ALT -4.469 km  POV 0 m"), "{}", line);
+        assert!(pose_line(&cam, &pose, 5.1, &metric).ends_with("ALT -4.469 km  POV 5.100 m"), "the height of the cameras on the mast: {}", pose_line(&cam, &pose, 5.1, &metric));
         let moving = Pose { speed: 2.5, alt: 20_900.0, ..pose };
-        assert!(pose_line(&cam, &moving, &metric).contains("SPEED 9.00 km/h  ALT 20.90 km"), "{}", pose_line(&cam, &moving, &metric));
+        assert!(pose_line(&cam, &moving, 0.0, &metric).contains("SPEED 9.00 km/h  ALT 20.90 km"), "{}", pose_line(&cam, &moving, 0.0, &metric));
 
         // a sunny day at Gale: 21.5 klx is LV 13.1 (the scale of a camera at ISO 100, where full sun on Earth is about 15)
         let noon = Env { lux: 21_500.0, lv: crate::env::light_value(21_500.0), ..Env::default() };
@@ -1258,9 +1283,9 @@ mod tests {
         let high = Pose { speed: 25.0 / 3.6, alt: -21_999.0, heading: 359.9, pitch: -45.0, roll: -45.0, ..pose };
         for u in [&metric, &imperial] {
             assert!(air_line(&worst, u).chars().count() <= 132, "{}", air_line(&worst, u));
-            assert!(pose_line(&cam, &high, u).chars().count() <= 132, "{}", pose_line(&cam, &high, u));
+            assert!(pose_line(&cam, &high, 150.0, u).chars().count() <= 132, "{}", pose_line(&cam, &high, 150.0, u));
         }
-        assert!(pose_line(&cam, &pose, &imperial).contains("SPEED 0 mph  ALT -2.777 mi"), "{}", pose_line(&cam, &pose, &imperial));
+        assert!(pose_line(&cam, &pose, 0.0, &imperial).contains("SPEED 0 mph  ALT -2.777 mi"), "{}", pose_line(&cam, &pose, 0.0, &imperial));
     }
 
     #[test]
@@ -1269,9 +1294,9 @@ mod tests {
         cam.fov = 1.0;
         let pose = Pose { t: 0.0, lon: 0.0, lat: 0.0, alt: 0.0, heading: 0.0, pitch: 0.0, roll: 0.0, speed: 0.0, link_up: true };
         let mut u = Units::new();
-        assert!(pose_line(&cam, &pose, &u).contains("FOV 1\u{b0}00'00.0\"   ROVER"), "{}", pose_line(&cam, &pose, &u));
+        assert!(pose_line(&cam, &pose, 0.0, &u).contains("FOV 1\u{b0}00'00.0\"  HDG"), "{}", pose_line(&cam, &pose, 0.0, &u));
         u.cycle_fov_style();
-        assert!(pose_line(&cam, &pose, &u).contains("FOV 1.00000\u{b0}   ROVER"), "{}", pose_line(&cam, &pose, &u));
+        assert!(pose_line(&cam, &pose, 0.0, &u).contains("FOV 1.00000\u{b0}  HDG"), "{}", pose_line(&cam, &pose, 0.0, &u));
         // the narrowest view: the aim to ten-millionths of a degree (a pixel is four of them), the lines still fit
         cam.fov = CameraView::FOV_MIN;
         let (az, el) = (359.999_999_9, -45.0);
@@ -1280,7 +1305,7 @@ mod tests {
         let mut imperial = Units::new();
         imperial.cycle_system();
         for u in [&u, &Units::new(), &imperial] {
-            let (line, orbit) = (pose_line(&cam, &high, u), orbit_line(&CameraView { roll: -179.0, ..cam }, "MPO", &fix, u));
+            let (line, orbit) = (pose_line(&cam, &high, 150.0, u), orbit_line(&CameraView { roll: -179.0, ..cam }, "MPO", &fix, u));
             assert!(line.contains(".0000000\u{b0}") || line.contains("0000000\u{b0}"), "{}", line);
             assert!(line.chars().count() <= 132 && orbit.chars().count() <= 132, "{} chars: {}\n{} chars: {}", line.chars().count(), line, orbit.chars().count(), orbit);
         }

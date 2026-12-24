@@ -225,6 +225,13 @@ pub struct RingPt {
     pub mast: f32,
 }
 
+/// The sample of a rover's reading: its channels, and the height of its mast at the moment.
+fn rover_values(r: &Reading, rp: &RingPt) -> [f32; NCH] {
+    let mut v = r.values();
+    v[ch::CAM_MAST] = rp.mast;
+    v
+}
+
 #[derive(Clone, Debug)]
 pub struct Blackout {
     /// Operator-view time at which the picture was lost.
@@ -630,6 +637,28 @@ impl Sim {
         self.orbiters.iter().find(|o| o.node == node)
     }
 
+    /// Writes what the operator's camera of a vehicle shows (`cam`: its field of view, heading and tilt, degrees) into the
+    /// samples of its history that have reached Earth, from the `from`-th on (the ones before have it already), and returns
+    /// how many have reached it. A sample reaches Earth when the pictures show its moment, so the camera is the one that
+    /// looked at that moment; one held back on board (no way to Earth then) gets the camera of the moment it comes.
+    pub fn note_camera(&mut self, node: Node, from: usize, cam: [f32; 3]) -> usize {
+        let earth = self.earth;
+        let history = match node {
+            Node::Rover => &mut self.history,
+            _ => match self.orbiters.iter_mut().find(|o| o.node == node) {
+                Some(o) => &mut o.history,
+                None => return from,
+            },
+        };
+        let n = history.partition_point(|s| s.known <= earth);
+        for s in &mut history[from.min(n)..n] {
+            s.v[ch::CAM_FOV] = cam[0];
+            s.v[ch::CAM_AZ] = cam[1];
+            s.v[ch::CAM_EL] = cam[2];
+        }
+        n
+    }
+
     /// The moment of an orbiter that the operator sees now (one light time of its own way ago); the rover's for the rover.
     pub fn view_time_of(&self, node: Node) -> f64 {
         match self.orbiter(node) {
@@ -778,7 +807,7 @@ impl Sim {
     }
 
     fn sample_values(&mut self, t: f64, rp: &RingPt) -> Option<[f32; NCH]> {
-        self.sample_reading(t, rp).map(|r| r.values())
+        self.sample_reading(t, rp).map(|r| rover_values(&r, rp))
     }
 
     /// A jet of gas and dust bursting from the ice, seen once as it begins: one that is far is only reported, one that is
@@ -1442,7 +1471,7 @@ impl Sim {
             self.next_sample_t += SAMPLE_PERIOD;
             let rp = self.ring_point(ts);
             if let Some(r) = self.sample_reading(ts, &rp) {
-                self.push_sample(ts, r.values());
+                self.push_sample(ts, rover_values(&r, &rp));
                 self.gas_jet(ts, &r.env);
             }
         }

@@ -8,7 +8,7 @@ use crate::ctx::fixtures::*;
 use crate::ctx::{CtxStore, FRESH_KEEP_M, MANIFEST};
 use crate::session::Request;
 use crate::sim::StartSpec;
-use crate::telemetry::NCH;
+use crate::telemetry::{ch, NCH};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -212,9 +212,10 @@ fn play(g: &mut Game, dt: f64, n: usize) -> Duration {
     slowest
 }
 
-/// The telemetry as numbers that compare bit for bit (a sensor without a value is NaN).
+/// The telemetry the rover recorded as numbers that compare bit for bit (a sensor without a value is NaN). The camera of the
+/// operator is left out: it is written into a sample when it reaches Earth (`Sim::note_camera`).
 fn signature(h: &[crate::sim::Stamped<[f32; NCH]>]) -> Vec<(u64, u64, Vec<u32>)> {
-    h.iter().map(|s| (s.t.to_bits(), s.known.to_bits(), s.v.iter().map(|v| v.to_bits()).collect())).collect()
+    h.iter().map(|s| (s.t.to_bits(), s.known.to_bits(), s.v[..ch::CAM_FOV].iter().map(|v| v.to_bits()).collect())).collect()
 }
 
 fn commands(g: &Game) -> Vec<(u32, u64, u64)> {

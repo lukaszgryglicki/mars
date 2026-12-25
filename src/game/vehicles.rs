@@ -547,6 +547,10 @@ impl Game {
     /// here (`view_tiles`).
     pub fn want_map_detail(&mut self, view: &crate::mapview::Geom) {
         self.poll_map_model();
+        // a map that follows an orbiter moves on by kilometres a second: it shows what is here and asks for nothing
+        if self.map.centre.is_none() && self.on_orbiter() {
+            return;
+        }
         let fp = view.m_per_px();
         if fp > PATCH_FP_M {
             return;

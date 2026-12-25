@@ -443,6 +443,8 @@ pub struct Game {
     /// preference `sharevehicles`, off by default.
     pub shared_views: bool,
     orbit: vehicles::OrbitCache,
+    /// The ground model read for a map of a place far from the rover's ground.
+    map_model: vehicles::MapModel,
     /// How many samples of each vehicle's history (in the order of `Node::ALL`) have the readings of its camera
     /// (`Sim::note_camera`): the ones that had reached Earth before the game was started or loaded keep what they have.
     cam_noted: [usize; 3],
@@ -513,6 +515,7 @@ impl Game {
             parked: [vehicles::Parked::new(CameraView::new(heading)), vehicles::Parked::new(CameraView::orbiter()), vehicles::Parked::new(CameraView::orbiter())],
             shared_views: false,
             orbit: vehicles::OrbitCache::default(),
+            map_model: vehicles::MapModel::default(),
             cam_noted,
         }
     }

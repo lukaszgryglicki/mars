@@ -179,6 +179,9 @@ impl Geom {
 pub struct Sources<'a> {
     pub terrain: &'a Terrain,
     pub overview: Option<&'a Overview>,
+    /// Ground models read around places that the rover's ground does not hold (the middle of a map that was moved away, the
+    /// place an orbiter looks at closely): their windows and their ground serve there (`Game::map_models`).
+    pub models: &'a [Arc<Generator>],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -188,20 +191,50 @@ enum Src {
     Gen,
     Near,
     Far,
+    /// The ground model, the fine windows and the coarse windows of the model with this number in `Sources::models`.
+    GenOf(u8),
+    NearOf(u8),
+    FarOf(u8),
     Overview,
 }
+
+/// What a source takes of a ground model: the model itself made for the size of the pixel, its fine windows or its coarse ones.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Gen,
+    Near,
+    Far,
+}
+
+/// The pixels of the infrared mosaics (m): a map of finer pixels has what the ground model says of the ground below them.
+const INFRARED_M: f64 = 100.0;
+/// What the ground model adds to the brightness of an infrared mosaic below its pixels (in the numbers of the mosaic, 0 to
+/// 255): by day darker ground is warmer (for ground half as bright) and ground that faces the afternoon Sun is warmer (for
+/// ground in full sun against level ground); by night ground that holds the heat (rock, coarse sand) is warmer (for a
+/// thermal inertia e times as high). At most `INFRARED_DETAIL_MAX` either way.
+const INFRARED_DAY_ALBEDO: f32 = 45.0;
+const INFRARED_DAY_SUN: f32 = 60.0;
+const INFRARED_NIGHT_INERTIA: f32 = 60.0;
+const INFRARED_DETAIL_MAX: f32 = 60.0;
+/// Where the Sun stands when the daytime mosaic is taken (the late afternoon): east, north, up.
+const INFRARED_SUN: [f64; 3] = [-0.8192, 0.0, 0.5736];
 
 impl<'a> Sources<'a> {
     /// The finest source that has data for a place at a map scale (metres per pixel); `None` outside all of them.
     fn pick(&self, layer: Layer, lon: f64, lat: f64, mpp: f64) -> Option<Src> {
-        if mpp <= GEN_FP_M && matches!(layer, Layer::Colour | Layer::Elevation | Layer::Slope) {
+        let infrared = matches!(layer, Layer::IrDay | Layer::IrNight);
+        if mpp <= GEN_FP_M && (!infrared || mpp < INFRARED_M) {
             // the 3D terrain where its cells are as fine as the pixels (or the finest it has), else the ground model it is
-            // made of, made for the size of the pixels (as the orbiters see it: CTX imagery, the relief and the rocks)
-            if self.terrain_cell(lon, lat).is_some_and(|cell| cell <= mpp.max(CELL0) * (1.0 + 1e-9)) {
+            // made of, made for the size of the pixels (as the orbiters see it: CTX imagery, the relief and the rocks); an
+            // infrared layer has the ground model below the pixels of its mosaic
+            if !infrared && self.terrain_cell(lon, lat).is_some_and(|cell| cell <= mpp.max(CELL0) * (1.0 + 1e-9)) {
                 return Some(Src::Terrain);
             }
             if within_near(&self.terrain.gen, lon, lat) {
                 return Some(Src::Gen);
+            }
+            if let Some(k) = self.models.iter().position(|g| within_near(g, lon, lat)) {
+                return Some(Src::GenOf(k as u8));
             }
         }
         self.coarse(layer, lon, lat, mpp)
@@ -213,8 +246,9 @@ impl<'a> Sources<'a> {
         self.terrain.levels.iter().find(|lv| lv.covers(x, y)).map(|lv| lv.cell)
     }
 
-    /// The finest source but the ground model (which a map shows while the ground model draws its pixels): the 3D
-    /// terrain where its cells are finer than the 200 m window, the windows, then the whole-planet picture.
+    /// The finest source but the ground models (which a map shows while a ground model draws its pixels): the 3D
+    /// terrain where its cells are finer than the 200 m window, the fine windows (the rover's, then those of the other
+    /// models), the coarse ones, then the whole-planet picture.
     fn coarse(&self, layer: Layer, lon: f64, lat: f64, mpp: f64) -> Option<Src> {
         let reg = &self.terrain.gen.region;
         if mpp > 1500.0 && self.overview.is_some() {
@@ -225,8 +259,12 @@ impl<'a> Sources<'a> {
         }
         if reg.dem_near.contains(lon, lat) {
             Some(Src::Near)
+        } else if let Some(k) = self.models.iter().position(|g| g.region.dem_near.contains(lon, lat)) {
+            Some(Src::NearOf(k as u8))
         } else if reg.dem_far.contains(lon, lat) {
             Some(Src::Far)
+        } else if let Some(k) = self.models.iter().position(|g| g.region.dem_far.contains(lon, lat)) {
+            Some(Src::FarOf(k as u8))
         } else if self.overview.is_some() {
             Some(Src::Overview)
         } else {
@@ -237,9 +275,9 @@ impl<'a> Sources<'a> {
     /// Native resolution of a source in metres, so shading differences are not taken over less than a post.
     fn native_m(from: Src) -> f64 {
         match from {
-            Src::Terrain | Src::Gen => 0.5,
-            Src::Near => 200.0,
-            Src::Far => 800.0,
+            Src::Terrain | Src::Gen | Src::GenOf(_) => 0.5,
+            Src::Near | Src::NearOf(_) => 200.0,
+            Src::Far | Src::FarOf(_) => 800.0,
             Src::Overview => 7400.0,
         }
     }
@@ -249,25 +287,53 @@ impl<'a> Sources<'a> {
         &terrain.gen
     }
 
-    /// The cell of the ground model the size of a pixel (`mpp` metres) at a place.
+    /// The ground model of a source and what the source takes of it (the 3D terrain is the rover's: its windows are the
+    /// rover's fine ones); `None` for the whole-planet picture.
+    fn model(&self, from: Src) -> Option<(&'a Generator, Part)> {
+        let models: &'a [Arc<Generator>] = self.models;
+        Some(match from {
+            Src::Gen => (self.generator(), Part::Gen),
+            Src::Terrain | Src::Near => (self.generator(), Part::Near),
+            Src::Far => (self.generator(), Part::Far),
+            Src::GenOf(k) => (&*models[k as usize], Part::Gen),
+            Src::NearOf(k) => (&*models[k as usize], Part::Near),
+            Src::FarOf(k) => (&*models[k as usize], Part::Far),
+            Src::Overview => return None,
+        })
+    }
+
+    /// The cell of the rover's ground model the size of a pixel (`mpp` metres) at a place.
     fn gen_cell(&self, lon: f64, lat: f64, mpp: f64, sm: &mut Option<Sampler<'a>>) -> crate::terrain::Cell {
         let gen = self.generator();
         let (x, y) = gen.world.to_xy(lon, lat);
         gen.cell(x, y, mpp.max(CELL0), sm.get_or_insert_with(|| gen.sampler()))
     }
 
-    /// The height of a place in a map of `mpp` metres a pixel (`sm` reads the imagery of the ground model).
+    /// The height of a place in a map of `mpp` metres a pixel (`sm` reads the imagery of the rover's ground model).
     fn height(&self, from: Src, lon: f64, lat: f64, mpp: f64, sm: &mut Option<Sampler<'a>>) -> f32 {
-        let reg = &self.terrain.gen.region;
-        match from {
-            Src::Terrain => {
+        match (from, self.model(from)) {
+            (Src::Terrain, _) => {
                 let (x, y) = self.terrain.gen.world.to_xy(lon, lat);
                 self.terrain.height(x, y)
             }
-            Src::Gen => self.gen_cell(lon, lat, mpp, sm).h,
-            Src::Near => reg.dem_near.sample_cubic(0, lon, lat),
-            Src::Far => reg.dem_far.sample_cubic(0, lon, lat),
-            Src::Overview => self.overview.map_or(0.0, |o| o.elevation(lon, lat)),
+            (Src::Gen, _) => self.gen_cell(lon, lat, mpp, sm).h,
+            (_, Some((gen, Part::Gen))) => {
+                let (x, y) = gen.world.to_xy(lon, lat);
+                gen.cell(x, y, mpp.max(CELL0), &mut model_sampler(gen)).h
+            }
+            (_, Some((gen, Part::Near))) => gen.region.dem_near.sample_cubic(0, lon, lat),
+            // beyond the fine windows the elevation model at its own pixels, where its wide window is
+            (_, Some((gen, Part::Far))) => gen.region.dem_beyond(lon, lat).sample_cubic(0, lon, lat),
+            (_, None) => self.overview.map_or(0.0, |o| o.elevation(lon, lat)),
+        }
+    }
+
+    /// The pixels (m) of the elevation that a source has at a place: the differences that shade the relief are not taken
+    /// over less.
+    fn relief_m(&self, from: Src, lon: f64, lat: f64) -> f64 {
+        match self.model(from) {
+            Some((gen, Part::Far)) if gen.region.dem_wide.as_ref().is_some_and(|l| l.contains(lon, lat)) => Self::native_m(Src::Near),
+            _ => Self::native_m(from),
         }
     }
 
@@ -282,47 +348,60 @@ impl<'a> Sources<'a> {
     }
 
     fn slope_from(&self, from: Src, lon: f64, lat: f64, mpp: f64, sm: &mut Option<Sampler<'a>>) -> f32 {
-        let reg = &self.terrain.gen.region;
-        match from {
-            Src::Terrain => {
+        // as `Terrain::slope_deg` measures it
+        let of_model = |gen: &Generator, sm: &mut Sampler| {
+            let (x, y) = gen.world.to_xy(lon, lat);
+            let span = (mpp * 0.7).max(0.5);
+            let mut h = |dx: f64, dy: f64| gen.cell(x + dx, y + dy, mpp.max(CELL0), sm).h;
+            let hx = (h(span, 0.0) - h(-span, 0.0)) / (2.0 * span as f32);
+            let hy = (h(0.0, span) - h(0.0, -span)) / (2.0 * span as f32);
+            hx.hypot(hy).atan().to_degrees()
+        };
+        match (from, self.model(from)) {
+            (Src::Terrain, _) => {
                 let (x, y) = self.terrain.gen.world.to_xy(lon, lat);
                 self.terrain.slope_deg(x, y, (mpp * 0.7).clamp(0.5, 20.0))
             }
-            Src::Gen => {
-                // as `Terrain::slope_deg` measures it
+            (Src::Gen, _) => {
                 let gen = self.generator();
-                let (x, y) = gen.world.to_xy(lon, lat);
-                let span = (mpp * 0.7).max(0.5);
-                let sm = sm.get_or_insert_with(|| gen.sampler());
-                let mut h = |dx: f64, dy: f64| gen.cell(x + dx, y + dy, mpp.max(CELL0), sm).h;
-                let hx = (h(span, 0.0) - h(-span, 0.0)) / (2.0 * span as f32);
-                let hy = (h(0.0, span) - h(0.0, -span)) / (2.0 * span as f32);
-                hx.hypot(hy).atan().to_degrees()
+                of_model(gen, sm.get_or_insert_with(|| gen.sampler()))
             }
-            Src::Near => reg.dem_near.slope(0, lon, lat).atan().to_degrees(),
-            Src::Far => reg.dem_far.slope(0, lon, lat).atan().to_degrees(),
-            Src::Overview => self.overview.map_or(0.0, |o| o.slope_deg(lon, lat)),
+            (_, Some((gen, Part::Gen))) => of_model(gen, &mut model_sampler(gen)),
+            (_, Some((gen, Part::Near))) => gen.region.dem_near.slope(0, lon, lat).atan().to_degrees(),
+            (_, Some((gen, Part::Far))) => gen.region.dem_beyond(lon, lat).slope(0, lon, lat).atan().to_degrees(),
+            (_, None) => self.overview.map_or(0.0, |o| o.slope_deg(lon, lat)),
         }
     }
 
     fn colour(&self, from: Src, lon: f64, lat: f64, mpp: f64, sm: &mut Option<Sampler<'a>>) -> [u8; 3] {
-        let reg = &self.terrain.gen.region;
         let lin = |v: f32| (v / 255.0).clamp(0.0, 1.0).powi(2) * 1.12;
         let from_viking = |r: f32, g: f32, b: f32| albedo_to_srgb([lin(r), lin(g), lin(b) * 0.55]);
-        match from {
-            Src::Terrain => {
-                let (x, y) = self.terrain.gen.world.to_xy(lon, lat);
-                albedo_to_srgb(self.terrain.sample(x, y).albedo)
+        match (from, self.model(from)) {
+            (Src::Terrain, _) => {
+                let gen = self.generator();
+                let (x, y) = gen.world.to_xy(lon, lat);
+                // with what a pixel shows below the finest imagery of the place, as the cameras draw it
+                let cell = self.terrain_cell(lon, lat).unwrap_or(mpp);
+                let shade = gen.detail(x, y, cell, mpp.max(cell), 0.0, sm.get_or_insert_with(|| gen.sampler())).shade;
+                albedo_to_srgb(self.terrain.sample(x, y).albedo.map(|a| a * shade))
             }
-            Src::Gen => albedo_to_srgb(self.gen_cell(lon, lat, mpp, sm).rgb.map(dec_albedo)),
-            Src::Near | Src::Far => {
-                let l = if from == Src::Near { reg.rgb_near.as_ref() } else { reg.rgb_far.as_ref() };
+            (Src::Gen, _) => {
+                let gen = self.generator();
+                let (x, y) = gen.world.to_xy(lon, lat);
+                model_colour(gen, x, y, mpp.max(CELL0), sm.get_or_insert_with(|| gen.sampler()))
+            }
+            (_, Some((gen, Part::Gen))) => {
+                let (x, y) = gen.world.to_xy(lon, lat);
+                model_colour(gen, x, y, mpp.max(CELL0), &mut model_sampler(gen))
+            }
+            (_, Some((gen, part))) => {
+                let l = if part == Part::Near { gen.region.rgb_near.as_ref() } else { gen.region.rgb_far.as_ref() };
                 match l {
                     Some(l) => from_viking(l.sample(0, lon, lat), l.sample(1, lon, lat), l.sample(2, lon, lat)),
                     None => [150, 110, 80],
                 }
             }
-            Src::Overview => match self.overview.and_then(|o| o.colour(lon, lat)) {
+            (_, None) => match self.overview.and_then(|o| o.colour(lon, lat)) {
                 Some(c) => from_viking(c[0], c[1], c[2]),
                 None => [150, 110, 80],
             },
@@ -330,14 +409,9 @@ impl<'a> Sources<'a> {
     }
 
     fn infrared(&self, from: Src, night: bool, lon: f64, lat: f64) -> Option<f32> {
-        let reg = &self.terrain.gen.region;
-        match from {
-            Src::Terrain | Src::Gen | Src::Near | Src::Far => {
-                let (near, far) = if night { (&reg.night_near, &reg.night_far) } else { (&reg.day_near, &reg.day_far) };
-                let l = if from == Src::Far { far } else { near };
-                l.as_ref().map(|l| l.sample(0, lon, lat)).filter(|v| !v.is_nan())
-            }
-            Src::Overview => self.overview.and_then(|o| o.infrared(night, lon, lat)),
+        match self.model(from) {
+            Some((gen, part)) => model_infrared(gen, part == Part::Far, night, lon, lat),
+            None => self.overview.and_then(|o| o.infrared(night, lon, lat)),
         }
     }
 
@@ -354,24 +428,93 @@ impl<'a> Sources<'a> {
     fn pixel_from(&self, from: Src, layer: Layer, lon: f64, lat: f64, mpp: f64, range: Option<(f32, f32)>, sm: &mut Option<Sampler<'a>>) -> [u8; 3] {
         match layer {
             Layer::Colour => self.colour(from, lon, lat, mpp, sm),
-            Layer::IrDay | Layer::IrNight => match self.infrared(from, layer == Layer::IrNight, lon, lat) {
-                Some(v) => {
-                    let g = ((v - 30.0) / 205.0).clamp(0.0, 1.0);
-                    let g = (g.powf(0.9) * 255.0) as u8;
-                    [g, g, g]
-                }
-                None => [24, 24, 30],
-            },
+            Layer::IrDay | Layer::IrNight => {
+                let night = layer == Layer::IrNight;
+                let Some(v) = self.infrared(from, night, lon, lat) else { return [24, 24, 30] };
+                // below the pixels of the mosaic: what the ground model says of the ground of this pixel
+                let more = match (from, self.model(from)) {
+                    (Src::Gen, Some((gen, _))) => infrared_detail(gen, night, lon, lat, mpp, None, sm.get_or_insert_with(|| gen.sampler())),
+                    (Src::GenOf(_), Some((gen, _))) => infrared_detail(gen, night, lon, lat, mpp, None, &mut model_sampler(gen)),
+                    _ => 0.0,
+                };
+                infrared_colour(v + more)
+            }
             Layer::Elevation => {
                 let mut height = |lon: f64, lat: f64| self.height(from, lon, lat, mpp, sm);
                 let h = height(lon, lat);
-                let d = mpp.max(Self::native_m(from));
+                let d = mpp.max(self.relief_m(from, lon, lat));
                 let (dl, dp) = (d / (M_PER_DEG * (lat * DEG).cos().abs().max(0.05)), d / M_PER_DEG);
                 let (hx, hy) = ((height(lon + dl, lat) - height(lon - dl, lat)) as f64 / (2.0 * d), (height(lon, lat + dp) - height(lon, lat - dp)) as f64 / (2.0 * d));
                 relief_colour(h, hx, hy, range)
             }
             Layer::Slope => slope_colour(self.slope_from(from, lon, lat, mpp, sm)),
         }
+    }
+}
+
+/// A sampler of every tile of the 5 m imagery that is here, for a ground model that no rover drives on: imagery that
+/// arrives shows on the map of its place at once.
+fn model_sampler(gen: &Generator) -> Sampler<'_> {
+    gen.ctx.sampler()
+}
+
+/// The colour of the ground of a model at (x, y) of its frame in a pixel `cell` metres wide: the cell of that size with
+/// what a pixel shows below the finest imagery of the place (`Generator::detail`), as the cameras draw it.
+fn model_colour(gen: &Generator, x: f64, y: f64, cell: f64, sm: &mut Sampler) -> [u8; 3] {
+    let shade = gen.detail(x, y, cell, cell, 0.0, sm).shade;
+    albedo_to_srgb(gen.cell(x, y, cell, sm).rgb.map(|v| dec_albedo(v) * shade))
+}
+
+/// The brightness of an infrared mosaic (0 to 255) at a place in the fine (or the coarse) windows of a ground model; `None`
+/// where the mosaic has no data.
+fn model_infrared(gen: &Generator, coarse: bool, night: bool, lon: f64, lat: f64) -> Option<f32> {
+    let reg = &gen.region;
+    let (near, far) = if night { (&reg.night_near, &reg.night_far) } else { (&reg.day_near, &reg.day_far) };
+    let l = if coarse { far } else { near };
+    l.as_ref().map(|l| l.sample(0, lon, lat)).filter(|v| !v.is_nan())
+}
+
+/// The grey of a brightness of an infrared mosaic (0 to 255) on the map.
+fn infrared_colour(v: f32) -> [u8; 3] {
+    let g = ((v - 30.0) / 205.0).clamp(0.0, 1.0);
+    let g = (g.powf(0.9) * 255.0) as u8;
+    [g, g, g]
+}
+
+/// What the ground model adds to the brightness of an infrared mosaic at a place in a map of `mpp` metres a pixel, finer
+/// than the pixels of the mosaic (`INFRARED_M`): the ground of the pixel against the ground of the whole pixel of the mosaic
+/// round it. By day darker ground and ground that faces the afternoon Sun are warmer (`slope`: the rise east and north over
+/// the pixel, when it is known; the elevation model's own slope there is what the mosaic has already); by night the ground
+/// that holds the heat is.
+fn infrared_detail(gen: &Generator, night: bool, lon: f64, lat: f64, mpp: f64, slope: Option<(f64, f64)>, sm: &mut Sampler) -> f32 {
+    if mpp >= INFRARED_M {
+        return 0.0;
+    }
+    let (x, y) = gen.world.to_xy(lon, lat);
+    let cell = mpp.max(CELL0);
+    let (fine, wide) = (gen.cell(x, y, cell, sm), gen.cell(x, y, INFRARED_M, sm));
+    let lum = |c: &crate::terrain::Cell, shade: f32| (0.3 * dec_albedo(c.rgb[0]) + 0.55 * dec_albedo(c.rgb[1]) + 0.15 * dec_albedo(c.rgb[2])) * shade;
+    let more = if night {
+        INFRARED_NIGHT_INERTIA * ((fine.ti as f32).max(1.0) / (wide.ti as f32).max(1.0)).ln()
+    } else {
+        let (a, a0) = (lum(&fine, gen.detail(x, y, cell, cell, 0.0, sm).shade), lum(&wide, 1.0));
+        let albedo = -INFRARED_DAY_ALBEDO * (a / a0.max(0.02)).clamp(0.25, 4.0).log2();
+        let sun = slope.map_or(0.0, |(hx, hy)| {
+            // the light on the ground of the pixel against that on the ground as the elevation model has it there
+            let lit = |hx: f64, hy: f64| (-hx * INFRARED_SUN[0] - hy * INFRARED_SUN[1] + INFRARED_SUN[2]) / (hx * hx + hy * hy + 1.0).sqrt();
+            let reg = &gen.region;
+            let d = Sources::native_m(Src::Near);
+            let (dl, dp) = (d / (M_PER_DEG * (lat * DEG).cos().abs().max(0.05)), d / M_PER_DEG);
+            let h = |lon: f64, lat: f64| reg.dem_near.sample_cubic(0, lon, lat) as f64;
+            let (bx, by) = ((h(lon + dl, lat) - h(lon - dl, lat)) / (2.0 * d), (h(lon, lat + dp) - h(lon, lat - dp)) / (2.0 * d));
+            INFRARED_DAY_SUN * ((lit(hx, hy).max(0.0) - lit(bx, by).max(0.0)) / INFRARED_SUN[2]) as f32
+        });
+        albedo + sun
+    };
+    if more.is_finite() {
+        more.clamp(-INFRARED_DETAIL_MAX, INFRARED_DETAIL_MAX)
+    } else {
+        0.0
     }
 }
 
@@ -491,20 +634,31 @@ impl Raster {
 pub fn render_raster(layer: Layer, geom: Geom, src: &Sources) -> Raster {
     let (mut raster, gen) = render_base(layer, geom, src);
     if let Some(mask) = gen {
-        if let Some(px) = gen_pixels(&src.terrain.gen, layer, &raster.geom, raster.range, &mask, &AtomicBool::new(false)) {
-            raster.put(&px);
+        for (gen, every_tile, mine) in models_of(src, &mask) {
+            if let Some(px) = gen_pixels(&gen, every_tile, layer, &raster.geom, raster.range, &mine, &AtomicBool::new(false)) {
+                raster.put(&px);
+            }
         }
     }
     raster
 }
 
-/// A layer drawn at once, the pixels of the ground model (`Src::Gen`, which take long) from the coarser data under them;
-/// and which pixels those are (None when the ground model draws none).
-fn render_base(layer: Layer, geom: Geom, src: &Sources) -> (Raster, Option<Vec<bool>>) {
+/// The ground models that draw pixels of a map (`mask`: 0 for none, 1 for the rover's, 2 and more for the models of
+/// `Sources::models` in their order), each with whether it draws from every tile of the 5 m imagery that is here (the rover's
+/// draws from the tiles of its ground) and with the pixels that are its own.
+fn models_of(src: &Sources, mask: &[u8]) -> Vec<(Arc<Generator>, bool, Vec<bool>)> {
+    let mut all = vec![(src.terrain.gen.clone(), false, 1u8)];
+    all.extend(src.models.iter().enumerate().map(|(k, g)| (g.clone(), true, 2 + k as u8)));
+    all.into_iter().filter(|m| mask.contains(&m.2)).map(|(gen, every_tile, code)| (gen, every_tile, mask.iter().map(|&m| m == code).collect())).collect()
+}
+
+/// A layer drawn at once, the pixels of the ground models (`Src::Gen`, `Src::GenOf`, which take long) from the coarser data
+/// under them; and which pixels those are and whose (`models_of`; None when no ground model draws any).
+fn render_base(layer: Layer, geom: Geom, src: &Sources) -> (Raster, Option<Vec<u8>>) {
     let (w, h) = (geom.w as usize, geom.h as usize);
     let mpp = geom.m_per_px();
     let mut rgb = vec![0u8; w * h * 3];
-    let mut mask = vec![false; w * h];
+    let mut mask = vec![0u8; w * h];
     let range = if layer == Layer::Elevation && mpp < 4000.0 { elevation_range(src, &geom) } else { None };
     rgb.par_chunks_mut(w * 3).zip(mask.par_chunks_mut(w)).enumerate().for_each(|(y, (row, gen_row))| {
         let mut sm = None;
@@ -515,8 +669,13 @@ fn render_base(layer: Layer, geom: Geom, src: &Sources) -> (Raster, Option<Vec<b
                 [0, 0, 0]
             } else {
                 let mut from = src.pick(layer, lon, lat, mpp);
-                if from == Some(Src::Gen) {
-                    gen_row[x] = true;
+                let model = match from {
+                    Some(Src::Gen) => 1,
+                    Some(Src::GenOf(k)) => 2 + k,
+                    _ => 0,
+                };
+                if model != 0 {
+                    gen_row[x] = model;
                     from = src.coarse(layer, lon, lat, mpp);
                 }
                 from.map_or([20, 20, 26], |from| src.pixel_from(from, layer, lon, lat, mpp, range, &mut sm))
@@ -524,34 +683,42 @@ fn render_base(layer: Layer, geom: Geom, src: &Sources) -> (Raster, Option<Vec<b
             row[x * 3..x * 3 + 3].copy_from_slice(&c);
         }
     });
-    let any = mask.contains(&true);
+    let any = mask.iter().any(|&m| m != 0);
     (Raster { geom, rgb, range }, any.then_some(mask))
 }
 
-/// The pixels of a raster of `geom` (those of `mask`) as the ground model `gen` draws them, made for the size of the pixels:
-/// their numbers and colours; None when `cancel` is set before they are all made. The relief layers take the slopes from
-/// the heights of the neighbouring pixels (one cell of the model for each pixel).
-fn gen_pixels(gen: &Generator, layer: Layer, geom: &Geom, range: Option<(f32, f32)>, mask: &[bool], cancel: &AtomicBool) -> Option<Vec<(usize, [u8; 3])>> {
+/// The pixels of a raster of `geom` (those of `mask`) as the ground model `gen` draws them, made for the size of the pixels
+/// (`every_tile`: from every tile of the 5 m imagery that is here, else from the tiles of the model's ground): their numbers
+/// and colours; None when `cancel` is set before they are all made. The relief layers and the daytime infrared take the
+/// slopes from the heights of the neighbouring pixels (one cell of the model for each pixel); an infrared layer has no pixel
+/// where its mosaic has no data.
+fn gen_pixels(gen: &Generator, every_tile: bool, layer: Layer, geom: &Geom, range: Option<(f32, f32)>, mask: &[bool], cancel: &AtomicBool) -> Option<Vec<(usize, [u8; 3])>> {
     let (w, h) = (geom.w as usize, geom.h as usize);
     let cell = geom.m_per_px().max(CELL0);
+    let sampler = || if every_tile { model_sampler(gen) } else { gen.sampler() };
     let ground = |x: f64, y: f64| {
         let (lon, lat) = geom.to_lonlat(x, y);
         gen.world.to_xy(lon, lat)
     };
-    if layer == Layer::Colour {
+    if matches!(layer, Layer::Colour | Layer::IrNight) {
         let rows: Option<Vec<Vec<(usize, [u8; 3])>>> = (0..h)
             .into_par_iter()
             .map(|y| {
                 if cancel.load(Ordering::Relaxed) {
                     return None;
                 }
-                let mut sm = gen.sampler();
+                let mut sm = sampler();
                 Some(
                     (0..w)
                         .filter(|&x| mask[y * w + x])
-                        .map(|x| {
-                            let (gx, gy) = ground(x as f64 + 0.5, y as f64 + 0.5);
-                            (y * w + x, albedo_to_srgb(gen.cell(gx, gy, cell, &mut sm).rgb.map(dec_albedo)))
+                        .filter_map(|x| {
+                            if layer == Layer::Colour {
+                                let (gx, gy) = ground(x as f64 + 0.5, y as f64 + 0.5);
+                                return Some((y * w + x, model_colour(gen, gx, gy, cell, &mut sm)));
+                            }
+                            let (lon, lat) = geom.to_lonlat(x as f64 + 0.5, y as f64 + 0.5);
+                            let v = model_infrared(gen, false, true, lon, lat)?;
+                            Some((y * w + x, infrared_colour(v + infrared_detail(gen, true, lon, lat, geom.m_per_px(), None, &mut sm))))
                         })
                         .collect(),
                 )
@@ -573,7 +740,7 @@ fn gen_pixels(gen: &Generator, layer: Layer, geom: &Geom, range: Option<(f32, f3
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
-            let mut sm = gen.sampler();
+            let mut sm = sampler();
             Some(
                 (0..gw)
                     .map(|gx| {
@@ -589,30 +756,43 @@ fn gen_pixels(gen: &Generator, layer: Layer, geom: &Geom, range: Option<(f32, f3
         .collect();
     let heights = rows?.concat();
     let height = |x: usize, y: usize, dx: i64, dy: i64| heights[(y as i64 + 1 + dy) as usize * gw + (x as i64 + 1 + dx) as usize] as f64;
-    let px = (0..h)
+    let rows: Option<Vec<Vec<(usize, [u8; 3])>>> = (0..h)
         .into_par_iter()
-        .flat_map_iter(|y| {
-            (0..w).filter(move |&x| mask[y * w + x]).map(move |x| {
-                // the rise east and north from the differences across the pixel, along its row and along its column
-                let (lon, lat) = geom.to_lonlat(x as f64 + 0.5, y as f64 + 0.5);
-                let en = |dx: f64, dy: f64| {
-                    let (lo, la) = geom.to_lonlat(x as f64 + 0.5 + dx, y as f64 + 0.5 + dy);
-                    (wrap180(lo - lon) * M_PER_DEG * (lat * DEG).cos(), (la - lat) * M_PER_DEG)
-                };
-                let (((e1, n1), (e0, n0)), ((f1, m1), (f0, m0))) = ((en(1.0, 0.0), en(-1.0, 0.0)), (en(0.0, 1.0), en(0.0, -1.0)));
-                let (a, b) = ((e1 - e0, n1 - n0), (f1 - f0, m1 - m0));
-                let (da, db) = (height(x, y, 1, 0) - height(x, y, -1, 0), height(x, y, 0, 1) - height(x, y, 0, -1));
-                let det = a.0 * b.1 - a.1 * b.0;
-                let (hx, hy) = if det.abs() > 1e-9 && (da + db).is_finite() { ((da * b.1 - a.1 * db) / det, (a.0 * db - da * b.0) / det) } else { (0.0, 0.0) };
-                let c = match layer {
-                    Layer::Elevation => relief_colour(height(x, y, 0, 0) as f32, hx, hy, range),
-                    _ => slope_colour(hx.hypot(hy).atan().to_degrees() as f32),
-                };
-                (y * w + x, c)
-            })
+        .map(|y| {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let mut sm = sampler();
+            Some(
+                (0..w)
+                    .filter(|&x| mask[y * w + x])
+                    .filter_map(|x| {
+                        // the rise east and north from the differences across the pixel, along its row and along its column
+                        let (lon, lat) = geom.to_lonlat(x as f64 + 0.5, y as f64 + 0.5);
+                        let en = |dx: f64, dy: f64| {
+                            let (lo, la) = geom.to_lonlat(x as f64 + 0.5 + dx, y as f64 + 0.5 + dy);
+                            (wrap180(lo - lon) * M_PER_DEG * (lat * DEG).cos(), (la - lat) * M_PER_DEG)
+                        };
+                        let (((e1, n1), (e0, n0)), ((f1, m1), (f0, m0))) = ((en(1.0, 0.0), en(-1.0, 0.0)), (en(0.0, 1.0), en(0.0, -1.0)));
+                        let (a, b) = ((e1 - e0, n1 - n0), (f1 - f0, m1 - m0));
+                        let (da, db) = (height(x, y, 1, 0) - height(x, y, -1, 0), height(x, y, 0, 1) - height(x, y, 0, -1));
+                        let det = a.0 * b.1 - a.1 * b.0;
+                        let (hx, hy) = if det.abs() > 1e-9 && (da + db).is_finite() { ((da * b.1 - a.1 * db) / det, (a.0 * db - da * b.0) / det) } else { (0.0, 0.0) };
+                        let c = match layer {
+                            Layer::Elevation => relief_colour(height(x, y, 0, 0) as f32, hx, hy, range),
+                            Layer::IrDay => {
+                                let v = model_infrared(gen, false, false, lon, lat)?;
+                                infrared_colour(v + infrared_detail(gen, false, lon, lat, geom.m_per_px(), Some((hx, hy)), &mut sm))
+                            }
+                            _ => slope_colour(hx.hypot(hy).atan().to_degrees() as f32),
+                        };
+                        Some((y * w + x, c))
+                    })
+                    .collect(),
+            )
         })
         .collect();
-    Some(px)
+    rows.map(|r| r.concat())
 }
 
 /// Whether a raster rendered for `cached` still shows `view`: the view centre is well inside its margin and the longitude
@@ -632,7 +812,8 @@ fn shows(cached: &Geom, view: &Geom) -> bool {
 struct Cached {
     layer: Layer,
     ppd: f64,
-    key: usize,
+    /// The ground models the map was made from (the rover's first), and how many tiles of the 5 m imagery had arrived.
+    key: (Vec<usize>, u64),
     has_overview: bool,
     raster: Raster,
     /// The pixels of the ground model, being drawn in the background (`gen_pixels`).
@@ -717,7 +898,9 @@ impl MapState {
 
     /// The raster to show for a view: reuses the cached one while the centre is within the margin.
     pub fn raster(&mut self, view: Geom, src: &Sources) -> &Raster {
-        let key = src.terrain.gen.as_ref() as *const _ as usize;
+        let models: Vec<usize> = std::iter::once(&src.terrain.gen).chain(src.models).map(|g| Arc::as_ptr(g) as usize).collect();
+        // (imagery that arrives shows in the ground of the other models at once: the rover's ground is built again for it)
+        let key = (models, if src.models.is_empty() { 0 } else { src.terrain.gen.ctx.epoch() });
         let has_overview = src.overview.is_some();
         let want = view.grown(MARGIN);
         let ok = self.cache.as_ref().is_some_and(|c| {
@@ -730,10 +913,13 @@ impl MapState {
             let refine = gen.map(|mask| {
                 let (tx, pixels) = channel();
                 let cancel = Arc::new(AtomicBool::new(false));
-                let (gen, stop, layer, geom, range) = (src.terrain.gen.clone(), cancel.clone(), self.layer, raster.geom, raster.range);
+                let (models, stop, layer, geom, range) = (models_of(src, &mask), cancel.clone(), self.layer, raster.geom, raster.range);
                 std::thread::spawn(move || {
-                    if let Some(px) = gen_pixels(&gen, layer, &geom, range, &mask, &stop) {
-                        let _ = tx.send(px);
+                    for (gen, every_tile, mine) in models {
+                        let Some(px) = gen_pixels(&gen, every_tile, layer, &geom, range, &mine, &stop) else { break };
+                        if tx.send(px).is_err() {
+                            break;
+                        }
                     }
                 });
                 Refine { pixels, cancel }
@@ -741,14 +927,12 @@ impl MapState {
             self.cache = Some(Cached { layer: self.layer, ppd: view.ppd, key, has_overview, raster, refine });
         }
         let c = self.cache.as_mut().expect("cache was just filled");
-        if let Some(r) = &c.refine {
+        // the pixels of each ground model as they come, until the last has sent its own
+        while let Some(r) = &c.refine {
             match r.pixels.try_recv() {
-                Ok(px) => {
-                    c.raster.put(&px);
-                    c.refine = None;
-                }
+                Ok(px) => c.raster.put(&px),
                 Err(TryRecvError::Disconnected) => c.refine = None,
-                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Empty) => break,
             }
         }
         &c.raster
@@ -1171,16 +1355,145 @@ mod tests {
         let grey = |c: [u8; 3]| c[0] == c[1] && c[1] == c[2] && c != [0, 0, 0];
         // the night mosaic ends at 60 degrees of latitude, the day mosaic goes on: the map shows where it has no data
         let north = at(-100.0, 70.0);
-        let src = Sources { terrain: &north, overview: None };
+        let src = Sources { terrain: &north, overview: None, models: &[] };
         assert_eq!(src.pixel(Layer::IrNight, -100.0, 70.0, 200.0, None, &mut None), [24, 24, 30]);
         assert_eq!(src.pixel(Layer::IrNight, -100.0, 70.0, 20.0, None, &mut None), [24, 24, 30]);
         let day = src.pixel(Layer::IrDay, -100.0, 70.0, 200.0, None, &mut None);
         assert!(grey(day), "{:?}", day);
         // where the mosaic is, the map is made of it
         let south = at(-100.0, 50.0);
-        let src = Sources { terrain: &south, overview: None };
+        let src = Sources { terrain: &south, overview: None, models: &[] };
         let night = src.pixel(Layer::IrNight, -100.0, 50.0, 200.0, None, &mut None);
         assert!(grey(night), "{:?}", night);
+    }
+
+    /// The mean brightness of a raster and the mean difference of a pixel from the mean of its four neighbours.
+    fn mean_and_detail(r: &Raster) -> (f64, f64) {
+        let (w, h) = (r.geom.w as usize, r.geom.h as usize);
+        let l = |x: usize, y: usize| r.rgb[(y * w + x) * 3] as f64;
+        let mean = (0..w * h).map(|k| r.rgb[k * 3] as f64).sum::<f64>() / (w * h) as f64;
+        let detail = (1..h - 1).flat_map(|y| (1..w - 1).map(move |x| (x, y))).map(|(x, y)| (l(x, y) - 0.25 * (l(x - 1, y) + l(x + 1, y) + l(x, y - 1) + l(x, y + 1))).abs()).sum::<f64>() / ((w - 2) * (h - 2)) as f64;
+        (mean, detail)
+    }
+
+    #[test]
+    fn a_close_infrared_map_shows_the_ground_below_the_pixels_of_its_mosaic_not_one_of_them_magnified() {
+        use crate::terrain::{Generator, World};
+        let data = std::env::var("MARS_DATA").unwrap_or_else(|_| "data".into());
+        let geo = crate::geo::Geo::open(std::path::Path::new(&data));
+        if geo.dem.is_none() || geo.mdim.is_none() || geo.themis_day.is_none() || geo.themis_night.is_none() {
+            eprintln!("SKIP: mapview test: no DEM/MDIM/THEMIS");
+            return;
+        }
+        let (lon, lat) = (137.4, -4.6);
+        let region = crate::region::Region::load(&geo, lon, lat).unwrap();
+        let gen = std::sync::Arc::new(Generator::new(World::new(lon, lat), region, geo.ctx.clone(), crate::chaos::Chaos::new(1.0, 12345)));
+        let terrain = Terrain::build(gen, 0.0, 0.0, &|_| {});
+        let src = Sources { terrain: &terrain, overview: None, models: &[] };
+        // a map 300 m across, 2 km east of the middle: three pixels of the mosaics, 2 m a pixel of the map
+        let place = (lon + 2_000.0 / (M_PER_DEG * (lat * DEG).cos()), lat);
+        let geom = Geom::for_extent(0.3, place.0, place.1, 200, 150);
+        for layer in [Layer::IrDay, Layer::IrNight] {
+            let night = layer == Layer::IrNight;
+            let shown = render_raster(layer, geom, &src);
+            // the mosaic alone, as the map was drawn: its pixels magnified
+            let mut plain = Raster { geom, rgb: vec![0; 200 * 150 * 3], range: None };
+            for k in 0..200 * 150 {
+                let (lo, la) = geom.to_lonlat((k % 200) as f64 + 0.5, (k / 200) as f64 + 0.5);
+                let c = infrared_colour(model_infrared(&terrain.gen, false, night, lo, la).expect("the mosaic has data at Gale"));
+                plain.rgb[k * 3..k * 3 + 3].copy_from_slice(&c);
+            }
+            let ((mean, detail), (mean0, detail0)) = (mean_and_detail(&shown), mean_and_detail(&plain));
+            eprintln!("{:?}: brightness {:.1} with detail {:.3}; the mosaic alone {:.1} with {:.3}", layer, mean, detail, mean0, detail0);
+            assert!(detail > 1.0 && detail > 8.0 * detail0, "{:?}: detail {:.3} drawn, {:.3} in the magnified mosaic", layer, detail, detail0);
+            assert!((mean - mean0).abs() < 12.0, "{:?}: the map is as bright as its mosaic: {:.1} against {:.1}", layer, mean, mean0);
+            // a map of the pixels of the mosaic, or coarser, is the mosaic itself
+            let coarse = Geom::for_extent(40.0, place.0, place.1, 200, 150);
+            assert!(coarse.m_per_px() > INFRARED_M);
+            let (lo, la) = coarse.to_lonlat(77.5, 31.5);
+            assert_eq!(src.pick(layer, lo, la, coarse.m_per_px()), Some(Src::Near));
+        }
+        // the detail is the ground's own: darker ground is warmer by day, ground that holds the heat warmer by night, and
+        // none where a pixel is as large as those of the mosaic
+        let mut sm = terrain.gen.sampler();
+        assert_eq!(infrared_detail(&terrain.gen, false, place.0, place.1, INFRARED_M, None, &mut sm), 0.0);
+        let (mut by_albedo, mut by_inertia) = (Vec::new(), Vec::new());
+        for k in 0..400 {
+            let (lo, la) = geom.to_lonlat((k % 20) as f64 * 10.0 + 0.5, (k / 20) as f64 * 7.0 + 0.5);
+            let (x, y) = terrain.gen.world.to_xy(lo, la);
+            let (fine, wide) = (terrain.gen.cell(x, y, 2.0, &mut sm), terrain.gen.cell(x, y, INFRARED_M, &mut sm));
+            let lum = |c: &crate::terrain::Cell| c.rgb.iter().map(|&v| dec_albedo(v) as f64).sum::<f64>();
+            by_albedo.push((lum(&fine) / lum(&wide), infrared_detail(&terrain.gen, false, lo, la, 2.0, None, &mut sm) as f64));
+            by_inertia.push((fine.ti as f64 / wide.ti as f64, infrared_detail(&terrain.gen, true, lo, la, 2.0, None, &mut sm) as f64));
+        }
+        let slope = |v: &[(f64, f64)]| {
+            let n = v.len() as f64;
+            let (mx, my) = (v.iter().map(|p| p.0).sum::<f64>() / n, v.iter().map(|p| p.1).sum::<f64>() / n);
+            v.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum::<f64>() / v.iter().map(|p| (p.0 - mx).powi(2)).sum::<f64>().max(1e-12)
+        };
+        assert!(slope(&by_albedo) < -5.0, "by day the brighter ground is the colder: {}", slope(&by_albedo));
+        assert!(slope(&by_inertia) > 5.0, "by night the ground that holds the heat is the warmer: {}", slope(&by_inertia));
+    }
+
+    #[test]
+    fn a_map_of_a_place_far_from_the_rover_is_drawn_from_the_ground_model_read_for_it() {
+        use crate::region::Region;
+        use crate::terrain::{Generator, World};
+        let store = Arc::new(crate::ctx::CtxStore::new(&std::env::temp_dir()));
+        let rover = Terrain::from_fn(0.0, 0.0, |_, _| 0.0);
+        // the ground of a place 30 degrees away, 700 m up, read for a map of it
+        let far = Arc::new(Generator::new(World::new(30.0, 10.0), Region::flat(30.0, 10.0, 700.0), store, crate::chaos::Chaos::deterministic()));
+        let models = [far.clone()];
+        let (alone, with) = (Sources { terrain: &rover, overview: None, models: &[] }, Sources { terrain: &rover, overview: None, models: &models });
+        assert_eq!(alone.pick(Layer::Colour, 30.0, 10.0, 2.0), None, "the rover's ground has nothing there");
+        for layer in [Layer::Colour, Layer::Elevation, Layer::Slope] {
+            assert_eq!(with.pick(layer, 30.0, 10.0, 2.0), Some(Src::GenOf(0)), "{:?}", layer);
+            assert_eq!(with.pick(layer, 30.0, 10.0, 300.0), Some(Src::NearOf(0)), "{:?}: its windows for coarser pixels", layer);
+            // the rover's own ground comes first where it is
+            assert_eq!(with.pick(layer, 0.001, 0.001, 300.0), Some(Src::Near), "{:?}", layer);
+        }
+        assert_eq!(with.pick(Layer::IrDay, 30.0, 10.0, 300.0), Some(Src::NearOf(0)));
+        assert_eq!(with.pick(Layer::Colour, -60.0, -40.0, 2.0), None, "no ground model there");
+        assert!((with.elevation(30.0, 10.0) - 700.0).abs() < 60.0 && alone.elevation(30.0, 10.0) == 0.0, "{}", with.elevation(30.0, 10.0));
+        // the map of it: every pixel drawn by that ground model, with the made-up detail of its ground (a map without it is
+        // the background colour)
+        let geom = Geom::for_extent(0.3, 30.0, 10.0, 120, 90);
+        let (drawn, empty) = (render_raster(Layer::Colour, geom, &with), render_raster(Layer::Colour, geom, &alone));
+        assert!(empty.rgb.chunks(3).all(|c| c == [20, 20, 26]));
+        assert!(drawn.rgb.chunks(3).all(|c| c != [20, 20, 26]));
+        let colours: std::collections::HashSet<&[u8]> = drawn.rgb.chunks(3).collect();
+        assert!(colours.len() > 20, "{} colours on the map", colours.len());
+        // and it is the same ground when the model is read again around another centre (the frame is the game's, not its own)
+        let again = Arc::new(Generator::new(far.world, Region::flat(30.02, 10.01, 700.0), far.ctx.clone(), far.chaos));
+        let models = [again];
+        let second = render_raster(Layer::Colour, geom, &Sources { terrain: &rover, overview: None, models: &models });
+        assert_eq!(drawn.rgb, second.rgb);
+    }
+
+    #[test]
+    fn a_map_beyond_the_fine_windows_of_a_ground_model_has_the_elevation_model_at_its_own_pixels() {
+        use crate::region::Region;
+        use crate::terrain::{Generator, World};
+        let store = Arc::new(crate::ctx::CtxStore::new(&std::env::temp_dir()));
+        let rover = Terrain::from_fn(0.0, 0.0, |_, _| 0.0);
+        // waves 2 km long and 300 m high in the elevation, which pixels of 800 m (the coarse windows, level here) do not hold
+        let waves = |lon: f64, _: f64| (300.0 * (lon * M_PER_DEG / 2000.0 * std::f64::consts::TAU).sin()) as f32;
+        let far = Arc::new(Generator::new(World::new(30.0, 0.0), Region::flat_with_wide(30.0, 0.0, 60_000.0, waves), store, crate::chaos::Chaos::deterministic()));
+        let models = [far];
+        let src = Sources { terrain: &rover, overview: None, models: &models };
+        let (mut seen, mut steep) = (0.0f32, 0.0f32);
+        for k in 0..200 {
+            // 100 to 120 km east of the middle of its windows, beyond the fine ones (which reach 60 km here)
+            let (lon, lat) = (30.0 + (100_000.0 + 97.0 * k as f64) / M_PER_DEG, 0.0);
+            let from = src.pick(Layer::Elevation, lon, lat, 300.0).unwrap();
+            assert_eq!(from, Src::FarOf(0));
+            let h = src.height(from, lon, lat, 300.0, &mut None);
+            assert!((h - waves(lon, lat)).abs() < 15.0, "{} m at {}, where the model has {} m", h, lon, waves(lon, lat));
+            assert_eq!(src.relief_m(from, lon, lat), 200.0);
+            seen = seen.max(h.abs());
+            steep = steep.max(src.slope_from(from, lon, lat, 300.0, &mut None));
+        }
+        assert!(seen > 250.0 && steep > 30.0, "{} m and {} degrees", seen, steep);
     }
 
     #[test]
@@ -1196,14 +1509,16 @@ mod tests {
         let region = crate::region::Region::load(&geo, lon, lat).unwrap();
         let gen = std::sync::Arc::new(Generator::new(World::new(lon, lat), region, geo.ctx.clone(), crate::chaos::Chaos::new(1.0, 12345)));
         let terrain = Terrain::build(gen, 0.0, 0.0, &|_| {});
-        let src = Sources { terrain: &terrain, overview: None };
+        let src = Sources { terrain: &terrain, overview: None, models: &[] };
         // 20 km east the cells of the 3D terrain are 128 m: a map of 2 m pixels there is made of the ground model itself
         let far = (lon + 20_000.0 / (M_PER_DEG * (lat * DEG).cos()), lat);
         assert_eq!(src.pick(Layer::Colour, lon, lat, 2.0), Some(Src::Terrain));
         assert_eq!(src.pick(Layer::Colour, far.0, far.1, 2.0), Some(Src::Gen));
         assert_eq!(src.pick(Layer::Elevation, far.0, far.1, 100.0), Some(Src::Gen));
         assert_eq!(src.pick(Layer::Colour, far.0, far.1, 150.0), Some(Src::Near), "coarser than the ground model draws it");
-        assert_eq!(src.pick(Layer::IrNight, far.0, far.1, 2.0), Some(Src::Near), "THEMIS is the finest infrared");
+        assert_eq!(src.pick(Layer::IrNight, far.0, far.1, 150.0), Some(Src::Near), "THEMIS is the finest infrared");
+        assert_eq!(src.pick(Layer::IrNight, far.0, far.1, 2.0), Some(Src::Gen), "below its pixels the ground model says what the ground of a pixel is");
+        assert_eq!(src.pick(Layer::IrDay, lon, lat, 2.0), Some(Src::Gen));
         // (the ground model draws the fine pixels as far as its fine windows go: 50 km away too)
         let still = (lon + 50_000.0 / (M_PER_DEG * (lat * DEG).cos()), lat);
         assert_eq!(src.pick(Layer::Colour, still.0, still.1, 2.0), Some(Src::Gen));

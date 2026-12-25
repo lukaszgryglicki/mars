@@ -807,6 +807,9 @@ struct Frame<'a> {
     /// The temperatures (K) that the thermal camera's display runs from and to: the range of the ground of Mars, or that of the
     /// body that it is pointed at.
     t_range: (f32, f32),
+    /// The temperatures that the sky of a view without air is spread over where it has a display of its own beside the
+    /// ground's (two exposures, `sky_kelvin`); None where it is shown over `t_range` as it is.
+    sky_range: Option<(f32, f32)>,
     vis: &'a [Visible],
     beta: f64,
     stars_on: bool,
@@ -939,6 +942,33 @@ fn elevation_range(g: &[GPix]) -> (f32, f32) {
     let mid = 0.5 * (lo + hi);
     let half = (0.5 * (hi - lo)).max(1.0);
     (mid - half, mid + half)
+}
+
+/// The temperature (K) that a thermal camera sees of the sky where no air is before it (`SkyModel::without_air`), as an
+/// orbiter's does (`orbview`): that of the warm dust of the Milky Way where the maps of `view` are here
+/// (`SkyModel::infrared_kelvin`), else the 3 K of open space.
+fn space_kelvin(sky: &SkyModel, view: Option<&crate::skymaps::View>, dir: V3) -> f32 {
+    sky.infrared_kelvin(view, dir).unwrap_or(3.0)
+}
+
+/// The temperatures between which the display of the thermal camera is spread for such a sky, as an orbiter's is for open
+/// space: from the 2nd to the 98th percentile of the sky at every fourth pixel across and down that looks at it (`seen`),
+/// and half a kelvin either side of their middle at least; None when none of them does.
+fn space_range(sky: &SkyModel, view: Option<&crate::skymaps::View>, proj: &Projector, seen: impl Fn(V3) -> bool + Sync) -> Option<(f32, f32)> {
+    let (nx, ny) = (proj.w.div_ceil(4), proj.h.div_ceil(4));
+    let mut v: Vec<f32> = (0..nx * ny).into_par_iter().map(|k| proj.dir((4 * (k % nx)) as f64 + 0.5, (4 * (k / nx)) as f64 + 0.5)).filter(|&d| seen(d)).map(|d| space_kelvin(sky, view, d)).collect();
+    if v.is_empty() {
+        return None;
+    }
+    let at = |q: f64| ((v.len() - 1) as f64 * q).round() as usize;
+    let (i_lo, i_hi) = (at(0.02), at(0.98));
+    v.select_nth_unstable_by(i_lo, f32::total_cmp);
+    let lo = v[i_lo];
+    v.select_nth_unstable_by(i_hi, f32::total_cmp);
+    let hi = v[i_hi];
+    let mid = 0.5 * (lo + hi);
+    let half = (0.5 * (hi - lo)).max(0.5);
+    Some((mid - half, mid + half))
 }
 
 impl Frame<'_> {
@@ -1138,11 +1168,25 @@ impl Frame<'_> {
         [lerp(h.alb[0], f[0], c), lerp(h.alb[1], f[1], c), lerp(h.alb[2], f[2], c)]
     }
 
-    /// The temperature (K) of the sky that the thermal camera sees.
+    /// The temperature (K) of the sky that the thermal camera sees: the glow of the air, or without the air what lies
+    /// beyond it (`space_kelvin`), in the display of the sky (`sky_kelvin`).
     fn thermal_sky(&self, dir: V3) -> f32 {
+        if self.scene.sky.clear {
+            return self.sky_kelvin(space_kelvin(self.scene.sky, self.deep, dir));
+        }
         let el = dir.z.max(0.0) as f32;
         let tau = self.scene.sky.tau;
         150.0 + 22.0 * tau.min(2.0) + 55.0 * (-el / 0.2).exp() + self.scene.thermal.t_air * 0.0
+    }
+
+    /// A temperature of the sky, or of a body in it, as the picture shows it: where the sky has a display of its own
+    /// (`sky_range`) it is moved from that range to the place it has in the range of the picture, as in an orbiter's
+    /// picture with two exposures (`orbview`); else it is itself.
+    fn sky_kelvin(&self, t: f32) -> f32 {
+        match self.sky_range {
+            Some((lo, hi)) => self.t_range.0 + (t - lo) / (hi - lo) * (self.t_range.1 - self.t_range.0),
+            None => t,
+        }
     }
 
     /// A temperature as a brightness from 0 to 1 over the display range of the thermal camera.
@@ -1150,9 +1194,9 @@ impl Frame<'_> {
         ((t - self.t_range.0) / (self.t_range.1 - self.t_range.0)).clamp(0.0, 1.0)
     }
 
-    /// What the thermal camera sees of a body at a pixel (see `tbodies`), if there is one.
+    /// What the thermal camera sees of a body at a pixel (see `tbodies`), if there is one, in the display of the sky.
     fn thermal_body(&self, idx: usize) -> Option<[f32; 3]> {
-        self.tbodies.get(idx).copied().filter(|b| b[0] > 0.0)
+        self.tbodies.get(idx).copied().filter(|b| b[0] > 0.0).map(|b| b.map(|t| self.sky_kelvin(t)))
     }
 
     /// What the radar, the lidar or a 3D view sees of a body at a pixel (see `abodies`), if there is one.
@@ -1504,6 +1548,15 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
     if bodies.is_empty() {
         bodies = vec![[0.0f32; 3]; w * h];
     }
+    // the multispectrum picture is three pictures of one scene in one: the near infrared is its red, the visible light its
+    // green and the ultraviolet its blue
+    let sets: Vec<Settings> = if set.mode == CamMode::Multispectrum { [CamMode::Nir, CamMode::Visible, CamMode::Uv].map(|mode| Settings { mode, ..*set }).to_vec() } else { vec![*set] };
+    // the sky behind the stars in the most detailed maps of the bands of the picture that its pixels need
+    // (the radar hears the radio sky by day as well; the air is too warm for the thermal camera to see the sky beyond it:
+    // that sky is for a view without air)
+    let thermal = matches!(set.mode, CamMode::Thermal | CamMode::ThermalTriple);
+    let sky_bands: Vec<crate::skymaps::SkyBand> = sets.iter().filter(|s| (night && scene.stars.is_some() && s.mode.is_light()) || s.mode == CamMode::Radar || (sky.clear && thermal)).filter_map(|s| crate::skymaps::band_of_mode(s.mode)).collect();
+    let views = sky.sky_views(scene.milky, scene.stars, &proj, &sky_bands);
     // the discs, painted in the maps of each band that the picture is made in
     let mut by_band: Vec<(Band, Vec<Rgb>)> = Vec::new();
     if let (Some(l), true) = (lib, set.mode.is_light() && !resolved.is_empty()) {
@@ -1516,12 +1569,24 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
     // and for the thermal camera: temperatures, shown over the range of the body that it is pointed at
     let mut tbodies: Vec<[f32; 3]> = Vec::new();
     let mut t_range = (scene.thermal.t_lo, scene.thermal.t_hi);
+    // (the sky of a view without air: a picture of nothing else has no ground to set the display, that sky does; beside
+    // the ground it has a display of its own with two exposures, as an orbiter's has, `Frame::sky_kelvin`)
+    let mut sky_range = None;
+    if sky.clear && thermal && (!ground_seen || set.two_exposures) {
+        let space = space_range(sky, views.iter().find(|(b, _)| *b == crate::skymaps::SkyBand::Thermal).map(|(_, v)| v), &proj, |d| geo.sees_sky(&g, cam.yaw, d));
+        if ground_seen {
+            sky_range = space;
+        } else {
+            t_range = space.unwrap_or(t_range);
+        }
+    }
     if let (Some(l), true) = (lib, matches!(set.mode, CamMode::Thermal | CamMode::ThermalTriple) && !resolved.is_empty()) {
         tbodies = vec![[0.0f32; 3]; w * h];
         sky.paint_thermal_globes(&mut tbodies, &proj, &resolved, l);
         if let Some((g, weight)) = subject {
             let (lo, hi) = globe::thermal_range(g);
             t_range = (lerp(t_range.0, lo, weight), lerp(t_range.1, hi, weight));
+            sky_range = sky_range.map(|r| (lerp(r.0, lo, weight), lerp(r.1, hi, weight)));
         }
     }
     // and for the radar, the lidar and the 3D views: what they make of the discs
@@ -1533,13 +1598,6 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
         }
     }
 
-    // the multispectrum picture is three pictures of one scene in one: the near infrared is its red, the visible light its
-    // green and the ultraviolet its blue
-    let sets: Vec<Settings> = if set.mode == CamMode::Multispectrum { [CamMode::Nir, CamMode::Visible, CamMode::Uv].map(|mode| Settings { mode, ..*set }).to_vec() } else { vec![*set] };
-    // the sky behind the stars in the most detailed maps of the bands of the picture that its pixels need
-    // (the radar hears the radio sky by day as well; the air is too warm for the thermal camera to see the sky beyond it)
-    let sky_bands: Vec<crate::skymaps::SkyBand> = sets.iter().filter(|s| (night && scene.stars.is_some() && s.mode.is_light()) || s.mode == CamMode::Radar).filter_map(|s| crate::skymaps::band_of_mode(s.mode)).collect();
-    let views = sky.sky_views(scene.milky, scene.stars, &proj, &sky_bands);
     let frames: Vec<Frame> = sets
         .iter()
         .map(|s| Frame {
@@ -1553,6 +1611,7 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
             tbodies: &tbodies,
             abodies: &abodies,
             t_range,
+            sky_range,
             vis: &vis,
             beta: if sky.clear { 0.0 } else { haze_beta(scene.env, s.mode) },
             stars_on: night && scene.stars.is_some() && s.mode.is_light(),
@@ -2374,6 +2433,376 @@ pub(crate) mod tests {
             }
             let off = (diff / detail).sqrt();
             assert!(off < 0.17, "{w}x{h}: the middle of the picture is {off:.3} of its detail off");
+        }
+    }
+
+    /// The bytes of the pixel (i, j) of a picture of the thermal camera (`triple`: of the triple one, whose red it is) where
+    /// it shows a sky of `t` K over the temperatures `range`: the colour of its place in the range, and the dither.
+    fn thermal_pixel(triple: bool, t: f32, (lo, hi): (f32, f32), i: usize, j: usize) -> [u8; 3] {
+        let level = (t - lo) / (hi - lo);
+        let c = if triple { [level.clamp(0.0, 1.0), 0.0, 0.0] } else { ironbow(level) };
+        let n = hash2f(i as i64, j as i64, 0xD17) - 0.5;
+        c.map(|v| (v * 255.0 + n + 0.5).clamp(0.0, 255.0) as u8)
+    }
+
+    /// The glow of the air (K) that the thermal cameras see towards `dir` through dust of the opacity `tau`.
+    fn air_kelvin(tau: f32, dir: V3) -> f32 {
+        150.0 + 22.0 * tau.min(2.0) + 55.0 * (-(dir.z.max(0.0) as f32) / 0.2).exp()
+    }
+
+    const THERMAL_MODES: [CamMode; 2] = [CamMode::Thermal, CamMode::ThermalTriple];
+
+    #[test]
+    fn without_the_air_the_empty_sky_of_the_thermal_cameras_is_as_cold_all_over_and_with_the_air_it_glows_as_it_always_did() {
+        // the picture of the review (R6-008): the sky 30 degrees up, 50 degrees wide, no dust, no body, shown from 100 to 250 K
+        let mut world = Lookout::new(|_, _| 0.0);
+        world.sky = crate::sky::tests::model(30.0, 0.0);
+        (world.thermal.t_lo, world.thermal.t_hi) = (100.0, 250.0);
+        let air = THERMAL_MODES.map(|mode| shot(&world, mode, 2.0, 30.0, 50.0, (160, 84)));
+        world.sky = world.sky.without_air();
+        let clear = THERMAL_MODES.map(|mode| shot(&world, mode, 2.0, 30.0, 50.0, (160, 84)).0);
+        for (k, mode) in THERMAL_MODES.into_iter().enumerate() {
+            let ((air, proj), clear, triple) = (&air[k], &clear[k], mode == CamMode::ThermalTriple);
+            assert!(air.depth.iter().chain(&clear.depth).all(|d| d.is_infinite()), "{mode:?}: nothing but sky");
+            let middle = 3 * (air.w * (air.h / 2) + air.w / 2);
+            assert_eq!(air.rgb[middle..middle + 3], if triple { [93, 0, 0] } else { [155, 0, 126] }, "{mode:?}: the middle of the review's picture with the air");
+            for j in 0..air.h {
+                for i in 0..air.w {
+                    let (p, dir) = (3 * (j * air.w + i), proj.dir(i as f64 + 0.5, j as f64 + 0.5));
+                    // with the air its glow, warmer towards the horizon, over the display of the ground: as it always was
+                    assert_eq!(air.rgb[p..p + 3], thermal_pixel(triple, air_kelvin(0.0, dir), (100.0, 250.0), i, j), "{mode:?} with the air at {i} {j}");
+                    // without it the 3 K of space all over: the middle of a display that spans a kelvin, as an orbiter's of open space
+                    assert_eq!(clear.rgb[p..p + 3], thermal_pixel(triple, 3.0, (2.5, 3.5), i, j), "{mode:?} without the air at {i} {j}");
+                }
+            }
+            assert_eq!(changed(air, clear).len(), air.w * air.h, "{mode:?}: the glow of the air is gone from every pixel");
+        }
+    }
+
+    #[test]
+    fn beside_the_ground_the_sky_of_the_thermal_cameras_without_the_air_is_the_3_k_of_space_and_the_ground_keeps_its_temperatures() {
+        let mut world = Lookout::new(|_, _| 0.0);
+        let air = world.sky.clone();
+        // the display of the ground, the review's (the glow of the air is in it) and one from 0 to 6 K: open space is its
+        // middle, the air and the ground are beyond its warm end
+        for range in [(world.thermal.t_lo, world.thermal.t_hi), (100.0, 250.0), (0.0, 6.0)] {
+            (world.thermal.t_lo, world.thermal.t_hi) = range;
+            for mode in THERMAL_MODES {
+                let triple = mode == CamMode::ThermalTriple;
+                world.sky = air.clone();
+                let (with, proj) = shot(&world, mode, 2.0, 5.0, 50.0, (160, 84));
+                world.sky = air.without_air();
+                let without = shot(&world, mode, 2.0, 5.0, 50.0, (160, 84)).0;
+                assert_eq!(with.depth, without.depth, "{mode:?}: the same view");
+                let (w, h) = (with.w, with.h);
+                let (mut sky, mut ground) = (0, 0);
+                for j in 0..h {
+                    for i in 0..w {
+                        let (k, dir) = (j * w + i, proj.dir(i as f64 + 0.5, j as f64 + 0.5));
+                        let (a, b) = (&with.rgb[3 * k..3 * k + 3], &without.rgb[3 * k..3 * k + 3]);
+                        if with.depth[k].is_infinite() {
+                            sky += 1;
+                            assert_eq!(a, thermal_pixel(triple, air_kelvin(air.tau, dir), range, i, j), "{mode:?} over {range:?}: the sky with the air at {i} {j}");
+                            assert_eq!(b, thermal_pixel(triple, 3.0, range, i, j), "{mode:?} over {range:?}: the sky without the air at {i} {j}");
+                        } else if (j.saturating_sub(3)..j).all(|r| with.depth[r * w + i].is_finite()) {
+                            // (the pixels of the skyline are part sky)
+                            ground += 1;
+                            assert_eq!(a, b, "{mode:?} over {range:?}: the ground at {i} {j}");
+                        }
+                    }
+                }
+                assert!(sky > 3000 && ground > 3000, "{mode:?}: {sky} pixels of sky and {ground} of ground");
+            }
+        }
+    }
+
+    /// A tile of AllWISE W3 (512 pixels a side) with the samples `sample(x, y)`, kept as the tiles of the survey are, in the
+    /// data folder `data` of a test.
+    fn w3_tile(data: &std::path::Path, name: &str, sample: impl Fn(usize, usize) -> u8) -> std::path::PathBuf {
+        let (png, tile) = (data.join(name).with_extension("png"), data.join(name).with_extension("jxl"));
+        write_png(&png, 512, 512, 1, &(0..512 * 512).map(|k| sample(k % 512, k / 512)).collect::<Vec<u8>>()).unwrap();
+        assert!(crate::jxl::spawn_encode_q(&png, &tile, crate::jxl::Quality::Lossless, 3, 1, std::process::Stdio::null()).unwrap().wait().unwrap().success());
+        tile
+    }
+
+    /// Squares of 64 pixels of such a tile (7 degrees of the sky in the coarsest map), a cold and a warm one by turns.
+    fn squares(x: usize, y: usize) -> u8 {
+        if (x / 64 + y / 64) % 2 == 0 {
+            64
+        } else {
+            192
+        }
+    }
+
+    /// The temperature (K) of the thermal sky where a tile of AllWISE W3 has the sample `sample`.
+    fn w3_kelvin(sample: u8) -> f32 {
+        use crate::skymaps::{wise_kelvin, SURVEYS};
+        wise_kelvin(SURVEYS.iter().find(|s| s.key == "wise_w3").unwrap().cal.lut()[sample as usize])
+    }
+
+    /// The maps of the sky of the data folder `data` of a test, with the coarsest map of AllWISE W3 in it: its twelve tiles
+    /// of order 0, each a copy of the file that `tile` names for it.
+    fn w3_maps(data: &std::path::Path, tile: impl Fn(u64) -> std::path::PathBuf) -> MilkyWay {
+        use crate::skymaps::{hips_rel, SkyMaps, HIPS_DIR, SURVEYS};
+        let w3 = SURVEYS.iter().find(|s| s.key == "wise_w3").unwrap();
+        for n in 0..12 {
+            let to = data.join(HIPS_DIR).join(hips_rel(w3, 0, n)).with_extension("jxl");
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::copy(tile(n), to).unwrap();
+        }
+        let mut milky = MilkyWay::from_rgb(1, 1, vec![0; 3]);
+        milky.maps = Some(SkyMaps::open(data).expect("the JPEG XL tools are here"));
+        milky
+    }
+
+    /// `shot` on 160 by 84 pixels from 2 m above the ground, looking north `pitch` degrees up and `fov` degrees wide, with
+    /// the maps of the sky of `milky` behind it, in one exposure or two.
+    fn sky_shot(world: &Lookout, milky: &MilkyWay, mode: CamMode, (pitch, fov): (f64, f64), two_exposures: bool) -> Image {
+        let scene = Scene { terrain: &world.terrain, sky: &world.sky, stars: None, milky: Some(milky), objects: &[], env: &world.env, thermal: &world.thermal, cloud_shift: (0.0, 0.0), crafts: vec![], bodies: None };
+        let cam = Camera { x: 0.0, y: 0.0, z: world.terrain.height(0.0, 0.0) as f64 + 2.0, yaw: 0.0, pitch: pitch * DEG, fov: fov * DEG };
+        render(&scene, &cam, &Settings { w: 160, h: 84, mode, gain: auto_gain(&world.sky, mode), frame: 1, speckle: 0.0, max_range: 80_000.0, two_exposures })
+    }
+
+    /// The temperatures (K) that the maps of `milky` have of the thermal sky where the pixels of `sky_shot` look, pixel by
+    /// pixel, once the maps have read the tiles of the picture.
+    fn kelvin_of_the_maps(world: &Lookout, milky: &MilkyWay, (pitch, fov): (f64, f64)) -> Vec<f32> {
+        let proj = Projector::new(0.0, pitch * DEG, fov * DEG, 160, 84);
+        for _ in 0..1000 {
+            let views = world.sky.sky_views(Some(milky), None, &proj, &[crate::skymaps::SkyBand::Thermal]);
+            let seen: Vec<f32> = (0..proj.w * proj.h).filter_map(|k| world.sky.infrared_kelvin(views.first().map(|v| &v.1), proj.dir((k % proj.w) as f64 + 0.5, (k / proj.w) as f64 + 0.5))).collect();
+            if seen.len() == proj.w * proj.h {
+                return seen;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the maps of the test do not cover the sky of the picture");
+    }
+
+    #[test]
+    fn without_the_air_the_thermal_cameras_show_the_maps_of_the_thermal_sky_over_the_temperatures_of_that_sky_and_with_the_air_no_map() {
+        if !crate::jxl::tools_available() {
+            eprintln!("SKIP: cjxl/djxl missing");
+            return;
+        }
+        // AllWISE W3 in cold and warm squares all over the sky
+        let data = crate::ctx::fixtures::scratch("thermal_sky");
+        let tile = w3_tile(&data, "squares", squares);
+        let milky = w3_maps(&data, |_| tile.clone());
+        let (cold, warm) = (w3_kelvin(64), w3_kelvin(192));
+        assert!(cold > 50.0 && warm > cold + 1.0 && warm < 65.0, "the squares are {cold} K and {warm} K");
+        let mut world = Lookout::new(|_, _| 0.0);
+        let air = world.sky.clone();
+        // the sky 30 degrees up, 50 degrees wide; what the maps have where its pixels look: nearly half of them at a cold
+        // square, nearly half at a warm one
+        let view = (30.0, 50.0);
+        let kelvin = kelvin_of_the_maps(&world, &milky, view);
+        let (on_cold, on_warm) = (kelvin.iter().filter(|&&t| (t - cold).abs() < 0.01).count(), kelvin.iter().filter(|&&t| (t - warm).abs() < 0.01).count());
+        assert!(on_cold > 3000 && on_warm > 3000, "{on_cold} pixels look at a cold square, {on_warm} at a warm one");
+        for mode in THERMAL_MODES {
+            // with the air the camera does not see through it: the picture is the one without the maps
+            world.sky = air.clone();
+            assert!(changed(&sky_shot(&world, &milky, mode, view, false), &shot(&world, mode, 2.0, 30.0, 50.0, (160, 84)).0).is_empty(), "{mode:?}: the maps of the sky change the picture with the air");
+            // without it every pixel shows the temperature of the maps where it looks, over a display that runs from the cold
+            // squares to the warm ones
+            world.sky = air.without_air();
+            let img = sky_shot(&world, &milky, mode, view, false);
+            for (k, &t) in kelvin.iter().enumerate() {
+                let (got, want) = (&img.rgb[3 * k..3 * k + 3], thermal_pixel(mode == CamMode::ThermalTriple, t, (cold, warm), k % img.w, k / img.w));
+                assert!((0..3).all(|c| (got[c] as i32 - want[c] as i32).abs() <= 1), "{mode:?} at {} {}: {got:?} for {t} K, not {want:?}", k % img.w, k / img.w);
+            }
+        }
+        drop(milky);
+        std::fs::remove_dir_all(data).ok();
+    }
+
+    #[test]
+    fn without_the_air_a_close_look_of_the_thermal_cameras_at_the_sky_asks_for_the_finer_maps_that_its_pixels_need_and_with_the_air_for_none() {
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+        if !crate::jxl::tools_available() || std::process::Command::new("curl").arg("--version").output().is_err() {
+            eprintln!("SKIP: cjxl/djxl or curl missing");
+            return;
+        }
+        let mut world = Lookout::new(|_, _| 0.0);
+        let air = world.sky.clone();
+        for (k, mode) in THERMAL_MODES.into_iter().enumerate() {
+            // the maps of an empty data folder, which may download from a server that holds every answer back
+            let data = crate::ctx::fixtures::scratch(&format!("thermal_sky_fetch_{k}"));
+            let server = crate::skymaps::tests::Server::start();
+            server.open.store(false, Ordering::Relaxed);
+            let maps = crate::skymaps::SkyMaps::open(&data).expect("the JPEG XL tools are here");
+            maps.serve_from(&server.base);
+            maps.set_offline(false);
+            let mut milky = MilkyWay::from_rgb(1, 1, vec![0; 3]);
+            milky.maps = Some(maps.clone());
+            // a degree of the sky on 160 pixels: 22.5" a pixel, which the map of order 5 (12.9") is for, finer than the maps
+            // that come with the data
+            world.sky = air.clone();
+            sky_shot(&world, &milky, mode, (30.0, 1.0), false);
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(maps.settled() && server.hits().is_empty(), "{mode:?}: with the air a map of the thermal sky is asked for: {:?}", server.hits());
+            world.sky = air.without_air();
+            let start = Instant::now();
+            while !server.hits().iter().any(|p| p.starts_with("/wise_w3/Norder5/")) {
+                assert!(start.elapsed() < Duration::from_secs(20), "{mode:?}: without the air the map of order 5 is not asked for: {:?}", server.hits());
+                sky_shot(&world, &milky, mode, (30.0, 1.0), false);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            maps.shutdown(Duration::from_millis(500));
+            drop((milky, maps, server));
+            std::fs::remove_dir_all(data).ok();
+        }
+    }
+
+    #[test]
+    fn the_allwise_maps_on_this_computer_reach_the_thermal_pictures_of_the_rover_without_the_air() {
+        use crate::skymaps::{hips_rel, HIPS_DIR, SURVEYS};
+        if !crate::jxl::tools_available() {
+            eprintln!("SKIP: cjxl/djxl missing");
+            return;
+        }
+        // copies of the twelve tiles of the coarsest map of AllWISE W3 that come with the data
+        let w3 = SURVEYS.iter().find(|s| s.key == "wise_w3").unwrap();
+        let real = |n: u64| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data").join(HIPS_DIR).join(hips_rel(w3, 0, n)).with_extension("jxl");
+        if let Some(n) = (0..12).find(|&n| !real(n).exists()) {
+            eprintln!("SKIP: the AllWISE W3 tile {} is not on this computer (marsrover sky-fetch)", real(n).display());
+            return;
+        }
+        let data = crate::ctx::fixtures::scratch("thermal_sky_real");
+        let milky = w3_maps(&data, real);
+        let mut world = Lookout::new(|_, _| 0.0);
+        world.sky = world.sky.without_air();
+        // the warm dust of the Milky Way where the pixels look, pixel by pixel
+        let kelvin = kelvin_of_the_maps(&world, &milky, (30.0, 50.0));
+        let (lo, hi) = kelvin.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &t| (lo.min(t), hi.max(t)));
+        assert!(lo > 50.0 && hi < 70.0 && hi > lo + 0.2, "the sky of the maps runs from {lo} to {hi} K");
+        for mode in THERMAL_MODES {
+            let img = sky_shot(&world, &milky, mode, (30.0, 50.0), false);
+            assert!(img.depth.iter().all(|d| d.is_infinite()), "{mode:?}: nothing but sky");
+            // the red of the pixels (the level of the triple camera; it rises with the temperature in the colours of the
+            // thermal one as well) by the temperature of the maps there
+            let mut px: Vec<(f32, u8)> = kelvin.iter().enumerate().map(|(k, &t)| (t, img.rgb[3 * k])).collect();
+            px.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let tenth = px.len() / 10;
+            let red = |p: &[(f32, u8)]| p.iter().map(|p| p.1 as f64).sum::<f64>() / p.len() as f64;
+            let (coldest, warmest) = (red(&px[..tenth]), red(&px[px.len() - tenth..]));
+            eprintln!("{mode:?}: the sky of the maps from {lo} to {hi} K, the red of its coldest tenth {coldest:.1}, of its warmest {warmest:.1}");
+            assert!(warmest > coldest + 100.0, "{mode:?}: the warmest tenth of the sky shows at {warmest:.1}, the coldest at {coldest:.1}");
+        }
+        drop(milky);
+        std::fs::remove_dir_all(data).ok();
+    }
+
+    #[test]
+    fn a_body_in_a_sky_without_the_air_keeps_its_temperatures_and_its_display_in_the_thermal_pictures() {
+        // the Sun, a disc of 50 pixels in the middle of a picture of nothing but sky, which the camera is pointed at
+        let mut open = Lookout::new(|_, _| 0.0);
+        let air = open.sky.clone();
+        let sun = uniform_sun();
+        let aim = (90.0, 30.0, 2.0);
+        for mode in THERMAL_MODES {
+            open.sky = air.clone();
+            let (with, empty) = (open.photograph(Some(&sun), mode, aim), open.photograph(None, mode, aim));
+            assert!(with.depth.iter().all(|d| d.is_infinite()) && changed(&with, &empty).len() > 1000, "{mode:?}: the Sun in a picture of nothing but sky");
+            open.sky = air.without_air();
+            let seen = changed(&open.photograph(Some(&sun), mode, aim), &with);
+            assert!(seen.is_empty(), "{mode:?}: without the air {} pixels of the picture of the Sun are other", seen.len());
+        }
+    }
+
+    #[test]
+    fn with_two_exposures_the_thermal_sky_without_the_air_has_a_display_of_its_own_beside_the_ground_which_keeps_its_own() {
+        if !crate::jxl::tools_available() {
+            eprintln!("SKIP: cjxl/djxl missing");
+            return;
+        }
+        // AllWISE W3 in cold and warm squares in the sky over the northern horizon, and warmer than any of them in the sky
+        // behind the ground (the tiles 1 and 2 of the map), which no pixel sees
+        let data = crate::ctx::fixtures::scratch("thermal_sky_two");
+        let (tile, hidden) = (w3_tile(&data, "squares", squares), w3_tile(&data, "hidden", |_, _| 255));
+        let milky = w3_maps(&data, |n| if n == 1 || n == 2 { hidden.clone() } else { tile.clone() });
+        let (cold, warm) = (w3_kelvin(64), w3_kelvin(192));
+        let mut world = Lookout::new(|_, _| 0.0);
+        let (air, ground_display) = (world.sky.clone(), (world.thermal.t_lo, world.thermal.t_hi));
+        // 5 degrees up, 50 degrees wide: the sky over the ground
+        let view = (5.0, 50.0);
+        let kelvin = kelvin_of_the_maps(&world, &milky, view);
+        for mode in THERMAL_MODES {
+            let triple = mode == CamMode::ThermalTriple;
+            world.sky = air.clone();
+            assert!(changed(&sky_shot(&world, &milky, mode, view, true), &sky_shot(&world, &milky, mode, view, false)).is_empty(), "{mode:?}: with the air two exposures change the picture");
+            world.sky = air.without_air();
+            let (one, two) = (sky_shot(&world, &milky, mode, view, false), sky_shot(&world, &milky, mode, view, true));
+            assert_eq!(one.depth, two.depth, "{mode:?}: the same view");
+            let (mut sky, mut ground) = (0, 0);
+            for (k, &t) in kelvin.iter().enumerate() {
+                let (i, j) = (k % one.w, k / one.w);
+                let (a, b) = (&one.rgb[3 * k..3 * k + 3], &two.rgb[3 * k..3 * k + 3]);
+                if one.depth[k].is_infinite() {
+                    sky += 1;
+                    assert!(t < warm + 0.01, "{mode:?}: the pixel {i} {j} of the sky looks at the squares");
+                    // one exposure: the display of the ground, with the sky at its cold end
+                    assert_eq!(a, thermal_pixel(triple, t, ground_display, i, j), "{mode:?}: the sky in one exposure at {i} {j}");
+                    // two: the sky over its own temperatures, from the cold squares to the warm ones
+                    let want = thermal_pixel(triple, t, (cold, warm), i, j);
+                    assert!((0..3).all(|c| (b[c] as i32 - want[c] as i32).abs() <= 1), "{mode:?}: the sky in two exposures at {i} {j}: {b:?} for {t} K, not {want:?}");
+                } else if (j.saturating_sub(3)..j).all(|r| one.depth[r * one.w + i].is_finite()) {
+                    ground += 1;
+                    assert_eq!(a, b, "{mode:?}: the ground at {i} {j}");
+                }
+            }
+            assert!(sky > 3000 && ground > 3000, "{mode:?}: {sky} pixels of sky and {ground} of ground");
+            // a picture of nothing but ground has no sky to display: it is the one of one exposure
+            let down = (-30.0, 50.0);
+            assert!(changed(&sky_shot(&world, &milky, mode, down, true), &sky_shot(&world, &milky, mode, down, false)).is_empty(), "{mode:?}: two exposures change a picture of nothing but ground");
+        }
+        drop(milky);
+        std::fs::remove_dir_all(data).ok();
+    }
+
+    #[test]
+    fn with_two_exposures_a_body_in_the_sky_without_the_air_is_shown_in_the_display_of_that_sky_and_in_its_own_when_the_camera_is_pointed_at_it() {
+        use crate::bodies::{Body, Map, Meta};
+        // the Earth of the fixture stands just over the north-eastern horizon: a body of 255 K, 0.0033 degrees in radius, over
+        // the ground
+        let mut world = Lookout::new(|_, _| 0.0);
+        (world.thermal.t_lo, world.thermal.t_hi) = (200.0, 300.0);
+        let air = world.sky.clone();
+        let earth = air.globes.iter().find(|g| g.body == Body::Earth).expect("the Earth of the fixture").clone();
+        let meta = Meta { file: String::new(), rmax: 2.0, kmin: 0.0, kmax: 1.0, mean: [1.0; 3], k: None, real: true };
+        let lib = Library::from_maps(vec![(Body::Earth, Band::Vis, meta, Map::new(2, 1, 1, vec![188, 188], true, 2.0, 0.0))]);
+        let shoot = |world: &Lookout, mode: CamMode, fov: f64, two_exposures: bool| {
+            let scene = Scene { terrain: &world.terrain, sky: &world.sky, stars: None, milky: None, objects: &[], env: &world.env, thermal: &world.thermal, cloud_shift: (0.0, 0.0), crafts: vec![], bodies: Some(&lib) };
+            let cam = Camera { x: 0.0, y: 0.0, z: world.terrain.height(0.0, 0.0) as f64 + 2.0, yaw: earth.dir.x.atan2(earth.dir.y), pitch: -0.02 * DEG, fov: fov * DEG };
+            let img = render(&scene, &cam, &Settings { w: 640, h: 336, mode, gain: 1.0, frame: 1, speckle: 0.0, max_range: 80_000.0, two_exposures });
+            // the pixels well inside the disc of the Earth, and those of solid ground
+            let proj = Projector::new(cam.yaw, cam.pitch, cam.fov, 640, 336);
+            let on_earth: Vec<usize> = (0..640 * 336).filter(|&k| proj.dir((k % 640) as f64 + 0.5, (k / 640) as f64 + 0.5).dot(earth.dir) > (0.8 * earth.angular_radius()).cos()).collect();
+            let on_ground: Vec<usize> = (0..640 * 336).filter(|&k| (k / 640 >= 3) && (0..4).all(|r| img.depth[k - r * 640].is_finite())).collect();
+            assert!(on_earth.iter().all(|&k| img.depth[k].is_infinite()) && on_ground.len() > 10_000, "the Earth over the ground: {} pixels of ground", on_ground.len());
+            (img, on_earth, on_ground)
+        };
+        let px = |img: &Image, k: usize| [img.rgb[3 * k], img.rgb[3 * k + 1], img.rgb[3 * k + 2]];
+        for mode in THERMAL_MODES {
+            // (the field of view, the pixels of the disc at the least): a disc of 6 pixels counts half as the body the camera
+            // is pointed at, one of 10 in full
+            for (fov, disc, pointed_at) in [(0.35, 50, false), (0.2, 150, true)] {
+                world.sky = air.clone();
+                assert!(changed(&shoot(&world, mode, fov, true).0, &shoot(&world, mode, fov, false).0).is_empty(), "{mode:?}, {fov} degrees: with the air two exposures change the picture");
+                world.sky = air.without_air();
+                let ((one, on_earth, on_ground), (two, ..)) = (shoot(&world, mode, fov, false), shoot(&world, mode, fov, true));
+                assert!(on_earth.len() > disc, "{mode:?}, {fov} degrees: {} pixels of the Earth", on_earth.len());
+                assert!(on_ground.iter().all(|&k| px(&one, k) == px(&two, k)), "{mode:?}, {fov} degrees: the ground keeps its display");
+                // in one exposure the Earth is inside the display (of the ground, moved towards its own as it is pointed at)
+                assert!(on_earth.iter().all(|&k| px(&one, k).iter().any(|&v| v < 200)), "{mode:?}, {fov} degrees: the Earth in one exposure");
+                if pointed_at {
+                    // the display of the sky is that of the body the camera is pointed at: the Earth as in one exposure
+                    assert!(on_earth.iter().all(|&k| (0..3).all(|c| (px(&one, k)[c] as i32 - px(&two, k)[c] as i32).abs() <= 1)), "{mode:?}: the Earth that the camera is pointed at keeps its display");
+                } else {
+                    // the display of the sky is still more that of the cold sky: the Earth is beyond its warm end
+                    assert!(on_earth.iter().all(|&k| px(&two, k).iter().all(|&v| v >= 240)), "{mode:?}: the Earth in the display of the sky");
+                }
+            }
         }
     }
 }

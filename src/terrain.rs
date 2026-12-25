@@ -542,9 +542,9 @@ impl Generator {
     pub fn cell(&self, x: f64, y: f64, cell_m: f64, sm: &mut Sampler) -> Cell {
         let (lon, lat) = self.world.to_lonlat(x, y);
         let reg = &self.region;
-        // the fine windows serve the surroundings, the coarse ones the rest (the elevation model at its own pixels there
-        // too, where its wide window is); they are cross-faded where they meet (measured from the centre of the windows,
-        // which need not be the origin of the frame)
+        // the fine windows serve the surroundings, the coarse ones the rest (the elevation model and the colour at their own
+        // pixels there too, where their wide windows are); they are cross-faded where they meet (measured from the centre of
+        // the windows, which need not be the origin of the frame)
         let d_reg = {
             let dy = (lat - reg.lat) * M_PER_DEG;
             let dx = wrap180(lon - reg.lon) * M_PER_DEG * (0.5 * (lat + reg.lat) * DEG).cos();
@@ -563,9 +563,9 @@ impl Generator {
         let (dem, slope, mr, mg, mb) = if w_far <= 0.0 {
             fetch(&reg.dem_near, reg.rgb_near.as_ref())
         } else if w_far >= 1.0 {
-            fetch(reg.dem_beyond(lon, lat), reg.rgb_far.as_ref())
+            fetch(reg.dem_beyond(lon, lat), reg.rgb_beyond(lon, lat))
         } else {
-            let (a, b) = (fetch(&reg.dem_near, reg.rgb_near.as_ref()), fetch(reg.dem_beyond(lon, lat), reg.rgb_far.as_ref()));
+            let (a, b) = (fetch(&reg.dem_near, reg.rgb_near.as_ref()), fetch(reg.dem_beyond(lon, lat), reg.rgb_beyond(lon, lat)));
             (lerp(a.0, b.0, w_far), lerp(a.1, b.1, w_far), lerp(a.2, b.2, w_far), lerp(a.3, b.3, w_far), lerp(a.4, b.4, w_far))
         };
         let lin = |v: f32| (v / 255.0).clamp(0.0, 1.0).powi(2) * 1.12;
@@ -1018,6 +1018,43 @@ mod tests {
         assert!(seen > 250.0 && level < 1.0, "{} {}", seen, level);
         // inside the fine windows those serve
         assert_eq!(with.cell(20_000.0, 0.0, 512.0, &mut sm).h, 0.0);
+    }
+
+    #[test]
+    fn ground_beyond_the_fine_windows_has_the_colour_mosaic_at_its_own_pixels_where_its_wide_window_is() {
+        let store = Arc::new(CtxStore::new(&std::env::temp_dir()));
+        // stripes 1 km wide, bright and dark, in the colour: pixels of 800 m (the coarse window, which has no colour here) do
+        // not hold them
+        let bright = |lon: f64| (lon * M_PER_DEG / 1000.0).floor().rem_euclid(2.0) == 0.0;
+        let level = |_: f64, _: f64| 0.0;
+        let model = |r: Region| Generator::new(World::new(10.0, 0.0), r, store.clone(), Chaos::deterministic());
+        let (with, without) = (model(Region::flat_with_wide(10.0, 0.0, 60_000.0, level).with_wide_colour(|lon, _| if bright(lon) { 200.0 } else { 80.0 })), model(Region::flat_with_wide(10.0, 0.0, 60_000.0, level)));
+        let mut sm = with.sampler();
+        let lum = |c: &Cell| c.rgb.iter().map(|&v| dec_albedo(v) as f64).sum::<f64>();
+        // 100 to 120 km east of the middle of the windows, beyond the fine ones (which reach 60 km here), away from the edges
+        // of the stripes
+        let (mut on, mut off, mut plain_on, mut plain_off) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for k in 0..400 {
+            let x = 100_000.0 + 49.0 * k as f64;
+            let (lon, _) = with.world.to_lonlat(x, 0.0);
+            let edge = (lon * M_PER_DEG / 1000.0).rem_euclid(1.0);
+            if !(0.3..=0.7).contains(&edge) {
+                continue;
+            }
+            let (c, p) = (with.cell(x, 0.0, 128.0, &mut sm), without.cell(x, 0.0, 128.0, &mut sm));
+            if c.mat == MAT_ROCK || p.mat == MAT_ROCK {
+                continue;
+            }
+            let (seen, level) = if bright(lon) { (&mut on, &mut plain_on) } else { (&mut off, &mut plain_off) };
+            seen.push(lum(&c));
+            level.push(lum(&p));
+        }
+        let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
+        assert!(on.len() > 30 && off.len() > 30, "{} {}", on.len(), off.len());
+        assert!(mean(&on) > 3.0 * mean(&off), "the bright stripes {} and the dark ones {}", mean(&on), mean(&off));
+        // without that window the ground there has the one colour of the coarse window
+        let ratio = mean(&plain_on) / mean(&plain_off);
+        assert!((0.8..1.25).contains(&ratio), "{}", ratio);
     }
 
     #[test]

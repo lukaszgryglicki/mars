@@ -24,6 +24,9 @@ out of date (tools/make_bodies.py --repair), downloads the 5 m CTX tiles of ever
 still missing: after it the game starts at once anywhere on that list. It is the same command to fill in whatever is missing later.
 The USGS host limits every connection to about 1 MB/s, so each big file is split in N ranges
 that are fetched in parallel with curl and written in place (sparse .part file + .state file).
+A file whose size the server does not give comes in ranges too when the answer to a request for its first byte tells the size,
+and otherwise over one connection (begun again after an interruption); it is kept only when the transfer ended where the
+answer itself marks its end.
 The pictures of the Sun, the planets and their moons (data/bodies, about 6 GB with the kernels)
 are turned into the maps that the game shows at the highest zoom by tools/make_bodies.py (make bodies).
 
@@ -43,6 +46,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -242,11 +246,54 @@ def final_content_length(headers):
     return None
 
 
+def last_response(headers):
+    """The header lines of the last response in a header dump, in lower case (curl -L prints a block for every redirect, and
+    the trailers of a chunked answer in a block after its own)."""
+    blocks = [b.strip().lower() for b in headers.replace("\r", "").split("\n\n")]
+    blocks = [b for b in blocks if b.startswith("http/")]
+    return blocks[-1].splitlines() if blocks else []
+
+
+def marks_its_end(lines):
+    """Whether the answer with these header lines (last_response) marks the end of its own body: by its length, by chunks, or by
+    the frames of HTTP/2 and 3. One that does not ends when the connection does, and so does one that was cut short."""
+    return bool(lines) and (lines[0].startswith(("http/2", "http/3")) or any(
+        h.startswith("content-length:") or h.startswith("transfer-encoding:") and "chunked" in h for h in lines[1:]))
+
+
 def remote_size(url):
+    """The size the server gives for the file; None when it answers without one (no Content-Length); a request that fails is an error."""
     # -f: an error page (404 ...) has a Content-Length too, and must not be taken for the file; when the last
     # request fails, the redirect before it must not be taken for the file either
     r = subprocess.run(["curl", "-sfIL", "--max-time", "60", url], capture_output=True, text=True)
-    return final_content_length(r.stdout) if r.returncode == 0 else None
+    if r.returncode != 0:
+        raise RuntimeError("no Content-Length for " + url)
+    return final_content_length(r.stdout)
+
+
+def ranged_size(url, hdr):
+    """The size of a file that the server gives no Content-Length for, when it answers a request for the first byte with that
+    byte alone and the size of the whole (206, Content-Range: bytes 0-0/SIZE): the file then comes in ranges like any other.
+    None when it answers with the file in another way; a request that fails is an error. curl dumps the headers into `hdr`."""
+    with subprocess.Popen(["curl", "-sfL", "--connect-timeout", "30", "--max-time", "60", "-D", hdr, "-r", "0-0", url], stdout=subprocess.PIPE) as p:
+        # a server that ignores the range sends the whole file: two bytes of it tell, and the rest is not fetched
+        body = p.stdout.read(2)
+        p.kill()
+    try:
+        with open(hdr, encoding="latin-1") as f:
+            lines = last_response(f.read())
+        os.remove(hdr)
+    except OSError:
+        lines = []
+    status = lines[0].partition(" ")[2].lstrip() if lines else ""
+    if not status.startswith("2"):
+        raise RuntimeError("no answer to the request for the first byte of " + url)
+    if status.startswith("206") and len(body) == 1:
+        for line in lines[1:]:
+            if line.startswith("content-range:"):
+                total = re.fullmatch("bytes 0-0/(0|[1-9][0-9]*)", line.split(":", 1)[1].strip())
+                return int(total.group(1)) if total else None
+    return None
 
 
 class Job:
@@ -373,6 +420,50 @@ class Job:
         os.close(self.fd)
 
 
+class Stream:
+    """A file whose size the server does not tell (no Content-Length, and no answer to a range that gives it), fetched over one
+    connection from its first byte: there is nothing to resume by, so a transfer that fails begins again, a few times. It is
+    whole only when curl saw the end that the answer itself marks (its length, its last chunk, the end of its HTTP/2 stream):
+    an answer that just ends with the connection is refused, because one that was cut short would look the same, and so is a
+    page of HTML (an error page that the server sends as if all were well)."""
+
+    def __init__(self, url, dest):
+        self.url, self.dest, self.size = url, dest, 0
+        self.part, self.state = dest + ".part", dest + ".state"
+
+    def run(self):
+        hdr = self.part + ".hdr"
+        log("  %s comes over one connection: the server does not say how long it is" % os.path.basename(self.dest))
+        try:
+            for attempt in range(5):
+                if attempt:
+                    time.sleep(10)
+                # the state of ranges fetched earlier does not describe the part file that is written now
+                for old in (self.state, self.part):
+                    if os.path.exists(old):
+                        os.remove(old)
+                if subprocess.run(["curl", "-fsSL", "--connect-timeout", "30", "-y", "60", "-Y", "1024", "-D", hdr, "-o", self.part, self.url]).returncode != 0:
+                    continue
+                with open(hdr, encoding="latin-1") as f:
+                    lines = last_response(f.read())
+                if any(h.startswith("content-type:") and "text/html" in h for h in lines):
+                    raise RuntimeError("the server answers %s with a page of HTML, not with the file (an error page?)" % self.url)
+                if not marks_its_end(lines):
+                    raise RuntimeError("the server neither says how long %s is nor marks where it ends: a transfer that was cut short would look the same" % self.url)
+                size = os.path.getsize(self.part) if os.path.isfile(self.part) else 0
+                if size <= 0:
+                    raise RuntimeError("the server reports an empty file for " + self.url)
+                with open(self.part, "rb+") as f:
+                    os.fsync(f.fileno())  # on disk before it gets its name: no size tells later that a file is not whole
+                self.size = size
+                return
+            raise RuntimeError("the transfer over one connection keeps failing")
+        finally:
+            for junk in ((hdr,) if self.size > 0 else (hdr, self.part)):
+                if os.path.exists(junk):
+                    os.remove(junk)
+
+
 def sha256(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -390,16 +481,20 @@ def fetch(url, rel, conns):
         return
     size = remote_size(url)
     if size is None:
-        raise RuntimeError("no Content-Length for " + url)
+        size = ranged_size(url, dest + ".part.hdr")
+    if size is None and os.path.isfile(dest) and os.path.getsize(dest) > 0:
+        # there is no size to compare it with: a file has this name only once it came whole
+        size = os.path.getsize(dest)
     if os.path.exists(dest) and os.path.getsize(dest) == size:
         log("skip %s (%d B already present)" % (rel, size))
         return
     t0 = time.time()
-    job = Job(url, dest, size, conns)
+    job = Stream(url, dest) if size is None else Job(url, dest, size, conns)
     job.run()
     os.rename(job.part, dest)
     if os.path.exists(job.state):
         os.remove(job.state)
+    size = job.size
     digest = sha256(dest)
     with open(os.path.join(DATA, "MANIFEST.tsv"), "a") as m:
         m.write("\t".join([utc(), rel, str(size), digest, url]) + "\n")
@@ -490,13 +585,25 @@ def fetch_sky():
     return done
 
 
+def names_revision(quarter):
+    """Whether the quarter-size copy in the folder `quarter` names the revision of the set it was made from: its quarter_of.json
+    gives the size of that picture in bytes, which is what the game and marsrover convert-data ask of it (quarter_revision in
+    src/convert.rs). The file of an earlier version names only the picture, or is not there."""
+    try:
+        with open(os.path.join(quarter, "quarter_of.json")) as f:
+            size = json.load(f)["bytes"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    return type(size) is int and 0 <= size < 1 << 64
+
+
 def repair_sets():
     """A quarter-size copy of a picture (sky/*_quarter.jxlset) made by an earlier version does not name the revision of the set it
     was made from (quarter_of.json): the game does not use it, and marsrover convert-data makes it again from that set. True when
     there is nothing to do or it is done, False when it failed, None when it cannot be run (no build of the game, or no libjxl tools)."""
     sky = os.path.join(DATA, "sky")
     names = os.listdir(sky) if os.path.isdir(sky) else []
-    stale = sorted("sky/" + d for d in names if d.endswith("_quarter.jxlset") and not os.path.isfile(os.path.join(sky, d, "quarter_of.json")))
+    stale = sorted("sky/" + d for d in names if d.endswith("_quarter.jxlset") and not names_revision(os.path.join(sky, d)))
     if not stale:
         return True
     log("making %s again from the set of its picture, which an earlier version did not name (marsrover convert-data)" % " ".join(stale))

@@ -92,7 +92,7 @@ software window is the fallback).
   at 79" and 19.8" a pixel (the 64k map), then the photographic plates of DSS2 (12.9" to 0.8") and Pan-STARRS (0.4" and 0.2", north
   of -30 degrees) down to the narrowest field of one arc second (finer than the finest survey: its pixels are drawn bigger). The near infrared camera sees 2MASS and the ultraviolet one GALEX (both to 0.8"); from
   an orbiter the thermal camera sees the warm dust of the Milky Way at 12 micrometres (AllWISE W3, to 1.6"; from the ground the air
-  outshines it), and every radar hears the radio sky where no echo comes back: the 408 MHz sky of Haslam with the radio sources of
+  outshines it, unless Atmosphere in the views is off), and every radar hears the radio sky where no echo comes back: the 408 MHz sky of Haslam with the radio sources of
   NVSS and SUMSS, faint green, brightest towards the centre of the Milky Way. Round a bright star that the game draws itself the
   survey pictures (burnt out, with halos, rings and spikes) give way to the clean maps of the Milky Way. The coarse maps of the bands
   come with the data (`marsrover sky-fetch`, part of `make data`, about 1.9 GB); the finer tiles are downloaded from the CDS HiPS
@@ -184,8 +184,12 @@ software window is the fallback).
   BACK TO OP is when the first news of it is back with the operator, so you know when its effect will be live on your screens.
 * **Maps.** 2D maps (colour, infrared by day, infrared by night, elevation, slope) from the whole planet down to 30 m across,
   the driven path, planned and sent routes, slope profile along the plan, click to add a waypoint. Each pixel comes from the finest
-  data there: a close map (up to 100 m a pixel) anywhere within 46 km of the rover's ground is drawn from the ground model as fine as
-  its pixels (the 5 m CTX imagery and the relief that the 3D view shows), at once from the coarser data and finer a moment later.
+  data there: a close map (up to 100 m a pixel) is drawn from the ground model of its place as fine as its pixels (the 5 m CTX
+  imagery, which it asks for like a close look from orbit, and the relief that the 3D view shows), at once from the coarser data and
+  finer a moment later: the rover's own ground model within some 145 km of the rover, and anywhere else one that is read in the
+  background around the middle of the map (with its windows of the global maps for the coarser pixels). Below the 100 m pixels of
+  their mosaics the infrared layers show what that ground model says of the ground of each pixel: by day darker ground and ground
+  that faces the afternoon Sun are warmer, by night rock and coarse sand are.
 * **A machine that can fail.** Maximum 25 km/h on a 52 kW RTG supply, speed limited by terrain, slope, loose
   sand and rock fields; it aborts steep climbs (recoverable), tries to avoid cliffs, and rarely falls (game over).
   The RTG fades with the half-life of plutonium-238, and it is all the power the rover has: the electronics (3.6 kW) and the
@@ -1208,7 +1212,9 @@ and makes it all again (it only reports the size of the folder without `CONFIRM=
 subfolder of the data folder (`spice/`, `sky/`, `dem/`, `imagery/`, `objects/`, `bodies/`), fetches the big files in several parallel
 ranges (the USGS host gives about 1 MB/s per connection; the 63 GB of the core set took a little over 3 hours on the machine this was
 written on), skips what is already complete (its size equals the size the server reports, or it is already stored as JPEG XL, see below), resumes what is partial, and records the
-time, size, SHA-256 and URL of every file in `data/MANIFEST.tsv`. After each download it stores a raster image as JPEG XL
+time, size, SHA-256 and URL of every file in `data/MANIFEST.tsv`. A file whose size the server does not report comes in ranges all the same when
+the answer to a request for its first byte tells the size, and otherwise over one connection (begun again, not resumed, after an interruption): it is
+kept only when the transfer ended where the answer itself marks its end, and once it is there it counts as complete. After each download it stores a raster image as JPEG XL
 (`marsrover convert-data`) and deletes the original once the replacement is proven, so the disk only ever holds the biggest original on top of what is already converted. Options go through `ARGS`:
 
 | Command | Does |
@@ -1359,7 +1365,8 @@ What a tile goes through, and what the game sees of it:
    refreshed. **The imagery decides the surface class, the albedo, the thermal inertia and the rocks, so it is not a purely visual change:** a
    tile that arrives while you drive counts for nothing within 50 m of where the rover was when it was taken in, and fully from 150 m on, so the ground under
    and around the rover stays what it was (no jump, no new slope, no collision, no lost rover) and what lies farther on is the finer one.
-   A tile is only taken in when it is within 30 km of the rover; a farther one waits until you come near. If the rover has driven
+   A tile is taken in when it is within 30 km of the rover, or when the rover's camera or a close map shows ground of it with pixels
+   of 100 m or finer; any other waits until you come near. If the rover has driven
    away from the place the ground was built for, that ground is never put in use: it is built again for where the rover is going to be
    (at once for three tries in a row, then a little later each time, from 2 s up to 20 s), and the old ground stays under the wheels
    meanwhile. A saved game keeps the tiles its ground was built with and where each arrival counts from, so a game loaded later stands on
@@ -1374,8 +1381,9 @@ orbit (pixels of 100 m or finer, down to the narrowest field of one arc second) 
 picture, and asks for every missing tile under its fine pixels, the one under the middle of the picture first (it jumps the
 queue) and the others after it. An orbiter moves fast, so it may queue many: the queue has no limit, and the tiles still waiting
 when the game ends are dropped. **The rover's camera** does the same for what it looks at: a zoom onto ground whose pixels are 100 m or finer
-asks for the missing tiles under them, the one under the cross first, as far as the 30 km within which a tile is taken in (a wide view
-asks for no distant ground); the picture keeps the coarser imagery meanwhile and shows the tile when it arrives, without a restart. To watch one place while its tile comes, lock onto it with C: the camera follows it as the orbiter flies over (F stops and resumes that). A game that is paused takes nothing in, and the clocks stand still. Leaving a game, saving or
+asks for the missing tiles under them, the one under the cross first, however far away that ground is (a mountain 200 km off, seen
+from the top of the mast); the game takes such a tile in when it arrives, and the picture, which keeps the coarser imagery meanwhile,
+shows it then, without a restart and without driving closer. A close map (F3) does the same for the ground it shows. To watch one place while its tile comes, lock onto it with C: the camera follows it as the orbiter flies over (F stops and resumes that). A game that is paused takes nothing in, and the clocks stand still. Leaving a game, saving or
 loading it does not touch a download (the job belongs to the store, not to the game: loading a game that starts on a tile that
 is being fetched waits for the same job). **Quitting while a tile is being made**, or while tiles of the sky surveys are being downloaded (Q, the window's close button, or Save and quit), asks
 first: ENTER (the default) finishes the tile that is being downloaded, unpacked or converted and the sky tiles on their way, drops the tiles that wait for their turn
@@ -1429,7 +1437,11 @@ current already), `marsrover prepare-overview --rebuild` makes it again even the
   Recover (`recover.rs`) marches 36 headings out to 1 km on the true ground with the rover's own verdicts, picks the cheapest haven (25 m away or more,
   gentle enough, no ledge, normal gear first, then the low range), and dry-runs the best six with the real drive step before it commits.
 * Terrain: a clipmap of 13 levels (12.5 cm to 512 m cells) around the rover, real heights where they exist, procedural
-  detail below. The camera picture is rendered by a column march into a cylindrical G-buffer (depth, albedo, light) from which all eleven
+  detail below. The three coarsest levels hold the distant ground in windows four times as wide as the others: cells of 128 m
+  (finer than the 200 m pixels of the elevation model) as far as 100 km from the camera, of 256 m to 230 km and of 512 m to 380 km,
+  which is as far as the camera draws the ground (a ridge that stands over the horizon 200 km away is in the picture). The global
+  maps are read at their own pixels 160 km to every side of the rover (less towards the poles, never less than 60 km), the
+  elevation model and the colour mosaic 420 km. The camera picture is rendered by a column march into a cylindrical G-buffer (depth, albedo, light) from which all eleven
   camera modes are cheap post-processes (the 3D views read the elevation and slope of the ground at every pixel). Its samples are 0.9 of a
   pixel apart in the middle of the picture at any resolution and angle: the rows near the zenith and the nadir have fewer columns
   of their own, and each column holds only the rows the picture needs, so straight down or up costs no more than ahead. The sky is computed per pixel.
@@ -1472,7 +1484,7 @@ current already), `marsrover prepare-overview --rebuild` makes it again even the
 * 5 m imagery that arrives while you drive: every game owns its tiles (`ctx::GameTiles`, made by `begin` for a new game or `resume` for a
   saved one), and a ground is built from a *view* of them (`ctx::TileSet`: the tiles and where each arrival counts from), not from whatever is in
   the folder, so a tile that another thread or program finishes never changes a ground that is already built, and a game being prepared (or left
-  half-prepared) never touches the tiles of the game that runs. `take_in` adds the tiles that are ready and within 30 km, and remembers where the
+  half-prepared) never touches the tiles of the game that runs. `take_in` adds the tiles that are ready and within 30 km (`take_in_also`: and those whose ground a view shows with fine pixels, however far), and remembers where the
   rover was; the terrain blends such a tile in by distance from that place (nothing within 50 m, all of it from 150 m), because the imagery sets the
   surface class, the albedo, the thermal inertia, the rocks and the dunes. `Game::manage_rebase` builds the new ground in the background and never
   puts in use one with a tile the ground under the rover lacks unless that tile counts from where the rover is (`reanchor` moves it there); the

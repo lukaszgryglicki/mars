@@ -1422,6 +1422,23 @@ mod tests {
     }
 
     #[test]
+    fn the_rover_s_3d_ground_serves_a_close_look_from_orbit_only_where_its_cells_are_as_fine_as_the_elevation_model() {
+        let t = Terrain::from_fn(0.0, 0.0, |_, _| 0.0);
+        let g = Ground { overview: None, regions: vec![&t.gen.region], terrain: Some(&t), gens: vec![&*t.gen] };
+        let from = |east_m: f64, fp: f64| {
+            let (lon, lat) = t.gen.world.to_lonlat(east_m, 0.0);
+            g.pick(lon, lat, fp)
+        };
+        // 50 km from the rover its ground has cells of 128 m, finer than the 200 m pixels of the elevation model
+        assert!(matches!(from(50_000.0, 10.0), Src::Terrain(_)));
+        // 200 km from it the cells are 256 m: the windows of the elevation model (none here) serve, not the coarser cells
+        assert!(t.levels[crate::terrain::LEVELS - 1].covers(200_000.0, 0.0));
+        assert!(!matches!(from(200_000.0, 10.0), Src::Terrain(_)));
+        // and pixels coarser than 25 m are the windows' anyway
+        assert!(!matches!(from(50_000.0, 40.0), Src::Terrain(_)));
+    }
+
+    #[test]
     fn a_ray_past_the_limb_misses_the_ground_and_says_how_high_it_passes() {
         let f = fix_at(0.0, 0.0, 400.0);
         let r = f.pos.norm();

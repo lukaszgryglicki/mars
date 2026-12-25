@@ -1597,13 +1597,14 @@ fn an_orbiter_that_looks_closely_across_four_tiles_downloads_each_and_draws_thei
     }
     assert!(g.render_camera(&prefs));
     contrast("near the corner, in the ground model", &[0, 1, 2, 3], &shown(&g, clon, clat));
-    // the camera turned to a place 64 km from there: its first picture has no ground model of its own yet (it is read in
-    // the background), and the imagery shows all the same
-    let (plon, plat) = (clon + 1.0, clat + if clat >= 0.0 { 0.4 } else { -0.4 });
+    // the camera turned to a place 165 km from there, past the fine windows of that ground model: its first picture has no
+    // ground model of its own yet (it is read in the background), and the imagery shows all the same
+    let (plon, plat) = (clon + 2.6, clat + if clat >= 0.0 { 1.0 } else { -1.0 });
     let k = four.iter().position(|t| TileId::containing(plon, plat) == Some(*t)).unwrap();
+    let held = g.orbit_patch().expect("the ground model of the corner").region.near_fade().0;
     look_at(&mut g, plon, plat, 10.0);
-    assert!(dist_bearing(plon, plat, clon, clat).0 > 60_000.0 && g.reading_patch(), "a ground model is read for the new place");
-    contrast("64 km away, past the window of the ground model", &[k], &shown(&g, plon, plat));
+    assert!(dist_bearing(plon, plat, clon, clat).0 > held + 5_000.0 && g.reading_patch(), "a ground model is read for the new place");
+    contrast("165 km away, past the window of the ground model", &[k], &shown(&g, plon, plat));
 }
 
 #[test]
@@ -1984,4 +1985,47 @@ fn a_rover_that_zooms_onto_a_mountain_45_km_away_downloads_its_5_m_imagery_and_i
     // and a game saved now and loaded has it too
     let again = saved_and_loaded(&fx, &g, 3);
     assert!(again.terrain.gen.tiles.contains(wanted));
+}
+
+#[test]
+fn a_close_map_of_ground_in_another_tile_downloads_its_5_m_imagery_and_the_game_takes_it_in() {
+    let (lon, lat) = (3.8, 1.0);
+    let Some(fx) = Fx::at("flow_map_view", lon, lat) else { return };
+    let here = TileId::containing(lon, lat).unwrap();
+    fx.have(here, &checker(70, 190, 3));
+    let mut g = fx.game(lon, lat, 90.0);
+    // the map is moved 20 km to the east, into the next tile, and shows 9 km of it: pixels of 20 m
+    let place = destination(lon, lat, 90.0, 20_000.0);
+    let wanted = TileId::containing(place.0, place.1).unwrap();
+    assert_ne!(wanted, here);
+    let n = fx.serve(wanted, &checker(60, 200, 4));
+    fx.server.set(wanted, Mode::Gate { after: n / 2 });
+    // a map of a whole region asks for nothing
+    g.want_map_detail(&crate::mapview::Geom::for_extent(800.0, place.0, place.1, 560, 446));
+    assert!(fx.ctx().job(wanted).is_none() && g.view_tiles.is_empty());
+    let view = crate::mapview::Geom::for_extent(9.0, place.0, place.1, 560, 446);
+    assert!(view.m_per_px() < 25.0);
+    g.want_map_detail(&view);
+    let say = g.toast_text().unwrap_or("").to_string();
+    assert!(say.contains(&wanted.name()) && say.contains("for the map"), "{:?}", say);
+    let job = fx.ctx().job(wanted).expect("the tile under the map is asked for");
+    assert_eq!(g.view_tiles, vec![wanted], "the rover's ground draws that place: the game takes the tile in when it is here");
+    wait_for("the download is on its way", 60, &|| fx.server.gets(wanted) > 0);
+    for _ in 0..6 {
+        g.update(0.5);
+        g.want_map_detail(&view);
+    }
+    assert_eq!(fx.server.gets(wanted), 1, "asked for once");
+    assert!(!g.terrain.gen.tiles.contains(wanted));
+    fx.server.open(wanted);
+    assert!(
+        play_until(&mut g, 0.5, 180, |g| {
+            g.want_map_detail(&view);
+            g.terrain.gen.tiles.contains(wanted)
+        }),
+        "the tile arrives and is worked in: {:?}",
+        job.label()
+    );
+    assert!(g.view_tiles.is_empty());
+    assert_eq!(fx.server.gets(wanted), 1);
 }

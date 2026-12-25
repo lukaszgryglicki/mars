@@ -223,3 +223,71 @@ fn the_ground_in_the_picture_of_an_orbiter_is_drawn_where_it_lies_across_the_edg
     assert!([-179.0, -90.0, 0.0, 90.0, 179.0].iter().all(|&lon| lit(&c, &view, lon, pole)), "round the pole at {} {}", fix.lon, fix.lat);
     assert!(!lit(&c, &view, 0.0, 0.0) && !lit(&c, &view, 0.0, -pole), "not the rest of the planet");
 }
+
+/// The mean difference of a pixel of the map from the mean of its four neighbours: how much fine detail the map shows.
+fn map_detail(c: &Canvas) -> f64 {
+    let (mut sum, mut n) = (0.0, 0usize);
+    for y in (MAP.y + 8..MAP.y + MAP.h - 8).step_by(2) {
+        for x in (MAP.x + 8..MAP.x + MAP.w - 8).step_by(2) {
+            sum += (luminance(c, x, y) - 0.25 * (luminance(c, x - 1, y) + luminance(c, x + 1, y) + luminance(c, x, y - 1) + luminance(c, x, y + 1))).abs();
+            n += 1;
+        }
+    }
+    sum / n as f64
+}
+
+/// A map that was moved to a place far from the rover is not the whole-planet picture magnified: the ground of the place is
+/// read in the background, and the map is drawn from it as finely as a map of the rover's own ground.
+#[test]
+fn a_close_map_of_a_place_far_from_the_rover_reads_its_ground_and_draws_it_from_the_best_data() {
+    let Some(mut g) = gale_game(morning()) else { return };
+    if !super::tests::overview_ready(&g) {
+        return;
+    }
+    g.map.extent_km = 12.0;
+    let at_rover = {
+        let _ = draw_map(&mut g);
+        let t0 = std::time::Instant::now();
+        while g.map.refining() && t0.elapsed().as_secs() < 120 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let _ = draw_map(&mut g);
+        }
+        map_detail(&draw_map(&mut g))
+    };
+    assert!(g.map_models().is_empty() && !g.reading_map_model(), "the rover's own ground needs no other");
+    // 600 km to the east: beyond every window of the rover's ground
+    let far = destination(137.4417, -4.5895, 90.0, 600_000.0);
+    g.map.centre = Some(far);
+    let coarse = map_detail(&draw_map(&mut g));
+    assert!(g.reading_map_model(), "the windows of the place are read");
+    let t0 = std::time::Instant::now();
+    while g.map_models().is_empty() || g.map.refining() {
+        assert!(t0.elapsed().as_secs() < 300, "the ground of the place was not read");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let _ = draw_map(&mut g);
+    }
+    let model = g.map_models()[0].clone();
+    assert!(crate::orbview::within_near(&model, far.0, far.1));
+    assert_eq!((model.world.lon0, model.world.lat0), (g.terrain.gen.world.lon0, g.terrain.gen.world.lat0), "in the frame of the game");
+    let fine = map_detail(&draw_map(&mut g));
+    eprintln!("detail of a 12 km map: {:.3} at the rover, {:.3} far away from the whole-planet picture, {:.3} from the ground read for it", at_rover, coarse, fine);
+    assert!(fine > 2.0 * coarse && fine > 0.3 * at_rover, "{} {} {}", at_rover, coarse, fine);
+    // the map itself (without the lines drawn over it), from the whole-planet picture alone and with the ground read for it
+    let raster_detail = |models: &[Arc<crate::terrain::Generator>]| {
+        let ov = g.assets.overview();
+        let geom = crate::mapview::Geom::for_extent(12.0, far.0, far.1, 280, 223);
+        let r = crate::mapview::render_raster(crate::mapview::Layer::Colour, geom, &crate::mapview::Sources { terrain: &g.terrain, overview: ov.as_deref(), models });
+        let l = |x: usize, y: usize| r.rgb[(y * 280 + x) * 3..(y * 280 + x) * 3 + 3].iter().map(|&v| v as f64).sum::<f64>() / 3.0;
+        (1..222).flat_map(|y| (1..279).map(move |x| (x, y))).map(|(x, y)| (l(x, y) - 0.25 * (l(x - 1, y) + l(x + 1, y) + l(x, y - 1) + l(x, y + 1))).abs()).sum::<f64>() / (221.0 * 278.0)
+    };
+    let (alone, with) = (raster_detail(&[]), raster_detail(&g.map_models()));
+    eprintln!("the map alone: {:.4} from the whole-planet picture, {:.4} with the ground read for it", alone, with);
+    assert!(with > 0.5 && with > 20.0 * alone, "{} {}", alone, with);
+    // the same place again needs nothing read, and a map of a whole region needs no ground model
+    let _ = draw_map(&mut g);
+    assert!(!g.reading_map_model());
+    g.map.centre = Some(destination(far.0, far.1, 0.0, 3_000_000.0));
+    g.map.extent_km = 4000.0;
+    let _ = draw_map(&mut g);
+    assert!(!g.reading_map_model(), "pixels of 9 km are the whole-planet picture's");
+}

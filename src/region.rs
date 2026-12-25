@@ -334,6 +334,8 @@ pub struct Region {
     pub dem_wide: Option<Layer>,
     pub rgb_near: Option<Layer>,
     pub rgb_far: Option<Layer>,
+    /// The colour mosaic at the size of its own pixels over all of the far window, as `dem_wide`.
+    pub rgb_wide: Option<Layer>,
     pub night_near: Option<Layer>,
     pub night_far: Option<Layer>,
     pub day_near: Option<Layer>,
@@ -377,6 +379,20 @@ fn window_cells(lat: f64, half_m: f64, plon: f64, plat: f64, kx: f64) -> f64 {
     rows * columns
 }
 
+/// A raster at the size of its own pixels (its columns merged as the coarse windows merge theirs towards the poles) over
+/// the far window; `None` round a pole or where that would be too large (`WIDE_MAX_CELLS`).
+fn load_wide(r: &GeoRaster, lon: f64, lat: f64) -> io::Result<Option<Layer>> {
+    let (plon, plat) = (r.pixel_deg().0.abs(), r.pixel_deg().1.abs());
+    let merged = match lat.clamp(-87.5, 87.5).abs() {
+        a if a < 60.0 => 1.0,
+        a if a < 75.0 => 2.0,
+        a if a < 82.0 => 4.0,
+        _ => 8.0,
+    };
+    let fits = lat.abs() + FAR_HALF_M / M_PER_DEG < 90.0 && window_cells(lat, FAR_HALF_M, plon, plat, merged) <= WIDE_MAX_CELLS;
+    fits.then(|| Layer::load(r, lon, lat, FAR_HALF_M, plat * M_PER_DEG)).transpose()
+}
+
 /// Half the side of the fine windows around a place at the latitude `lat` (`NEAR_HALF_M`, or the most that keeps the
 /// window of the finest raster within `NEAR_MAX_CELLS`).
 fn near_half(geo: &Geo, lat: f64) -> f64 {
@@ -418,29 +434,19 @@ impl Region {
         let dem = geo.dem.as_ref().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "elevation model (DEM) is missing"))?;
         type Pair = (Option<Layer>, Option<Layer>);
         let half = near_half(geo, lat);
-        // the elevation model at the size of its own pixels (its columns merged as the coarse windows merge theirs towards
-        // the poles) over the far window, where that is not round a pole and not too large
-        let (plon, plat) = (dem.pixel_deg().0.abs(), dem.pixel_deg().1.abs());
-        let merged = match lat.clamp(-87.5, 87.5).abs() {
-            a if a < 60.0 => 1.0,
-            a if a < 75.0 => 2.0,
-            a if a < 82.0 => 4.0,
-            _ => 8.0,
-        };
-        let wide_fits = lat.abs() + FAR_HALF_M / M_PER_DEG < 90.0 && window_cells(lat, FAR_HALF_M, plon, plat, merged) <= WIDE_MAX_CELLS;
         // every raster and both window sizes load on their own thread
-        let (dem_pair, rgb, night, day, wide): (Pair, Pair, Pair, Pair, Option<Layer>) = std::thread::scope(|s| {
+        let (dem_pair, rgb, night, day, wide, rgb_wide): (Pair, Pair, Pair, Pair, Option<Layer>, Option<Layer>) = std::thread::scope(|s| {
             let handles = [spawn_pair(s, Some(dem), lon, lat, half), spawn_pair(s, geo.mdim.as_ref(), lon, lat, half), spawn_pair(s, geo.themis_night.as_ref(), lon, lat, half), spawn_pair(s, geo.themis_day.as_ref(), lon, lat, half)];
-            let wide = s.spawn(move || wide_fits.then(|| Layer::load(dem, lon, lat, FAR_HALF_M, plat * M_PER_DEG)).transpose());
+            let wide = [Some(dem), geo.mdim.as_ref()].map(|r| s.spawn(move || r.map(|r| load_wide(r, lon, lat)).transpose().map(Option::flatten)));
             let mut out: Vec<Pair> = Vec::new();
             for (n, f) in handles {
                 let n = n.join().map_err(|_| io::Error::other("terrain loader thread panicked")).and_then(|r| r);
                 let f = f.join().map_err(|_| io::Error::other("terrain loader thread panicked")).and_then(|r| r);
                 out.push((n.map_err(|e| eprintln!("note: raster window failed: {}", e)).unwrap_or(None), f.map_err(|e| eprintln!("note: raster window failed: {}", e)).unwrap_or(None)));
             }
-            let wide = wide.join().map_err(|_| io::Error::other("terrain loader thread panicked")).and_then(|r| r);
+            let [wide, rgb_wide] = wide.map(|w| w.join().map_err(|_| io::Error::other("terrain loader thread panicked")).and_then(|r| r).map_err(|e| eprintln!("note: raster window failed: {}", e)).unwrap_or(None));
             let mut it = out.into_iter();
-            (it.next().unwrap(), it.next().unwrap(), it.next().unwrap(), it.next().unwrap(), wide.map_err(|e| eprintln!("note: raster window failed: {}", e)).unwrap_or(None))
+            (it.next().unwrap(), it.next().unwrap(), it.next().unwrap(), it.next().unwrap(), wide, rgb_wide)
         });
         let (Some(mut dem_near), Some(mut dem_far)) = dem_pair else {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "elevation window could not be read"));
@@ -454,15 +460,16 @@ impl Region {
             l
         });
         let (mut rgb_near, mut rgb_far) = rgb;
+        let mut rgb_wide = rgb_wide;
         let (night_near, night_far) = night;
         let (day_near, day_far) = day;
         // the infrared mosaics keep their holes (the night one ends at 60 degrees of latitude): what is made up there
         // would depend on the window, and a map or a thermal model must be able to tell that there is no data
-        for l in [&mut rgb_near, &mut rgb_far].into_iter().flatten() {
+        for l in [&mut rgb_near, &mut rgb_far, &mut rgb_wide].into_iter().flatten() {
             l.fill_holes();
             l.mend_pole_blot(POLE_BLOT_M);
         }
-        Ok(Region { lon, lat, near_m: window_reach(lat, half), dem_near, dem_far, dem_wide, rgb_near, rgb_far, night_near, night_far, day_near, day_far })
+        Ok(Region { lon, lat, near_m: window_reach(lat, half), dem_near, dem_far, dem_wide, rgb_near, rgb_far, rgb_wide, night_near, night_far, day_near, day_far })
     }
 
     /// Elevation (m) from the finest window that covers the point.
@@ -485,6 +492,11 @@ impl Region {
     pub fn dem_beyond(&self, lon: f64, lat: f64) -> &Layer {
         self.dem_wide.as_ref().filter(|l| l.contains(lon, lat)).unwrap_or(&self.dem_far)
     }
+
+    /// The colour beyond the fine window at a place, as `dem_beyond`.
+    pub fn rgb_beyond(&self, lon: f64, lat: f64) -> Option<&Layer> {
+        self.rgb_wide.as_ref().filter(|l| l.contains(lon, lat)).or(self.rgb_far.as_ref())
+    }
 }
 
 #[cfg(test)]
@@ -492,17 +504,39 @@ impl Region {
     /// Level ground `h` metres high around (lon, lat) and no imagery: a terrain for tests that does not need the rasters.
     pub fn flat(lon: f64, lat: f64, h: f32) -> Region {
         let layer = || Layer { lon_c: lon, half_lon: 1.0, lat0: lat - 1.0, dlon: 0.5, dlat: 0.5, full: false, nx: 4, ny: 4, planes: vec![vec![h; 16]] };
-        Region { lon, lat, near_m: 60_000.0, dem_near: layer(), dem_far: layer(), dem_wide: None, rgb_near: None, rgb_far: None, night_near: None, night_far: None, day_near: None, day_far: None }
+        Region { lon, lat, near_m: 60_000.0, dem_near: layer(), dem_far: layer(), dem_wide: None, rgb_near: None, rgb_far: None, rgb_wide: None, night_near: None, night_far: None, day_near: None, day_far: None }
     }
 
     /// `flat` at the height 0 whose fine windows reach `near_m`, with the elevation `wide(lon, lat)` (m) in pixels of 0.004
-    /// degrees over 3 degrees to every side as the elevation model at its own pixels over the far window (`dem_wide`).
+    /// degrees over 3 degrees to every side as the elevation model at its own pixels over the far window (`dem_wide`); the
+    /// coarse window is level ground over the same 3 degrees.
     pub fn flat_with_wide(lon: f64, lat: f64, near_m: f64, wide: impl Fn(f64, f64) -> f32) -> Region {
-        let (n, d) = (1500usize, 0.004);
+        let dem_wide = Some(Region::wide_layer(lon, lat, vec![Region::wide_plane(lon, lat, wide)]));
+        let dem_far = Layer { lon_c: lon, half_lon: 3.5, lat0: lat - 3.5, dlon: 0.5, dlat: 0.5, full: false, nx: 14, ny: 14, planes: vec![vec![0.0; 196]] };
+        Region { near_m, dem_far, dem_wide, ..Region::flat(lon, lat, 0.0) }
+    }
+
+    /// The same with the grey `wide(lon, lat)` (0 to 255) as the colour mosaic at its own pixels over the far window
+    /// (`rgb_wide`), on the grid of `flat_with_wide`.
+    pub fn with_wide_colour(mut self, wide: impl Fn(f64, f64) -> f32) -> Region {
+        let plane = Region::wide_plane(self.lon, self.lat, wide);
+        self.rgb_wide = Some(Region::wide_layer(self.lon, self.lat, vec![plane.clone(), plane.clone(), plane]));
+        self
+    }
+
+    const WIDE_N: usize = 1500;
+    const WIDE_DEG: f64 = 0.004;
+
+    fn wide_plane(lon: f64, lat: f64, f: impl Fn(f64, f64) -> f32) -> Vec<f32> {
+        let (n, d) = (Region::WIDE_N, Region::WIDE_DEG);
         let half = n as f64 * d / 2.0;
-        let plane = (0..n * n).map(|k| wide(lon - half + ((k % n) as f64 + 0.5) * d, lat - half + ((k / n) as f64 + 0.5) * d)).collect();
-        let dem_wide = Some(Layer { lon_c: lon, half_lon: half, lat0: lat - half, dlon: d, dlat: d, full: false, nx: n, ny: n, planes: vec![plane] });
-        Region { near_m, dem_wide, ..Region::flat(lon, lat, 0.0) }
+        (0..n * n).map(|k| f(lon - half + ((k % n) as f64 + 0.5) * d, lat - half + ((k / n) as f64 + 0.5) * d)).collect()
+    }
+
+    fn wide_layer(lon: f64, lat: f64, planes: Vec<Vec<f32>>) -> Layer {
+        let (n, d) = (Region::WIDE_N, Region::WIDE_DEG);
+        let half = n as f64 * d / 2.0;
+        Layer { lon_c: lon, half_lon: half, lat0: lat - half, dlon: d, dlat: d, full: false, nx: n, ny: n, planes }
     }
 }
 
@@ -596,9 +630,26 @@ mod tests {
         assert!(same > 100 && beyond > 100, "{} {}", same, beyond);
         let (lo, la) = destination(lon, lat, 90.0, 900_000.0);
         assert!(std::ptr::eq(r.dem_beyond(lo, la), &r.dem_far));
+        // the colour mosaic the same way
+        let (near, colour, coarse) = (r.rgb_near.as_ref().unwrap(), r.rgb_wide.as_ref().expect("the colour at its own pixels over the far window"), r.rgb_far.as_ref().unwrap());
+        assert!(colour.nx > 2 * coarse.nx && colour.ny > 2 * coarse.ny && colour.planes.len() == 3, "{}x{} against {}x{}", colour.nx, colour.ny, coarse.nx, coarse.ny);
+        let (mut same, mut beyond) = (0, 0);
+        for k in 0..400 {
+            let (lo, la) = destination(lon, lat, 9.0 * k as f64, 1_000.0 + 1_000.0 * k as f64);
+            if near.contains(lo, la) && colour.contains(lo, la) {
+                assert!((0..3).all(|c| (near.sample(c, lo, la) - colour.sample(c, lo, la)).abs() < 0.01), "{} {}", lo, la);
+                same += 1;
+            } else if colour.contains(lo, la) {
+                assert!(std::ptr::eq(r.rgb_beyond(lo, la).unwrap(), colour));
+                beyond += 1;
+            }
+        }
+        assert!(same > 100 && beyond > 100, "{} {}", same, beyond);
+        let (lo, la) = destination(lon, lat, 90.0, 900_000.0);
+        assert!(std::ptr::eq(r.rgb_beyond(lo, la).unwrap(), coarse));
         // round a pole the coarse window serves
         let p = Region::load(&g, 0.0, 88.0).unwrap();
-        assert!(p.dem_wide.is_none() && p.near_m >= NEAR_MIN_HALF_M);
+        assert!(p.dem_wide.is_none() && p.rgb_wide.is_none() && p.near_m >= NEAR_MIN_HALF_M);
     }
 
     const DEM: usize = 0;

@@ -96,6 +96,15 @@ pub(super) struct OrbitCache {
     pub aim: Option<(f64, f64, f64)>,
 }
 
+/// The ground model read in the background around the middle of a map that shows a place no other ground model holds at the
+/// size of its pixels (`Game::want_map_detail`).
+#[derive(Default)]
+pub(super) struct MapModel {
+    model: Option<Arc<Generator>>,
+    job: Option<Arc<PatchJob>>,
+    retry_at: f64,
+}
+
 fn index(n: Node) -> usize {
     Node::ALL.iter().position(|x| *x == n).unwrap_or(0)
 }
@@ -524,8 +533,99 @@ impl Game {
         self.orbit.job = Some(job);
     }
 
+    /// The ground models of places far from the rover's ground, for the map: the one read for the map itself, then the one of
+    /// the place an orbiter looks at closely.
+    pub fn map_models(&self) -> Vec<Arc<Generator>> {
+        self.map_model.model.iter().chain(self.orbit.patch.iter()).cloned().collect()
+    }
+
+    /// The map shows `view`: what its pixels need and is not here is fetched in the background, as for an orbiter's close
+    /// look. Where no ground model holds the middle of the map at the size of its pixels (the rover's, the one read for an
+    /// earlier map, the one of an orbiter's close look), the windows of the global rasters around it are read; and the 5 m
+    /// imagery (CTX) under pixels finer than the global maps give (`orbview::GEN_FP_M`) is downloaded where it is not
+    /// here, the tile in the middle of the map first. The game takes the tiles of the rover's own ground in when they are
+    /// here (`view_tiles`).
+    pub fn want_map_detail(&mut self, view: &crate::mapview::Geom) {
+        self.poll_map_model();
+        let fp = view.m_per_px();
+        if fp > PATCH_FP_M {
+            return;
+        }
+        let (lon, lat) = (view.lon_c, view.lat_c);
+        let holds = |g: &Generator| match fp {
+            f if f <= orbview::GEN_FP_M => orbview::within_near(g, lon, lat),
+            f if f <= 600.0 => g.region.dem_near.contains(lon, lat),
+            _ => g.region.dem_far.contains(lon, lat),
+        };
+        let held = holds(&self.terrain.gen) || self.map_models().iter().any(|g| holds(g));
+        if !held && self.map_model.job.is_none() && self.real_t >= self.map_model.retry_at {
+            let job = Arc::new(PatchJob { result: Mutex::new(None), done: AtomicBool::new(false) });
+            let (j, geo) = (job.clone(), self.assets.geo.clone());
+            std::thread::spawn(move || {
+                let r = Region::load(&geo, lon, lat);
+                if let Ok(mut g) = j.result.lock() {
+                    *g = Some(r);
+                }
+                j.done.store(true, Ordering::Release);
+            });
+            self.map_model.job = Some(job);
+        }
+        if fp > orbview::GEN_FP_M {
+            return;
+        }
+        // the tiles under the middle of the map and under a grid of its pixels
+        let n = CLOSE_GRID;
+        let points = std::iter::once((0.5, 0.5)).chain((0..(n + 1) * (n + 1)).map(|k| ((k % (n + 1)) as f64 / n as f64, (k / (n + 1)) as f64 / n as f64)));
+        let mut tiles: Vec<(TileId, bool)> = Vec::new();
+        let have = self.tiles.view();
+        for (k, (u, v)) in points.enumerate() {
+            let (x, y) = (u * view.w as f64, v * view.h as f64);
+            if !view.on_planet(x, y) {
+                continue;
+            }
+            let (plon, plat) = view.to_lonlat(x, y);
+            let Some(t) = TileId::containing(plon, plat) else { continue };
+            if !tiles.iter().any(|v| v.0 == t) {
+                tiles.push((t, k == 0));
+            }
+            // the rover's ground draws the place: the game takes the tile in when it is here
+            if !have.contains(t) && !self.view_tiles.contains(&t) && orbview::within_near(&self.terrain.gen, plon, plat) {
+                self.view_tiles.push(t);
+            }
+        }
+        let said: Vec<String> = tiles.into_iter().filter_map(|(t, middle)| self.ask_tile_unsaid(t, middle, "for the map")).collect();
+        for m in said.iter().rev() {
+            self.say(m);
+        }
+    }
+
+    /// Whether windows of the global rasters are being read for the map.
+    pub fn reading_map_model(&self) -> bool {
+        self.map_model.job.is_some()
+    }
+
+    /// Takes in the windows read in the background for the map once they are there.
+    fn poll_map_model(&mut self) {
+        let Some(job) = self.map_model.job.as_ref() else { return };
+        if !job.done.load(Ordering::Acquire) {
+            return;
+        }
+        let result = job.result.lock().ok().and_then(|mut g| g.take());
+        self.map_model.job = None;
+        match result {
+            Some(Ok(r)) => {
+                let ctx = self.assets.geo.ctx.clone();
+                let tiles = ctx.view();
+                let world = patch_world(&self.terrain.gen.world, r.lon, r.lat);
+                self.map_model.model = Some(Arc::new(Generator::with_tiles(world, r, ctx, tiles, self.sim.chaos)));
+            }
+            _ => self.map_model.retry_at = self.real_t + PATCH_RETRY_S,
+        }
+    }
+
     /// Takes in the windows read in the background once they are there.
     pub(super) fn poll_patch(&mut self) {
+        self.poll_map_model();
         let Some(job) = self.orbit.job.as_ref() else { return };
         if !job.done.load(Ordering::Acquire) {
             return;

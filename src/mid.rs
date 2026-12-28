@@ -50,8 +50,6 @@ const CELL_BYTES: [usize; LAYERS] = [2, 3, 1, 1];
 /// The rows of the finest level that are taken from a raster at a time.
 const STRIP: usize = 64;
 const ZSTD_LEVEL: i32 = 3;
-/// The decoded cells that an open pyramid keeps at the default memory cap (bytes).
-const KEPT: usize = 512 << 20;
 /// What a tile in the store counts for besides its cells (bytes).
 const HELD: usize = 64;
 /// The most threads that decode the tiles of a raster and compress those of the pyramid while it is made.
@@ -315,7 +313,7 @@ struct Store {
 
 /// The cells of a layer of a tile in the store (`None` inside: they cannot be read); `bytes` is 0 until they are decoded.
 struct Held {
-    cells: Arc<OnceLock<Option<Arc<[u8]>>>>,
+    cells: Arc<OnceLock<Option<crate::memcap::Cached<[u8]>>>>,
     tick: u64,
     bytes: usize,
 }
@@ -362,7 +360,7 @@ impl Mid {
     /// Opens the pyramid of the game. A file that is not whole (cut short, its header or its index changed) or that has
     /// another grid is refused; the tiles themselves are checked when they are read.
     pub fn open(file: &Path) -> io::Result<Mid> {
-        Mid::open_as(file, &Layout::STANDARD, crate::memcap::scaled(KEPT))
+        Mid::open_as(file, &Layout::STANDARD, crate::memcap::bytes() as usize)
     }
 
     /// `open` for a pyramid of the grid `layout` that keeps `budget` bytes of decoded cells (the tests make small ones).
@@ -437,47 +435,70 @@ impl Mid {
         ((lv.nx - tx * t).min(t), (lv.ny - ty * t).min(t))
     }
 
+    pub(crate) fn verify(&self) -> bool {
+        self.levels.iter().enumerate().all(|(level, lv)| {
+            (0..lv.ny.div_ceil(self.layout.tile)).into_par_iter().all(|y| {
+                (0..lv.across).all(|x| {
+                    let (w, h) = self.tile_size(level, x, y);
+                    let unit = (lv.first + y * lv.across + x) * LAYERS;
+                    (0..LAYERS).all(|layer| !self.has[layer] || self.read((unit + layer) as u32, layer, w, h).is_some())
+                })
+            })
+        })
+    }
+
     /// The cells of a layer of a tile, decoded now when the store does not have them; `None` when they cannot be read.
     /// The tiles that were asked for longest ago leave the store when it holds more than its budget.
     fn fetch(&self, unit: u32, layer: usize, (w, h): (usize, usize)) -> Option<Arc<[u8]>> {
         self.asked.fetch_add(1, Ordering::Relaxed);
-        let held = {
-            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-            store.tick += 1;
-            let tick = store.tick;
-            let held = store.tiles.entry(unit).or_insert_with(|| Held { cells: Arc::new(OnceLock::new()), tick, bytes: 0 });
-            held.tick = tick;
-            held.cells.clone()
-        };
-        let mut new = false;
-        let cells = held
-            .get_or_init(|| {
+        loop {
+            let held = {
+                let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+                store.tick += 1;
+                let tick = store.tick;
+                let held = store.tiles.entry(unit).or_insert_with(|| Held { cells: Arc::new(OnceLock::new()), tick, bytes: 0 });
+                held.tick = tick;
+                held.cells.clone()
+            };
+            let mut new = false;
+            let mut mine = None;
+            let cached = held.get_or_init(|| {
                 new = true;
-                self.read(unit, layer, w, h)
-            })
-            .clone();
-        if new {
-            let bytes = cells.as_ref().map_or(0, |c| c.len()) + HELD;
-            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
-            let store = &mut *store;
-            if let Some(mine) = store.tiles.get_mut(&unit).filter(|mine| Arc::ptr_eq(&mine.cells, &held)) {
-                mine.bytes = bytes;
-                store.bytes += bytes;
+                mine = self.read(unit, layer, w, h);
+                mine.as_ref().map(|cells| crate::memcap::Cached::new(cells, cells.len() + HELD))
+            });
+            let cells = mine.or_else(|| cached.as_ref()?.get());
+            if cells.is_none() && cached.is_some() {
+                let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+                if store.tiles.get(&unit).is_some_and(|t| Arc::ptr_eq(&t.cells, &held)) {
+                    if let Some(expired) = store.tiles.remove(&unit) { store.bytes -= expired.bytes; }
+                }
+                continue;
             }
-            while store.bytes > self.budget {
-                let Some(oldest) = store.tiles.iter().filter(|(k, t)| **k != unit && t.bytes > 0).min_by_key(|(_, t)| t.tick).map(|(k, _)| *k) else { break };
-                if let Some(gone) = store.tiles.remove(&oldest) {
-                    store.bytes -= gone.bytes;
+            if new {
+                let bytes = cached.as_ref().map_or(HELD, |c| c.bytes());
+                let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+                let store = &mut *store;
+                if let Some(mine) = store.tiles.get_mut(&unit).filter(|mine| Arc::ptr_eq(&mine.cells, &held)) {
+                    mine.bytes = bytes;
+                    store.bytes += bytes;
+                }
+                while store.bytes > self.budget {
+                    let Some(oldest) = store.tiles.iter().filter(|(k, t)| **k != unit && t.bytes > 0).min_by_key(|(_, t)| t.tick).map(|(k, _)| *k) else { break };
+                    if let Some(gone) = store.tiles.remove(&oldest) {
+                        store.bytes -= gone.bytes;
+                    }
                 }
             }
+            return cells;
         }
-        cells
     }
 
     /// Reads and decodes the cells of a layer of a tile of `w` by `h` cells.
     fn read(&self, unit: u32, layer: usize, w: usize, h: usize) -> Option<Arc<[u8]>> {
         self.decoded.fetch_add(1, Ordering::Relaxed);
         let (at, len) = self.index[unit as usize];
+        let _hold = crate::memcap::reserve(crate::memcap::Work::Data, len as usize + 2 * w * h * CELL_BYTES[layer]);
         let mut bytes = vec![0u8; len as usize];
         let cells = self.file.read_exact_at(&mut bytes, at).ok().and_then(|_| zstd::bulk::decompress(&bytes, w * h * CELL_BYTES[layer]).ok()).and_then(|bytes| decode(layer, &bytes, w, h));
         if cells.is_none() && !self.warned.swap(true, Ordering::Relaxed) {
@@ -770,7 +791,7 @@ pub fn prepare(geo: &Geo, file: &Path, rebuild: bool, progress: &AtomicU32) -> i
 
 /// `prepare` for a pyramid of the grid `layout`.
 pub(crate) fn prepare_as(layout: &Layout, geo: &Geo, file: &Path, rebuild: bool, progress: &AtomicU32) -> io::Result<(Mid, Origin)> {
-    let open = || Mid::open_as(file, layout, crate::memcap::scaled(KEPT));
+    let open = || Mid::open_as(file, layout, crate::memcap::bytes() as usize);
     let lock = hold(file);
     let now = Sources::of(geo);
     let mut why = "a rebuild was asked for".to_string();
@@ -1345,6 +1366,7 @@ mod tests {
         assert!(std::fs::read(f.file()).unwrap() == good);
         assert!(f.leftovers().is_empty(), "{:?}", f.leftovers());
 
+        assert!(m.verify());
         // a byte of a tile is changed (the elevation of the tile 2, 1 of the finest level: longitudes -84 to -36, latitudes
         // -42 to 6): the file opens, what that tile holds is not a number, and the rest is as it was
         let unit = (m.levels[0].first + m.levels[0].across + 2) * LAYERS;
@@ -1359,6 +1381,7 @@ mod tests {
         }
         assert_eq!(m.decoded.load(Ordering::Relaxed), 1, "a tile that cannot be read is not read again at every lookup");
         assert_eq!((m.elevation(0, -60.0, 30.0), m.elevation(1, inside.0, inside.1), m.colour(0, inside.0, inside.1)), (before.1, before.2, before.3));
+        assert!(!m.verify());
         // across the edge of the tile the four cells are not all there
         assert!(m.elevation(0, -36.0, -20.0).is_nan() && m.elevation(0, -35.0, -20.0).is_finite());
         // the same for a layer whose lookups say `None`

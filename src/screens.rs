@@ -450,7 +450,7 @@ pub fn saves(c: &mut Canvas, ui: &mut Ui, mode: SaveMode, slots: &[SlotInfo], se
 // help
 
 const HELP: [(&str, &str); 10] = [
-    ("PAGES", "F1 camera, F2 sensors, F3 map, F4 charts, F5 commands, F6 system, F7 objects, F8 settings (units, levels, save and load, window, sound). Esc opens the pause menu, P pauses, F9 quick save, F10 this help, F11 full screen, F12 screenshot. , and . change the volume, / mutes. Every key or click that changes a number takes a big step with Shift and a tiny one with Ctrl; E (or the TYPE button) types the number itself. The buttons do it all with the mouse. Quitting during a 5 m download asks first."),
+    ("PAGES", "F1 camera, F2 sensors, F3 map, F4 charts, F5 commands, F6 system, F7 objects, F8 settings (units, levels, save and load, window, sound). Esc opens the pause menu, P pauses, F9 quick save, F10 this help, F11 full screen, F12 screenshot. , and . change the volume, / mutes. Shift takes big steps, Ctrl tiny ones. E or TYPE enters a number. The buttons work with the mouse. Quitting during a 5 m download or sky transfer offers finish, resume or discard."),
     ("CAMERA F1", "Arrows or a drag turn the 360\u{b0} camera, + and - or the wheel zoom from one arc second to 180\u{b0} (F8: deg min sec or degrees). Tab, 1-9 and 0 pick one of 11 pictures: visible, night, near IR, thermal, UV, radar, lidar, multispectrum (R IR, G visible, B UV), thermal triple (R thermal, G IR day, B IR night), 3D elevation and 3D slope (0 toggles). H home, N north, B back, W waypoint ahead, D how far. U up, Shift+U down. K next body (vehicles first), star or galaxy (Shift+K back), L names them. C locks what is under the cross (ground, a body, the stars) and the camera follows it on every vehicle; F stops and starts it; a hand ends it, a zoom does not. G looks the way the vehicle goes (a hand turns it aside). A: the auto camera looks round by itself (a hand holds it 20 s). X: two exposures, the sky as if the planet were not in the picture (orbiters on, rover off)."),
     ("ORBITERS O", "O looks through the next vehicle: the rover, LMO (a low relay orbiter), MPO (a high polar one); Shift+O back, or click the clock. An orbiter is a viewer only on its fixed orbit: the rover's cameras, sensors and charts, no commands. Each vehicle keeps its own camera, target, map, charts and units; Ctrl+O shares them. It sees Mars in 3D (relief, limb, air, clouds, frost, night side) and its own sky; the vehicles see each other as black spheres 2 m across. Its data reach Earth straight or via the other orbiter or the rover (3 vehicles at most, each hop with its light time and losses), else they wait on board."),
     ("MAP F3", "Click the map to add a waypoint (up to 10 per command), drag or arrow keys pan (W: a waypoint at the cross in the middle), wheel or + and - zoom from the whole planet down to 30 m, right click removes one. 1-5 or L change the layer (colour, IR day, IR night, elevation, slope). G global view, C back to the rover, Backspace undoes, Delete clears the plan."),
@@ -529,10 +529,6 @@ pub fn pause_menu(c: &mut Canvas, ui: &mut Ui, sel: usize, msg: &str) {
     }
 }
 
-/// The dialog of a quit while a tile of the 5 m imagery is being made (`App::request_quit`): the tile, how far it is, how
-/// many wait for their turn, and the choices (ENTER finish it, S stop now, ESC stay); while it is finished, only S.
-/// The quit dialog: the tile of the 5 m imagery being made (`tile`, empty for none) and how far it is, the tiles of the
-/// imagery `waiting` for their turn, and the tiles of the sky surveys being downloaded (`sky`).
 #[allow(clippy::too_many_arguments)]
 pub fn quit_dialog(c: &mut Canvas, ui: &mut Ui, q: crate::app::Quitting, tile: &str, label: &str, fraction: f32, waiting: usize, sky: usize) {
     let finishing = matches!(q, crate::app::Quitting::Finishing(_));
@@ -541,56 +537,49 @@ pub fn quit_dialog(c: &mut Canvas, ui: &mut Ui, q: crate::app::Quitting, tile: &
     c.fill_rect(p.x, p.y, p.w, p.h, pal::PANEL);
     c.frame(p.x, p.y, p.w, p.h, pal::AMBER);
     big(c, 400, p.y + 14, if finishing { "FINISHING, THEN QUITTING" } else { "QUIT NOW?" }, pal::AMBER, 2, Align::Center);
-    let sky_head = format!("{} {} OF THE SKY SURVEYS {} BEING DOWNLOADED", sky, if sky == 1 { "TILE" } else { "TILES" }, if sky == 1 { "IS" } else { "ARE" });
-    let sky_note = "the sky tiles waiting for their turn are dropped; one stopped half way is fetched again when a view needs it";
     let imagery = !tile.is_empty();
-    let head = if imagery { format!("THE 5 M IMAGERY {} IS BEING MADE: {}", tile, label) } else { sky_head.clone() };
-    c.text_aligned(400, p.y + 52, &ellipsize(&head, 94), pal::TEXT, &SMALL, 1, Align::Center);
-    if imagery {
-        bar(c, Rect::new(p.x + 20, p.y + 70, p.w - 40, 14), fraction, pal::AMBER);
-    }
-    let rest = match (imagery, finishing, waiting) {
-        (false, _, _) => sky_note.to_string(),
-        (true, true, _) => "the tiles that waited for their turn were dropped: they are fetched again when they are needed".to_string(),
-        (true, false, 0) => "no other tile waits for its turn".to_string(),
-        (true, false, n) => format!("{} more {} for {} turn: dropped without starting, fetched again when needed", n, if n == 1 { "tile waits" } else { "tiles wait" }, if n == 1 { "its" } else { "their" }),
+    let head = if imagery {
+        format!("5 M IMAGERY {}   {}", tile, label)
+    } else if sky > 0 {
+        "DOWNLOADING A SKY SURVEY TILE".into()
+    } else {
+        "THE TRANSFER HAS ENDED".into()
     };
-    c.text_aligned(400, p.y + 92, &rest, pal::DIM, &SMALL, 1, Align::Center);
-    if imagery && sky > 0 {
-        c.text_aligned(400, p.y + 104, &format!("and {}", sky_head.to_lowercase()), pal::DIM, &SMALL, 1, Align::Center);
+    c.text_aligned(400, p.y + 46, &ellipsize(&head, 92), pal::TEXT, &SMALL, 1, Align::Center);
+    if imagery {
+        bar(c, Rect::new(p.x + 20, p.y + 64, p.w - 40, 12), fraction, pal::AMBER);
     }
+    let rest = if waiting == 0 { "No other download will start.".into() } else { format!("{} waiting. No other download will start.", waiting) };
+    c.text_aligned(400, p.y + 84, &rest, pal::DIM, &SMALL, 1, Align::Center);
     let (bx, bw) = (p.x + 40, p.w - 80);
     if !finishing {
-        let finish = if imagery { "ENTER  FINISH THIS TILE, THEN QUIT" } else { "ENTER  FINISH THE DOWNLOADS, THEN QUIT" };
-        ui.button(c, Rect::new(bx, p.y + 122, bw, 30), finish, Act::Key(Key::Enter, Mods::NONE), true);
+        ui.button(c, Rect::new(bx, p.y + 102, bw, 28), "1  ENTER  FINISH THIS TILE AND QUIT", Act::Key(Key::Enter, Mods::NONE), true);
     }
-    let stop = if imagery { "S  STOP NOW: FINISH IT AT THE NEXT START" } else { "S  STOP NOW: FETCH THEM AGAIN WHEN NEEDED" };
-    ui.button(c, Rect::new(bx, p.y + 162, bw, 30), stop, key('s'), false);
+    ui.button(c, Rect::new(bx, p.y + 138, bw, 28), "2  S  STOP AND FINISH AT THE NEXT START", key('s'), false);
     if !finishing {
-        ui.button(c, Rect::new(bx, p.y + 202, bw, 30), "ESC  BACK, DO NOT QUIT", Act::Key(Key::Escape, Mods::NONE), false);
+        ui.button(c, Rect::new(bx, p.y + 174, bw, 28), "3  D  DISCARD PARTIAL FILES AND QUIT", key('d'), false);
+        ui.button(c, Rect::new(bx, p.y + 210, bw, 28), "ESC  BACK TO THE GAME", Act::Key(Key::Escape, Mods::NONE), false);
     }
-    c.text_aligned(400, p.y + 244, quit_footer(imagery, sky), pal::DIM, &SMALL, 1, Align::Center);
-    c.text_aligned(400, p.y + 260, "Nothing half made is ever used: a tile is put in place only when it is whole.", pal::DIM, &SMALL, 1, Align::Center);
+    c.text_aligned(400, p.y + 248, quit_footer(imagery, sky), pal::DIM, &SMALL, 1, Align::Center);
+    c.text_aligned(400, p.y + 264, "D removes unfinished files. It leaves completed tiles in place and schedules no retry.", pal::DIM, &SMALL, 1, Align::Center);
 }
 
-/// What a stop keeps: a tile of the 5 m imagery its download (finished at the next start), a tile of the sky surveys nothing
-/// (fetched again when a view needs it).
 pub(crate) fn quit_footer(imagery: bool, sky: usize) -> &'static str {
-    match (imagery, sky > 0) {
-        (true, false) => "A stopped tile keeps its download; the next start completes it before a game can begin.",
-        (true, true) => "The stopped imagery tile is finished at the next start; sky tiles come again when needed.",
-        (false, _) => "A stopped sky tile keeps nothing: it is fetched again when a view needs it.",
+    if imagery {
+        "S keeps the CTX download. The next start finishes it before play."
+    } else if sky > 0 {
+        "S drops partial bytes. The next start fetches this sky tile again before play."
+    } else {
+        "Completed tiles stay installed."
     }
 }
 
-/// The tiles of the 5 m imagery stopped at the last quit, being finished before a game can begin (on the main menu): each
-/// with how far it is; one that has failed offers T (try again) and D (discard what was made of it).
 pub fn resume_panel(c: &mut Canvas, ui: &mut Ui, rows: &[(String, String, f32, bool)]) {
     let h = 30 + 18 * rows.len().min(3) as i32;
     let p = Rect::new(100, 448, 600, h);
     c.fill_rect(p.x, p.y, p.w, p.h, pal::PANEL2);
     c.frame(p.x, p.y, p.w, p.h, pal::CYAN);
-    c.text_aligned(400, p.y + 6, "FINISHING THE 5 M IMAGERY STOPPED AT THE LAST QUIT: A GAME BEGINS ONCE IT IS MADE", pal::CYAN, &SMALL, 1, Align::Center);
+    c.text_aligned(400, p.y + 6, "FINISHING INTERRUPTED DOWNLOADS BEFORE PLAY", pal::CYAN, &SMALL, 1, Align::Center);
     for (i, (tile, label, fraction, failed)) in rows.iter().take(3).enumerate() {
         let y = p.y + 24 + 18 * i as i32;
         txt(c, p.x + 10, y + 2, tile, pal::TEXT);
@@ -669,15 +658,10 @@ mod tests {
         assert!(ground[0] > ground[2], "{:?}", ground);
     }
 
-    /// A stop keeps the download of an imagery tile for the next start and nothing of a sky tile: the quit dialog promises
-    /// each only what it does.
     #[test]
-    fn the_quit_dialog_promises_the_next_start_only_for_the_imagery() {
-        assert!(quit_footer(true, 0).contains("next start"));
-        assert!(quit_footer(true, 3).contains("next start") && quit_footer(true, 3).contains("sky tiles come again"));
-        for sky in [1, 5] {
-            assert!(!quit_footer(false, sky).contains("next start") && quit_footer(false, sky).contains("fetched again"));
-        }
+    fn the_quit_dialog_explains_which_partial_files_are_kept() {
+        assert!(quit_footer(true, 0).contains("next start") && quit_footer(true, 0).contains("keeps"));
+        assert!(quit_footer(false, 1).contains("next start") && quit_footer(false, 1).contains("drops"));
     }
 
     fn layout_of(draw: impl FnOnce(&mut Canvas, &mut Ui)) -> Vec<String> {

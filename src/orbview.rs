@@ -29,6 +29,7 @@ use crate::ctx::Sampler;
 use crate::terrain::{dec_albedo, Generator, Terrain};
 use crate::util::*;
 use rayon::prelude::*;
+use std::sync::Arc;
 
 /// The highest ground of Mars stands less than this far above the equatorial radius (Olympus Mons, 21.9 km over the datum).
 const RELIEF_TOP_KM: f64 = 22.5;
@@ -455,6 +456,70 @@ struct GroundHit {
     fp_m: f64,
 }
 
+#[derive(Clone, Copy)]
+enum Ray {
+    Ground(GroundHit, [f32; 3], f32),
+    Sky(Option<(f64, f64, f64, V3)>),
+}
+
+#[derive(PartialEq)]
+struct Key {
+    camera: OrbitCam,
+    size: (usize, usize),
+    scale: f64,
+    observer: [V3; 4],
+    maps: (Option<usize>, Option<usize>),
+    regions: Vec<(usize, f64, f64)>,
+    models: Vec<(usize, u64, u64)>,
+}
+
+struct Pass {
+    key: Key,
+    ground: Option<crate::terrain::Stamp>,
+    pixels: Vec<Ray>,
+}
+
+#[derive(Default)]
+pub(crate) struct RayCache(std::sync::Mutex<Option<crate::memcap::Cached<Pass>>>);
+
+impl OrbitScene<'_> {
+    fn rays(&self, cam: &OrbitCam, proj: &Projector, multiple: bool) -> Option<Arc<Pass>> {
+        let ground = &self.ground;
+        let (w, h) = (proj.w, proj.h);
+        let cache = ground.terrain.map(|t| &t.orbit_cache);
+        if !multiple && (cache.is_none() || proj.detail.orbit_moving) { return None; }
+        let key = Key {
+            camera: *cam, size: (w, h), scale: proj.detail.ground.scale,
+            observer: [self.fix.pos, self.enu.e, self.enu.n, self.enu.u],
+            maps: (ground.overview.map(|v| v as *const _ as usize), ground.mid.map(|v| v as *const _ as usize)),
+            regions: ground.regions.iter().map(|&r| (r as *const _ as usize, r.lon, r.lat)).collect(),
+            models: ground.gens.iter().map(|&g| (g as *const _ as usize, g.ctx.epoch(), g.ctx.recoveries())).collect(),
+        };
+        if let Some(cache) = cache {
+            let recent = cache.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pass) = recent.as_ref().and_then(|v| v.get()) {
+                if pass.key == key && pass.ground.as_ref().zip(ground.terrain).is_some_and(|(stamp, t)| stamp.matches(t)) {
+                    return Some(pass);
+                }
+            }
+        }
+        let stamp = ground.terrain.map(Terrain::stamp);
+        let bytes = w * h * std::mem::size_of::<Ray>();
+        let memory = crate::memcap::reserve(crate::memcap::Work::Frame, bytes);
+        let pixels = (0..w * h).into_par_iter().map_init(|| None, |sm, k| {
+            let (x, y) = ((k % w) as f64 + 0.5, (k / w) as f64 + 0.5);
+            self.trace(self.to_bf(proj.dir(x, y)), proj.footprint(x, y) * key.scale, sm)
+        }).collect();
+        let pass = Arc::new(Pass { key, ground: stamp, pixels });
+        drop(memory);
+        let kept = crate::memcap::Cached::new(&pass, bytes);
+        if let Some(cache) = cache {
+            *cache.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(kept);
+        }
+        Some(pass)
+    }
+}
+
 /// The ray of a pixel against the ground: marched through the shell of the relief in steps that no hill of `SLOPE_GUARD`
 /// can hide between, and the crossing found by halving.
 fn cast(ground: &Ground, p: V3, d: V3, px_ang: f64) -> Cast {
@@ -480,26 +545,32 @@ fn cast(ground: &Ground, p: V3, d: V3, px_ang: f64) -> Cast {
     };
     let mut t = t0;
     let mut prev = t;
+    let mut above = 0.0;
     let mut hit = None;
     for _ in 0..MAX_MARCH {
         let (gap, ..) = gap_at(t);
         if gap <= 0.0 {
-            // halve between the last point above the ground and this one
-            let (mut a, mut b) = (prev, t);
-            for _ in 0..24 {
-                let m = 0.5 * (a + b);
-                if gap_at(m).0 > 0.0 {
-                    a = m;
-                } else {
+            let (mut a, mut b, mut below) = (prev, t, gap);
+            // Near nadir the signed gap is almost linear. Keep the bracket and bisect difficult crossings.
+            for i in 0..26 {
+                if b - a < 1e-6 { break; }
+                let secant = i < 2 && above > 0.0 && -p.dot(d) - b > 0.6 * r_top;
+                let m = if secant { a + (b - a) * (above / (above - below)) } else { 0.5 * (a + b) };
+                let z = gap_at(m).0;
+                if secant && z.abs() < 1e-10 {
                     b = m;
-                }
-                if b - a < 1e-6 {
                     break;
+                }
+                if z > 0.0 {
+                    (a, above) = (m, z);
+                } else {
+                    (b, below) = (m, z);
                 }
             }
             hit = Some(b);
             break;
         }
+        above = gap;
         let q = (p + d * t).unit();
         let mu = -q.dot(d);
         let fp_km = px_ang * t;
@@ -600,7 +671,7 @@ pub struct OrbitScene<'a> {
 
 /// The camera of an orbiter: where it looks in the frame of the place under it (azimuth clockwise from north, elevation up
 /// from the horizontal, -90 straight down) and its horizontal field of view (radians).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OrbitCam {
     pub yaw: f64,
     pub pitch: f64,
@@ -768,11 +839,8 @@ impl<'a> OrbitScene<'a> {
         smoothstep(1.0 - f - 0.15, 1.0 - f + 0.15, n)
     }
 
-    fn pixel(&self, proj: &Projector, i: usize, j: usize, px_ang: f64, look: &Look, sm: &mut Option<Sampler<'a>>) -> Px {
-        let dl = proj.dir(i as f64 + 0.5, j as f64 + 0.5);
-        let d = self.to_bf(dl);
+    fn trace(&self, d: V3, px_ang: f64, sm: &mut Option<Sampler<'a>>) -> Ray {
         let c = cast(&self.ground, self.fix.pos, d, px_ang);
-        let mode = look.mode;
         if let Some(mut g) = c.hit {
             let src = self.ground.pick(g.lon, g.lat, g.fp_m);
             // a close look away from the rover's 3D ground: the ground model of the place, its 5 m imagery and its relief
@@ -801,6 +869,18 @@ impl<'a> OrbitScene<'a> {
                     (alb0, Ground::inertia(src, g.lon, g.lat, alb0))
                 }
             };
+            return Ray::Ground(g, alb0, ti);
+        }
+        Ray::Sky(c.limb)
+    }
+
+    fn pixel(&self, proj: &Projector, k: usize, cached: Option<Ray>, look: &Look, sm: &mut Option<Sampler<'a>>) -> Px {
+        let (x, y) = ((k % proj.w) as f64 + 0.5, (k / proj.w) as f64 + 0.5);
+        let dl = proj.dir(x, y);
+        let d = self.to_bf(dl);
+        let ray = cached.unwrap_or_else(|| self.trace(d, proj.footprint(x, y) * proj.detail.ground.scale, sm));
+        let mode = look.mode;
+        if let Ray::Ground(g, alb0, ti) = ray {
             let temp = self.temperature(&g, alb0, ti, d);
             let fr = self.frost(&g, temp);
             let alb = if fr > 0.0 { mix3(alb0, crate::polar::FROST_RGB, fr) } else { alb0 };
@@ -823,8 +903,8 @@ impl<'a> OrbitScene<'a> {
             let lit = g.up.dot(self.fix.sun) > 0.0;
             return Px { v, ground: true, trans: 0.0, depth, seen, h: g.h_m as f32, n: g.n_local, lit };
         }
-        let (glow, trans, tau) = match c.limb {
-            Some((z, lon, lat, up)) if !self.sky.clear => self.limb_glow(z, lon, lat, up, look),
+        let (glow, trans, tau) = match ray {
+            Ray::Sky(Some((z, lon, lat, up))) if !self.sky.clear => self.limb_glow(z, lon, lat, up, look),
             _ => ([0.0; 3], 1.0, 0.0),
         };
         let v = match mode {
@@ -838,6 +918,37 @@ impl<'a> OrbitScene<'a> {
     }
 
     /// Whether Mars hides what lies at `dist_km` from the orbiter in the direction `d` (east, north, up).
+    fn moving(&self, proj: &Projector, grid: &crate::detail::Grid, looks: &[CamMode]) -> Vec<Vec<Px>> {
+        let n = grid.len();
+        let _memory = crate::memcap::reserve(crate::memcap::Work::Frame, n * (std::mem::size_of::<Ray>() + std::mem::size_of::<Px>()));
+        let rays: Option<Vec<_>> = (looks.len() > 1).then(|| (0..n).into_par_iter().map_init(|| None, |sm, i| {
+            let k = grid.index(i);
+            let (x, y) = ((k % proj.w) as f64 + 0.5, (k / proj.w) as f64 + 0.5);
+            self.trace(self.to_bf(proj.dir(x, y)), proj.footprint(x, y) * proj.detail.ground.scale, sm)
+        }).collect());
+        looks.iter().map(|&m| {
+            let look = Look::of(m);
+            let samples: Vec<_> = (0..n).into_par_iter().map_init(|| None, |sm, i| {
+                self.pixel(proj, grid.index(i), rays.as_ref().map(|v| v[i]), &look, sm)
+            }).collect();
+            (0..proj.w * proj.h).into_par_iter().map_init(|| None, |sm, k| {
+                let (idx, blend) = grid.corners(k);
+                let px = idx.map(|i| samples[i]);
+                let base = px[0];
+                if px.iter().any(|a| a.ground != base.ground || a.lit != base.lit || (a.ground && (a.depth - base.depth).abs() > 0.02 * base.depth)) {
+                    return self.pixel(proj, k, None, &look, sm);
+                }
+                Px {
+                    v: std::array::from_fn(|c| blend.mix(px.map(|p| p.v[c]))),
+                    ground: base.ground, trans: blend.mix(px.map(|p| p.trans)),
+                    depth: if base.ground { blend.mix(px.map(|p| p.depth)) } else { f32::INFINITY },
+                    seen: blend.mix(px.map(|p| p.seen)), h: blend.mix(px.map(|p| p.h)),
+                    n: std::array::from_fn(|c| blend.mix(px.map(|p| p.n[c]))), lit: base.lit,
+                }
+            }).collect()
+        }).collect()
+    }
+
     pub fn hidden(&self, d: V3, dist_km: f64) -> bool {
         hidden_from(self.fix.pos, self.to_bf(d), dist_km)
     }
@@ -916,7 +1027,7 @@ pub fn aim(fix: &Fix, e: &Enu, cam: &OrbitCam, w: usize, overview: Option<&Overv
     let dl = proj.dir(w.max(1) as f64 / 2.0, 0.5);
     let d = (e.e * dl.x + e.n * dl.y + e.u * dl.z).unit();
     let ground = Ground { overview, mid: None, regions: Vec::new(), terrain: None, gens: Vec::new() };
-    cast(&ground, fix.pos, d, (cam.fov / w.max(1) as f64).max(1e-9)).hit.map(|g| (g.lon, g.lat, g.fp_m))
+    cast(&ground, fix.pos, d, 1.0 / proj.f).hit.map(|g| (g.lon, g.lat, g.fp_m))
 }
 
 /// The rays along each side of the border of a picture that `footprint` casts for the map.
@@ -960,10 +1071,11 @@ pub fn ground_grid(fix: &Fix, e: &Enu, cam: &OrbitCam, w: usize, h: usize, per_s
     let (w, h, n) = (w.max(1), h.max(1), per_side.max(1));
     let proj = Projector::new(cam.yaw, cam.pitch, cam.fov, w, h).rolled(cam.roll);
     let ground = Ground { overview, mid: None, regions: Vec::new(), terrain: None, gens: Vec::new() };
-    let px_ang = (cam.fov / w as f64).max(1e-9);
     (0..(n + 1) * (n + 1))
         .filter_map(|k| {
-            let dl = proj.dir(w as f64 * (k % (n + 1)) as f64 / n as f64, h as f64 * (k / (n + 1)) as f64 / n as f64);
+            let (x, y) = (w as f64 * (k % (n + 1)) as f64 / n as f64, h as f64 * (k / (n + 1)) as f64 / n as f64);
+            let dl = proj.dir(x, y);
+            let px_ang = proj.footprint(x, y);
             let d = (e.e * dl.x + e.n * dl.y + e.u * dl.z).unit();
             cast(&ground, fix.pos, d, px_ang).hit.map(|g| (g.lon, g.lat, g.fp_m))
         })
@@ -982,19 +1094,27 @@ fn quantile(v: &mut [f32], q: f64) -> f32 {
 
 /// Renders the picture of an orbiter's camera.
 pub fn render(scene: &OrbitScene, cam: &OrbitCam, set: &Settings) -> Image {
+    render_detail(scene, cam, set, crate::detail::Detail::default())
+}
+
+pub(crate) fn render_detail(scene: &OrbitScene, cam: &OrbitCam, set: &Settings, detail: crate::detail::Detail) -> Image {
     let (w, h) = (set.w, set.h);
-    let proj = Projector::new(cam.yaw, cam.pitch, cam.fov, w, h).rolled(cam.roll);
-    let px_ang = (cam.fov / w as f64).max(1e-9);
+    let mut proj = Projector::new(cam.yaw, cam.pitch, cam.fov, w, h).rolled(cam.roll);
+    proj.detail = detail;
     let sky = scene.sky;
     let modes: Vec<CamMode> = if set.mode == CamMode::Multispectrum { vec![CamMode::Nir, CamMode::Visible, CamMode::Uv] } else { vec![set.mode] };
-    let mut layers: Vec<Vec<Px>> = modes
-        .iter()
-        .map(|&m| {
+    let _frame = crate::memcap::reserve(crate::memcap::Work::Frame, w * h * (std::mem::size_of::<Px>() * modes.len() + 40));
+    let mut layers: Vec<Vec<Px>> = if let Some(grid) = crate::detail::Grid::moving(w, h, detail.ground.scale) {
+        scene.moving(&proj, &grid, &modes)
+    } else {
+        let pass = scene.rays(cam, &proj, modes.len() > 1);
+        modes.iter().map(|&m| {
             let look = Look::of(m);
-            // a sampler of the 5 m imagery for each thread, made at its first close pixel
-            (0..w * h).into_par_iter().map_init(|| None, |sm, k| scene.pixel(&proj, k % w, k / w, px_ang, &look, sm)).collect()
-        })
-        .collect();
+            (0..w * h).into_par_iter().map_init(|| None, |sm, k| {
+                scene.pixel(&proj, k, pass.as_ref().map(|p| p.pixels[k]), &look, sm)
+            }).collect()
+        }).collect()
+    };
     let at = if set.mode == CamMode::Multispectrum { 1 } else { 0 };
     // the bodies that the camera magnifies into discs with a face
     let lib = scene.bodies;
@@ -1117,7 +1237,7 @@ pub fn render(scene: &OrbitScene, cam: &OrbitCam, set: &Settings) -> Image {
     // the sky behind the stars in the most detailed maps of the bands of the picture that its pixels need
     // (in space the thermal camera sees the warm dust of the Milky Way and the radar hears the radio sky)
     let sky_bands: Vec<crate::skymaps::SkyBand> = modes.iter().filter(|m| m.is_light() || matches!(m, CamMode::Thermal | CamMode::ThermalTriple | CamMode::Radar)).filter_map(|&m| crate::skymaps::band_of_mode(m)).collect();
-    let views = sky.sky_views(scene.milky, scene.stars, &proj, &sky_bands);
+    let views = sky.sky_views_where(scene.milky, scene.stars, &proj, &sky_bands, |i, j| !main[j * w + i].ground);
     let view_of = |m: CamMode| crate::skymaps::band_of_mode(m).and_then(|b| views.iter().find(|(v, _)| *v == b)).map(|(_, v)| v);
 
     // the ranges that the false-colour displays are spread over: those of the ground in the picture
@@ -1411,6 +1531,32 @@ mod tests {
         let cam = OrbitCam { yaw: 0.0, pitch: -90.0 * DEG, fov: w as f64 * fp / (alt_km * 1000.0), roll: 0.0 };
         let h = w * 336 / 640;
         render(&scene, &cam, &Settings { w, h, mode: CamMode::Visible, gain: 1.0, frame: 1, speckle: 0.0, max_range: 0.0, two_exposures: false })
+    }
+
+    #[test]
+    fn an_orbit_in_motion_filters_the_ground_and_preserves_the_limb_at_native_resolution() {
+        let (w, h) = (320, 168);
+        let fix = fix_at(0.0, 0.0, 400.0);
+        let sky = crate::sky::tests::model(60.0, 0.0).without_air();
+        let weather = Weather { unix: 0.0, sun_bf: fix.sun, ls_deg: 90.0, sun_au: 1.52, cells: vec![[0.0; 4]; WNX * WNY], mean_tau: 0.0 };
+        let thermal = ThermalTable::new(90.0, 1.52, 0.0);
+        let scene = OrbitScene {
+            fix: &fix, enu: enu(0.0, 0.0), sky: &sky, stars: None, milky: None, bodies: None, crafts: Vec::new(),
+            ground: Ground { overview: None, mid: None, regions: vec![], terrain: None, gens: vec![] },
+            weather: &weather, thermal: &thermal, seed: 7,
+        };
+        let cam = OrbitCam { yaw: 0.0, pitch: -30.0 * DEG, fov: 80.0 * DEG, roll: 0.0 };
+        let set = Settings { w, h, mode: CamMode::Multispectrum, gain: 1.0, frame: 1, speckle: 0.0, max_range: 0.0, two_exposures: true };
+        let native = render(&scene, &cam, &set);
+        let mut motion = crate::detail::Detail::default();
+        motion.ground.scale = 6.0;
+        let moving = render_detail(&scene, &cam, &set, motion);
+        assert_eq!((moving.w, moving.h), (w, h));
+        assert!(moving.depth.iter().any(|d| d.is_finite()) && moving.depth.iter().any(|d| d.is_infinite()));
+        let wrong_side = native.depth.iter().zip(&moving.depth).filter(|(a, b)| a.is_finite() != b.is_finite()).count();
+        assert!(wrong_side < w / 10, "{wrong_side} misclassified limb pixels");
+        let back = render(&scene, &cam, &set);
+        assert!(native.rgb == back.rgb && native.depth == back.depth);
     }
 
     #[test]

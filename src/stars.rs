@@ -538,6 +538,10 @@ pub struct Sky {
 impl Sky {
     /// Open the caches, building them from the downloaded files when they are missing.
     pub fn open(data_dir: &Path) -> io::Result<Sky> {
+        Self::open_with(data_dir, std::sync::Arc::default())
+    }
+
+    pub(crate) fn open_with(data_dir: &Path, transfers: std::sync::Arc<crate::transfers::Transfers>) -> io::Result<Sky> {
         let stars = data_dir.join(STARS_FILE);
         if !stars.exists() {
             let csv: PathBuf = data_dir.join(CATALOG_CSV);
@@ -577,7 +581,7 @@ impl Sky {
         } else {
             None
         };
-        let milkyway = milkyway.map(|mw| MilkyWay { maps: crate::skymaps::SkyMaps::open(data_dir), ..mw });
+        let milkyway = milkyway.map(|mw| MilkyWay { maps: crate::skymaps::SkyMaps::open_with(data_dir, transfers), ..mw });
         let mut catalog = StarCatalog::load(&stars)?;
         catalog.named = named_sky(data_dir);
         Ok(Sky { catalog, milkyway })

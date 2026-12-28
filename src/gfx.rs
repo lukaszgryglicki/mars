@@ -77,12 +77,20 @@ pub enum Align {
     Right,
 }
 
+struct Scaled {
+    dims: (usize, usize, usize, usize),
+    input: Vec<u8>,
+    pixels: Vec<Color>,
+}
+
 pub struct Canvas {
     /// The size of the layout: everything is drawn in its pixels.
     pub w: usize,
     pub h: usize,
     /// The pixels of the canvas, `pw` x `ph` (`w` x `h` times `scale`).
     pub px: Vec<Color>,
+    _memory: crate::memcap::Hold,
+    scaled: Option<crate::memcap::Cached<Scaled>>,
     pub pw: usize,
     pub ph: usize,
     scale: f32,
@@ -172,7 +180,8 @@ fn ascent_of(font: &Font) -> f32 {
 
 impl Canvas {
     pub fn new(w: usize, h: usize) -> Canvas {
-        Canvas { w, h, px: vec![pal::BG; w * h], pw: w, ph: h, scale: 1.0, clip: [0, 0, w as i32, h as i32], pclip: [0, 0, w as i32, h as i32], glyphs: HashMap::new(), marks: None }
+        let memory = crate::memcap::reserve(crate::memcap::Work::Frame, w * h * 4);
+        Canvas { w, h, _memory: memory, scaled: None, px: vec![pal::BG; w * h], pw: w, ph: h, scale: 1.0, clip: [0, 0, w as i32, h as i32], pclip: [0, 0, w as i32, h as i32], glyphs: HashMap::new(), marks: None }
     }
 
     /// How many pixels a pixel of the layout has (1 at first). Everything is laid out on the `w` x `h` canvas as before, and
@@ -185,7 +194,10 @@ impl Canvas {
             return;
         }
         (self.scale, self.pw, self.ph) = (scale, pw, ph);
+        self.scaled = None;
+        let memory = crate::memcap::reserve(crate::memcap::Work::Frame, pw * ph * 4);
         self.px = vec![pal::BG; pw * ph];
+        self._memory = memory;
         self.glyphs.clear();
         let c = self.clip;
         self.set_clip(c[0], c[1], c[2] - c[0], c[3] - c[1]);
@@ -236,6 +248,11 @@ impl Canvas {
     pub fn bytes(&self) -> &[u8] {
         // SAFETY: a Vec<u32> is contiguous and every byte pattern is a valid u8.
         unsafe { std::slice::from_raw_parts(self.px.as_ptr() as *const u8, self.px.len() * 4) }
+    }
+
+    pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: the exclusive slice covers exactly the initialized u32 pixels, which allow every bit pattern.
+        unsafe { std::slice::from_raw_parts_mut(self.px.as_mut_ptr().cast(), self.px.len() * 4) }
     }
 
     pub fn clear(&mut self, c: Color) {
@@ -504,10 +521,10 @@ impl Canvas {
         }
         let cell_w = (font.w as i32 * scale) as f32 * self.scale;
         let key = (ch, font.w as u16 * scale as u16, (cell_w * 16.0).round() as u32);
-        if !self.glyphs.contains_key(&key) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.glyphs.entry(key) {
             let Some(f) = outline_font() else { return false };
             if f.lookup_glyph_index(ch) == 0 {
-                self.glyphs.insert(key, None);
+                slot.insert(None);
             } else {
                 // a size where the advance of the font is the width of the cell, and the baseline where the bitmap font has it
                 let px = cell_w / 0.602;
@@ -515,12 +532,14 @@ impl Canvas {
                 let base = ascent_of(font) * scale as f32 * self.scale;
                 let dx = ((cell_w - m.advance_width) * 0.5 + m.xmin as f32).round() as i32;
                 let dy = (base - m.ymin as f32 - m.height as f32).round() as i32;
-                self.glyphs.insert(key, Some(Glyph { w: m.width, h: m.height, dx, dy, cover }));
+                slot.insert(Some(Glyph { w: m.width, h: m.height, dx, dy, cover }));
             }
         }
         let Some(Some(g)) = self.glyphs.get(&key) else { return false };
         let (ox, oy) = (self.sx(x) + g.dx, self.sy(y) + g.dy);
         let clip = self.pclip;
+        static INK: std::sync::LazyLock<[f32; 256]> = std::sync::LazyLock::new(|| std::array::from_fn(|a| (a as f32 / 255.0).powf(0.8)));
+        let ink = &*INK;
         for j in 0..g.h {
             let py = oy + j as i32;
             if py < clip[1] || py >= clip[3] {
@@ -534,7 +553,7 @@ impl Canvas {
                 }
                 let k = py as usize * self.pw + px as usize;
                 // a little more ink than the coverage, as light text on a dark ground wants
-                self.px[k] = mix(self.px[k], c, (a as f32 / 255.0).powf(0.8));
+                self.px[k] = if a == 255 { c } else { mix(self.px[k], c, ink[a as usize]) };
             }
         }
         true
@@ -556,10 +575,65 @@ impl Canvas {
         self.text(x, y, s, c, font, 1);
     }
 
+    pub(crate) fn blit_canvas(&mut self, dx: i32, dy: i32, image: &Canvas) {
+        let size = (image.pw as i32, image.ph as i32);
+        self.blit_packed((dx, dy), size, size, (0, 0), &image.px);
+    }
+
+    pub(crate) fn blit_packed(&mut self, pos: (i32, i32), size: (i32, i32), source: (i32, i32), offset: (i32, i32), pixels: &[Color]) {
+        let (x, y) = (self.sx(pos.0), self.sy(pos.1));
+        let (sx, sy) = offset;
+        let (x0, x1) = (x.max(self.pclip[0]).max(x - sx), (x + size.0).min(self.pclip[2]).min(x + source.0 - sx));
+        let (y0, y1) = (y.max(self.pclip[1]).max(y - sy), (y + size.1).min(self.pclip[3]).min(y + source.1 - sy));
+        if x1 <= x0 || y1 <= y0 { return; }
+        let n = (x1 - x0) as usize;
+        for row in y0..y1 {
+            let from = (row - y + sy) as usize * source.0 as usize + (x0 - x + sx) as usize;
+            let to = row as usize * self.pw + x0 as usize;
+            self.px[to..to + n].copy_from_slice(&pixels[from..from + n]);
+        }
+    }
+
+    pub(crate) fn blit_camera(&mut self, dx: i32, dy: i32, dw: i32, dh: i32, sw: usize, sh: usize, src: &[u8]) {
+        let (x, y, x1, y1) = (self.sx(dx), self.sy(dy), self.sx(dx + dw), self.sy(dy + dh));
+        let (w, h) = ((x1 - x) as usize, (y1 - y) as usize);
+        if x < self.pclip[0] || y < self.pclip[1] || x1 > self.pclip[2] || y1 > self.pclip[3] || w == 0 || h == 0
+            || src.len() != sw * sh * 3 || sw == 0 || sh == 0 {
+            self.blit_rgb_scaled(dx, dy, dw, dh, sw, sh, src);
+            return;
+        }
+        let dims = (sw, sh, w, h);
+        if let Some(old) = self.scaled.as_ref().and_then(|c| c.get()).filter(|old| old.dims == dims && old.input == src) {
+            for (j, row) in old.pixels.chunks_exact(w).enumerate() {
+                let start = (y as usize + j) * self.pw + x as usize;
+                self.px[start..start + w].copy_from_slice(row);
+            }
+            return;
+        }
+        self.blit_rgb_scaled(dx, dy, dw, dh, sw, sh, src);
+        let mut pixels = Vec::with_capacity(w * h);
+        for j in y..y1 {
+            let start = j as usize * self.pw + x as usize;
+            pixels.extend_from_slice(&self.px[start..start + w]);
+        }
+        let scaled = std::sync::Arc::new(Scaled { dims, input: src.to_vec(), pixels });
+        self.scaled = Some(crate::memcap::Cached::new(&scaled, src.len() + w * h * 4));
+    }
+
+    pub(crate) fn camera(size: (usize, usize), w: usize, h: usize, rgb: &[u8]) -> Self {
+        let mut screen = Self::new(size.0, size.1);
+        screen.scaled_rgb((0, 0), (size.0 as i32, size.1 as i32), (w, h), rgb, true);
+        screen
+    }
+
     /// Copies an RGB picture (`sw` x `sh` bytes) scaled to the rectangle (dx, dy, dw, dh) of the layout with bilinear
     /// filtering, at as many pixels as the canvas has there (a picture of 2048 columns fills a canvas of scale 2.56 pixel
     /// for pixel).
     pub fn blit_rgb_scaled(&mut self, dx: i32, dy: i32, dw: i32, dh: i32, sw: usize, sh: usize, src: &[u8]) {
+        self.scaled_rgb((dx, dy), (dw, dh), (sw, sh), src, false);
+    }
+
+    fn scaled_rgb(&mut self, (dx, dy): (i32, i32), (dw, dh): (i32, i32), (sw, sh): (usize, usize), src: &[u8], parallel: bool) {
         if sw == 0 || sh == 0 || dw <= 0 || dh <= 0 || src.len() < sw * sh * 3 {
             return;
         }
@@ -568,23 +642,65 @@ impl Canvas {
         let fy = sh as f32 / dh as f32;
         let (x0, x1) = (dx.max(self.pclip[0]), (dx + dw).min(self.pclip[2]));
         let (y0, y1) = (dy.max(self.pclip[1]), (dy + dh).min(self.pclip[3]));
-        for y in y0..y1 {
+        if x0 >= x1 || y0 >= y1 { return; }
+        if (dw, dh) == (sw as i32, sh as i32) {
+            self.copy_rgb(x0, y0, x1, y1, x0 - dx, y0 - dy, sw, src);
+            return;
+        }
+        let columns: Vec<_> = (x0..x1).map(|x| {
+            let sx = ((x - dx) as f32 + 0.5) * fx - 0.5;
+            let (ix, tx) = (sx.floor(), sx - sx.floor());
+            ((ix as i32).clamp(0, sw as i32 - 1) as usize, (ix as i32 + 1).clamp(0, sw as i32 - 1) as usize, tx)
+        }).collect();
+        let draw = |(offset, row): (usize, &mut [Color])| {
+            let y = y0 + offset as i32;
             let sy = ((y - dy) as f32 + 0.5) * fy - 0.5;
             let (iy, ty) = (sy.floor(), sy - sy.floor());
             let (ya, yb) = ((iy as i32).clamp(0, sh as i32 - 1) as usize, (iy as i32 + 1).clamp(0, sh as i32 - 1) as usize);
-            for x in x0..x1 {
-                let sx = ((x - dx) as f32 + 0.5) * fx - 0.5;
-                let (ix, tx) = (sx.floor(), sx - sx.floor());
-                let (xa, xb) = ((ix as i32).clamp(0, sw as i32 - 1) as usize, (ix as i32 + 1).clamp(0, sw as i32 - 1) as usize);
+            let top_row = &src[ya * sw * 3..][..sw * 3];
+            let bottom_row = &src[yb * sw * 3..][..sw * 3];
+            for (dst, &(xa, xb, tx)) in row[x0 as usize..].iter_mut().zip(&columns) {
                 let mut out = [0u8; 3];
                 for (k, o) in out.iter_mut().enumerate() {
-                    let p = |xx: usize, yy: usize| src[(yy * sw + xx) * 3 + k] as f32;
-                    let top = p(xa, ya) + (p(xb, ya) - p(xa, ya)) * tx;
-                    let bot = p(xa, yb) + (p(xb, yb) - p(xa, yb)) * tx;
+                    let blend = |row: &[u8]| {
+                        let a = row[xa * 3 + k] as f32;
+                        a + (row[xb * 3 + k] as f32 - a) * tx
+                    };
+                    let (top, bot) = (blend(top_row), blend(bottom_row));
                     *o = (top + (bot - top) * ty + 0.5) as u8;
                 }
-                self.px[y as usize * self.pw + x as usize] = rgb(out[0], out[1], out[2]);
+                *dst = rgb(out[0], out[1], out[2]);
             }
+        };
+        let rows = &mut self.px[y0 as usize * self.pw..y1 as usize * self.pw];
+        if parallel {
+            use rayon::prelude::*;
+            rows.par_chunks_mut(self.pw).enumerate().for_each(draw);
+        } else {
+            rows.chunks_mut(self.pw).enumerate().for_each(draw);
+        }
+    }
+
+    fn copy_rgb(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, sx: i32, sy: i32, sw: usize, src: &[u8]) {
+        let n = (x1 - x0) as usize;
+        for y in y0..y1 {
+            let start = y as usize * self.pw + x0 as usize;
+            let from = ((sy + y - y0) as usize * sw + sx as usize) * 3;
+            let row = &src[from..from + 3 * n];
+            for (dst, p) in self.px[start..start + n].iter_mut().zip(row.chunks_exact(3)) {
+                *dst = rgb(p[0], p[1], p[2]);
+            }
+        }
+    }
+
+    pub(crate) fn blit_region(&mut self, dx: i32, dy: i32, size: (i32, i32), sw: usize, sh: usize, sx: i32, sy: i32, src: &[u8]) {
+        let (x, y, w, h) = (self.sx(dx), self.sy(dy), size.0, size.1);
+        let x0 = x.max(self.pclip[0]).max(x - sx);
+        let y0 = y.max(self.pclip[1]).max(y - sy);
+        let x1 = (x + w).min(self.pclip[2]).min(x + sw as i32 - sx);
+        let y1 = (y + h).min(self.pclip[3]).min(y + sh as i32 - sy);
+        if x0 < x1 && y0 < y1 {
+            self.copy_rgb(x0, y0, x1, y1, x0 - x + sx, y0 - y + sy, sw, src);
         }
     }
 
@@ -692,6 +808,53 @@ mod tests {
         c.ring(10, 10, 4, pal::CYAN);
         assert_eq!(c.get(14, 10), pal::CYAN);
         assert_eq!(c.get(10, 14), pal::CYAN);
+    }
+
+    #[test]
+    fn background_resizing_of_a_fixed_2048_camera_matches_the_fullscreen_pixels() {
+        let (w, h) = (2048, 1075);
+        let source: Vec<u8> = (0..w * h * 3).map(|k| ((k * 19) ^ ((k / w) * 55)) as u8).collect();
+        for (dw, dh) in [(2400, 1260), (1440, 756), (2048, 1075), (801, 421)] {
+            let frame = Canvas::camera((dw, dh), w, h, &source);
+            let mut original = Canvas::new(dw, dh);
+            original.blit_rgb_scaled(0, 0, dw as i32, dh as i32, w, h, &source);
+            assert!(frame.px == original.px);
+            assert_eq!(frame.px.len(), dw * dh);
+        }
+    }
+
+    #[test]
+    fn reusing_a_scaled_frame_matches_interpolation_and_honours_clipping_and_edits() {
+        let mut input: Vec<u8> = (0..35 * 17 * 3).map(|k| (k * 73) as u8).collect();
+        let mut cached = Canvas::new(240, 180);
+        let mut fresh = Canvas::new(240, 180);
+        for size in [1.0, 1.0, 1.28, 2.56] {
+            for c in [&mut fresh, &mut cached] {
+                c.set_scale(size);
+                c.px.fill(0);
+            }
+            cached.blit_camera(3, 5, 200, 150, 35, 17, &input);
+            fresh.blit_rgb_scaled(3, 5, 200, 150, 35, 17, &input);
+            assert!(cached.px == fresh.px);
+            cached.px.fill(0);
+            cached.blit_camera(3, 5, 200, 150, 35, 17, &input);
+            assert!(cached.px == fresh.px);
+            input[400] ^= 128;
+            cached.blit_camera(3, 5, 200, 150, 35, 17, &input);
+            assert!(cached.px != fresh.px);
+            fresh.blit_rgb_scaled(3, 5, 200, 150, 35, 17, &input);
+            assert!(cached.px == fresh.px);
+        }
+        let mut clipped = Canvas::new(20, 12);
+        clipped.set_clip(2, 1, 10, 7);
+        clipped.blit_camera(-4, -2, 35, 17, 35, 17, &input);
+        for y in 0..12 {
+            for x in 0..20 {
+                let k = ((y + 2) * 35 + x + 4) * 3;
+                let value = if (2..12).contains(&x) && (1..8).contains(&y) { rgb(input[k], input[k + 1], input[k + 2]) } else { pal::BG };
+                assert_eq!(clipped.px[y * 20 + x], value);
+            }
+        }
     }
 
     #[test]

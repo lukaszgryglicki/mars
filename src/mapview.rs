@@ -9,13 +9,16 @@ use crate::overview::Overview;
 use crate::ctx::Sampler;
 use crate::orbview::{within_near, GEN_FP_M};
 use crate::render::albedo_to_srgb;
-use crate::terrain::{dec_albedo, Generator, Terrain, CELL0};
+use crate::terrain::{dec_albedo, patch_frame, Generator, Terrain, World, CELL0};
 use crate::ui::Pace;
 use crate::util::*;
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
+
+mod live;
+pub(crate) use live::MapInput;
 
 /// Map scales that `--map-zoom` picks from: kilometres across the height of the map; 0 is the whole planet.
 pub const EXTENTS_KM: [f64; 12] = [0.5, 1.0, 2.5, 5.0, 12.0, 30.0, 80.0, 200.0, 500.0, 1500.0, 4000.0, 0.0];
@@ -81,6 +84,7 @@ pub struct Geom {
     pub pole: f64,
     /// A map round a pole has the pole fixed in the plane and this meridian leading up from it, whatever its centre.
     pub lon_up: f64,
+    pub(crate) filter_width: f64,
 }
 
 impl Geom {
@@ -89,11 +93,11 @@ impl Geom {
     pub fn local(lon_c: f64, lat_c: f64, extent_km: f64, w: i32, h: i32) -> Geom {
         let lat_c = lat_c.clamp(-88.0, 88.0);
         let ppd = h as f64 / (extent_km * 1000.0 / M_PER_DEG);
-        Geom { lon_c: wrap180(lon_c), lat_c, ppd, cos_c: (lat_c * DEG).cos().max(0.02), w, h, pole: 0.0, lon_up: 0.0 }
+        Geom { filter_width: 1.0, lon_c: wrap180(lon_c), lat_c, ppd, cos_c: (lat_c * DEG).cos().max(0.02), w, h, pole: 0.0, lon_up: 0.0 }
     }
 
     pub fn global(w: i32, h: i32) -> Geom {
-        Geom { lon_c: 0.0, lat_c: 0.0, ppd: (w as f64 / 360.0).min(h as f64 / 180.0), cos_c: 1.0, w, h, pole: 0.0, lon_up: 0.0 }
+        Geom { filter_width: 1.0, lon_c: 0.0, lat_c: 0.0, ppd: (w as f64 / 360.0).min(h as f64 / 180.0), cos_c: 1.0, w, h, pole: 0.0, lon_up: 0.0 }
     }
 
     /// A map `extent_km` across its height round the pole of the hemisphere of a centre (an azimuthal equidistant projection: a
@@ -101,7 +105,7 @@ impl Geom {
     pub fn polar(lon_up: f64, lon_c: f64, lat_c: f64, extent_km: f64, w: i32, h: i32) -> Geom {
         let lat_c = lat_c.clamp(-90.0, 90.0);
         let ppd = h as f64 / (extent_km * 1000.0 / M_PER_DEG);
-        Geom { lon_c: wrap180(lon_c), lat_c, ppd, cos_c: 1.0, w, h, pole: if lat_c < 0.0 { -1.0 } else { 1.0 }, lon_up: wrap180(lon_up) }
+        Geom { filter_width: 1.0, lon_c: wrap180(lon_c), lat_c, ppd, cos_c: 1.0, w, h, pole: if lat_c < 0.0 { -1.0 } else { 1.0 }, lon_up: wrap180(lon_up) }
     }
 
     /// The geometry of a map `extent_km` across (0: the whole planet) around a centre.
@@ -168,6 +172,10 @@ impl Geom {
     /// Metres per pixel along a meridian.
     pub fn m_per_px(&self) -> f64 {
         M_PER_DEG / self.ppd
+    }
+
+    pub(crate) fn source_mpp(&self) -> f64 {
+        self.m_per_px() * self.filter_width
     }
 
     /// The same projection on a bigger canvas (centre unchanged).
@@ -351,8 +359,9 @@ impl<'a> Sources<'a> {
             }
             (Src::Gen, _) => self.gen_cell(lon, lat, mpp, sm).h,
             (_, Some((gen, Part::Gen))) => {
-                let (x, y) = gen.world.to_xy(lon, lat);
-                gen.cell(x, y, mpp.max(CELL0), &mut model_sampler(gen)).h
+                let frame = patch_frame(Some(&self.generator().world), lon, lat);
+                let (x, y) = frame.to_xy(lon, lat);
+                gen.cell_in(&frame, x, y, mpp.max(CELL0), &mut model_sampler(gen)).h
             }
             (_, Some((gen, Part::Near))) => gen.region.dem_near.sample_cubic(0, lon, lat),
             // beyond the fine windows the elevation model at its own pixels, where its wide window is
@@ -386,9 +395,10 @@ impl<'a> Sources<'a> {
     fn slope_from(&self, from: Src, lon: f64, lat: f64, mpp: f64, sm: &mut Option<Sampler<'a>>) -> f32 {
         // as `Terrain::slope_deg` measures it
         let of_model = |gen: &Generator, sm: &mut Sampler| {
-            let (x, y) = gen.world.to_xy(lon, lat);
+            let frame = patch_frame(Some(&self.generator().world), lon, lat);
+            let (x, y) = frame.to_xy(lon, lat);
             let span = (mpp * 0.7).max(0.5);
-            let mut h = |dx: f64, dy: f64| gen.cell(x + dx, y + dy, mpp.max(CELL0), sm).h;
+            let mut h = |dx: f64, dy: f64| gen.cell_in(&frame, x + dx, y + dy, mpp.max(CELL0), sm).h;
             let hx = (h(span, 0.0) - h(-span, 0.0)) / (2.0 * span as f32);
             let hy = (h(0.0, span) - h(0.0, -span)) / (2.0 * span as f32);
             hx.hypot(hy).atan().to_degrees()
@@ -426,12 +436,11 @@ impl<'a> Sources<'a> {
             }
             (Src::Gen, _) => {
                 let gen = self.generator();
-                let (x, y) = gen.world.to_xy(lon, lat);
-                model_colour(gen, x, y, mpp.max(CELL0), sm.get_or_insert_with(|| gen.sampler()))
+                model_colour(gen, &gen.world, lon, lat, mpp.max(CELL0), sm.get_or_insert_with(|| gen.sampler()))
             }
             (_, Some((gen, Part::Gen))) => {
-                let (x, y) = gen.world.to_xy(lon, lat);
-                model_colour(gen, x, y, mpp.max(CELL0), &mut model_sampler(gen))
+                let frame = patch_frame(Some(&self.generator().world), lon, lat);
+                model_colour(gen, &frame, lon, lat, mpp.max(CELL0), &mut model_sampler(gen))
             }
             (_, Some((gen, part))) => {
                 // beyond the fine windows the colour mosaic at its own pixels where its wide window is, for a map of
@@ -481,8 +490,8 @@ impl<'a> Sources<'a> {
                 let Some(v) = self.infrared(from, night, lon, lat) else { return [24, 24, 30] };
                 // below the pixels of the mosaic: what the ground model says of the ground of this pixel
                 let more = match (from, self.model(from)) {
-                    (Src::Gen, Some((gen, _))) => infrared_detail(gen, night, lon, lat, mpp, None, sm.get_or_insert_with(|| gen.sampler())),
-                    (Src::GenOf(_), Some((gen, _))) => infrared_detail(gen, night, lon, lat, mpp, None, &mut model_sampler(gen)),
+                    (Src::Gen, Some((gen, _))) => infrared_detail(gen, &gen.world, night, (lon, lat), mpp, None, sm.get_or_insert_with(|| gen.sampler())),
+                    (Src::GenOf(_), Some((gen, _))) => infrared_detail(gen, &patch_frame(Some(&self.generator().world), lon, lat), night, (lon, lat), mpp, None, &mut model_sampler(gen)),
                     _ => 0.0,
                 };
                 infrared_colour(v + more)
@@ -506,11 +515,12 @@ fn model_sampler(gen: &Generator) -> Sampler<'_> {
     gen.ctx.sampler()
 }
 
-/// The colour of the ground of a model at (x, y) of its frame in a pixel `cell` metres wide: the cell of that size with
+/// The colour of the ground of a model at (lon, lat) in a pixel `cell` metres wide: the cell of that size with
 /// what a pixel shows below the finest imagery of the place (`Generator::detail`), as the cameras draw it.
-fn model_colour(gen: &Generator, x: f64, y: f64, cell: f64, sm: &mut Sampler) -> [u8; 3] {
-    let shade = gen.detail(x, y, cell, cell, 0.0, sm).shade;
-    albedo_to_srgb(gen.cell(x, y, cell, sm).rgb.map(|v| dec_albedo(v) * shade))
+fn model_colour(gen: &Generator, frame: &World, lon: f64, lat: f64, cell: f64, sm: &mut Sampler) -> [u8; 3] {
+    let (x, y) = frame.to_xy(lon, lat);
+    let shade = gen.detail_in(frame, (x, y), cell, cell, 0.0, sm).shade;
+    albedo_to_srgb(gen.cell_in(frame, x, y, cell, sm).rgb.map(|v| dec_albedo(v) * shade))
 }
 
 /// The brightness of an infrared mosaic (0 to 255) at a place in the fine (or the coarse) windows of a ground model; `None`
@@ -534,18 +544,18 @@ fn infrared_colour(v: f32) -> [u8; 3] {
 /// round it. By day darker ground and ground that faces the afternoon Sun are warmer (`slope`: the rise east and north over
 /// the pixel, when it is known; the elevation model's own slope there is what the mosaic has already); by night the ground
 /// that holds the heat is.
-fn infrared_detail(gen: &Generator, night: bool, lon: f64, lat: f64, mpp: f64, slope: Option<(f64, f64)>, sm: &mut Sampler) -> f32 {
+fn infrared_detail(gen: &Generator, frame: &World, night: bool, (lon, lat): (f64, f64), mpp: f64, slope: Option<(f64, f64)>, sm: &mut Sampler) -> f32 {
     if mpp >= INFRARED_M {
         return 0.0;
     }
-    let (x, y) = gen.world.to_xy(lon, lat);
+    let (x, y) = frame.to_xy(lon, lat);
     let cell = mpp.max(CELL0);
-    let (fine, wide) = (gen.cell(x, y, cell, sm), gen.cell(x, y, INFRARED_M, sm));
+    let (fine, wide) = (gen.cell_in(frame, x, y, cell, sm), gen.cell_in(frame, x, y, INFRARED_M, sm));
     let lum = |c: &crate::terrain::Cell, shade: f32| (0.3 * dec_albedo(c.rgb[0]) + 0.55 * dec_albedo(c.rgb[1]) + 0.15 * dec_albedo(c.rgb[2])) * shade;
     let more = if night {
         INFRARED_NIGHT_INERTIA * ((fine.ti as f32).max(1.0) / (wide.ti as f32).max(1.0)).ln()
     } else {
-        let (a, a0) = (lum(&fine, gen.detail(x, y, cell, cell, 0.0, sm).shade), lum(&wide, 1.0));
+        let (a, a0) = (lum(&fine, gen.detail_in(frame, (x, y), cell, cell, 0.0, sm).shade), lum(&wide, 1.0));
         let albedo = -INFRARED_DAY_ALBEDO * (a / a0.max(0.02)).clamp(0.25, 4.0).log2();
         let sun = slope.map_or(0.0, |(hx, hy)| {
             // the light on the ground of the pixel against that on the ground as the elevation model has it there
@@ -656,7 +666,7 @@ fn elevation_range(src: &Sources, geom: &Geom) -> Option<(f32, f32)> {
     for j in 0..18 {
         for i in 0..24 {
             let (lon, lat) = geom.to_lonlat((i as f64 + 0.5) / 24.0 * geom.w as f64, (j as f64 + 0.5) / 18.0 * geom.h as f64);
-            if src.pick(Layer::Elevation, lon, lat, geom.m_per_px()).is_some() {
+            if src.pick(Layer::Elevation, lon, lat, geom.source_mpp()).is_some() {
                 let h = src.elevation(lon, lat);
                 lo = lo.min(h);
                 hi = hi.max(h);
@@ -683,7 +693,7 @@ pub fn render_raster(layer: Layer, geom: Geom, src: &Sources) -> Raster {
     let (mut raster, gen) = render_base(layer, geom, src);
     if let Some(mask) = gen {
         for (gen, every_tile, mine) in models_of(src, &mask) {
-            if let Some(px) = gen_pixels(&gen, every_tile, layer, &raster.geom, raster.range, &mine, &AtomicBool::new(false)) {
+            if let Some(px) = gen_pixels(&gen, every_tile.then_some(src.terrain.gen.world), layer, &raster.geom, raster.range, &mine, &AtomicBool::new(false)) {
                 raster.put(&px);
             }
         }
@@ -703,12 +713,17 @@ fn models_of(src: &Sources, mask: &[u8]) -> Vec<(Arc<Generator>, bool, Vec<bool>
 /// A layer drawn at once, the pixels of the ground models (`Src::Gen`, `Src::GenOf`, which take long) from the coarser data
 /// under them; and which pixels those are and whose (`models_of`; None when no ground model draws any).
 fn render_base(layer: Layer, geom: Geom, src: &Sources) -> (Raster, Option<Vec<u8>>) {
+    base_rows(layer, geom, src, &AtomicBool::new(false))
+}
+
+fn base_rows(layer: Layer, geom: Geom, src: &Sources, stop: &AtomicBool) -> (Raster, Option<Vec<u8>>) {
     let (w, h) = (geom.w as usize, geom.h as usize);
-    let mpp = geom.m_per_px();
+    let mpp = geom.source_mpp();
     let mut rgb = vec![0u8; w * h * 3];
     let mut mask = vec![0u8; w * h];
     let range = if layer == Layer::Elevation && mpp < 4000.0 { elevation_range(src, &geom) } else { None };
     rgb.par_chunks_mut(w * 3).zip(mask.par_chunks_mut(w)).enumerate().for_each(|(y, (row, gen_row))| {
+        if stop.load(Ordering::Relaxed) { return; }
         let mut sm = None;
         for x in 0..w {
             let (lon, lat) = geom.to_lonlat(x as f64 + 0.5, y as f64 + 0.5);
@@ -736,18 +751,15 @@ fn render_base(layer: Layer, geom: Geom, src: &Sources) -> (Raster, Option<Vec<u
 }
 
 /// The pixels of a raster of `geom` (those of `mask`) as the ground model `gen` draws them, made for the size of the pixels
-/// (`every_tile`: from every tile of the 5 m imagery that is here, else from the tiles of the model's ground): their numbers
+/// (with a rover frame the model draws from every installed tile, else from the tiles of its ground): their numbers
 /// and colours; None when `cancel` is set before they are all made. The relief layers and the daytime infrared take the
 /// slopes from the heights of the neighbouring pixels (one cell of the model for each pixel); an infrared layer has no pixel
 /// where its mosaic has no data.
-fn gen_pixels(gen: &Generator, every_tile: bool, layer: Layer, geom: &Geom, range: Option<(f32, f32)>, mask: &[bool], cancel: &AtomicBool) -> Option<Vec<(usize, [u8; 3])>> {
+fn gen_pixels(gen: &Generator, rover: Option<World>, layer: Layer, geom: &Geom, range: Option<(f32, f32)>, mask: &[bool], cancel: &AtomicBool) -> Option<Vec<(usize, [u8; 3])>> {
     let (w, h) = (geom.w as usize, geom.h as usize);
-    let cell = geom.m_per_px().max(CELL0);
-    let sampler = || if every_tile { model_sampler(gen) } else { gen.sampler() };
-    let ground = |x: f64, y: f64| {
-        let (lon, lat) = geom.to_lonlat(x, y);
-        gen.world.to_xy(lon, lat)
-    };
+    let cell = geom.source_mpp().max(CELL0);
+    let sampler = || if rover.is_some() { model_sampler(gen) } else { gen.sampler() };
+    let frame = |lon, lat| rover.as_ref().map_or(gen.world, |r| patch_frame(Some(r), lon, lat));
     if matches!(layer, Layer::Colour | Layer::IrNight) {
         let rows: Option<Vec<Vec<(usize, [u8; 3])>>> = (0..h)
             .into_par_iter()
@@ -760,13 +772,12 @@ fn gen_pixels(gen: &Generator, every_tile: bool, layer: Layer, geom: &Geom, rang
                     (0..w)
                         .filter(|&x| mask[y * w + x])
                         .filter_map(|x| {
-                            if layer == Layer::Colour {
-                                let (gx, gy) = ground(x as f64 + 0.5, y as f64 + 0.5);
-                                return Some((y * w + x, model_colour(gen, gx, gy, cell, &mut sm)));
-                            }
                             let (lon, lat) = geom.to_lonlat(x as f64 + 0.5, y as f64 + 0.5);
+                            if layer == Layer::Colour {
+                                return Some((y * w + x, model_colour(gen, &frame(lon, lat), lon, lat, cell, &mut sm)));
+                            }
                             let v = model_infrared(gen, false, true, lon, lat)?;
-                            Some((y * w + x, infrared_colour(v + infrared_detail(gen, true, lon, lat, geom.m_per_px(), None, &mut sm))))
+                            Some((y * w + x, infrared_colour(v + infrared_detail(gen, &frame(lon, lat), true, (lon, lat), geom.source_mpp(), None, &mut sm))))
                         })
                         .collect(),
                 )
@@ -795,8 +806,10 @@ fn gen_pixels(gen: &Generator, every_tile: bool, layer: Layer, geom: &Geom, rang
                         if !wanted(gx, gy) {
                             return f32::NAN;
                         }
-                        let (x, y) = ground(gx as f64 - 0.5, gy as f64 - 0.5);
-                        gen.cell(x, y, cell, &mut sm).h
+                        let (lon, lat) = geom.to_lonlat(gx as f64 - 0.5, gy as f64 - 0.5);
+                        let local = frame(lon, lat);
+                        let (x, y) = local.to_xy(lon, lat);
+                        gen.cell_in(&local, x, y, cell, &mut sm).h
                     })
                     .collect(),
             )
@@ -830,7 +843,7 @@ fn gen_pixels(gen: &Generator, every_tile: bool, layer: Layer, geom: &Geom, rang
                             Layer::Elevation => relief_colour(height(x, y, 0, 0) as f32, hx, hy, range),
                             Layer::IrDay => {
                                 let v = model_infrared(gen, false, false, lon, lat)?;
-                                infrared_colour(v + infrared_detail(gen, false, lon, lat, geom.m_per_px(), Some((hx, hy)), &mut sm))
+                                infrared_colour(v + infrared_detail(gen, &frame(lon, lat), false, (lon, lat), geom.source_mpp(), Some((hx, hy)), &mut sm))
                             }
                             _ => slope_colour(hx.hypot(hy).atan().to_degrees() as f32),
                         };
@@ -858,6 +871,7 @@ fn shows(cached: &Geom, view: &Geom) -> bool {
 
 /// A rendered map kept while the view stays near it.
 struct Cached {
+    _memory: crate::memcap::Hold,
     layer: Layer,
     ppd: f64,
     /// The ground models the map was made from (the rover's first), and how many tiles of the 5 m imagery had arrived.
@@ -894,11 +908,12 @@ pub struct MapState {
     /// The meridian that leads up on the map while it is round a pole; kept for as long as the map stays near the pole.
     pub polar_up: Option<f64>,
     cache: Option<Cached>,
+    live: Option<live::Live>,
 }
 
 impl Default for MapState {
     fn default() -> Self {
-        MapState { layer: Layer::Colour, extent_km: DEFAULT_EXTENT_KM, centre: None, cursor: None, drag_from: None, drag_moved: false, last: None, polar_up: None, cache: None }
+        MapState { layer: Layer::Colour, extent_km: DEFAULT_EXTENT_KM, centre: None, cursor: None, drag_from: None, drag_moved: false, last: None, polar_up: None, cache: None, live: None }
     }
 }
 
@@ -946,25 +961,30 @@ impl MapState {
 
     /// The raster to show for a view: reuses the cached one while the centre is within the margin.
     pub fn raster(&mut self, view: Geom, src: &Sources) -> &Raster {
+        self.live = None;
         let models: Vec<usize> = std::iter::once(&src.terrain.gen).chain(src.models).map(|g| Arc::as_ptr(g) as usize).collect();
         // (imagery that arrives shows in the ground of the other models at once: the rover's ground is built again for it)
         let key = (models, if src.models.is_empty() { 0 } else { src.terrain.gen.ctx.epoch() });
         let has_overview = (src.overview.is_some(), src.mid.is_some());
         let want = view.grown(MARGIN);
         let ok = self.cache.as_ref().is_some_and(|c| {
-            c.layer == self.layer && c.key == key && c.has_overview == has_overview && (c.ppd - view.ppd).abs() < 1e-9 && shows(&c.raster.geom, &view)
+            c.layer == self.layer && c.raster.geom.filter_width == view.filter_width && c.key == key && c.has_overview == has_overview && (c.ppd - view.ppd).abs() < 1e-9 && shows(&c.raster.geom, &view)
         });
         if !ok {
             // the pixels of the ground model come later, from the background: the map shows at once
             self.cache = None;
+            let memory = crate::memcap::reserve(crate::memcap::Work::Data, want.w as usize * want.h as usize * 3);
             let (raster, gen) = render_base(self.layer, want, src);
             let refine = gen.map(|mask| {
                 let (tx, pixels) = channel();
                 let cancel = Arc::new(AtomicBool::new(false));
+                let rover = src.terrain.gen.world;
                 let (models, stop, layer, geom, range) = (models_of(src, &mask), cancel.clone(), self.layer, raster.geom, raster.range);
+                let active = crate::memcap::reserve(crate::memcap::Work::Frame, want.w as usize * want.h as usize * (18 + models.len()));
                 std::thread::spawn(move || {
+                    let _hold = active;
                     for (gen, every_tile, mine) in models {
-                        let Some(px) = gen_pixels(&gen, every_tile, layer, &geom, range, &mine, &stop) else { break };
+                        let Some(px) = gen_pixels(&gen, every_tile.then_some(rover), layer, &geom, range, &mine, &stop) else { break };
                         if tx.send(px).is_err() {
                             break;
                         }
@@ -972,7 +992,7 @@ impl MapState {
                 });
                 Refine { pixels, cancel }
             });
-            self.cache = Some(Cached { layer: self.layer, ppd: view.ppd, key, has_overview, raster, refine });
+            self.cache = Some(Cached { _memory: memory, layer: self.layer, ppd: view.ppd, key, has_overview, raster, refine });
         }
         let c = self.cache.as_mut().expect("cache was just filled");
         // the pixels of each ground model as they come, until the last has sent its own
@@ -988,16 +1008,23 @@ impl MapState {
 
     /// Whether the ground model is still drawing pixels of the map in the background.
     pub fn refining(&self) -> bool {
-        self.cache.as_ref().is_some_and(|c| c.refine.is_some())
+        self.live.as_ref().is_some_and(live::Live::working) || self.cache.as_ref().is_some_and(|c| c.refine.is_some())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn completed_rgb(&self) -> Option<Vec<u8>> {
+        if let Some(live) = &self.live { return live.completed_rgb(); }
+        self.cache.as_ref().filter(|c| c.refine.is_none()).map(|c| c.raster.rgb.clone())
     }
 
     pub fn forget(&mut self) {
         self.cache = None;
+        if let Some(live) = &mut self.live { live.forget(); }
     }
 
     /// The elevation range of the cached local elevation map (for its legend).
     pub fn range(&self) -> Option<(f32, f32)> {
-        self.cache.as_ref().and_then(|c| c.raster.range)
+        self.live.as_ref().map_or_else(|| self.cache.as_ref().and_then(|c| c.raster.range), |live| live.range)
     }
 }
 
@@ -1006,6 +1033,11 @@ impl MapState {
 pub fn blit_view(c: &mut Canvas, dx: i32, dy: i32, size: (i32, i32), view: &Geom, r: &Raster) {
     let (cx, cy) = r.geom.to_px(view.lon_c, view.lat_c);
     let (ox, oy) = ((cx - view.w as f64 / 2.0).round() as i32, (cy - view.h as f64 / 2.0).round() as i32);
+    if (view.w, view.h) == (c.sx(dx + size.0) - c.sx(dx), c.sy(dy + size.1) - c.sy(dy))
+        && ox >= 0 && oy >= 0 && ox + view.w <= r.geom.w && oy + view.h <= r.geom.h {
+        c.blit_region(dx, dy, (view.w, view.h), r.geom.w as usize, r.geom.h as usize, ox, oy, &r.rgb);
+        return;
+    }
     if (view.w, view.h) != size {
         let bg = crate::gfx::unpack(crate::gfx::pal::BG);
         let mut rgb: Vec<u8> = (0..view.w.max(0) as usize * view.h.max(0) as usize).flat_map(|_| bg).collect();
@@ -1048,6 +1080,10 @@ pub struct ProfilePt {
 
 /// Elevation along a route (a polyline of lon/lat), about `n` points.
 pub fn profile(src: &Sources, route: &[(f64, f64)], n: usize) -> Vec<ProfilePt> {
+    profile_with(route, n, |lon, lat| Some(src.elevation(lon, lat)))
+}
+
+pub(crate) fn profile_with(route: &[(f64, f64)], n: usize, mut elevation: impl FnMut(f64, f64) -> Option<f32>) -> Vec<ProfilePt> {
     let mut legs: Vec<(f64, f64)> = Vec::new();
     let mut total = 0.0;
     for w in route.windows(2) {
@@ -1061,16 +1097,16 @@ pub fn profile(src: &Sources, route: &[(f64, f64)], n: usize) -> Vec<ProfilePt> 
     let step = total / (n - 1) as f64;
     let mut out: Vec<ProfilePt> = Vec::with_capacity(n);
     let mut leg = 0usize;
+    let mut passed = 0.0;
     for i in 0..n {
         let target = i as f64 * step;
-        let mut passed: f64 = legs[..leg].iter().map(|l| l.0).sum();
         while leg + 1 < legs.len() && passed + legs[leg].0 < target {
             passed += legs[leg].0;
             leg += 1;
         }
         let into = (target - passed).clamp(0.0, legs[leg].0);
         let (lon, lat) = destination(route[leg].0, route[leg].1, legs[leg].1, into);
-        let h = src.elevation(lon, lat);
+        let Some(h) = elevation(lon, lat) else { return Vec::new() };
         let slope = match out.last() {
             Some(p) if step > 0.0 => ((h - p.h) as f64 / step).atan().to_degrees() as f32,
             _ => 0.0,
@@ -1425,6 +1461,41 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_remote_windows_refine_the_same_geographic_ground() {
+        use crate::region::Region;
+        let dir = crate::ctx::fixtures::scratch("map_frames");
+        let ctx = Arc::new(crate::ctx::CtxStore::new(&dir));
+        let terrain = Terrain::from_fn(137.4417, -4.5895, |_, _| 0.0);
+        let target = (15.3, 0.0);
+        for level in [0.0, 1.0, 2.0] {
+            let make = |lon| {
+                let frame = patch_frame(Some(&terrain.gen.world), lon, 0.0);
+                let mut region = Region::flat_with_wide(lon, 0.0, 160_000.0, |_, _| 0.0);
+                region.dem_near = region.dem_wide.take().unwrap();
+                region.day_near = Some(Region::flat(target.0, 0.0, 128.0).dem_near);
+                region.night_near = Some(Region::flat(target.0, 0.0, 128.0).dem_near);
+                [Arc::new(Generator::new(frame, region, ctx.clone(), crate::chaos::Chaos::new(level, 777)))]
+            };
+            let (a, b) = (make(14.0), make(16.6));
+            assert_ne!(a[0].world.lon0, b[0].world.lon0);
+            for layer in [Layer::Colour, Layer::Elevation, Layer::Slope, Layer::IrDay, Layer::IrNight] {
+                let (w, h) = if layer == Layer::Colour { (560, 440) } else { (60, 48) };
+                let geom = Geom::local(target.0, target.1, 0.0002 * h as f64, w, h);
+                let shoot = |models: &[Arc<Generator>]| {
+                    let src = Sources { terrain: &terrain, overview: None, mid: None, models };
+                    assert_eq!(src.pick(layer, target.0, target.1, geom.m_per_px()), Some(Src::GenOf(0)));
+                    render_raster(layer, geom, &src)
+                };
+                let (one, two) = (shoot(&a), shoot(&b));
+                let changed = one.rgb.chunks_exact(3).zip(two.rgb.chunks_exact(3)).filter(|(x, y)| x != y).count();
+                assert_eq!(changed, 0, "level {level}, {layer:?}");
+                assert!(one.rgb.chunks_exact(3).any(|p| p != &one.rgb[..3]), "level {level}, {layer:?}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_close_infrared_map_shows_the_ground_below_the_pixels_of_its_mosaic_not_one_of_them_magnified() {
         use crate::terrain::{Generator, World};
         let data = std::env::var("MARS_DATA").unwrap_or_else(|_| "data".into());
@@ -1464,15 +1535,15 @@ mod tests {
         // the detail is the ground's own: darker ground is warmer by day, ground that holds the heat warmer by night, and
         // none where a pixel is as large as those of the mosaic
         let mut sm = terrain.gen.sampler();
-        assert_eq!(infrared_detail(&terrain.gen, false, place.0, place.1, INFRARED_M, None, &mut sm), 0.0);
+        assert_eq!(infrared_detail(&terrain.gen, &terrain.gen.world, false, place, INFRARED_M, None, &mut sm), 0.0);
         let (mut by_albedo, mut by_inertia) = (Vec::new(), Vec::new());
         for k in 0..400 {
             let (lo, la) = geom.to_lonlat((k % 20) as f64 * 10.0 + 0.5, (k / 20) as f64 * 7.0 + 0.5);
             let (x, y) = terrain.gen.world.to_xy(lo, la);
             let (fine, wide) = (terrain.gen.cell(x, y, 2.0, &mut sm), terrain.gen.cell(x, y, INFRARED_M, &mut sm));
             let lum = |c: &crate::terrain::Cell| c.rgb.iter().map(|&v| dec_albedo(v) as f64).sum::<f64>();
-            by_albedo.push((lum(&fine) / lum(&wide), infrared_detail(&terrain.gen, false, lo, la, 2.0, None, &mut sm) as f64));
-            by_inertia.push((fine.ti as f64 / wide.ti as f64, infrared_detail(&terrain.gen, true, lo, la, 2.0, None, &mut sm) as f64));
+            by_albedo.push((lum(&fine) / lum(&wide), infrared_detail(&terrain.gen, &terrain.gen.world, false, (lo, la), 2.0, None, &mut sm) as f64));
+            by_inertia.push((fine.ti as f64 / wide.ti as f64, infrared_detail(&terrain.gen, &terrain.gen.world, true, (lo, la), 2.0, None, &mut sm) as f64));
         }
         let slope = |v: &[(f64, f64)]| {
             let n = v.len() as f64;

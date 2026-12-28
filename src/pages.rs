@@ -336,29 +336,30 @@ pub fn camera(d: &mut Draw, g: &mut Game) {
     let rq = g.radio_of(d.prefs, reading.as_ref().map_or(1.0, |r| r.link.quality));
     // a link that loses frames holds the last picture (never before there is one)
     let held = g.picture.is_some() && crate::radio::held(d.prefs.radio, rq, &g.sim.chaos, g.real_t);
-    if !blackout && !lost && !g.paused && !held && g.render_due() {
-        g.render_camera(d.prefs);
-    }
     let noise = crate::radio::noise(d.prefs.radio);
     let tv = fx::Tv { quality: d.prefs.picture_quality(rq).unwrap_or(1.0), frame: d.frame, t: d.t as f32, scanlines: d.prefs.scanlines, noise: noise * d.prefs.tv_floor() };
+    let storm = crate::env::solar_storm(g.view_time(), &g.sim.chaos);
+    let signal = fx::Signal { tv, enabled: d.prefs.tv != 0 && d.prefs.radio > 0.0, particles: fx::particle_rate(storm.mag, g.on_orbiter(), noise) };
+    let size = ((d.c.sx(pic.x + pic.w) - d.c.sx(pic.x)) as usize, (d.c.sy(pic.y + pic.h) - d.c.sy(pic.y)) as usize);
+    let filtered = signal.active() && !lost;
+    g.camera_tick(d.prefs, !blackout && !lost && !g.paused && !held, (!lost).then_some((signal, size)));
     match &g.picture {
-        Some(img) if !lost => {
+        Some(_) if !lost && g.signal_picture().is_some() => d.c.blit_canvas(pic.x, pic.y, g.signal_picture().unwrap()),
+        Some(img) if !lost && !filtered => d.c.blit_camera(pic.x, pic.y, pic.w, pic.h, img.w, img.h, &img.rgb),
+        Some(img) if !lost && !g.signal_pending() => {
             let mut rgb = img.rgb.clone();
-            // radio level 0 is an ideal link: the picture is what the data make of it
-            if d.prefs.tv != 0 && d.prefs.radio > 0.0 {
-                fx::apply(&mut rgb, img.w, img.h, &tv);
-            }
-            // solar particles hit the sensor itself, whatever the link does (but not the ideal camera of radio level 0)
-            let storm = crate::env::solar_storm(g.view_time(), &g.sim.chaos);
-            fx::particle_hits(&mut rgb, img.w, img.h, d.frame, fx::particle_rate(storm.mag, g.on_orbiter(), noise));
+            signal.paint(&mut rgb, img.w, img.h);
             d.c.blit_rgb_scaled(pic.x, pic.y, pic.w, pic.h, img.w, img.h, &rgb);
         }
         _ => {
-            let (w, h) = (200usize, 110usize);
-            let mut rgb = vec![0u8; w * h * 3];
-            // the static of the noise of the radio level: none at level 0
-            fx::static_screen(&mut rgb, w, h, d.frame, if lost { 0.7 } else { 0.35 } * noise);
-            d.c.blit_rgb_scaled(pic.x, pic.y, pic.w, pic.h, w, h, &rgb);
+            if noise == 0.0 {
+                d.c.fill_rect(pic.x, pic.y, pic.w, pic.h, crate::gfx::rgb(0, 0, 0));
+            } else {
+                let (w, h) = (200usize, 110usize);
+                let mut rgb = vec![0u8; w * h * 3];
+                fx::static_screen(&mut rgb, w, h, d.frame, if lost { 0.7 } else { 0.35 } * noise);
+                d.c.blit_rgb_scaled(pic.x, pic.y, pic.w, pic.h, w, h, &rgb);
+            }
             if !lost {
                 big(d.c, pic.x + pic.w / 2, pic.y + pic.h / 2 - 10, "WAITING FOR PICTURE", pal::TEXT, 2, Align::Center);
             }

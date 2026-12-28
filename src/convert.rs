@@ -1488,16 +1488,28 @@ pub fn run(data: &Path, only: &[String], opts: &Options, log: &dyn Fn(&str)) -> 
     }
     // a quarter-size copy made before the copies named the revision of their picture is not used (`quarter_fits`): it is
     // made again from the set of its picture, whose original is usually gone
-    for rel in sets(data) {
+    let mut copies = sets(data);
+    for rel in only {
+        if rel.ends_with("_quarter.jxlset") && !copies.contains(rel) && !data.join(rel).exists()
+            && Path::new(rel).components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+            copies.push(rel.clone());
+        }
+    }
+    for rel in copies {
         let qset = data.join(&rel);
-        let Some(parent) = quarter_parent(&qset).filter(|p| !p.is_empty() && Path::new(p).file_name() == Some(p.as_ref())) else { continue };
+        let parent = if qset.exists() {
+            quarter_parent(&qset)
+        } else {
+            qset.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix("_quarter.jxlset")).map(|stem| format!("{}.exr", stem))
+        };
+        let Some(parent) = parent.filter(|p| !p.is_empty() && Path::new(p).file_name() == Some(p.as_ref())) else { continue };
         let ppath = qset.with_file_name(&parent);
         let prel = Path::new(&rel).with_file_name(&parent).to_string_lossy().to_string();
         if !(only.is_empty() || only.iter().any(|o| rel.contains(o.as_str()) || prel.contains(o.as_str()))) || mosaic::set_path(&quarter_of(&ppath)) != qset {
             continue;
         }
         let Some((pdir, pindex)) = mosaic::whole_set(&ppath).filter(|(d, _)| d.join(TONE_FILE).is_file()) else { continue };
-        if quarter_fits(&qset, &parent, Some((&pdir, &pindex))) {
+        if quarter_fits(&qset, &parent, Some((&pdir, &pindex))) && mosaic::whole_set(&quarter_of(&ppath)).is_some() {
             continue;
         }
         log(&format!("{}: stale quarter, making it again from the set of {}", rel, prel));
@@ -2346,6 +2358,13 @@ mod tests {
         let out = run(&dir, &[], &options(100_000), &quiet);
         assert!(matches!(out[0].status, Status::Already) && out[0].deleted && !exr.exists(), "{:?}", out[0]);
         assert!(mosaic::present(&exr) && mosaic::whole_set(&quarter).is_some());
+        let target = qset.strip_prefix(&dir).unwrap().to_string_lossy().to_string();
+        fs::remove_dir_all(&qset).unwrap();
+        let opts = Options { budget: 2 << 30, ..options(100_000) };
+        let repaired = run(&dir, std::slice::from_ref(&target), &opts, &quiet);
+        assert!(repaired.len() == 1 && matches!(repaired[0].status, Status::Converted(_)), "{:?}", repaired);
+        assert!(mosaic::whole_set(&quarter).is_some() && !exr.exists());
+        assert!(run(&dir, &[target], &opts, &quiet).is_empty());
         fs::remove_dir_all(dir).ok();
     }
 

@@ -237,10 +237,9 @@ fn map_detail(c: &Canvas) -> f64 {
 }
 
 /// A map whose middle the rover's fine ground holds and whose corner it does not reads the ground of its place; the grounds
-/// read for other places are forgotten when the randomness of the game changes; and a map that follows an orbiter, which
-/// moves on by kilometres a second, asks for nothing.
+/// read for other places are forgotten when the randomness of the game changes.
 #[test]
-fn a_map_reads_the_ground_of_its_place_for_its_corners_too_and_asks_for_nothing_while_it_follows_an_orbiter() {
+fn a_map_reads_the_ground_of_its_place_for_its_corners_too_and_defers_fleeting_views() {
     let Some(mut g) = gale_game(morning()) else { return };
     if !super::tests::overview_ready(&g) {
         return;
@@ -266,8 +265,13 @@ fn a_map_reads_the_ground_of_its_place_for_its_corners_too_and_asks_for_nothing_
     g.look_through(Node::Lmo);
     assert!(g.map.centre.is_none());
     let under = g.vehicle_place();
+    g.map.extent_km = 9.0;
     let _ = draw_map(&mut g);
-    assert!(!g.reading_map_model() && g.map_models().is_empty(), "a map that follows an orbiter asks for nothing");
+    eprintln!("following LMO {:?}", g.views.map_level);
+    assert!(g.views.map_level.scale > 1.0);
+    if !g.views.map_level.fetch {
+        assert!(!g.reading_map_model() && g.map_models().is_empty());
+    }
     if dist_bearing(under.0, under.1, rlon, rlat).0 > 600_000.0 {
         g.map.centre = Some(under);
         let _ = draw_map(&mut g);

@@ -16,6 +16,24 @@ pub struct Tv {
     pub noise: f32,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Signal {
+    pub tv: Tv,
+    pub enabled: bool,
+    pub particles: f32,
+}
+
+impl Signal {
+    pub fn active(self) -> bool {
+        self.enabled || self.particles > 0.0
+    }
+
+    pub fn paint(self, rgb: &mut [u8], w: usize, h: usize) {
+        if self.enabled { apply(rgb, w, h, &self.tv); }
+        if self.particles > 0.0 { particle_hits(rgb, w, h, self.tv.frame, self.particles); }
+    }
+}
+
 #[inline]
 fn rnd(frame: u32, a: i64, b: i64, tag: u32) -> f32 {
     hash2f(a, b, frame.wrapping_mul(0x9E37_79B1) ^ tag)
@@ -91,8 +109,23 @@ pub fn apply(rgb: &mut [u8], w: usize, h: usize, tv: &Tv) {
     let bleed = (bad * 3.2 * cell).round() as usize;
     let hum_amp = 0.02 * floor + 0.13 * bad;
     let mut row = vec![0u8; w * 3];
+    let columns: Vec<_> = (0..w).map(|x| {
+        let nx = x as f32 / w as f32 - 0.5;
+        (at(x) as usize, nx * nx)
+    }).collect();
+    let mut grain = vec![(0.0, None); at(w - 1) as usize + 1];
+    let mut last = -1;
     for y in 0..h {
         let yi = at(y);
+        if yi != last {
+            for (xi, sample) in grain.iter_mut().enumerate() {
+                let x = xi as i64;
+                let noise = gauss3(f, x, yi, 0x6A1) * sigma * 255.0;
+                let snow = (snow_p > 0.0 && rnd(f, x, yi, 0x5A0) < snow_p).then(|| 110.0 + rnd(f, x, yi, 0x5A2) * 145.0);
+                *sample = (noise, snow);
+            }
+            last = yi;
+        }
         // horizontal wobble plus occasional torn lines
         let wobble = (yi as f32 * 0.045 + tv.t * 2.7).sin() * bad * 2.5 * cell;
         let torn = if rnd(f, yi, 0, 0x7E4) < jitter_p { (rnd(f, yi, 1, 0x7E5) * 2.0 - 1.0) * shift_max } else { 0.0 };
@@ -100,17 +133,18 @@ pub fn apply(rgb: &mut [u8], w: usize, h: usize, tv: &Tv) {
         let src = &rgb[y * w * 3..(y + 1) * w * 3];
         let hum = 1.0 + hum_amp * ((y as f32 / h as f32) * std::f32::consts::TAU + tv.t * 1.9).sin();
         let line_gain = hum * if tv.scanlines && yi % 2 == 1 { 0.84 } else { 1.0 };
-        for x in 0..w {
-            let xs = (x as i64 - shift).rem_euclid(w as i64) as usize;
-            let vig = {
-                let (nx, ny) = (x as f32 / w as f32 - 0.5, y as f32 / h as f32 - 0.5);
-                1.0 - 0.38 * (nx * nx + ny * ny) * (1.0 + 0.8 * bad)
-            };
-            // dark pictures (the night sky) keep part of their detail: the grain is weaker where there is little light
+        let ny = y as f32 / h as f32 - 0.5;
+        let start = (-shift).rem_euclid(w as i64) as usize;
+        for (x, &(xi, nx2)) in columns.iter().enumerate() {
+            let xs = if x + start < w { x + start } else { x + start - w };
+            let vig = 1.0 - 0.38 * (nx2 + ny * ny) * (1.0 + 0.8 * bad);
+            let (noise, snow) = grain[xi];
+            if let Some(value) = snow {
+                row[x * 3..x * 3 + 3].fill(value as u8);
+                continue;
+            }
             let dark = 0.5 + 0.5 * (src[xs * 3 + 1] as f32 / 64.0).min(1.0);
-            let xi = at(x);
-            let g = gauss3(f, xi, yi, 0x6A1) * sigma * 255.0 * dark;
-            let snow = rnd(f, xi, yi, 0x5A0) < snow_p;
+            let g = noise * dark;
             for k in 0..3 {
                 // colour bleed: red leaks to the right, blue to the left
                 let xk = match k {
@@ -125,9 +159,6 @@ pub fn apply(rgb: &mut [u8], w: usize, h: usize, tv: &Tv) {
                     v = v * (1.0 - 0.45 * bad) + src[xn * 3 + k] as f32 * 0.45 * bad;
                 }
                 v = v * line_gain * vig + g * (0.8 + 0.2 * (k as f32));
-                if snow {
-                    v = 110.0 + rnd(f, xi, yi, 0x5A2) * 145.0;
-                }
                 row[x * 3 + k] = v.clamp(0.0, 255.0) as u8;
             }
         }

@@ -42,6 +42,7 @@ const RECTILINEAR_HALF_FOV: f64 = 55.0 * PI / 180.0;
 #[derive(Clone, Copy, Debug)]
 pub struct Projector {
     pub fwd: V3,
+    pub(crate) detail: crate::detail::Detail,
     pub right: V3,
     pub up: V3,
     /// Focal length in pixels at the middle of the picture.
@@ -69,7 +70,7 @@ impl Projector {
             let s = RECTILINEAR_HALF_FOV / half;
             (s, s * (w as f64 * 0.5) / RECTILINEAR_HALF_FOV.tan())
         };
-        Projector { fwd, right, up, f, s, cx: w as f64 * 0.5, cy: h as f64 * 0.5, w, h }
+        Projector { detail: Default::default(), fwd, right, up, f, s, cx: w as f64 * 0.5, cy: h as f64 * 0.5, w, h }
     }
 
     /// The same camera turned about its line of sight by `roll` (radians): the picture turns clockwise by as much.
@@ -124,7 +125,11 @@ impl Projector {
     /// of the picture: `1 / f` in the middle, less towards the edges, where the lens (and the pinhole) squeezes more sky
     /// into a pixel.
     pub fn footprint(&self, px: f64, py: f64) -> f64 {
-        let r = (px - self.cx).hypot(py - self.cy);
+        let (x, y) = (px - self.cx, py - self.cy);
+        if self.s == 1.0 {
+            return self.f / (self.f * self.f + x * x + y * y);
+        }
+        let r = (x * x + y * y).sqrt();
         let st = (r * self.s / self.f).atan();
         let theta = st / self.s;
         let along = st.cos().powi(2) / self.f;
@@ -505,6 +510,11 @@ impl SkyModel {
         ]
     }
 
+    pub(crate) fn ground_light(&self) -> (V3, [f32; 9], [Rgb; 3]) {
+        (self.sun, [self.sun_el, self.e_dir_n, self.e_dif, self.lux_total, self.g, self.shape_norm, self.aur_amp, self.ambient_lux, self.tau],
+            [self.dir_col, self.dif_col, self.aur_col])
+    }
+
     /// Direct sunlight per channel (lux, normal incidence) and diffuse light on a level surface per channel.
     pub fn sun_light(&self) -> Rgb {
         [self.e_dir_n * self.dir_col[0], self.e_dir_n * self.dir_col[1], self.e_dir_n * self.dir_col[2]]
@@ -560,13 +570,35 @@ impl SkyModel {
     /// The views of the detailed maps of the sky (`skymaps`) that a picture of the projection `proj` needs in the bands
     /// `bands`: none when the Milky Way picture has no maps. The stars of `stars` are drawn by the game, not taken from the maps.
     pub fn sky_views<'m>(&self, mw: Option<&'m MilkyWay>, stars: Option<&crate::stars::StarCatalog>, proj: &Projector, bands: &[crate::skymaps::SkyBand]) -> Vec<(crate::skymaps::SkyBand, crate::skymaps::View<'m>)> {
+        self.sky_views_where(mw, stars, proj, bands, |_, _| true)
+    }
+
+    pub(crate) fn sky_views_where<'m>(&self, mw: Option<&'m MilkyWay>, stars: Option<&crate::stars::StarCatalog>, proj: &Projector,
+        bands: &[crate::skymaps::SkyBand], visible: impl Fn(usize, usize) -> bool) -> Vec<(crate::skymaps::SkyBand, crate::skymaps::View<'m>)> {
         let Some(maps) = mw.and_then(|m| m.maps.as_deref()) else { return Vec::new() };
-        // a wide picture's pixels span less sky towards its edges: each direction asks for the map its own pixels need
-        let (dirs, footprints): (Vec<V3>, Vec<f64>) = crate::skymaps::grid(proj.w, proj.h, 24, |x, y| (self.to_icrf.mulv(proj.dir(x, y)), proj.footprint(x, y).max(1e-12))).into_iter().unzip();
+        maps.keep_frame_bands(bands, proj.detail.sky_epoch);
+        if bands.is_empty() { return Vec::new(); }
+        let points = crate::skymaps::grid(proj.w, proj.h, 24, |x, y| {
+            let (i, j) = (x as usize, y as usize);
+            if visible(i, j) { return Some((x, y)); }
+            for b in j.saturating_sub(12)..(j + 13).min(proj.h) {
+                for a in i.saturating_sub(12)..(i + 13).min(proj.w) {
+                    if visible(a, b) { return Some((a as f64 + 0.5, b as f64 + 0.5)); }
+                }
+            }
+            None
+        });
+        let (dirs, footprints): (Vec<V3>, Vec<f64>) = points.into_iter().flatten().map(|(x, y)| {
+            (self.to_icrf.mulv(proj.dir(x, y)), proj.footprint(x, y).max(1e-12) * proj.detail.sky.scale)
+        }).unzip();
+        if dirs.is_empty() {
+            maps.keep_frame_bands(&[], proj.detail.sky_epoch);
+            return Vec::new();
+        }
         let mut out: Vec<(crate::skymaps::SkyBand, crate::skymaps::View<'m>)> = Vec::new();
         for &b in bands {
             if out.iter().all(|(o, _)| *o != b) {
-                out.push((b, maps.view_local(b, &footprints, &dirs, stars.map_or(&[][..], |c| &c.stars))));
+                out.push((b, maps.view_moving(b, &footprints, &dirs, stars.map_or(&[][..], |c| &c.stars), proj.detail.sky.fetch, proj.detail.sky_epoch)));
             }
         }
         out

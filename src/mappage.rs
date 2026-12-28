@@ -142,12 +142,16 @@ pub fn map(d: &mut Draw, g: &mut Game) {
     {
         // the map is made at the pixels that the canvas has for it (`Canvas::set_scale`), not made small and scaled up
         let (pw, ph) = (d.c.sx(MAP.right()) - d.c.sx(MAP.x), d.c.sy(MAP.bottom()) - d.c.sy(MAP.y));
-        let fine = if (pw, ph) == (MAP.w, MAP.h) { view } else { view_geom_px(g, pw, ph) };
-        g.want_map_detail(&fine);
-        let models = g.map_models();
-        let src = Sources { terrain: &g.terrain, overview: ov.as_deref(), mid: mid.as_deref(), models: &models };
-        let raster = g.map.raster(fine, &src);
-        blit_view(d.c, MAP.x, MAP.y, (MAP.w, MAP.h), &fine, raster);
+        let mut fine = if (pw, ph) == (MAP.w, MAP.h) { view } else { view_geom_px(g, pw, ph) };
+        g.map_detail(&mut fine, d.prefs);
+        let data = MapInput { terrain: &g.terrain, overview: ov.clone(), mid, models: g.map_models() };
+        if g.interactive() {
+            g.map.draw_live(d.c, (MAP.x, MAP.y), fine, &data);
+        } else {
+            let src = data.sources();
+            let raster = g.map.raster(fine, &src);
+            blit_view(d.c, MAP.x, MAP.y, (MAP.w, MAP.h), &fine, raster);
+        }
     }
     let c = &mut *d.c;
     c.set_clip(MAP.x, MAP.y, MAP.w, MAP.h);
@@ -310,7 +314,7 @@ pub fn map(d: &mut Draw, g: &mut Game) {
     }
     d.ui.add(MAP, Act::Area(AREA_MAP));
     side(d, g, &pose);
-    profile_strip(d, g, &pose, ov.as_deref());
+    profile_strip(d, g, &pose, ov);
 }
 
 fn trim_deg(v: f64) -> String {
@@ -677,18 +681,20 @@ fn side(d: &mut Draw, g: &mut Game, pose: &crate::telemetry::Pose) {
     // under the mouse
     txt(c, SIDE.x + 8, y, "UNDER THE MOUSE", pal::CYAN);
     y += 14;
-    let (ov, mid) = (g.assets.overview(), g.assets.mid());
-    let models = g.map_models();
-    let src = Sources { terrain: &g.terrain, overview: ov.as_deref(), mid: mid.as_deref(), models: &models };
+    let data = MapInput { terrain: &g.terrain, overview: g.assets.overview(), mid: g.assets.mid(), models: g.map_models() };
     match g.map.cursor {
         Some((lon, lat)) => {
             txt(c, SIDE.x + 8, y, &d.prefs.units.coord(lon, false), pal::TEXT);
             txt(c, SIDE.x + 8, y + 14, &d.prefs.units.coord(lat, true), pal::TEXT);
-            let h = src.elevation(lon, lat);
-            let sl = src.slope(lon, lat);
-            txt(c, SIDE.x + 8, y + 28, &format!("elevation {}", d.prefs.units.fmt(Q::Length, h as f64)), pal::TEXT);
-            let col = if sl > 25.0 { pal::RED } else if sl > 14.0 { pal::AMBER } else { pal::GREEN };
-            txt(c, SIDE.x + 8, y + 42, &format!("slope {}", d.prefs.units.fmt(Q::Slope, sl as f64)), col);
+            let read = g.map.read_at(&data, (lon, lat));
+            let exact = if read.is_some() { "" } else { "~" };
+            if let Some((h, sl)) = read.or_else(|| data.overview.as_ref().map(|o| (o.elevation(lon, lat), o.slope_deg(lon, lat)))) {
+                txt(c, SIDE.x + 8, y + 28, &format!("elevation {exact}{}", d.prefs.units.fmt(Q::Length, h as f64)), pal::TEXT);
+                let col = if sl > 25.0 { pal::RED } else if sl > 14.0 { pal::AMBER } else { pal::GREEN };
+                txt(c, SIDE.x + 8, y + 42, &format!("slope {exact}{}", d.prefs.units.fmt(Q::Slope, sl as f64)), col);
+            } else {
+                txt(c, SIDE.x + 8, y + 28, "reading ground...", pal::DIM);
+            }
             let (dist, brg) = dist_bearing(pose.lon, pose.lat, lon, lat);
             let brg = wrap360(brg - g.grid_deg(pose.lon, pose.lat));
             txt(c, SIDE.x + 8, y + 56, &format!("from rover {} at {:03.0}\u{b0}", d.prefs.units.fmt(Q::Length, dist), brg), pal::DIM);
@@ -701,7 +707,7 @@ fn side(d: &mut Draw, g: &mut Game, pose: &crate::telemetry::Pose) {
     // the rover
     txt(c, SIDE.x + 8, y, "ROVER (as last reported)", pal::CYAN);
     y += 14;
-    let here = src.slope(pose.lon, pose.lat);
+    let here = data.sources().slope(pose.lon, pose.lat);
     txt(c, SIDE.x + 8, y, &format!("slope here {}", d.prefs.units.fmt(Q::Slope, here as f64)), if here > 20.0 { pal::AMBER } else { pal::TEXT });
     txt(c, SIDE.x + 8, y + 14, &format!("pitch {:+.1}\u{b0}  roll {:+.1}\u{b0}", pose.pitch, pose.roll), pal::TEXT);
     txt(c, SIDE.x + 8, y + 28, &format!("heading {:03.0}\u{b0} {}", pose.heading, compass_point(pose.heading as f64)), pal::TEXT);
@@ -750,9 +756,8 @@ pub fn route_length(lon: f64, lat: f64, wps: &[(f64, f64)]) -> (f64, usize) {
     (total, wps.len())
 }
 
-fn profile_strip(d: &mut Draw, g: &mut Game, pose: &crate::telemetry::Pose, ov: Option<&crate::overview::Overview>) {
+fn profile_strip(d: &mut Draw, g: &mut Game, pose: &crate::telemetry::Pose, ov: Option<std::sync::Arc<crate::overview::Overview>>) {
     let c = &mut *d.c;
-    panel(c, PROF, "ROUTE PROFILE");
     let mut route: Vec<(f64, f64)> = vec![(pose.lon, pose.lat)];
     route.extend(g.plan.iter().copied());
     if g.plan.is_empty() {
@@ -760,9 +765,10 @@ fn profile_strip(d: &mut Draw, g: &mut Game, pose: &crate::telemetry::Pose, ov: 
             route.push(cur);
         }
     }
-    let (models, mid) = (g.map_models(), g.assets.mid());
-    let src = Sources { terrain: &g.terrain, overview: ov, mid: mid.as_deref(), models: &models };
-    let pts = if route.len() >= 2 { profile(&src, &route, 200) } else { Vec::new() };
+    let data = MapInput { terrain: &g.terrain, overview: ov, mid: g.assets.mid(), models: g.map_models() };
+    let pts = if route.len() >= 2 { g.map.route(&data, &route) } else { Some(Vec::new()) };
+    panel(c, PROF, if pts.is_some() { "ROUTE PROFILE" } else { "ROUTE PROFILE (PREVIEW)" });
+    let pts = pts.unwrap_or_else(|| profile_with(&route, 200, |lon, lat| Some(data.overview.as_ref()?.elevation(lon, lat))));
     if pts.len() < 2 {
         txt(c, PROF.x + 10, PROF.y + 28, "Click the map: the elevation and slope along the planned route appear here.", pal::DIM);
         return;

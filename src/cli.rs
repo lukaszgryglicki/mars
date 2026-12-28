@@ -24,11 +24,11 @@ USAGE
   marsrover [play] [options]       play the game (the default)
   marsrover screenshot --out FILE  render one screen without a window and save it as a PNG
   marsrover selftest [--out DIR]   walk through the main screens and a blackout, check them and time them
-  marsrover ctx-fetch TILE...|presets|all-places
+  marsrover ctx-fetch TILE...|presets|all-places [--repair]
                                    download 5 m CTX tiles now (E136_N-08 ...) instead of on demand; presets: the tiles of
                                    the first 14 places of the New game list, all-places: those of every place of it
   marsrover ctx-import ZIP...      import tile zips that were downloaded by hand
-  marsrover prepare-overview [--rebuild]
+  marsrover prepare-overview [--rebuild] [--verify]
                                    build the global map cache and its pyramid (the whole planet at 412 m to 3.3 km a
                                    pixel, some minutes) now; they are also built when needed (missing, or made from other
                                    rasters than are here now); --rebuild makes them again even when they look current

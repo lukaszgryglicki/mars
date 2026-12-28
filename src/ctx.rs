@@ -261,7 +261,7 @@ impl Default for ConvertParams {
         ConvertParams {
             distance,
             effort: jxl::DEFAULT_EFFORT,
-            procs: ((6.0 * crate::memcap::scale()) as usize).clamp(1, std::thread::available_parallelism().map_or(6, |n| n.get()).max(6)),
+            procs: ((6.0 * crate::memcap::scale()) as usize).clamp(1, std::thread::available_parallelism().map_or(6, |n| n.get())).min(crate::memcap::background()),
             lock: None,
         }
     }
@@ -459,12 +459,21 @@ impl Pool {
 /// manifest when there is one (the tiles of earlier versions have none). Gives the width and height of the tile, or
 /// what is wrong with it. `threads` decoders run at once.
 pub fn verify_tile(dir: &Path, threads: usize) -> Result<(usize, usize), String> {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads.max(1)).build().map_err(|e| e.to_string())?;
+    let (width, height) = verify_native(dir, &pool)?;
+    verify_derived(dir, &pool, width, height)?;
+    Ok((width, height))
+}
+
+fn verify_native(dir: &Path, pool: &rayon::ThreadPool) -> Result<(usize, usize), String> {
     let mut cells = HashSet::new();
     for e in fs::read_dir(dir).map_err(|e| format!("cannot read {}: {}", dir.display(), e))? {
         let name = e.map_err(|e| e.to_string())?.file_name().to_string_lossy().to_string();
         let cell = name.strip_prefix("c_").and_then(|n| n.strip_suffix(".jxl")).and_then(|n| n.split_once('_')).and_then(|(r, c)| Some((r.parse::<usize>().ok()?, c.parse::<usize>().ok()?)));
-        if let Some(cell) = cell {
-            cells.insert(cell);
+        if let Some((r, c)) = cell {
+            if r >= u16::MAX as usize || c >= u16::MAX as usize || !cells.insert((r, c)) {
+                return Err(format!("invalid chunk name {name}"));
+            }
         }
     }
     let rows = cells.iter().map(|c| c.0 + 1).max().ok_or("no chunks")?;
@@ -472,7 +481,6 @@ pub fn verify_tile(dir: &Path, threads: usize) -> Result<(usize, usize), String>
     if cells.len() != rows * cols {
         return Err(format!("{} of the {} chunks of its {} x {} grid are there", cells.len(), rows * cols, rows, cols));
     }
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads.max(1)).build().map_err(|e| e.to_string())?;
     let cells: Vec<(usize, usize)> = cells.into_iter().collect();
     let sizes: Vec<Result<((usize, usize), (usize, usize)), String>> = pool.install(|| {
         use rayon::prelude::*;
@@ -497,6 +505,27 @@ pub fn verify_tile(dir: &Path, threads: usize) -> Result<(usize, usize), String>
         }
     }
     let (width, height) = ((cols - 1) * CHUNK + last_w, (rows - 1) * CHUNK + last_h);
+    if let Ok(text) = fs::read_to_string(dir.join(MANIFEST)) {
+        let m: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{}: {}", MANIFEST, e))?;
+        let (mw, mh) = (m["width"].as_u64().unwrap_or(0) as usize, m["height"].as_u64().unwrap_or(0) as usize);
+        if (mw, mh) != (width, height) {
+            return Err(format!("the chunks make {} x {}, the manifest says {} x {}", width, height, mw, mh));
+        }
+    } else if last_w == CHUNK || last_h == CHUNK {
+        let truncated = |w: usize, h: usize, factor: usize| {
+            (last_w == CHUNK && w > width.div_ceil(factor)) || (last_h == CHUNK && h > height.div_ceil(factor))
+        };
+        let m4 = fs::read(dir.join(M4_DONE)).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+        if m4.is_some_and(|m| m["factor"].as_u64() == Some(M4_FACTOR as u64) &&
+            truncated(m["width"].as_u64().unwrap_or(0) as usize, m["height"].as_u64().unwrap_or(0) as usize, M4_FACTOR))
+            || jxl::decode_gray(&dir.join("ov.jxl")).is_ok_and(|(w,h,_)| truncated(w,h,OV_FACTOR)) {
+            return Err("the native grid is missing its last row or column".into());
+        }
+    }
+    Ok((width, height))
+}
+
+fn verify_derived(dir: &Path, pool: &rayon::ThreadPool, width: usize, height: usize) -> Result<(), String> {
     let (ow, oh, ov) = jxl::decode_gray(&dir.join("ov.jxl")).map_err(|e| format!("the overview does not decode: {}", e))?;
     if (ow, oh) != (width.div_ceil(OV_FACTOR), height.div_ceil(OV_FACTOR)) {
         return Err(format!("the overview is {} x {}, not 1/{} of {} x {}", ow, oh, OV_FACTOR, width, height));
@@ -504,13 +533,17 @@ pub fn verify_tile(dir: &Path, threads: usize) -> Result<(usize, usize), String>
     if !ov.iter().any(|&v| v > 2) {
         return Err("the overview has no ground, only no-data".to_string());
     }
-    if let Ok(text) = fs::read_to_string(dir.join(M4_DONE)) {
+    if dir.join(M4_DONE).exists() {
+        let text = fs::read_to_string(dir.join(M4_DONE)).map_err(|e| format!("{}: {}", M4_DONE, e))?;
         let m: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{}: {}", M4_DONE, e))?;
         let (w4, h4) = (width.div_ceil(M4_FACTOR), height.div_ceil(M4_FACTOR));
         if (m["width"].as_u64(), m["height"].as_u64()) != (Some(w4 as u64), Some(h4 as u64)) {
             return Err(format!("{} says {} x {}, the quarter of {} x {} is {} x {}", M4_DONE, m["width"], m["height"], width, height, w4, h4));
         }
         let (rows4, cols4) = (h4.div_ceil(CHUNK), w4.div_ceil(CHUNK));
+        if (m["factor"].as_u64(), m["chunk"].as_u64(), m["chunks"].as_u64()) != (Some(M4_FACTOR as u64), Some(CHUNK as u64), Some((rows4 * cols4) as u64)) {
+            return Err(format!("{}: incorrect factor, chunk size or count", M4_DONE));
+        }
         let cells: Vec<(usize, usize)> = (0..rows4).flat_map(|r| (0..cols4).map(move |c| (r, c))).collect();
         let wrong: Vec<String> = pool.install(|| {
             use rayon::prelude::*;
@@ -530,14 +563,7 @@ pub fn verify_tile(dir: &Path, threads: usize) -> Result<(usize, usize), String>
             return Err(first);
         }
     }
-    if let Ok(text) = fs::read_to_string(dir.join(MANIFEST)) {
-        let m: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{}: {}", MANIFEST, e))?;
-        let (mw, mh) = (m["width"].as_u64().unwrap_or(0) as usize, m["height"].as_u64().unwrap_or(0) as usize);
-        if (mw, mh) != (width, height) {
-            return Err(format!("the chunks make {} x {}, the manifest says {} x {}", width, height, mw, mh));
-        }
-    }
-    Ok((width, height))
+    Ok(())
 }
 
 /// The manifest of a tile that this program made: where it came from, how it was converted, and that every chunk was
@@ -605,6 +631,7 @@ pub fn convert_tiff(tif: &Path, out_dir: &Path, work: &Path, p: &ConvertParams, 
         return Err(io::Error::new(io::ErrorKind::InvalidData, "CTX mosaic must be 8-bit gray"));
     }
     let (w, h) = (t.width, t.height);
+    let _hold = crate::memcap::reserve(crate::memcap::Work::Conversion, conversion_peak(w, p.procs) as usize);
     let (nr, nc) = (h.div_ceil(CHUNK), w.div_ceil(CHUNK));
     fs::create_dir_all(out_dir)?;
     fs::create_dir_all(work)?;
@@ -631,21 +658,7 @@ pub fn convert_tiff(tif: &Path, out_dir: &Path, work: &Path, p: &ConvertParams, 
         for row in 0..hh {
             t.read_row(y0 + row, 0, w, &mut band[row * w..(row + 1) * w])?;
         }
-        for oy in (y0 / OV_FACTOR)..(y0 + hh).div_ceil(OV_FACTOR) {
-            for ox in 0..ovw {
-                let (mut sum, mut cnt) = (0u32, 0u32);
-                for yy in (oy * OV_FACTOR).max(y0)..((oy + 1) * OV_FACTOR).min(y0 + hh) {
-                    let row = &band[(yy - y0) * w..(yy - y0 + 1) * w];
-                    for &v in &row[ox * OV_FACTOR..((ox + 1) * OV_FACTOR).min(w)] {
-                        if v != 0 {
-                            sum += v as u32;
-                            cnt += 1;
-                        }
-                    }
-                }
-                ov[oy * ovw + ox] = sum.checked_div(cnt).map_or(0, |v| v as u8);
-            }
-        }
+        overview_band(&mut ov, &band, w, y0, hh);
         quarter.add(&band[..w * hh], y0, hh, &Emit { out: out_dir, work, stem: &stem }, &mut pool, p, progress)?;
         for c in 0..nc {
             progress.check()?;
@@ -673,9 +686,36 @@ pub fn convert_tiff(tif: &Path, out_dir: &Path, work: &Path, p: &ConvertParams, 
         }
     }
     pool.drain(progress, p)?;
+    encode_overview(&Emit { out: out_dir, work, stem: &stem }, p, progress, ovw, &ov, &mut pool.checks)?;
+    quarter.finish(out_dir)?;
+    progress.done.fetch_add(1, Ordering::Relaxed);
+    Ok(Converted { width: w, height: h, chunks: nr * nc, quarter_chunks: quarter.grid(), check: pool.checks })
+}
+
+fn overview_band(ov: &mut [u8], band: &[u8], w: usize, y0: usize, hh: usize) {
+    let ovw = w.div_ceil(OV_FACTOR);
+    for oy in (y0 / OV_FACTOR)..(y0 + hh).div_ceil(OV_FACTOR) {
+        for ox in 0..ovw {
+            let (mut sum, mut cnt) = (0u32, 0u32);
+            for yy in (oy * OV_FACTOR).max(y0)..((oy + 1) * OV_FACTOR).min(y0 + hh) {
+                let row = &band[(yy - y0) * w..(yy - y0 + 1) * w];
+                for &v in &row[ox * OV_FACTOR..((ox + 1) * OV_FACTOR).min(w)] {
+                    if v != 0 {
+                        sum += v as u32;
+                        cnt += 1;
+                    }
+                }
+            }
+            ov[oy * ovw + ox] = sum.checked_div(cnt).map_or(0, |v| v as u8);
+        }
+    }
+}
+
+fn encode_overview(to: &Emit, p: &ConvertParams, progress: &Progress, ovw: usize, ov: &[u8], checks: &mut Check) -> io::Result<()> {
+    let (out_dir, work, stem, ovh) = (to.out, to.work, to.stem, ov.len() / ovw);
     let ov_pgm = work.join(format!("{}_ov.pgm", stem));
     let tmp = out_dir.join("tmp_ov.jxl");
-    let encoded = start_overview_encoder(p, &ov_pgm, &tmp, ovw, ovh, &ov).and_then(|c| wait_unless_cancelled(c, progress));
+    let encoded = start_overview_encoder(p, &ov_pgm, &tmp, ovw, ovh, ov).and_then(|c| wait_unless_cancelled(c, progress));
     let _ = fs::remove_file(&ov_pgm);
     if !matches!(&encoded, Ok(st) if st.success()) {
         let _ = fs::remove_file(&tmp);
@@ -685,7 +725,7 @@ pub fn convert_tiff(tif: &Path, out_dir: &Path, work: &Path, p: &ConvertParams, 
         if (dw, dh) != (ovw, ovh) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("the overview comes back as {} x {}, not {} x {}", dw, dh, ovw, ovh)));
         }
-        Ok(Check::of(&ov, &dec))
+        Ok(Check::of(ov, &dec))
     });
     let seen = match seen {
         Ok(c) => c,
@@ -694,15 +734,12 @@ pub fn convert_tiff(tif: &Path, out_dir: &Path, work: &Path, p: &ConvertParams, 
             return Err(e);
         }
     };
-    pool.checks.merge(seen);
-    if let Err(e) = seen.verdict("the overview").and_then(|_| pool.checks.verdict("the tile")) {
+    checks.merge(seen);
+    if let Err(e) = seen.verdict("the overview").and_then(|_| checks.verdict("the tile")) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    quarter.finish(out_dir)?;
-    fs::rename(&tmp, out_dir.join("ov.jxl"))?;
-    progress.done.fetch_add(1, Ordering::Relaxed);
-    Ok(Converted { width: w, height: h, chunks: nr * nc, quarter_chunks: quarter.grid(), check: pool.checks })
+    fs::rename(&tmp, out_dir.join("ov.jxl"))
 }
 
 /// Where the chunks of a quarter-size copy go: the folder of the tile, the scratch folder and the name the scratch files
@@ -819,6 +856,8 @@ pub fn add_quarter_level(dir: &Path, work: &Path, p: &ConvertParams, progress: &
     let decode = |r: usize, c: usize| jxl::decode_gray(&dir.join(format!("c_{}_{}.jxl", r, c))).map_err(|e| bad(format!("chunk c_{}_{} does not decode: {}", r, c, e)));
     let (last_w, last_h) = (decode(0, cols - 1)?.0, decode(rows - 1, 0)?.1);
     let (w, h) = ((cols - 1) * CHUNK + last_w, (rows - 1) * CHUNK + last_h);
+    let _hold = crate::memcap::reserve(crate::memcap::Work::Conversion, conversion_peak(w, p.procs) as usize);
+    let mut overview = (!dir.join("ov.jxl").is_file()).then(|| vec![0u8; w.div_ceil(OV_FACTOR) * h.div_ceil(OV_FACTOR)]);
     let mut quarter = Quarter::new(w, h);
     progress.set_stage(Stage::Convert, quarter.grid() as u64);
     let threads = rayon::ThreadPoolBuilder::new().num_threads(p.procs.max(1)).build().map_err(io::Error::other)?;
@@ -842,10 +881,16 @@ pub fn add_quarter_level(dir: &Path, work: &Path, p: &ConvertParams, progress: &
                 band[row * w + c * CHUNK..row * w + c * CHUNK + cw].copy_from_slice(&data[row * cw..(row + 1) * cw]);
             }
         }
+        if let Some(ov) = &mut overview {
+            overview_band(ov, &band, w, r * CHUNK, hh);
+        }
         quarter.add(&band[..w * hh], r * CHUNK, hh, &Emit { out: dir, work, stem: &stem }, &mut pool, p, progress)?;
     }
     pool.drain(progress, p)?;
     pool.checks.verdict("the quarter-size copy")?;
+    if let Some(ov) = overview {
+        encode_overview(&Emit { out: dir, work, stem: &stem }, p, progress, w.div_ceil(OV_FACTOR), &ov, &mut pool.checks)?;
+    }
     quarter.finish(dir)?;
     Ok(true)
 }
@@ -1141,9 +1186,7 @@ fn extract_from<R: Read + io::Seek>(zip: R, dest: &Path, progress: &Progress) ->
 
 #[derive(Default)]
 struct Cache {
-    map: HashMap<(TileId, u16, u16), (Arc<Chunk>, u64)>,
-    tick: u64,
-    bytes: usize,
+    map: HashMap<(TileId, u16, u16), crate::memcap::Cached<Chunk>>,
 }
 
 pub struct Chunk {
@@ -1165,7 +1208,6 @@ struct TileMeta {
 const OV_KEY: u16 = u16::MAX;
 /// The rows of the chunks of the quarter-size copy in the keys of the cache begin here.
 const M4_BASE: u16 = 0x4000;
-const CACHE_BYTES: usize = 160 << 20;
 
 /// Within this distance (m) of the place where the rover was when a tile reached the game, the ground stays as it was;
 /// from `FRESH_FULL_M` on the new imagery counts fully, and in between it fades in (see `TileSet::weight`).
@@ -1242,8 +1284,6 @@ impl TileSet {
         self.sorted().into_iter().filter(|t| have.contains(*t) && (self.weight(*t, lon, lat) - have.weight(*t, lon, lat)).abs() > 1e-3).collect()
     }
 }
-
-static DOWNLOAD_LOCK: Mutex<()> = Mutex::new(());
 
 /// The tiles one game's ground is made from, and the arrivals it keeps the old ground for (see `TileSet`). It belongs to
 /// that game alone: preparing another game (a new one, or a saved one that is being loaded and may be cancelled) never
@@ -1359,6 +1399,7 @@ impl GameTiles {
 }
 
 pub struct CtxStore {
+    pub(crate) transfers: Arc<crate::transfers::Transfers>,
     root: PathBuf,
     work: PathBuf,
     cache: Mutex<Cache>,
@@ -1367,7 +1408,7 @@ pub struct CtxStore {
     /// Jobs that were cancelled and replaced by a new one for the same tile while their workers were still stopping.
     retired: Mutex<Vec<Arc<Progress>>>,
     /// Held while a chunk is being decoded, so threads that need the same chunk wait for it instead of decoding it again.
-    decoding: Mutex<()>,
+    decoding: Mutex<HashMap<(TileId, u16, u16), std::sync::Weak<Mutex<()>>>>,
     /// Chunks that could not be decoded, and when: they stay so for every reader, until the tile is replaced (`forget`)
     /// or `retry_failed` finds them readable (every try starts a process).
     failed: Mutex<HashMap<(TileId, u16, u16), Instant>>,
@@ -1422,6 +1463,7 @@ impl Drop for ShutdownOnDrop {
 /// A requester's hold on the job of a tile (see `CtxStore::claim`): letting go of the last one stops a job that nobody
 /// else needs.
 pub struct Claim {
+    view: Option<TileId>,
     store: Arc<CtxStore>,
     progress: Arc<Progress>,
 }
@@ -1437,6 +1479,9 @@ impl Drop for Claim {
         // under the lock that joins requesters to jobs, so that one that joins at this moment is not cut off
         let _joining = self.store.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let p = &self.progress;
+        if self.view.is_some_and(|t| self.store.transfers.current() == Some(crate::transfers::Item::Ctx(t))) {
+            p.kept.store(true, Ordering::Release);
+        }
         if p.claims.fetch_sub(1, Ordering::AcqRel) == 1 && !p.kept.load(Ordering::Acquire) && !matches!(p.stage(), Stage::Done | Stage::Failed) {
             p.cancel.store(true, Ordering::Relaxed);
         }
@@ -1447,13 +1492,14 @@ impl CtxStore {
     /// `data` is the game data directory; tiles live in `data/ctx`, scratch in `data/_work`.
     pub fn new(data: &Path) -> CtxStore {
         CtxStore {
+            transfers: Arc::default(),
             root: data.join("ctx"),
             work: data.join("_work"),
             cache: Mutex::new(Cache::default()),
             meta: Mutex::new(HashMap::new()),
             jobs: Mutex::new(HashMap::new()),
             retired: Mutex::new(Vec::new()),
-            decoding: Mutex::new(()),
+            decoding: Mutex::default(),
             failed: Mutex::new(HashMap::new()),
             recovered: AtomicU64::new(0),
             retrying: AtomicBool::new(false),
@@ -1616,12 +1662,7 @@ impl CtxStore {
             f.retain(|k, _| k.0 != t);
         }
         if let Ok(mut c) = self.cache.lock() {
-            let stale: Vec<_> = c.map.keys().filter(|k| k.0 == t).copied().collect();
-            for k in stale {
-                if let Some((ch, _)) = c.map.remove(&k) {
-                    c.bytes -= ch.data.len();
-                }
-            }
+            c.map.retain(|k, _| k.0 != t);
         }
         self.epoch.fetch_add(1, Ordering::Relaxed);
     }
@@ -1648,13 +1689,15 @@ impl CtxStore {
 
     /// The job that has its turn now: it downloads, unpacks or converts its tile while the others wait for theirs.
     pub fn current(&self) -> Option<(TileId, Arc<Progress>)> {
-        self.running().into_iter().find(|(_, p)| !p.queued.load(Ordering::Relaxed) && matches!(p.stage(), Stage::Download | Stage::Extract | Stage::Convert))
+        let crate::transfers::Item::Ctx(t) = self.transfers.current()? else { return None };
+        Some((t, self.job(t)?))
     }
 
     /// The program is to close once the tile that has its turn is made (`current`): the jobs that wait for their turn stop
     /// before they start and no new job starts. Returns that tile, if a job has its turn.
     pub fn finish_current(&self) -> Option<TileId> {
         // a job that starts from now on is cancelled as it starts (`start_job`), one that started before is in the list
+        self.transfers.freeze();
         self.closing.store(true, Ordering::Relaxed);
         let current = self.current().map(|c| c.0);
         if let Ok(jobs) = self.jobs.lock() {
@@ -1709,6 +1752,12 @@ impl CtxStore {
         self.claim_from(t, &self.url_of(t))
     }
 
+    pub(crate) fn claim_view(self: &Arc<Self>, t: TileId) -> Claim {
+        let mut claim = self.claim(t);
+        claim.view = Some(t);
+        claim
+    }
+
     /// `ensure` for the tile the rover is on: it is the next to be fetched, ahead of the tiles that only wait for their
     /// turn (a download that is running is not stopped).
     pub fn ensure_first(self: &Arc<Self>, t: TileId) -> Arc<Progress> {
@@ -1731,7 +1780,7 @@ impl CtxStore {
     }
 
     fn claim_from(self: &Arc<Self>, t: TileId, url: &str) -> Claim {
-        Claim { store: self.clone(), progress: self.job_from(t, url, true) }
+        Claim { store: self.clone(), progress: self.job_from(t, url, true), view: None }
     }
 
     fn ensure_from(self: &Arc<Self>, t: TileId, url: &str) -> Arc<Progress> {
@@ -1865,6 +1914,62 @@ impl CtxStore {
         made
     }
 
+    pub(crate) fn verify_or_repair(&self, t: TileId, url: &str, threads: usize) -> io::Result<bool> {
+        let progress = Progress::new();
+        let lock = self.lock_tile(t, &progress)?;
+        let dir = self.tile_dir(t);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads.max(1)).build().map_err(io::Error::other)?;
+        let native = verify_native(&dir, &pool);
+        if let Ok((w, h)) = native {
+            if self.has_quarter(t) && verify_derived(&dir, &pool, w, h).is_ok() {
+                return Ok(false);
+            }
+        }
+        let stage = CtxStore::new(&self.work.join("ctx-repair"));
+        let next = stage.tile_dir(t);
+        if next.exists() {
+            fs::remove_dir_all(&next)?;
+        }
+        match native {
+            Ok((w, h)) => {
+                println!("{}: rebuilding derived images from native chunks", t.name());
+                fs::create_dir_all(&next)?;
+                for e in fs::read_dir(&dir)? {
+                    let e = e?;
+                    let name = e.file_name();
+                    let n = name.to_string_lossy();
+                    if n == MANIFEST || (n.starts_with("c_") && n.ends_with(".jxl")) {
+                        fs::hard_link(e.path(), next.join(&name))?;
+                    }
+                }
+                let ov = dir.join("ov.jxl");
+                if let Ok((ow, oh, pixels)) = jxl::decode_gray(&ov) {
+                    if (ow, oh) == (w.div_ceil(OV_FACTOR), h.div_ceil(OV_FACTOR)) && pixels.iter().any(|&v| v > 2) {
+                        fs::hard_link(ov, next.join("ov.jxl"))?;
+                    }
+                }
+                let params = ConvertParams { lock: Some(lock.handle()?), ..ConvertParams::default() };
+                add_quarter_level(&next, &stage.work, &params, &progress)?;
+            }
+            Err(reason) => {
+                println!("{}: {}, fetching a replacement", t.name(), reason);
+                stage.set_offline(self.offline.load(Ordering::Relaxed));
+                stage.fetch_tile_from(t, url, &progress)?;
+            }
+        }
+        verify_tile(&next, threads).map_err(io::Error::other)?;
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let backup = self.work.join(format!("replaced-{}-{}", t.name(), stamp));
+        fs::rename(&dir, &backup)?;
+        if let Err(e) = fs::rename(&next, &dir) {
+            fs::rename(&backup, &dir)?;
+            return Err(e);
+        }
+        println!("{}: repaired, previous files in {}", t.name(), backup.display());
+        self.forget(t);
+        Ok(true)
+    }
+
     /// The tile's lock if nobody holds it.
     fn try_lock_tile(&self, t: TileId) -> io::Result<Option<TileLock>> {
         fs::create_dir_all(&self.work)?;
@@ -1887,29 +1992,24 @@ impl CtxStore {
         // running one to finish.
         let queued = Queued::new(progress);
         let (lock, _one_at_a_time) = loop {
+            let waiting = self.transfers.waiting_for_ctx();
             let turn = loop {
+                progress.check()?;
                 if !progress.urgent.load(Ordering::Relaxed) && self.urgent_waiting() {
                     progress.set_message("waiting: the tile under the rover goes first");
-                    progress.check()?;
-                    std::thread::sleep(Duration::from_millis(100));
-                    continue;
-                }
-                match DOWNLOAD_LOCK.try_lock() {
-                    Ok(g) => break g,
-                    Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
-                    Err(std::sync::TryLockError::WouldBlock) => {
-                        progress.set_message("waiting for another download to finish");
-                        progress.check()?;
-                        if self.is_ready(t) {
-                            // another program made the tile while this one waited
-                            self.forget(t);
-                            progress.set_stage(Stage::Done, 1);
-                            return Ok(());
-                        }
-                        std::thread::sleep(Duration::from_millis(100));
+                } else if let Some(permit) = self.transfers.try_start(crate::transfers::Item::Ctx(t)) {
+                    break permit;
+                } else {
+                    progress.set_message("waiting for another download to finish");
+                    if self.is_ready(t) {
+                        self.forget(t);
+                        progress.set_stage(Stage::Done, 1);
+                        return Ok(());
                     }
                 }
+                std::thread::sleep(Duration::from_millis(50));
             };
+            drop(waiting);
             match self.try_lock_tile(t)? {
                 Some(lock) => break (lock, turn),
                 None => {
@@ -1985,12 +2085,7 @@ impl CtxStore {
     }
 
     fn cached(&self, key: (TileId, u16, u16)) -> Option<Arc<Chunk>> {
-        let mut cache = self.cache.lock().ok()?;
-        cache.tick += 1;
-        let tick = cache.tick;
-        let (ch, used) = cache.map.get_mut(&key)?;
-        *used = tick;
-        Some(ch.clone())
+        self.cache.lock().ok()?.map.get(&key)?.get()
     }
 
     fn load(&self, t: TileId, r: u16, c: u16) -> Option<Arc<Chunk>> {
@@ -1998,7 +2093,17 @@ impl CtxStore {
         if let Some(ch) = self.cached(key) {
             return Some(ch);
         }
-        let _one_at_a_time = self.decoding.lock().unwrap_or_else(|e| e.into_inner());
+        let gate = {
+            let mut active = self.decoding.lock().unwrap_or_else(|e| e.into_inner());
+            active.retain(|_, entry| entry.strong_count() > 0);
+            let slot = active.entry(key).or_default();
+            slot.upgrade().unwrap_or_else(|| {
+                let gate = Arc::new(Mutex::new(()));
+                *slot = Arc::downgrade(&gate);
+                gate
+            })
+        };
+        let _chunk = gate.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ch) = self.cached(key) {
             return Some(ch);
         }
@@ -2013,6 +2118,8 @@ impl CtxStore {
             self.tile_dir(t).join(format!("c_{}_{}.jxl", r, c))
         };
         let t0 = std::time::Instant::now();
+        let side = if r == OV_KEY { 4096 } else { CHUNK };
+        let _hold = crate::memcap::reserve(crate::memcap::Work::Codec, side * side * 12);
         let Ok((w, h, data)) = jxl::decode_gray(&file) else {
             if let Ok(mut f) = self.failed.lock() {
                 f.insert(key, Instant::now());
@@ -2023,19 +2130,7 @@ impl CtxStore {
             eprintln!("[ctx] decoded {} in {:.0} ms", file.display(), t0.elapsed().as_secs_f64() * 1e3);
         }
         let ch = Arc::new(Chunk { w, h, data });
-        let mut cache = self.cache.lock().ok()?;
-        cache.tick += 1;
-        let tick = cache.tick;
-        cache.bytes += ch.data.len();
-        if let Some((old, _)) = cache.map.insert(key, (ch.clone(), tick)) {
-            cache.bytes -= old.data.len();
-        }
-        while cache.bytes > crate::memcap::scaled(CACHE_BYTES) && cache.map.len() > 1 {
-            let oldest = cache.map.iter().min_by_key(|(_, v)| v.1).map(|(k, _)| *k)?;
-            if let Some((old, _)) = cache.map.remove(&oldest) {
-                cache.bytes -= old.data.len();
-            }
-        }
+        self.cache.lock().ok()?.map.insert(key, crate::memcap::Cached::new(&ch, ch.data.len()));
         Some(ch)
     }
 
@@ -2144,19 +2239,16 @@ fn overview_value(ov: &Chunk, fx: f64, fy: f64, tile: Option<TileMeta>) -> Optio
     }
 }
 
-/// Dense bilinear access with a one-chunk cache, so sampling a whole terrain strip takes the shared cache lock
-/// only when it crosses into another chunk. One sampler per thread.
+/// A mast pixel can use native, quarter and overview data at once. Keep these across a chunk boundary.
+type LocalChunk = ((TileId, u16, u16), Option<Arc<Chunk>>);
+
 pub struct Sampler<'a> {
     store: StoreRef<'a>,
     /// The tiles it may read (a generator's, see `TileSet`); `None`: every tile that is ready.
     set: Option<Arc<TileSet>>,
-    /// The tile looked at last: whether it is ready, its size, and the store's epoch and recoveries when that was found out.
     tile: Option<(TileId, bool, Option<TileMeta>, (u64, u64))>,
-    /// The chunk used last (None when it could not be decoded) and the store's epoch and recoveries when it was loaded.
-    chunk: Option<((TileId, u16, u16), Option<Arc<Chunk>>, (u64, u64))>,
-    /// The chunk used before it: a picture that reads the imagery at two sizes (its pixels and the overview) alternates
-    /// between two chunks, which then need not be looked up in the store (shared by every thread) each time.
-    spare: Option<((TileId, u16, u16), Option<Arc<Chunk>>, (u64, u64))>,
+    recent: [Option<LocalChunk>; 6],
+    epoch: (u64, u64),
 }
 
 /// Which pixels a sampler reads: the tile's own, its quarter-size copy, or that copy made of the tile's own pixels.
@@ -2185,22 +2277,22 @@ impl std::ops::Deref for StoreRef<'_> {
 
 impl CtxStore {
     pub fn sampler(&self) -> Sampler<'_> {
-        Sampler { store: StoreRef::Borrowed(self), set: None, tile: None, chunk: None, spare: None }
+        Sampler { store: StoreRef::Borrowed(self), set: None, tile: None, recent: Default::default(), epoch: (0, 0) }
     }
 
     /// A sampler that keeps the store alive itself.
     pub fn sampler_shared(self: &Arc<Self>) -> Sampler<'static> {
-        Sampler { store: StoreRef::Shared(self.clone()), set: None, tile: None, chunk: None, spare: None }
+        Sampler { store: StoreRef::Shared(self.clone()), set: None, tile: None, recent: Default::default(), epoch: (0, 0) }
     }
 
     /// A sampler that reads the tiles of `set` only: a tile that has arrived since is not there for it.
     pub fn sampler_in(&self, set: &Arc<TileSet>) -> Sampler<'_> {
-        Sampler { store: StoreRef::Borrowed(self), set: Some(set.clone()), tile: None, chunk: None, spare: None }
+        Sampler { store: StoreRef::Borrowed(self), set: Some(set.clone()), tile: None, recent: Default::default(), epoch: (0, 0) }
     }
 
     /// `sampler_in` that keeps the store alive itself.
     pub fn sampler_shared_in(self: &Arc<Self>, set: &Arc<TileSet>) -> Sampler<'static> {
-        Sampler { store: StoreRef::Shared(self.clone()), set: Some(set.clone()), tile: None, chunk: None, spare: None }
+        Sampler { store: StoreRef::Shared(self.clone()), set: Some(set.clone()), tile: None, recent: Default::default(), epoch: (0, 0) }
     }
 }
 
@@ -2230,14 +2322,22 @@ impl Sampler<'_> {
 
     /// A chunk of a tile, loaded again once the store has gained a tile or a chunk that failed (it may have been repaired).
     fn chunk_of(&mut self, t: TileId, r: u16, c: u16) -> Option<&Arc<Chunk>> {
-        let (k, epoch) = ((t, r, c), self.gained());
-        if !matches!(&self.chunk, Some((ck, _, at)) if *ck == k && *at == epoch) {
-            std::mem::swap(&mut self.chunk, &mut self.spare);
-            if !matches!(&self.chunk, Some((ck, _, at)) if *ck == k && *at == epoch) {
-                self.chunk = Some((k, self.store.load(t, r, c), epoch));
+        let epoch = self.gained();
+        if self.epoch != epoch {
+            self.recent = Default::default();
+            self.epoch = epoch;
+        }
+        let key = (t, r, c);
+        let hit = |slot: &Option<LocalChunk>| matches!(slot, Some((k, _)) if *k == key);
+        if !hit(&self.recent[0]) {
+            if let Some(i) = self.recent.iter().position(hit) {
+                self.recent.swap(0, i);
+            } else {
+                self.recent.rotate_right(1);
+                self.recent[0] = Some((key, self.store.load(t, r, c)));
             }
         }
-        self.chunk.as_ref()?.1.as_ref()
+        self.recent[0].as_ref()?.1.as_ref()
     }
 
     fn pixel(&mut self, t: TileId, key: (u16, u16), x: usize, y: usize) -> Option<u8> {
@@ -2617,8 +2717,7 @@ mod tests {
             }
         });
         let cache = fresh.cache.lock().unwrap();
-        let held: usize = cache.map.values().map(|(c, _)| c.data.len()).sum();
-        assert_eq!(cache.bytes, held);
+        assert!(cache.map.values().all(|c| c.get().is_some_and(|v| v.data.len() == c.bytes())));
         assert!(cache.map.len() >= 3);
         drop(cache);
         fs::remove_dir_all(&dir).ok();
@@ -2706,6 +2805,13 @@ mod tests {
         // the overview's pixels are as wide as a dark and a bright stripe together, and it takes over at its 80 m
         let blurred = |v: f32| (v - 70.0).abs() > 15.0 && (v - 170.0).abs() > 15.0;
         assert!(read(&store, 80.0).iter().all(|&(a, b)| blurred(a) && blurred(b)), "{:?}", read(&store, 80.0));
+        let mut sm = store.sampler();
+        let (lon, lat) = wide.center();
+        let mast = |sampler: &mut Sampler| [0.5, 32.0, 90.0].map(|fp| sampler.sample(lon, lat, fp).unwrap());
+        let reference = mast(&mut sm);
+        store.cache.lock().unwrap().map.clear();
+        for _ in 0..500 { assert_eq!(mast(&mut sm), reference); }
+        assert!(store.cache.lock().unwrap().map.is_empty(), "the mast uses three levels without repeatedly re-entering the store");
         // a tile of an earlier version, without the copy: the same means of 4 x 4 of its own pixels for 20 to 80 m (the
         // direct sampler averages over the footprint)
         for e in fs::read_dir(store.tile_dir(wide)).unwrap() {
@@ -2736,6 +2842,28 @@ mod tests {
         fs::remove_file(old.tile_dir(wide).join("m4_0_1.jxl")).unwrap();
         let e = verify_tile(&old.tile_dir(wide), 2).unwrap_err();
         assert!(e.contains("m4_0_1 of the quarter-size copy does not decode"), "{}", e);
+        let tile = old.tile_dir(wide);
+        let original = fs::read(tile.join("c_0_0.jxl")).unwrap();
+        let overview = fs::read(tile.join("ov.jxl")).unwrap();
+        old.set_offline(true);
+        assert!(old.verify_or_repair(wide, "", 2).unwrap());
+        assert_eq!(fs::read(tile.join("ov.jxl")).unwrap(), overview);
+        assert_eq!(verify_tile(&tile, 2), Ok((w, h)));
+        fs::write(tile.join("ov.jxl"), b"broken").unwrap();
+        assert!(old.verify_or_repair(wide, "", 2).unwrap());
+        assert_eq!(verify_tile(&tile, 2), Ok((w, h)));
+        assert_eq!(fs::read(tile.join("c_0_0.jxl")).unwrap(), original);
+        assert!(!old.verify_or_repair(wide, "", 2).unwrap());
+        let last = tile.join("c_0_4.jxl");
+        let saved = fs::read(&last).unwrap();
+        let _ = fs::remove_file(tile.join(MANIFEST));
+        fs::remove_file(&last).unwrap();
+        assert!(old.verify_or_repair(wide, "", 2).is_err());
+        assert!(verify_tile(&tile, 2).unwrap_err().contains("last row or column"));
+        fs::write(&last, saved).unwrap();
+        fs::remove_file(tile.join("c_0_1.jxl")).unwrap();
+        assert!(old.verify_or_repair(wide, "", 2).is_err());
+        assert_eq!(fs::read(tile.join("c_0_0.jxl")).unwrap(), original);
         fs::remove_dir_all(&dir).ok();
     }
 

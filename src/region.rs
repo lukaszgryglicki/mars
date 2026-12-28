@@ -7,6 +7,7 @@ use std::io;
 
 /// Resampled raster window on a regular lon/lat grid.
 pub struct Layer {
+    _memory: crate::memcap::Hold,
     lon_c: f64,
     half_lon: f64,
     lat0: f64,
@@ -80,9 +81,10 @@ impl Layer {
         let bottom = lat_bottom - (bottom_py - py) * plat;
         let nx = if polar { (raster.width() as f64 / kx).round() as usize } else { (((lon + half_lon - left) / dlon).ceil() as usize).max(2) };
         let ny = (((lat_top - bottom) / dlat).ceil() as usize).max(2);
+        let memory = crate::memcap::reserve(crate::memcap::Work::Data, nx * ny * raster.planes * 4);
         let planes = raster.resample_px(left_px, kx, bottom_py - ny as f64 * ky, ky, nx, ny)?;
         let half_lon = nx as f64 * dlon / 2.0;
-        let mut layer = Layer { lon_c: left + half_lon, half_lon, lat0: bottom, dlon, dlat, full: polar, nx, ny, planes };
+        let mut layer = Layer { _memory: memory, lon_c: left + half_lon, half_lon, lat0: bottom, dlon, dlat, full: polar, nx, ny, planes };
         if polar {
             layer.average_round_the_pole();
         }
@@ -503,7 +505,7 @@ impl Region {
 impl Region {
     /// Level ground `h` metres high around (lon, lat) and no imagery: a terrain for tests that does not need the rasters.
     pub fn flat(lon: f64, lat: f64, h: f32) -> Region {
-        let layer = || Layer { lon_c: lon, half_lon: 1.0, lat0: lat - 1.0, dlon: 0.5, dlat: 0.5, full: false, nx: 4, ny: 4, planes: vec![vec![h; 16]] };
+        let layer = || Layer { _memory: crate::memcap::reserve(crate::memcap::Work::Data, 16 * 4), lon_c: lon, half_lon: 1.0, lat0: lat - 1.0, dlon: 0.5, dlat: 0.5, full: false, nx: 4, ny: 4, planes: vec![vec![h; 16]] };
         Region { lon, lat, near_m: 60_000.0, dem_near: layer(), dem_far: layer(), dem_wide: None, rgb_near: None, rgb_far: None, rgb_wide: None, night_near: None, night_far: None, day_near: None, day_far: None }
     }
 
@@ -512,7 +514,7 @@ impl Region {
     /// coarse window is level ground over the same 3 degrees.
     pub fn flat_with_wide(lon: f64, lat: f64, near_m: f64, wide: impl Fn(f64, f64) -> f32) -> Region {
         let dem_wide = Some(Region::wide_layer(lon, lat, vec![Region::wide_plane(lon, lat, wide)]));
-        let dem_far = Layer { lon_c: lon, half_lon: 3.5, lat0: lat - 3.5, dlon: 0.5, dlat: 0.5, full: false, nx: 14, ny: 14, planes: vec![vec![0.0; 196]] };
+        let dem_far = Layer { _memory: crate::memcap::reserve(crate::memcap::Work::Data, 196 * 4), lon_c: lon, half_lon: 3.5, lat0: lat - 3.5, dlon: 0.5, dlat: 0.5, full: false, nx: 14, ny: 14, planes: vec![vec![0.0; 196]] };
         Region { near_m, dem_far, dem_wide, ..Region::flat(lon, lat, 0.0) }
     }
 
@@ -536,7 +538,7 @@ impl Region {
     fn wide_layer(lon: f64, lat: f64, planes: Vec<Vec<f32>>) -> Layer {
         let (n, d) = (Region::WIDE_N, Region::WIDE_DEG);
         let half = n as f64 * d / 2.0;
-        Layer { lon_c: lon, half_lon: half, lat0: lat - half, dlon: d, dlat: d, full: false, nx: n, ny: n, planes }
+        Layer { _memory: crate::memcap::reserve(crate::memcap::Work::Data, 4 * n * n * planes.len()), lon_c: lon, half_lon: half, lat0: lat - half, dlon: d, dlat: d, full: false, nx: n, ny: n, planes }
     }
 }
 

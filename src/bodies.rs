@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::f64::consts::FRAC_PI_2;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -388,12 +388,43 @@ impl Map {
     }
 }
 
+// A missed request is re-evaluated by the next picture. Sweeping past many discs cannot build up a
+// thread per map, or starve an active reader by filling a queue with views the camera has already left.
+static READERS: AtomicUsize = AtomicUsize::new(0);
+
+struct Reader;
+
+impl Reader {
+    fn try_start() -> Option<Self> {
+        let mut used = READERS.load(Ordering::Acquire);
+        while used < 4 {
+            match READERS.compare_exchange_weak(used, used + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Self),
+                Err(actual) => used = actual,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        READERS.fetch_sub(1, Ordering::Release);
+    }
+}
+
 enum Slot {
     Loading,
-    Ready(Arc<Map>),
+    Ready(crate::memcap::Cached<Map>),
     /// The map could not be read; with when its file (or its JPEG XL set) was last changed then, `None` when it was not there:
     /// it is read again once that changes (`make data` made it since).
     Failed(Option<std::time::SystemTime>),
+}
+
+impl Slot {
+    fn ready(map: &Arc<Map>) -> Self {
+        Slot::Ready(crate::memcap::Cached::new(map, map.bytes()))
+    }
 }
 
 /// When the file of a map, or the JPEG XL set that stands for it, was last changed; `None` when neither is there.
@@ -472,7 +503,7 @@ impl Library {
         let mut slots = HashMap::new();
         for (body, band, m, map) in maps {
             meta.insert((body, band), m);
-            slots.insert((body, band, false), Slot::Ready(Arc::new(map)));
+            slots.insert((body, band, false), Slot::ready(&Arc::new(map)));
         }
         Library { dir: PathBuf::new(), meta, fine: HashMap::new(), slots: Arc::new(Mutex::new(slots)), coarse: Default::default(), native: HashMap::new(), chaos: Mutex::new(Chaos::default()) }
     }
@@ -492,7 +523,7 @@ impl Library {
     #[cfg(test)]
     pub fn with_fine(mut self, body: Body, band: Band, map: Map) -> Library {
         self.fine.insert((body, band), String::new());
-        self.slots.lock().unwrap_or_else(|e| e.into_inner()).insert((body, band, true), Slot::Ready(Arc::new(map)));
+        self.slots.lock().unwrap_or_else(|e| e.into_inner()).insert((body, band, true), Slot::ready(&Arc::new(map)));
         self
     }
 
@@ -532,24 +563,28 @@ impl Library {
         let meta = self.meta.get(&(body, band))?;
         let meta = if fine { Meta { file: self.fine.get(&(body, band))?.clone(), ..meta.clone() } } else { meta.clone() };
         let key = (body, band, fine);
-        {
+        let reader = {
             let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
             match slots.get(&key) {
-                Some(Slot::Ready(m)) => return Some(m.clone()),
+                Some(Slot::Ready(m)) => {
+                    if let Some(value) = m.get() { return Some(value); }
+                }
                 Some(Slot::Loading) => return None,
                 Some(Slot::Failed(when)) if *when == changed(&self.dir, &meta.file) => return None,
-                _ => {
-                    slots.insert(key, Slot::Loading);
-                }
+                _ => {}
             }
-        }
+            let reader = Reader::try_start()?;
+            slots.insert(key, Slot::Loading);
+            reader
+        };
         let (slots, dir) = (self.slots.clone(), self.dir.clone());
         let what = if fine { "fine map" } else { "map" };
         let spawned = std::thread::Builder::new().name(format!("map-{}-{}{}", body.key(), band.key(), if fine { "-fine" } else { "" })).spawn(move || {
+            let _reader = reader;
             let when = changed(&dir, &meta.file);
             let loaded = load(&dir, &meta, band);
             let slot = match loaded {
-                Ok(m) => Slot::Ready(Arc::new(m)),
+                Ok(m) => Slot::ready(&Arc::new(m)),
                 Err(e) => {
                     eprintln!("note: the {} {} of {} cannot be read ({}): {}", band.key(), what, body.name(), e, if fine { "the coarser map stands in" } else { "it is drawn in its mean colour" });
                     Slot::Failed(when)
@@ -568,10 +603,10 @@ impl Library {
         let meta = self.meta.get(&(body, band)).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such map"))?;
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(Slot::Ready(m)) = slots.get(&(body, band, false)) {
-            return Ok(m.clone());
+            if let Some(map) = m.get() { return Ok(map); }
         }
         let m = Arc::new(load(&self.dir, meta, band)?);
-        slots.insert((body, band, false), Slot::Ready(m.clone()));
+        slots.insert((body, band, false), Slot::ready(&m));
         Ok(m)
     }
 
@@ -650,8 +685,6 @@ impl Surface {
     }
 }
 
-/// What the decoded tiles of a copy at the full size of a map's data may take of the memory together.
-const NATIVE_CACHE: usize = 384 << 20;
 /// The most tiles that wait to be read: a view that moved on has no use for the older ones.
 const NATIVE_QUEUE: usize = 64;
 
@@ -696,7 +729,7 @@ struct NativeState {
     revision: Option<NativeRevision>,
     failed_at: Option<std::time::Instant>,
     /// The decoded tiles (each a map of its own, with its halved copies) and when each was last used.
-    tiles: HashMap<usize, (Arc<Map>, u64)>,
+    tiles: HashMap<usize, (crate::memcap::Cached<Map>, u64)>,
     bytes: usize,
     tick: u64,
     /// The tiles to read, the latest asked for last (it is read first).
@@ -705,7 +738,7 @@ struct NativeState {
 }
 
 /// A copy of a map at the full size of its data: a set of tiles (`mosaic::Mosaic`), never read whole; a background thread
-/// decodes the tiles that the pictures ask for and keeps the ones used last within `NATIVE_CACHE`.
+/// decodes the tiles that the pictures ask for and keeps the ones used last in the shared cache.
 struct Native {
     original: PathBuf,
     /// The width of the finest detail measured everywhere on it, when it is less than its size (a copy of the Earth whose
@@ -718,7 +751,7 @@ struct Native {
 
 impl Native {
     fn new(original: PathBuf, measured: Option<usize>) -> Native {
-        Native { original, measured, span: None, budget: crate::memcap::scaled(NATIVE_CACHE), state: Mutex::new(NativeState::default()) }
+        Native { original, measured, span: None, budget: crate::memcap::bytes() as usize, state: Mutex::new(NativeState::default()) }
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, NativeState> {
@@ -733,7 +766,7 @@ impl Native {
             self.ask(&[], &[], meta, band);
             return None;
         };
-        let tiles = (0..grid.n * grid.n).map(|k| st.tiles.get(&k).map(|t| t.0.clone())).collect();
+        let tiles = (0..grid.n * grid.n).map(|k| st.tiles.get(&k).and_then(|t| t.0.get())).collect();
         drop(st);
         let touched = (0..grid.n * grid.n).map(|_| AtomicBool::new(false)).collect();
         let texel = TAU / self.measured.unwrap_or(grid.w).min(grid.w) as f64;
@@ -751,6 +784,7 @@ impl Native {
             st.tick += 1;
             let tick = st.tick;
             if let Some(t) = st.tiles.get_mut(k) {
+                t.0.touch();
                 t.1 = tick;
             }
         }
@@ -758,7 +792,7 @@ impl Native {
             if st.grid.as_ref().is_none_or(|g| k >= g.n * g.n) {
                 continue;
             }
-            if !st.tiles.contains_key(&k) {
+            if !st.tiles.get(&k).is_some_and(|t| t.0.present()) {
                 st.queue.retain(|&q| q != k);
                 st.queue.push(k);
             }
@@ -768,13 +802,17 @@ impl Native {
         if st.worker || (st.grid.is_some() && st.queue.is_empty()) {
             return;
         }
+        let Some(reader) = Reader::try_start() else { return };
         st.worker = true;
         drop(st);
         let (me, mut meta) = (self.clone(), meta.clone());
         if let Some((lo, hi)) = self.span {
             (meta.kmin, meta.kmax) = (lo, hi);
         }
-        let spawned = std::thread::Builder::new().name("map-native".into()).spawn(move || me.work(&meta, band));
+        let spawned = std::thread::Builder::new().name("map-native".into()).spawn(move || {
+            let _reader = reader;
+            me.work(&meta, band);
+        });
         if spawned.is_err() {
             self.state().worker = false;
         }
@@ -819,19 +857,25 @@ impl Native {
                     st.worker = false;
                     return;
                 };
-                if st.tiles.contains_key(&k) {
+                if st.tiles.get(&k).is_some_and(|t| t.0.present()) {
                     continue;
                 }
                 (st.reader.clone().expect("the set is open"), st.grid.clone().expect("the set is open"), k)
             };
+            let (i, j) = (k % grid.n, k / grid.n);
+            let pixels = (grid.bx[i + 1] - grid.bx[i]) * (grid.by[j + 1] - grid.by[j]);
+            let scratch = map_memory(pixels, reader.layout());
             let map = match reader.read_tile(k).and_then(|data| tile_map(&grid, reader.layout(), k, data, meta, band)) {
                 Ok(m) => Arc::new(m),
                 Err(e) => return fail(e.to_string(), None),
             };
+            drop(scratch);
             let mut st = self.state();
             st.tick += 1;
             let (tick, size) = (st.tick, map.bytes());
-            st.tiles.insert(k, (map, tick));
+            if let Some((gone, _)) = st.tiles.insert(k, (crate::memcap::Cached::new(&map, size), tick)) {
+                st.bytes -= gone.bytes();
+            }
             st.bytes += size;
             while st.bytes > self.budget && st.tiles.len() > 1 {
                 let Some(oldest) = st.tiles.iter().filter(|(&t, _)| t != k).min_by_key(|(_, e)| e.1).map(|(&t, _)| t) else { break };
@@ -935,8 +979,21 @@ impl Drop for NativeView {
     }
 }
 
+fn map_memory(pixels: usize, layout: &mosaic::Layout) -> crate::memcap::Hold {
+    let bytes = pixels * layout.channels * (layout.bits as usize / 8);
+    let copies = if layout.bits == 16 || layout.channels.is_multiple_of(2) { bytes } else { bytes / 3 };
+    crate::memcap::reserve(crate::memcap::Work::Data, bytes + copies)
+}
+
 fn load(dir: &Path, meta: &Meta, band: Band) -> io::Result<Map> {
     let original = dir.join(&meta.file);
+    let _memory = match mosaic::whole_set(&original) {
+        Some((_, index)) => map_memory(index.layout.width * index.layout.height, &index.layout),
+        None => {
+            let png = png::Decoder::new(io::BufReader::new(std::fs::File::open(&original)?)).read_info().map_err(io::Error::other)?;
+            crate::memcap::reserve(crate::memcap::Work::Data, 2 * png.output_buffer_size())
+        }
+    };
     if band == Band::Elev {
         let (w, h, data) = read_wide(&original)?;
         return Ok(Map::new_wide(w, h, data, meta.kmax - meta.kmin, meta.kmin));

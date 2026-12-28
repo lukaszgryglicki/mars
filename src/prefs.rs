@@ -55,6 +55,7 @@ pub struct Prefs {
     /// The views of the rover and the orbiters see no air (`SkyModel::without_air`): set in the settings, only with
     /// `--allow-params-edit` (`no_air`). For this run only, never saved; off by default.
     pub no_atmosphere: bool,
+    pub detail_use_time_s: f64,
     /// The rover and the orbiters share their target, following, body of K, sensor row, map, charts and units (Ctrl+O); off,
     /// each vehicle keeps its own (`Game::look_through`).
     pub share_vehicles: bool,
@@ -95,6 +96,7 @@ impl Default for Prefs {
             radio: crate::radio::DEFAULT_LEVEL,
             params_edit: false,
             no_atmosphere: false,
+            detail_use_time_s: 3.0,
             share_vehicles: false,
         }
     }

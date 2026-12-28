@@ -538,13 +538,19 @@ pub const SETTING_ROWS: usize = FIRST_UNIT_ROW + crate::units::NQ;
 /// The views of the rover and the orbiters without the air (`Prefs::no_air`): a row after the max slope that only a game
 /// started with `--allow-params-edit` shows (`setting_rows`).
 pub const ROW_NO_AIR: usize = SETTING_ROWS;
+pub const ROW_DETAIL: usize = SETTING_ROWS + 1;
 const ROW_H: i32 = 16;
+
+fn row_height(prefs: &Prefs) -> i32 {
+    if prefs.params_edit { 15 } else { ROW_H }
+}
 
 /// The rows of the settings in the order they are shown: the row without the air only with `--allow-params-edit`.
 pub fn setting_rows(prefs: &Prefs) -> Vec<usize> {
     let mut rows: Vec<usize> = (0..SETTING_ROWS).collect();
     if prefs.params_edit {
         rows.insert(ROW_SLOPE + 1, ROW_NO_AIR);
+        rows.insert(ROW_SLOPE + 2, ROW_DETAIL);
     }
     rows
 }
@@ -574,7 +580,7 @@ pub fn save_row(row: usize) -> Option<SaveMode> {
 /// Whether a row is one of the three parameters of the world, which stay as they are unless the game was started with
 /// `--allow-params-edit`.
 pub fn locked(prefs: &Prefs, row: usize) -> bool {
-    matches!(row, ROW_RANDOM | ROW_RADIO | ROW_SLOPE) && !prefs.params_edit
+    matches!(row, ROW_RANDOM | ROW_RADIO | ROW_SLOPE | ROW_DETAIL) && !prefs.params_edit
 }
 
 /// A level as a row shows it: the number with its word.
@@ -603,6 +609,7 @@ pub fn setting_text(prefs: &Prefs, random: f32, slope: f64, row: usize) -> (Stri
         ROW_RANDOM => ("Random level (0 fixed, 2 most)".to_string(), level_text(random, Chaos::level_name(random))),
         ROW_RADIO => ("Radio level (0 ideal, 2 rescue)".to_string(), level_text(prefs.radio, radio::name(prefs.radio))),
         ROW_SLOPE => ("Max slope (4 hard, 60 extreme)".to_string(), format!("{}\u{b0}  {}", crate::setup::slope_text(slope), crate::setup::slope_name(slope))),
+        ROW_DETAIL => ("Useful view time for detail".into(), format!("{:.2} seconds", prefs.detail_use_time_s)),
         ROW_NO_AIR => ("Atmosphere in the views".to_string(), if prefs.no_air() { "off  (NO ATMOSPHERE)" } else { "on" }.to_string()),
         ROW_SCANLINES => ("Scan lines".to_string(), if prefs.scanlines { "on" } else { "off" }.to_string()),
         ROW_RESOLUTION => ("Camera resolution".to_string(), camera_resolution_text(prefs.quality)),
@@ -654,9 +661,9 @@ const SETTINGS_HELP: &[&str] = &[
     "was started with --allow-params-edit. A step",
     "is 0.01 (slope 0.1): Shift x10, Ctrl x0.1.",
     "",
-    "Camera 'auto' follows the frame rate; 640x336",
-    "is the largest picture. The window and full",
-    "screen only scale the 800x600 screen.",
+    "Camera auto adapts to frame rate and size.",
+    "Useful view time predicts whether detail",
+    "will stay visible during motion.",
 ];
 
 pub fn settings(d: &mut Draw, g: &mut Game) {
@@ -665,11 +672,11 @@ pub fn settings(d: &mut Draw, g: &mut Game) {
     let boxr = Rect::new(4, CONTENT_Y + 4, 480, 508);
     panel(c, boxr, "SETTINGS");
     let rows = setting_rows(d.prefs);
-    // with the extra row of the editing mode there is no room for the gap before the units
+    let height = row_height(d.prefs);
     let gap = if rows.len() > SETTING_ROWS { 0 } else { 10 };
     for (i, &row) in rows.iter().enumerate() {
-        let y = boxr.y + 12 + i as i32 * ROW_H + if (FIRST_UNIT_ROW..SETTING_ROWS).contains(&row) { gap } else { 0 };
-        let r = Rect::new(boxr.x + 4, y - 3, boxr.w - 8, ROW_H - 1);
+        let y = boxr.y + 12 + i as i32 * height + if (FIRST_UNIT_ROW..SETTING_ROWS).contains(&row) { gap } else { 0 };
+        let r = Rect::new(boxr.x + 4, y - 3, boxr.w - 8, height - 1);
         if row == g.set_sel {
             c.fill_rect(r.x, r.y, r.w, r.h, pal::PANEL2);
         }
@@ -724,6 +731,10 @@ pub fn change_setting(prefs: &mut Prefs, row: usize, dir: i32, pace: Pace) {
         ROW_SOUND => prefs.muted = !prefs.muted,
         ROW_WINDOW => prefs.size = step(prefs.size, WINDOW_SIZES.len() as u8),
         ROW_FULLSCREEN => prefs.fullscreen = if dir == 0 { !prefs.fullscreen } else { dir > 0 },
+        ROW_DETAIL => {
+            let step = pace.pick(0.01, 0.1, 1.0) * if dir < 0 { -1.0 } else { 1.0 };
+            prefs.detail_use_time_s = (prefs.detail_use_time_s + step).clamp(0.1, 60.0);
+        }
         ROW_NO_AIR => prefs.no_atmosphere = prefs.params_edit && !prefs.no_atmosphere,
         ROW_RANDOM | ROW_SLOPE | ROW_SAVE | ROW_LOAD => {}
         n => {
@@ -975,7 +986,7 @@ mod tests {
         }
         p.params_edit = true;
         let rows = setting_rows(&p);
-        assert_eq!(rows.len(), SETTING_ROWS + 1);
+        assert_eq!(rows.len(), SETTING_ROWS + 2);
         assert_eq!(rows[ROW_SLOPE + 1], ROW_NO_AIR, "after the max slope");
         assert_eq!(setting_text(&p, 1.0, ROW_NO_AIR), ("Atmosphere in the views".to_string(), "on".to_string()));
         for (dir, on) in [(0, true), (1, false), (-1, true), (click_step(3), false)] {
@@ -986,7 +997,7 @@ mod tests {
         assert_eq!(setting_text(&p, 1.0, ROW_NO_AIR).1, "off  (NO ATMOSPHERE)");
         assert!(!locked(&p, ROW_NO_AIR) && !has_number_buttons(&p, ROW_NO_AIR) && save_row(ROW_NO_AIR).is_none());
         // the extra row takes the place of the gap before the units: all of them fit
-        assert!(12 + rows.len() as i32 * ROW_H <= 508, "the last row ends at {} of 508", 12 + rows.len() as i32 * ROW_H);
+        assert!(12 + rows.len() as i32 * row_height(&p) <= 508, "the last row ends at {} of 508", 12 + rows.len() as i32 * row_height(&p));
         p.params_edit = false;
         assert!(!p.no_air(), "off without the switch whatever the flag says");
         assert_eq!(setting_text(&p, 1.0, ROW_NO_AIR).1, "on");

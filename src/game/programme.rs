@@ -45,9 +45,8 @@ const STAY_AGE_S: f64 = 600.0;
 const SCAN_AGAIN_S: f64 = 90.0;
 const EVENTS_S: f64 = 30.0;
 /// The 5 m imagery of the places that the programme is going to show is asked for ahead, this many tiles at a time (a
-/// tile is some 2 GB), looked at every `AHEAD_S` real seconds.
+/// tile is some 2 GB), looked at during play.
 pub(super) const AHEAD_TILES: usize = 3;
-const AHEAD_S: f64 = 2.0;
 /// The search of the ground begins this far from the rover (m); a slope counts from `SLOPE_FROM_M` on, where the cells of
 /// the ground are metres wide, and when it rises `SLOPE_RISE_M` at the least.
 const SCAN_FROM_M: f64 = 30.0;
@@ -139,7 +138,7 @@ pub(super) struct Programme {
     maps_asked: bool,
     /// The tiles of the 5 m imagery that the programme has asked for ahead and that are still on their way, and when it
     /// looked last (real seconds).
-    ahead: Vec<TileId>,
+    pub(super) ahead: Vec<TileId>,
     ahead_at: f64,
 }
 
@@ -1121,7 +1120,7 @@ impl Game {
             self.prog.events = self.moon_events(tv);
             self.prog.events_at = self.real_t;
         }
-        if self.real_t - self.prog.ahead_at >= AHEAD_S || self.real_t < self.prog.ahead_at {
+        if self.page == Page::Camera && (self.real_t - self.prog.ahead_at >= self.detail_time * (2.0 / 3.0) || self.real_t < self.prog.ahead_at) {
             self.prog.ahead_at = self.real_t;
             self.ask_ahead();
         }
@@ -1160,11 +1159,16 @@ impl Game {
         self.prog.ahead.retain(|t| !ctx.is_ready(*t) && !failed(*t));
         let Some((_, sur)) = self.auto_sur.as_ref() else { return };
         let next = self.auto.next_up();
+        if let Some(maps) = self.assets.sky.as_ref().and_then(|s| s.milkyway.as_ref()).and_then(|m| m.maps.as_ref()) {
+            maps.clear_ahead();
+        }
         if let (Some(maps), Some(k)) = (self.assets.sky.as_ref().and_then(|s| s.milkyway.as_ref()).and_then(|m| m.maps.as_ref()), sur.interests.iter().position(|i| Some(i.name.as_str()) == next)) {
-            if let Some(Anchor::Stars(icrf)) = self.prog.anchors.get(k) {
+            if let Some(Anchor::Stars(icrf)) = self.prog.anchors.get(k).filter(|_| sur.interests[k].left_s >= self.detail_time) {
                 let i = &sur.interests[k];
                 let band = i.modes.first().and_then(|m| crate::skymaps::band_of_mode(*m)).unwrap_or(crate::skymaps::SkyBand::Visible);
-                drop(maps.view(band, i.fov * DEG / crate::gfx::W as f64, &[*icrf], &[]));
+                if self.views.detail.sky.seconds >= self.detail_time {
+                    maps.ahead(band, i.fov * DEG / crate::gfx::W as f64, *icrf);
+                }
             }
         }
         if ctx.is_offline() {
@@ -1174,7 +1178,7 @@ impl Game {
             .interests
             .iter()
             .zip(&self.prog.anchors)
-            .filter(|(i, _)| i.coming)
+            .filter(|(i, _)| i.coming && i.left_s >= self.detail_time)
             .filter_map(|(i, at)| match at {
                 Anchor::Ground { lon, lat, .. } => TileId::containing(*lon, *lat).map(|t| (Some(i.name.as_str()) == next, i.weight, t)),
                 _ => None,
@@ -1182,13 +1186,15 @@ impl Game {
             .filter(|p| !failed(p.2))
             .collect();
         places.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)));
+        self.prog.ahead.retain(|t| places.iter().any(|p| p.2 == *t) || ctx.current().is_some_and(|(active, _)| active == *t));
+        self.release_obsolete();
         for (_, _, tile) in places {
             if self.prog.ahead.len() >= AHEAD_TILES {
                 break;
             }
             if !self.prog.ahead.contains(&tile) {
                 self.prog.ahead.push(tile);
-                self.ask_tile(tile, false, "for what the auto camera is going to show");
+                if let Some(msg) = self.ask_tile_unsaid(tile, false, "for what the auto camera is going to show", true) { self.say(&msg); }
             }
         }
     }

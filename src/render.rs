@@ -15,6 +15,7 @@ use crate::stars::{MilkyWay, StarCatalog};
 use crate::terrain::*;
 use crate::util::*;
 use rayon::prelude::*;
+use std::sync::Arc;
 
 /// Radius of Mars in the renderer: the ground far away sinks by `d^2 / 2R` below the straight line of sight.
 pub const PLANET_R: f64 = 3_396_190.0;
@@ -30,6 +31,7 @@ const MAX_GBUF_PIXELS: usize = 900_000;
 /// pixel in every view up to the largest picture.
 const GBUF_PER_PIXEL: usize = 2;
 const SUN_PENUMBRA: f64 = 0.009;
+const SUN_GROUP: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CamMode {
@@ -147,7 +149,7 @@ pub fn sky_only_gain(sky: &SkyModel, mode: CamMode) -> f32 {
 /// Radiance (cd/m^2) of the airglow sky overhead on a moonless night.
 pub(crate) const NIGHT_SKY_RADIANCE: f32 = 3.2e-5;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera {
     pub x: f64,
     pub y: f64,
@@ -175,6 +177,7 @@ pub struct ObjInst<'a> {
 }
 
 /// Per-pixel temperature of the ground for the thermal camera.
+#[derive(Clone, Copy, PartialEq)]
 pub struct ThermalLut {
     grid: [[f32; 5]; 5],
     shift: f32,
@@ -320,13 +323,15 @@ impl TView<'_> {
 
     #[inline]
     fn height(&self, x: f64, y: f64, d: f64) -> f32 {
+        self.height_cell(x, y, d).0
+    }
+
+    #[inline]
+    fn height_cell(&self, x: f64, y: f64, d: f64) -> (f32, f64) {
         let (k, t) = self.pick(x, y, d);
         let h0 = self.lv[k].height(x, y);
-        if t > 0.0 {
-            lerp(h0, self.lv[k + 1].height(x, y), t)
-        } else {
-            h0
-        }
+        let h = if t > 0.0 { lerp(h0, self.lv[k + 1].height(x, y), t) } else { h0 };
+        (h, self.lv[k].cell)
     }
 
     fn sample(&self, x: f64, y: f64, d: f64) -> (Sample, f64) {
@@ -352,8 +357,10 @@ impl TView<'_> {
 // ---------------------------------------------------------------------------------------------
 // G-buffer
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct GPix {
+    surface_h: f32,
+    cell: f32,
     /// Slant range, negative for sky.
     depth: f32,
     n: [f32; 3],
@@ -366,12 +373,249 @@ struct GPix {
     h: f32,
 }
 
-const SKY_PIX: GPix = GPix { depth: -1.0, n: [0.0, 0.0, 1.0], shadow: 1.0, alb: [0.0; 3], ti: 0.0, rough: 0.0, rock: 0.0, h: 0.0 };
+#[derive(Clone, Copy)]
+struct Surface {
+    depth: f32,
+    h: f32,
+    cover: f32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct GroundKey {
+    camera: Camera,
+    size: (usize, usize),
+    range: f64,
+    analysis: bool,
+    scale: f64,
+}
+
+#[derive(PartialEq)]
+struct Exposure {
+    mode: CamMode,
+    light: (V3, [f32; 9], [Rgb; 3]),
+    gain: f32,
+    ground_k: f32,
+    haze: [f64; 3],
+    ice: f32,
+    thermal: Option<(ThermalLut, (f32, f32), f32)>,
+}
+
+struct GroundColours {
+    exposure: Exposure,
+    objects: Vec<(usize, usize)>,
+    rgb: Vec<u8>,
+}
+
+struct GroundPass {
+    stamp: Stamp,
+    key: GroundKey,
+    surfaces: Vec<Surface>,
+    material: Vec<GPix>,
+    sun: Option<(f64, f64, f64)>,
+    colours: std::sync::Mutex<Vec<crate::memcap::Cached<GroundColours>>>,
+}
+
+#[derive(Default)]
+pub(crate) struct GroundCache {
+    recent: std::sync::Mutex<Vec<crate::memcap::Cached<GroundPass>>>,
+}
+
+impl GroundCache {
+    fn find(&self, ground: &Terrain, key: GroundKey) -> Option<Arc<GroundPass>> {
+        let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        recent.retain(|entry| entry.present());
+        let (at, pass) = recent.iter().enumerate().find_map(|(i, entry)| {
+            let frame = entry.get()?;
+            (frame.key == key && frame.stamp.matches(ground)).then_some((i, frame))
+        })?;
+        let entry = recent.remove(at);
+        recent.insert(0, entry);
+        Some(pass)
+    }
+
+    fn keep(&self, pass: &Arc<GroundPass>) {
+        let n = std::mem::size_of_val(pass.surfaces.as_slice()) + std::mem::size_of_val(pass.material.as_slice());
+        let entry = crate::memcap::Cached::new(pass, n);
+        let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        recent.retain(|v| v.get().is_some_and(|p| p.key.scale == 1.0));
+        recent.insert(0, entry);
+        recent.truncate(if pass.key.scale > 1.0 { 4 } else { 3 });
+    }
+}
+
+impl March<'_> {
+    fn sun(&self) -> Option<(f64, f64, f64)> {
+        self.sun_up.then_some((self.sun_h.0, self.sun_h.1, self.sun_tan))
+    }
+
+    fn pass(&self, ground: &Terrain, proj: &Projector, key: GroundKey) -> Arc<GroundPass> {
+        if let Some(frame) = ground.camera_cache.find(ground, key) { return frame; }
+        let stamp = ground.stamp();
+        let (w, h) = key.size;
+        let geo = self.geo;
+        let grid_memory = crate::memcap::reserve(crate::memcap::Work::Frame, geo.cells * 4);
+        let memory = crate::memcap::reserve(crate::memcap::Work::Frame, w * h * (std::mem::size_of::<Surface>() + std::mem::size_of::<GPix>()));
+        let mut grid = vec![-1.0f32; geo.cells];
+        let mut columns = Vec::with_capacity(geo.cols.len());
+        let mut rest = &mut grid[..];
+        for b in &geo.bands {
+            for (j, c) in geo.cols[b.col0..b.col0 + b.gw].iter().enumerate() {
+                let (col, tail) = std::mem::take(&mut rest).split_at_mut(c.r1 - c.r0);
+                rest = tail;
+                if !col.is_empty() {
+                    columns.push((self.cam.yaw + b.a_lo + (j as f64 + 0.5) * b.da, c.r0, col));
+                }
+            }
+        }
+        columns.into_par_iter().for_each(|(az, r0, col)| self.column(az, r0, col));
+        let (surfaces, material) = if let Some(nodes) = crate::detail::Grid::moving(w, h, key.scale) {
+            self.moving(proj, key.scale, &grid, nodes)
+        } else {
+            let surfaces: Vec<Surface> = (0..w * h).into_par_iter().map(|k| {
+                let dir = proj.dir((k % w) as f64 + 0.5, (k / w) as f64 + 0.5);
+                self.intersect(dir, &grid)
+            }).collect();
+            let material = if surfaces.iter().any(|s| s.depth >= 0.0) {
+                surfaces.par_iter().enumerate().map_init(|| self.gen.sampler(), |sm, (k, s)| self.material(proj, k, *s, key.scale, sm)).collect()
+            } else { Vec::new() };
+            (surfaces, material)
+        };
+        drop(grid);
+        drop(grid_memory);
+        let pass = Arc::new(GroundPass { stamp, key, surfaces, material, sun: self.sun(), colours: Default::default() });
+        drop(memory);
+        ground.camera_cache.keep(&pass);
+        pass
+    }
+
+    // A group can skip shadow marches only if every possible supporting vertex clears the penumbra at every step.
+    fn open_sun(&self, proj: &Projector, pass: &GroundPass, row: usize, first: usize) -> bool {
+        let start = row * proj.w + first;
+        let n = SUN_GROUP.min(proj.w - first);
+        let hit = pass.material[start];
+        if hit.cell == 0.0 || hit.depth as f64 > proj.f * hit.cell as f64 * 0.25 { return false; }
+        let mut lo = [f64::MAX; 3];
+        let mut hi = [f64::MIN; 2];
+        for (i, p) in pass.material[start..start + n].iter().enumerate() {
+            if hit.cell != p.cell { return false; }
+            let dir = proj.dir((first + i) as f64 + 0.5, row as f64 + 0.5);
+            let (x, y) = (self.cam.x + dir.x * p.depth as f64, self.cam.y + dir.y * p.depth as f64);
+            lo[0] = lo[0].min(x);
+            lo[1] = lo[1].min(y);
+            lo[2] = lo[2].min(p.surface_h as f64);
+            hi[0] = hi[0].max(x);
+            hi[1] = hi[1].max(y);
+        }
+        let mut t = (0.7 * hit.cell as f64).max(0.05);
+        for _ in 0..40 {
+            let z = lo[2] + t * self.sun_tan;
+            if z > self.ceiling { break; }
+            let (dx, dy) = (self.sun_h.0 * t, self.sun_h.1 * t);
+            let (x0, x1) = (lo[0] + dx - 1e-5, hi[0] + dx + 1e-5);
+            let (y0, y1) = (lo[1] + dy - 1e-5, hi[1] + dy + 1e-5);
+            let (cx, cy) = (self.cam.x, self.cam.y);
+            let near = ((cx - cx.clamp(x0, x1)).powi(2) + (cy - cy.clamp(y0, y1)).powi(2)).sqrt();
+            let far = ((cx - x0).abs().max((cx - x1).abs()).powi(2) + (cy - y0).abs().max((cy - y1).abs()).powi(2)).sqrt();
+            let k = Terrain::level_for_distance(near);
+            if Terrain::level_for_distance(far) != k { return false; }
+            let cell = self.tv.lv[k].cell;
+            let end = if k + 1 < LEVELS && far > Terrain::level_reach(k) * 0.8 { k + 1 } else { k };
+            let limit = z - SUN_PENUMBRA * t - 0.05 - z.abs() * 1e-5;
+            for lv in &self.tv.lv[k..=end] {
+                if !lv.covers(x0, y0) || !lv.covers(x1, y1) { return false; }
+                let index = |v: f64| (v / lv.cell - 0.5).floor() as i64;
+                let (left, top, right, bottom) = (index(x0), index(y0), index(x1) + 1, index(y1) + 1);
+                if right - left > 4 || bottom - top > 4 { return false; }
+                for j in top..=bottom {
+                    for i in left..=right {
+                        if lv.cells[lv.idx(i, j)].h as f64 >= limit { return false; }
+                    }
+                }
+            }
+            t += (0.5 * cell).max(0.28 * t);
+            if t > 4000.0 { break; }
+        }
+        true
+    }
+
+    fn light(&self, pass: &GroundPass, k: usize, dir: V3, open: bool) -> Option<GPix> {
+        if pass.surfaces[k].depth < 0.0 { return None; }
+        let mut hit = pass.material[k];
+        if self.sun() != pass.sun {
+            hit.shadow = if open {
+                if self.faces_sun(hit.n) { 1.0 } else { 0.0 }
+            } else if self.sun_up {
+                let horizontal = (dir.x * dir.x + dir.y * dir.y).sqrt().max(1e-12);
+                let d = horizontal * hit.depth as f64;
+                let x = self.cam.x + dir.x / horizontal * d;
+                let y = self.cam.y + dir.y / horizontal * d;
+                self.shadow(x, y, hit.surface_h as f64 + 0.01, hit.n, hit.cell as f64)
+            } else { 0.0 };
+        }
+        Some(hit)
+    }
+}
+
+impl March<'_> {
+    fn material(&self, proj: &Projector, k: usize, s: Surface, scale: f64, sm: &mut Sampler) -> GPix {
+        if s.depth < 0.0 { return GPix::default(); }
+        let (x, y) = ((k % proj.w) as f64 + 0.5, (k / proj.w) as f64 + 0.5);
+        let dir = proj.dir(x, y);
+        let h = (dir.x * dir.x + dir.y * dir.y).sqrt().max(1e-12);
+        let mut hit = self.shade(dir.x / h, dir.y / h, h * s.depth as f64, s.h as f64, proj.footprint(x, y) * scale, sm);
+        hit.depth = s.depth;
+        hit
+    }
+
+    fn moving(&self, proj: &Projector, scale: f64, depth: &[f32], grid: crate::detail::Grid) -> (Vec<Surface>, Vec<GPix>) {
+        let n = grid.len();
+        let _memory = crate::memcap::reserve(crate::memcap::Work::Frame, n * std::mem::size_of::<(Surface, GPix)>());
+        let sample = |k: usize, sm: &mut Sampler| {
+            let d = proj.dir((k % proj.w) as f64 + 0.5, (k / proj.w) as f64 + 0.5);
+            let surface = self.intersect(d, depth);
+            (surface, self.material(proj, k, surface, scale, sm))
+        };
+        let nodes: Vec<_> = (0..n).into_par_iter().map_init(|| self.gen.sampler(), |sm, i| sample(grid.index(i), sm)).collect();
+        let mut surfaces = vec![Surface::SKY; proj.w * proj.h];
+        let mut material = vec![GPix::default(); surfaces.len()];
+        surfaces.par_iter_mut().zip(material.par_iter_mut()).enumerate().for_each(|(k, (surface, hit))| {
+            let (idx, blend) = grid.corners(k);
+            let points = idx.map(|i| nodes[i].0);
+            let weights = blend.weights();
+            let covered: [f32; 4] = std::array::from_fn(|i| weights[i] * points[i].cover);
+            let cover = covered.iter().sum::<f32>();
+            if cover <= 0.001 { return; }
+            // Inverse range interpolates a slanting ground plane. Sky samples affect only coverage.
+            let weighted = |a: [f32; 4]| {
+                (covered[0] * a[0] + covered[1] * a[1] + covered[2] * a[2] + covered[3] * a[3]) / cover
+            };
+            let depth = 1.0 / weighted(points.map(|p| p.depth.max(1e-6).recip()));
+            *surface = Surface { depth, h: weighted(points.map(|p| p.h)), cover: cover.min(1.0) };
+            let hits = idx.map(|i| nodes[i].1);
+            let mut normal: [f32; 3] = std::array::from_fn(|c| weighted(hits.map(|a| a.n[c])));
+            let mag = (normal[0].powi(2) + normal[1].powi(2) + normal[2].powi(2)).sqrt().max(1e-6);
+            normal.iter_mut().for_each(|c| *c /= mag);
+            *hit = GPix {
+                depth, h: surface.h, n: normal,
+                surface_h: weighted(hits.map(|a| a.surface_h)), cell: weighted(hits.map(|a| a.cell)),
+                alb: std::array::from_fn(|c| weighted(hits.map(|a| a.alb[c]))),
+                shadow: weighted(hits.map(|a| a.shadow)), ti: weighted(hits.map(|a| a.ti)),
+                rough: weighted(hits.map(|a| a.rough)), rock: weighted(hits.map(|a| a.rock)),
+            };
+        });
+        (surfaces, material)
+    }
+}
+
+impl Surface {
+    const SKY: Self = Self { depth: -1.0, h: 0.0, cover: 0.0 };
+}
 
 /// The ground buffer: rows a fixed angle `da` apart in elevation, grouped into bands that each have columns of their own
 /// azimuths, so that near the zenith and the nadir the columns are no closer together on the sky than the rows. Each column
 /// holds only the rows that the picture needs at its azimuth.
 struct GGeo {
+    slopes: Vec<(f64, f64)>,
     e_hi: f64,
     /// The angle between two rows, and the most there is between two columns: the size of a sample on the sky.
     da: f64,
@@ -450,7 +694,7 @@ impl GGeo {
         // a pole on or just beyond the edge: every column reaches it
         let poles = (within(up, 8.0), within(down, 8.0));
         let cap = MAX_GBUF_PIXELS.max(GBUF_PER_PIXEL * p.w * p.h);
-        let mut da = 0.9 / p.f;
+        let mut da = 0.9 / p.f * crate::detail::Grid::spacing(p.w, p.h, p.detail.ground.scale) as f64;
         loop {
             let g = GGeo::layout(&pts, da, (a_min, a_max), (e_min, e_max), full, poles);
             if g.cells <= cap {
@@ -544,7 +788,9 @@ impl GGeo {
                 off += r1 - r0;
             }
         }
-        GGeo { e_hi, da, gh, bands: bands.into_iter().map(|(_, _, b)| b).collect(), band_of_row, cols, cells: off }
+        let slope = |e: f64| if e <= -FRAC_PI_2 { f64::NEG_INFINITY } else if e >= FRAC_PI_2 { f64::INFINITY } else { e.tan() };
+        let slopes = (0..=gh).map(|row| (slope(e_hi - (row as f64 - 0.5) * da), slope(e_hi - row as f64 * da))).collect();
+        GGeo { e_hi, da, gh, slopes, bands: bands.into_iter().map(|(_, _, b)| b).collect(), band_of_row, cols, cells: off }
     }
 
     /// The band of the row `y`.
@@ -585,24 +831,22 @@ impl GGeo {
         }
         (cells, w)
     }
-
-    /// Whether the sky is what a direction looks at in the ground grid `g` made for a camera that looks towards `yaw` (the
-    /// grid cell that holds it is not ground).
-    fn sees_sky(&self, g: &[GPix], yaw: f64, dir: V3) -> bool {
-        let az = wrap_pi(dir.x.atan2(dir.y) - yaw);
-        let el = dir.z.clamp(-1.0, 1.0).asin();
-        // above and below the grid the nearest row stands in (see `Frame::lookup`)
-        let y = (((self.e_hi - el) / self.da - 0.5).round() as i64).clamp(0, self.gh as i64 - 1) as usize;
-        let b = self.band(y);
-        let x = ((az - b.a_lo) / b.da - 0.5).round() as i64;
-        self.cell(b, x, y).is_none_or(|k| g[k].depth < 0.0)
-    }
 }
 
 /// How far a column is marched on from `d` metres out over cells of `cell` metres: never more than a cell, so that no
 /// crest of the distant ground falls between two samples.
 fn march_step(cell: f64, d: f64) -> f64 {
     (0.6 * cell).max(0.002 * d).min(cell)
+}
+
+// A ridge can be as narrow as one post of the bilinear height grid.
+fn next_post(x: f64, dx: f64, cell: f64) -> f64 {
+    if dx.abs() < 1e-12 {
+        return f64::INFINITY;
+    }
+    let u = (x / cell - 0.5) * dx.signum();
+    let ahead = (u + 1e-8).floor() + 1.0 - u;
+    ahead * cell / dx.abs()
 }
 
 struct March<'a> {
@@ -622,7 +866,7 @@ struct March<'a> {
 
 impl March<'_> {
     /// Marches the column at the azimuth `az` that holds the rows from `r0` on.
-    fn column(&self, az: f64, r0: usize, col: &mut [GPix], sm: &mut Sampler) {
+    fn column(&self, az: f64, r0: usize, col: &mut [f32]) {
         let g = self.geo;
         let (sa, ca) = az.sin_cos();
         let (cx, cy, eye) = (self.cam.x, self.cam.y, self.cam.z);
@@ -630,12 +874,16 @@ impl March<'_> {
         let mut r_top = r_hi;
         let mut d = 0.0f64;
         let mut prev: Option<(f64, f64, f64)> = None;
+        let mut slopes = g.slopes[r_top as usize];
         while d < self.max_range && r_top > r_lo {
             let (x, y) = (cx + sa * d, cy + ca * d);
-            let h = self.tv.height(x, y, d) as f64;
-            let el = (h - eye - sag(d)).atan2(d);
-            let r_new = (((g.e_hi - el) / g.da - 0.5).ceil() as i64).clamp(r_lo, r_hi);
-            if r_new < r_top {
+            let (height, cell) = self.tv.height_cell(x, y, d);
+            let h = height as f64;
+            let z = h - eye - sag(d);
+            if d == 0.0 || z >= slopes.0 * d {
+                let el = z.atan2(d);
+                let r_new = (((g.e_hi - el) / g.da - 0.5).ceil() as i64).clamp(r_lo, r_top);
+                let prev = prev.map(|(pd, pz, ph)| (pd, pz.atan2(pd), ph));
                 for r in r_new..r_top {
                     let elr = g.e_hi - (r as f64 + 0.5) * g.da;
                     let (dr, hr) = match prev {
@@ -646,19 +894,117 @@ impl March<'_> {
                         }
                         None => (d, h),
                     };
-                    col[(r - r_lo) as usize] = self.shade(sa, ca, dr, hr, g.da, sm);
+                    col[(r - r_lo) as usize] = (dr * dr + (hr - sag(dr) - eye).powi(2)).sqrt() as f32;
                 }
                 r_top = r_new;
+                slopes = g.slopes[r_top as usize];
             }
-            prev = Some((d, el, h));
-            let (k, _) = self.tv.pick(x, y, d);
-            d += march_step(self.tv.lv[k].cell, d);
+            prev = Some((d, z, h));
+            d += march_step(cell, d).min(next_post(x, sa, cell)).min(next_post(y, ca, cell));
             // nothing farther rises into the rows that are left: the highest ground there is, sunk as the planet curves
-            let el_top = g.e_hi - r_top as f64 * g.da;
-            if (self.ceiling - eye - sag(d)).atan2(d) < el_top {
+            if self.ceiling - eye - sag(d) < slopes.1 * d {
                 break;
             }
         }
+    }
+
+    fn intersect(&self, dir: V3, grid: &[f32]) -> Surface {
+        let az = wrap_pi(dir.x.atan2(dir.y) - self.cam.yaw);
+        let el = dir.z.clamp(-1.0, 1.0).asin();
+        let (cells, weights) = self.geo.corners(az, el);
+        let (mut near, mut far, mut depth, mut cover) = (f32::INFINITY, 0.0f32, 0.0, 0.0);
+        for (c, weight) in cells.into_iter().zip(weights) {
+            if let Some(t) = c.map(|k| grid[k]).filter(|t| *t >= 0.0) {
+                near = near.min(t);
+                far = far.max(t);
+                depth += t * weight;
+                cover += weight;
+            }
+        }
+        if !near.is_finite() {
+            return Surface::SKY;
+        }
+        let horizontal = (dir.x * dir.x + dir.y * dir.y).sqrt();
+        let eye = self.cam.z;
+        let gap = |t: f64| {
+            let d = t * horizontal;
+            let h = self.tv.height(self.cam.x + dir.x * t, self.cam.y + dir.y * t, d);
+            (eye + dir.z * t + sag(d) - h as f64, h)
+        };
+        let (near, far) = (near as f64, far as f64);
+        let cell = self.tv.lv[Terrain::level_for_distance(near * horizontal)].cell;
+        let pad = 2.0 * cell + near * self.geo.da * 2.0;
+        let start = (near - pad).max(0.0);
+        let end = (far + pad).min(self.max_range / horizontal.max(1e-12));
+        let eps = (cell * 0.0005).max(0.00001);
+        let hit = |t: f64, h| Surface { depth: t as f32, h, cover: cover.clamp(0.5, 1.0) };
+        if cover >= 0.999 && far - near < pad * 2.0 {
+            let mut t = (depth / cover) as f64;
+            let mut slope = dir.z + t * horizontal * horizontal / PLANET_R;
+            let (mut prev, mut old) = (t, 0.0);
+            for k in 0..6 {
+                let (err, h) = gap(t);
+                if err.abs() <= eps && t <= end {
+                    return hit(t, h);
+                }
+                if k > 0 {
+                    slope = (err - old) / (t - prev);
+                }
+                if slope.abs() < 1e-7 {
+                    break;
+                }
+                let next = t - err / slope;
+                if !(start..=end).contains(&next) {
+                    break;
+                }
+                (prev, old, t) = (t, err, next);
+            }
+        }
+        // Depth jumps and silhouettes need the first crossing on this ray.
+        let mut lo = start;
+        let mut above = gap(lo).0;
+        if above <= 0.0 {
+            lo = 0.0;
+            above = gap(lo).0;
+        }
+        let limit = self.max_range / horizontal.max(1e-12);
+        while lo < limit {
+            let d = lo * horizontal;
+            if lo >= end && dir.z + d * horizontal / PLANET_R >= 0.0 && eye + dir.z * lo + sag(d) > self.ceiling {
+                break;
+            }
+            let k = Terrain::level_for_distance(d);
+            let cell = self.tv.lv[k].cell;
+            let step = (cell / horizontal.max(1e-12)).min(limit - lo)
+                .min(next_post(self.cam.x + dir.x * lo, dir.x, cell))
+                .min(next_post(self.cam.y + dir.y * lo, dir.y, cell));
+            let mut hi = lo + step;
+            if hi <= lo {
+                break;
+            }
+            let (mut below, mut h) = gap(hi);
+            if below <= 0.0 {
+                for _ in 0..12 {
+                    if below.abs() < eps {
+                        break;
+                    }
+                    let f = (above / (above - below)).clamp(0.1, 0.9);
+                    let mid = lo + f * (hi - lo);
+                    let (err, z) = gap(mid);
+                    if err.abs() <= eps {
+                        return hit(mid, z);
+                    }
+                    if err > 0.0 {
+                        (lo, above) = (mid, err);
+                    } else {
+                        (hi, below, h) = (mid, err, z);
+                    }
+                }
+                return hit(hi, h);
+            }
+            (lo, above) = (hi, below);
+        }
+        Surface::SKY
     }
 
     /// Surface attributes at ground distance `d` along an azimuth.
@@ -713,14 +1059,18 @@ impl March<'_> {
         let inv = 1.0 / (gx * gx + gy * gy + 1.0).sqrt();
         let n = [(-gx * inv) as f32, (-gy * inv) as f32, inv as f32];
         let shadow = if self.sun_up { self.shadow(gx0, gy0, s.h as f64 + 0.01, n, cell) } else { 0.0 };
-        GPix { depth: depth as f32, n, shadow, alb, ti: s.ti, rough: s.rough, rock: s.rock, h: h_seg as f32 }
+        GPix { surface_h: s.h, cell: cell as f32, depth: depth as f32, n, shadow, alb, ti: s.ti, rough: s.rough, rock: s.rock, h: h_seg as f32 }
+    }
+
+    fn faces_sun(&self, n: [f32; 3]) -> bool {
+        n[0] as f64 * self.sun_h.0 + n[1] as f64 * self.sun_h.1 + n[2] as f64 * self.sun_tan >= 0.0
     }
 
     /// Soft shadow of the terrain towards the Sun: 1 lit, 0 in shadow.
     fn shadow(&self, x: f64, y: f64, z: f64, n: [f32; 3], cell: f64) -> f32 {
         let (hx, hy) = self.sun_h;
         // a surface turned away from the Sun is dark whatever lies beyond
-        if n[0] as f64 * hx + n[1] as f64 * hy + n[2] as f64 * self.sun_tan < 0.0 {
+        if !self.faces_sun(n) {
             return 0.0;
         }
         let mut t = (0.7 * cell).max(0.05);
@@ -732,8 +1082,9 @@ impl March<'_> {
             if zr > self.ceiling {
                 break;
             }
-            let dcam = (qx - cx).hypot(qy - cy);
-            let hh = self.tv.height(qx, qy, dcam) as f64;
+            let dcam = ((qx - cx).powi(2) + (qy - cy).powi(2)).sqrt();
+            let (height, step) = self.tv.height_cell(qx, qy, dcam);
+            let hh = height as f64;
             let o = (0.5 + (hh - zr) / (2.0 * SUN_PENUMBRA * t + 0.02)).clamp(0.0, 1.0) as f32;
             if o > occl {
                 occl = o;
@@ -741,8 +1092,7 @@ impl March<'_> {
                     break;
                 }
             }
-            let (k, _) = self.tv.pick(qx, qy, dcam);
-            t += (0.5 * self.tv.lv[k].cell).max(0.28 * t);
+            t += (0.5 * step).max(0.28 * t);
             if t > 4000.0 {
                 break;
             }
@@ -796,8 +1146,6 @@ struct Frame<'a> {
     scene: &'a Scene<'a>,
     cam: &'a Camera,
     set: &'a Settings,
-    geo: &'a GGeo,
-    g: &'a [GPix],
     bodies: &'a [Rgb],
     /// The thermal camera's picture of the discs of the bodies: temperature, and what the day and the night side show, in K;
     /// empty when there is none (a pixel with 0 K is no body).
@@ -929,7 +1277,7 @@ pub(crate) fn analysis_sky(dir: V3) -> [f32; 3] {
 /// The elevations between which the colours of the 3D elevation view are spread: from the 2nd to the 98th percentile of the
 /// ground in the buffer, so that one far peak does not use up the colours the ground around the rover needs (what lies
 /// beyond them has the colour of the end), and 2 m at least.
-fn elevation_range(g: &[GPix]) -> (f32, f32) {
+fn elevation_range(g: &[Surface]) -> (f32, f32) {
     let mut v: Vec<f32> = g.iter().step_by(5).filter(|p| p.depth >= 0.0).map(|p| p.h).collect();
     if v.len() < 2 {
         return (0.0, 2.0);
@@ -955,9 +1303,13 @@ fn space_kelvin(sky: &SkyModel, view: Option<&crate::skymaps::View>, dir: V3) ->
 /// The temperatures between which the display of the thermal camera is spread for such a sky, as an orbiter's is for open
 /// space: from the 2nd to the 98th percentile of the sky at every fourth pixel across and down that looks at it (`seen`),
 /// and half a kelvin either side of their middle at least; None when none of them does.
-fn space_range(sky: &SkyModel, view: Option<&crate::skymaps::View>, proj: &Projector, seen: impl Fn(V3) -> bool + Sync) -> Option<(f32, f32)> {
+fn space_range(sky: &SkyModel, view: Option<&crate::skymaps::View>, proj: &Projector, seen: impl Fn(V3, f64, f64) -> bool + Sync) -> Option<(f32, f32)> {
     let (nx, ny) = (proj.w.div_ceil(4), proj.h.div_ceil(4));
-    let mut v: Vec<f32> = (0..nx * ny).into_par_iter().map(|k| proj.dir((4 * (k % nx)) as f64 + 0.5, (4 * (k / nx)) as f64 + 0.5)).filter(|&d| seen(d)).map(|d| space_kelvin(sky, view, d)).collect();
+    let mut v: Vec<f32> = (0..nx * ny).into_par_iter().filter_map(|k| {
+        let (x, y) = ((4 * (k % nx)) as f64 + 0.5, (4 * (k / nx)) as f64 + 0.5);
+        let d = proj.dir(x, y);
+        seen(d, x, y).then(|| space_kelvin(sky, view, d))
+    }).collect();
     if v.is_empty() {
         return None;
     }
@@ -973,69 +1325,6 @@ fn space_range(sky: &SkyModel, view: Option<&crate::skymaps::View>, proj: &Proje
 }
 
 impl Frame<'_> {
-    /// Nearest-cell attributes blended by the bilinear weights; coverage tells how much of the pixel is ground.
-    fn lookup(&self, dir: V3) -> (Option<Hit>, f32) {
-        let az = wrap_pi(dir.x.atan2(dir.y) - self.cam.yaw);
-        let el = dir.z.clamp(-1.0, 1.0).asin();
-        let (cells, w) = self.geo.corners(az, el);
-        let mut px = [None; 4];
-        let mut best = (0.0f32, usize::MAX);
-        let mut cover = 0.0f32;
-        for (i, cell) in cells.iter().enumerate() {
-            if let Some(k) = *cell {
-                let p = &self.g[k];
-                if p.depth >= 0.0 {
-                    px[i] = Some(p);
-                    cover += w[i];
-                    if w[i] > best.0 {
-                        best = (w[i], i);
-                    }
-                }
-            }
-        }
-        if best.1 == usize::MAX || cover < 0.01 {
-            return (None, 0.0);
-        }
-        let reference = px[best.1].unwrap().depth;
-        let mut acc = Hit { depth: 0.0, n: [0.0; 3], shadow: 0.0, alb: [0.0; 3], ti: 0.0, rough: 0.0, rock: 0.0, h: 0.0 };
-        let mut wsum = 0.0f32;
-        for i in 0..4 {
-            let Some(p) = px[i] else { continue };
-            if (p.depth - reference).abs() > 0.12 * reference + 0.4 {
-                continue;
-            }
-            let wi = w[i];
-            wsum += wi;
-            acc.depth += p.depth * wi;
-            for (n, pn) in acc.n.iter_mut().zip(p.n) {
-                *n += pn * wi;
-            }
-            for (a, pa) in acc.alb.iter_mut().zip(p.alb) {
-                *a += pa * wi;
-            }
-            acc.shadow += p.shadow * wi;
-            acc.ti += p.ti * wi;
-            acc.rough += p.rough * wi;
-            acc.rock += p.rock * wi;
-            acc.h += p.h * wi;
-        }
-        let k = 1.0 / wsum.max(1e-6);
-        acc.depth *= k;
-        acc.shadow *= k;
-        acc.ti *= k;
-        acc.rough *= k;
-        acc.rock *= k;
-        acc.h *= k;
-        for v in acc.n.iter_mut().chain(acc.alb.iter_mut()) {
-            *v *= k;
-        }
-        let nl = (acc.n[0] * acc.n[0] + acc.n[1] * acc.n[1] + acc.n[2] * acc.n[2]).sqrt().max(1e-6);
-        for v in &mut acc.n {
-            *v /= nl;
-        }
-        (Some(acc), cover.min(1.0))
-    }
-
     fn light_albedo(&self, a: [f32; 3]) -> [f32; 3] {
         match self.set.mode {
             CamMode::Nir => {
@@ -1065,6 +1354,7 @@ impl Frame<'_> {
         }
         // aerial perspective: the air in between glows with sky light
         let tr = (-self.beta * h.depth as f64).exp() as f32;
+        if tr == 1.0 { return l; }
         let air = self.sky_atm(V3::new(dir.x, dir.y, dir.z.max(0.0)));
         for c in 0..3 {
             l[c] = l[c] * tr + air[c] * (1.0 - tr) * 0.85;
@@ -1453,8 +1743,13 @@ fn haze_beta(env: &Env, mode: CamMode) -> f64 {
 
 /// Renders one frame.
 pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
+    render_detail(scene, cam, set, crate::detail::Detail::default())
+}
+
+pub(crate) fn render_detail(scene: &Scene, cam: &Camera, set: &Settings, detail: crate::detail::Detail) -> Image {
     let (w, h) = (set.w, set.h);
-    let proj = Projector::new(cam.yaw, cam.pitch, cam.fov, w, h);
+    let mut proj = Projector::new(cam.yaw, cam.pitch, cam.fov, w, h);
+    proj.detail = detail;
     let geo = GGeo::new(&proj, cam.yaw);
     let sky = scene.sky;
 
@@ -1477,24 +1772,17 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
         max_range: set.max_range,
         geo: &geo,
     };
-    let mut g = vec![SKY_PIX; geo.cells];
-    let mut columns = Vec::with_capacity(geo.cols.len());
-    let mut rest = &mut g[..];
-    for b in &geo.bands {
-        for (j, c) in geo.cols[b.col0..b.col0 + b.gw].iter().enumerate() {
-            let (col, tail) = std::mem::take(&mut rest).split_at_mut(c.r1 - c.r0);
-            rest = tail;
-            if !col.is_empty() {
-                columns.push((cam.yaw + b.a_lo + (j as f64 + 0.5) * b.da, c.r0, col));
-            }
-        }
-    }
-    columns.into_par_iter().for_each_init(|| scene.terrain.gen.sampler(), |sm, (az, r0, col)| march.column(az, r0, col, sm));
-    let elev = if set.mode == CamMode::Elevation3d { elevation_range(&g) } else { (0.0, 1.0) };
-    let ground_seen = g.iter().step_by(5).filter(|p| p.depth >= 0.0).nth(1).is_some();
+    let channels = if set.mode == CamMode::Multispectrum { 3 } else { 1 };
+    let _frame = crate::memcap::reserve(crate::memcap::Work::Frame, w * h * (24 + 12 * channels));
+    let key = GroundKey { camera: *cam, size: (w, h), range: set.max_range, analysis, scale: detail.ground.scale };
+    let pass = march.pass(scene.terrain, &proj, key);
+    let g = &pass.surfaces;
+    let elev = if set.mode == CamMode::Elevation3d { elevation_range(g) } else { (0.0, 1.0) };
+    let ground_seen = g.iter().any(|p| p.depth >= 0.0);
+    let sky_seen = g.iter().any(|p| p.cover < 0.995);
 
     // the bodies that the camera magnifies into discs with a face (see `globe.rs`); the others stay points of light
-    let lib = scene.bodies;
+    let lib = scene.bodies.filter(|_| sky_seen);
     let resolved = lib.map(|l| sky.resolved(&proj, l)).unwrap_or_default();
 
     // objects in view
@@ -1520,7 +1808,8 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
     // thermal camera, and one that fills the picture does wherever its centre is
     let sees = |dir: V3, x: f64, y: f64| {
         let (i, j) = (x.floor() as i64, y.floor() as i64);
-        geo.sees_sky(&g, cam.yaw, dir) && !vis.iter().any(|v| cast_visible(scene.objects, v, dir, i, j).is_some())
+        let at = j.clamp(0, h as i64 - 1) as usize * w + i.clamp(0, w as i64 - 1) as usize;
+        g[at].depth < 0.0 && !vis.iter().any(|v| cast_visible(scene.objects, v, dir, i, j).is_some())
     };
     let subject = lib.and_then(|l| globe::subject(&resolved, &proj, l, &sees));
     // spot metering: the exposure follows that body, which is a thousand times brighter than the night around it and has to
@@ -1535,17 +1824,12 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
     let ground_k = if set.two_exposures && set.mode.is_light() { ground_gain / set.gain.max(1e-30) } else { 1.0 };
 
     // stars, planets, moons and the Sun
-    let mut bodies = vec![[0.0f32; 3]; if set.mode.is_light() { w * h } else { 0 }];
+    let mut bodies = vec![[0.0f32; 3]; if sky_seen { w * h } else { 0 }];
     // (a sky without air is as dark as the night: `SkyModel::without_air`)
     let night = sky.sun_el < (-3.0f32).to_radians() || sky.clear;
-    if set.mode.is_light() {
+    if sky_seen && set.mode.is_light() {
         let cap = if set.mode == CamMode::LowLight { 9.0 } else { 7.8 };
         sky.draw_bodies_with(&mut bodies, &proj, if night || sky.lux_total < 400.0 { scene.stars } else { None }, set.gain, cap, &resolved);
-    } else {
-        bodies.clear();
-    }
-    if bodies.is_empty() {
-        bodies = vec![[0.0f32; 3]; w * h];
     }
     // the multispectrum picture is three pictures of one scene in one: the near infrared is its red, the visible light its
     // green and the ultraviolet its blue
@@ -1555,7 +1839,8 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
     // that sky is for a view without air)
     let thermal = matches!(set.mode, CamMode::Thermal | CamMode::ThermalTriple);
     let sky_bands: Vec<crate::skymaps::SkyBand> = sets.iter().filter(|s| (night && scene.stars.is_some() && s.mode.is_light()) || s.mode == CamMode::Radar || (sky.clear && thermal)).filter_map(|s| crate::skymaps::band_of_mode(s.mode)).collect();
-    let views = sky.sky_views(scene.milky, scene.stars, &proj, &sky_bands);
+    let bands = if sky_seen { &sky_bands[..] } else { &[] };
+    let views = sky.sky_views_where(scene.milky, scene.stars, &proj, bands, |x, y| g[y * w + x].cover < 0.995);
     // the discs, painted in the maps of each band that the picture is made in
     let mut by_band: Vec<(Band, Vec<Rgb>)> = Vec::new();
     if let (Some(l), true) = (lib, set.mode.is_light() && !resolved.is_empty()) {
@@ -1571,12 +1856,22 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
     // (the sky of a view without air: a picture of nothing else has no ground to set the display, that sky does; beside
     // the ground it has a display of its own with two exposures, as an orbiter's has, `Frame::sky_kelvin`)
     let mut sky_range = None;
-    if sky.clear && thermal && (!ground_seen || set.two_exposures) {
-        let space = space_range(sky, views.iter().find(|(b, _)| *b == crate::skymaps::SkyBand::Thermal).map(|(_, v)| v), &proj, |d| geo.sees_sky(&g, cam.yaw, d));
-        if ground_seen {
-            sky_range = space;
-        } else {
-            t_range = space.unwrap_or(t_range);
+    if sky_seen && sky.clear && thermal && (!ground_seen || set.two_exposures) {
+        let foreground = ground_seen || vis.iter().any(|v| {
+            (v.y0.max(0)..=v.y1.min(h as i64 - 1)).any(|y| {
+                (v.x0.max(0)..=v.x1.min(w as i64 - 1)).any(|x| {
+                    let d = proj.dir(x as f64 + 0.5, y as f64 + 0.5);
+                    cast_visible(scene.objects, v, d, x, y).is_some()
+                })
+            })
+        });
+        if !foreground || set.two_exposures {
+            let space = space_range(sky, views.iter().find(|(b, _)| *b == crate::skymaps::SkyBand::Thermal).map(|(_, v)| v), &proj, sees);
+            if foreground {
+                sky_range = space;
+            } else {
+                t_range = space.unwrap_or(t_range);
+            }
         }
     }
     if let (Some(l), true) = (lib, matches!(set.mode, CamMode::Thermal | CamMode::ThermalTriple) && !resolved.is_empty()) {
@@ -1603,8 +1898,6 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
             scene,
             cam,
             set: s,
-            geo: &geo,
-            g: &g,
             bodies: by_band.iter().find(|(b, _)| *b == band_of(s.mode)).map_or(&bodies[..], |(_, v)| &v[..]),
             tbodies: &tbodies,
             abodies: &abodies,
@@ -1619,27 +1912,44 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
         })
         .collect();
 
+    let mut objects = vec![(w, 0usize); h];
+    for v in &vis {
+        for j in v.y0.max(0)..=v.y1.min(h as i64 - 1) {
+            let span = &mut objects[j as usize];
+            span.0 = span.0.min(v.x0.max(0) as usize);
+            span.1 = span.1.max((v.x1 + 1).max(0) as usize);
+        }
+    }
+    let reusable = ground_seen && detail.ground.scale == 1.0 && (set.mode != CamMode::Radar || set.speckle == 0.0);
+    let exposure = Exposure {
+        mode: set.mode, light: sky.ground_light(), gain: set.gain, ground_k, ice: scene.env.ice_cover,
+        haze: std::array::from_fn(|i| frames.get(i).map_or(0.0, |f| f.beta)),
+        thermal: thermal.then_some((*scene.thermal, t_range, scene.env.pressure_pa)),
+    };
+    let saved = if reusable {
+        pass.colours.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|s| s.get()).find(|s| s.exposure == exposure)
+    } else { None };
     let mut rgb = vec![0u8; w * h * 3];
     let mut depth = vec![f32::INFINITY; w * h];
-    rgb.par_chunks_mut(w * 3).zip(depth.par_chunks_mut(w)).enumerate().for_each_init(|| scene.terrain.gen.sampler(), |sm, (j, (row, drow))| {
+    rgb.par_chunks_mut(w * 3).zip(depth.par_chunks_mut(w)).enumerate().for_each(|(j, (row, drow))| {
+        let mut span = objects[j];
+        if let Some(old) = &saved {
+            row.copy_from_slice(&old.rgb[j * w * 3..(j + 1) * w * 3]);
+            span.0 = span.0.min(old.objects[j].0);
+            span.1 = span.1.max(old.objects[j].1);
+        }
+        let check_sun = saved.is_none() && ground_seen && march.sun_up && march.sun() != pass.sun;
+        let mut open = false;
         for i in 0..w {
+            if check_sun && i % SUN_GROUP == 0 { open = march.open_sun(&proj, &pass, j, i); }
+            if saved.is_some() && g[j * w + i].cover >= 0.995 && !(span.0..span.1).contains(&i) {
+                drow[i] = g[j * w + i].depth;
+                continue;
+            }
             let (x, y) = (i as f64 + 0.5, j as f64 + 0.5);
             let dir = proj.dir(x, y);
-            let (mut hit, cover) = frames[0].lookup(dir);
-            // Keep visibility from the bounded buffer, resample material at the pixel when the lens resolves more.
-            if let Some(h) = &mut hit {
-                let angle = proj.footprint(x, y);
-                if angle < geo.da {
-                    let horizontal = dir.x.hypot(dir.y).max(1e-12);
-                    let (sa, ca) = (dir.x / horizontal, dir.y / horizontal);
-                    let d = if dir.z.abs() > 0.01 {
-                        ((h.h as f64 - sag(horizontal * h.depth as f64) - cam.z) / dir.z).clamp(0.88 * h.depth as f64, 1.12 * h.depth as f64) * horizontal
-                    } else {
-                        horizontal * h.depth as f64
-                    };
-                    *h = march.shade(sa, ca, d, h.h as f64, angle, sm);
-                }
-            }
+            let cover = g[j * w + i].cover;
+            let hit = march.light(&pass, j * w + i, dir, open);
             let sample = |f: &Frame| f.pixel(i, j, dir, (hit, cover));
             let (c, d) = match frames.as_slice() {
                 [nir, visible, uv] => {
@@ -1656,6 +1966,14 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
             }
         }
     });
+    if reusable && saved.is_none() {
+        let bytes = rgb.len() + std::mem::size_of_val(objects.as_slice());
+        let colours = Arc::new(GroundColours { exposure, objects, rgb: rgb.clone() });
+        let saved = crate::memcap::Cached::new(&colours, bytes);
+        let mut recent = pass.colours.lock().unwrap_or_else(|e| e.into_inner());
+        recent.insert(0, saved);
+        recent.truncate(3);
+    }
     draw_crafts(&mut rgb, &craft_occluders(&depth, &proj, &resolved, &scene.crafts), &proj, &scene.crafts);
     let elevation = set.mode == CamMode::Elevation3d;
     let body_ranges = match lib {
@@ -1832,7 +2150,7 @@ pub(crate) mod tests {
         let mut levels: Vec<usize> = distances.iter().flat_map(|&d| [Terrain::level_for_distance(d), (Terrain::level_for_distance(d) + 1).min(LEVELS - 1)]).collect();
         levels.sort();
         levels.dedup();
-        let cells: Vec<(usize, Vec<Cell>)> = levels
+        let cells: Vec<(usize, crate::terrain::Cells)> = levels
             .into_par_iter()
             .map(|level| {
                 let lv = &terrain.levels[level];
@@ -2299,6 +2617,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn hidden_space_does_not_set_the_temperature_range_of_a_mast_head() {
+        let mut world = Lookout::new(|_, _| 0.0);
+        world.thermal.t_lo = 200.0;
+        world.thermal.t_hi = 330.0;
+        let catalogue = crate::objects::Catalog::builtin();
+        let rover = &catalogue.items[catalogue.find("curiosity").unwrap()];
+        let objects = [ObjInst { parts: &rover.parts, x: 0.0, y: 10.0, z: 0.0, heading: rover.heading * DEG, dust: 0.0, warm: true }];
+        let shoot = |sky: &SkyModel, mode, fov: f64, two_exposures| {
+            let scene = Scene {
+                terrain: &world.terrain, sky, stars: None, milky: None, objects: &objects, env: &world.env,
+                thermal: &world.thermal, cloud_shift: (0.0, 0.0), crafts: vec![], bodies: None,
+            };
+            let cam = Camera { x: 0.0, y: 0.0, z: crate::game::EYE_M, yaw: 5.8546926 * DEG, pitch: 1.6001568 * DEG, fov: fov * DEG };
+            render(&scene, &cam, &Settings { w: 320, h: 168, mode, gain: 1.0, frame: 1, speckle: 0.0, max_range: 80_000.0, two_exposures })
+        };
+        for mode in [CamMode::Thermal, CamMode::ThermalTriple] {
+            for two in [false, true] {
+                for fov in [0.2, 4.0] {
+                    let air = shoot(&world.sky, mode, fov, two);
+                    let clear = shoot(&world.sky.without_air(), mode, fov, two);
+                    assert_eq!(air.depth, clear.depth);
+                    let mut count = 0;
+                    for (n, &depth) in air.depth.iter().enumerate() {
+                        if (8.0..12.0).contains(&depth) {
+                            count += 1;
+                            assert_eq!(&air.rgb[n * 3..n * 3 + 3], &clear.rgb[n * 3..n * 3 + 3], "{mode:?} X={two} FOV={fov}");
+                        }
+                    }
+                    assert!(count > 0);
+                    assert_eq!(count == air.w * air.h, fov == 0.2);
+                    assert_eq!(air.depth.iter().any(|d| d.is_infinite()), fov > 0.2);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_body_that_an_object_hides_does_not_change_a_pixel_of_the_picture_or_its_thermal_range() {
         // the review's case: a warm box 4 m wide, standing 10 m from the camera, 12 m tall, hides the Sun 30 degrees up in the
         // east from a camera of 2 degrees pointed at it
@@ -2403,6 +2758,137 @@ pub(crate) mod tests {
         assert!(n[0] > 200 && n[1] > 200, "{n:?} pixels see the middle of a stripe");
         let (bright, dark) = (sum[0] / n[0] as f64, sum[1] / n[1] as f64);
         (bright - dark) / (bright + dark)
+    }
+
+    #[test]
+    fn fast_views_keep_native_pixels_and_stopping_recovers_every_fine_detail() {
+        let mut world = Lookout::new(|x, y| (0.25 * (x * 0.4).sin() + 0.11 * (y * 0.2).cos()) as f32);
+        striped(&mut world, 0.75, true);
+        let sky = world.sky.without_air();
+        let scene = Scene { terrain: &world.terrain, sky: &sky, stars: None, milky: None, objects: &[], env: &world.env,
+            thermal: &world.thermal, cloud_shift: (0.0, 0.0), crafts: vec![], bodies: None };
+        let cam = Camera { x: 0.0, y: 0.0, z: 152.0, yaw: 0.0, pitch: -85.0 * DEG, fov: 30.0 * DEG };
+        let set = Settings { w: 480, h: 252, mode: CamMode::Visible, gain: auto_gain(&sky, CamMode::Visible), frame: 1, speckle: 0.0, max_range: 80_000.0, two_exposures: true };
+        let still = render(&scene, &cam, &set);
+        let sample = world.terrain.camera_cache.recent.lock().unwrap()[0].get().unwrap();
+        let mut motion = crate::detail::Detail::default();
+        for scale in [2.0, 8.0, 64.0, 4.0] {
+            motion.ground.scale = scale;
+            let moving = render_detail(&scene, &cam, &set, motion);
+            assert_eq!((moving.w, moving.h), (set.w, set.h));
+            assert!(moving.depth.iter().all(|d| d.is_finite() && *d > 100.0));
+            assert!(moving.rgb != still.rgb);
+            assert!(moving.rgb.chunks_exact(3).any(|p| p[0] > 1));
+        }
+        let back = render(&scene, &cam, &set);
+        assert!(still.rgb == back.rgb && still.depth == back.depth);
+        assert!(Arc::ptr_eq(&sample, &world.terrain.camera_cache.recent.lock().unwrap()[0].get().unwrap()));
+    }
+
+    #[test]
+    fn a_mast_tracking_the_moving_sun_keeps_the_same_shadows_as_a_fresh_ground_pass() {
+        let mut world = Lookout::new(|x, y| (2.0 * (x * 0.02).sin() + 3.0 * (y * 0.03).cos()
+            + if (8_600.0..8_775.0).contains(&y) { 38.0 } else { 0.0 }) as f32);
+        for (pitch, fov) in [(-0.68, 0.2), (-1.0, 0.7), (-57.0, 0.02), (-90.0, 0.00028)] {
+            let photo = |world: &Lookout| shot(world, CamMode::Visible, 152.0, pitch, fov, (157, 83)).0;
+            let first = photo(&world);
+            assert!(first.depth.iter().any(|d| d.is_finite()));
+            for elevation in [68.0, 5.0, 0.15, -3.0, 42.0] {
+                world.sky = crate::sky::tests::model(elevation, 0.2).without_air();
+                let warm = photo(&world);
+                world.terrain.camera_cache.recent.lock().unwrap().clear();
+                let cold = photo(&world);
+                assert!(warm.depth == cold.depth && warm.rgb == cold.rgb, "{pitch} {fov} {elevation}");
+            }
+        }
+    }
+
+    #[test]
+    fn warm_ground_is_exact_after_changes_of_light_and_never_replaces_new_cells() {
+        let mut world = Lookout::new(|x, y| ((0.4 * x).sin() + (0.25 * y).cos()) as f32);
+        let take = |world: &Lookout, mode, fov| shot(world, mode, 12.0, -70.0, fov, (160, 84)).0;
+        let first = take(&world, CamMode::Visible, 110.0);
+        let cached = world.terrain.camera_cache.recent.lock().unwrap()[0].get().unwrap();
+        let same = take(&world, CamMode::Visible, 110.0);
+        assert!(first.rgb == same.rgb && first.depth == same.depth);
+        let _ = take(&world, CamMode::Nir, 110.0);
+        assert!(Arc::ptr_eq(&cached, &world.terrain.camera_cache.recent.lock().unwrap()[0].get().unwrap()));
+        world.sky = crate::sky::tests::model(5.5, 0.1);
+        let lit = take(&world, CamMode::Visible, 110.0);
+        assert!(first.rgb != lit.rgb && first.depth == lit.depth);
+        let narrow = take(&world, CamMode::Visible, 5.0);
+        assert!(lit.depth != narrow.depth);
+        assert!(take(&world, CamMode::Visible, 110.0).rgb == lit.rgb);
+        world.terrain.camera_cache.recent.lock().unwrap().clear();
+        let clean = take(&world, CamMode::Visible, 110.0);
+        assert!(lit.rgb == clean.rgb && lit.depth == clean.depth);
+        let before = world.terrain.snapshot();
+        striped(&mut world, 0.75, true);
+        let changed = take(&world, CamMode::Visible, 110.0);
+        assert!(changed.rgb != clean.rgb);
+        assert!(cached.stamp.matches(&before) && !cached.stamp.matches(&world.terrain));
+    }
+
+    #[test]
+    fn wide_edge_depth_follows_the_first_intersection_with_resolved_relief() {
+        for ridge in [false, true] {
+            let mut world = Lookout::new(|x, _| {
+                if ridge {
+                    (2.1 * (1.0 - (x.abs() - 13.0).abs() / 0.25).max(0.0)) as f32
+                } else {
+                    (0.06 * (TAU * x / 0.5).sin()) as f32
+                }
+            });
+            world.sky = world.sky.without_air();
+            let tv = TView { lv: &world.terrain.levels };
+            for (w, h) in [(640, 336), (2048, 1075)] {
+                let eye = 12.0;
+                let (img, proj) = shot(&world, CamMode::Elevation3d, eye, -90.0, 110.0, (w, h));
+                let (mut n, mut error, mut worst, mut occluded, mut wrong) = (0, 0.0, 0.0f64, 0, 0);
+                for j in (0..h).step_by(if ridge { 7 } else { 1 }) {
+                    for i in 0..w {
+                        let d = proj.dir(i as f64 + 0.5, j as f64 + 0.5);
+                        let (x, y) = (eye / -d.z * d.x, eye / -d.z * d.y);
+                        if !(14.5..16.5).contains(&x.abs()) || y.abs() >= 3.0 {
+                            continue;
+                        }
+                        let r = d.x.hypot(d.y);
+                        let gap = |t: f64| eye + t * d.z + sag(t * r) - tv.height(t * d.x, t * d.y, t * r) as f64;
+                        let mut lo = (eye - if ridge { 2.2 } else { 0.1 }) / -d.z;
+                        let mut hi = (eye + 0.1) / -d.z;
+                        if ridge {
+                            while gap(lo + 0.005) > 0.0 && lo < hi {
+                                lo += 0.005;
+                            }
+                            hi = lo + 0.005;
+                        }
+                        assert!(gap(lo) > 0.0 && gap(hi) <= 0.0);
+                        for _ in 0..26 {
+                            let t = (lo + hi) * 0.5;
+                            if gap(t) > 0.0 { lo = t } else { hi = t }
+                        }
+                        let actual = img.depth[j * w + i] as f64;
+                        let delta = (actual - hi).abs();
+                        if d.x.abs() * hi < 14.0 {
+                            occluded += 1;
+                        }
+                        wrong += ((d.x.abs() * hi < 14.0) != (d.x.abs() * actual < 14.0)) as usize;
+                        n += 1;
+                        error += delta * delta;
+                        worst = worst.max(delta);
+                    }
+                }
+                let rms = (error / n as f64).sqrt();
+                eprintln!("wide relief {w} ridge={ridge}: {n} pixels, {occluded} hidden, {wrong} wrong, RMS {rms:.7} m, worst {worst:.7} m");
+                assert!(n > 400);
+                if ridge {
+                    assert!(occluded > 0 && occluded < n);
+                    assert!(wrong * 100 < n);
+                } else {
+                    assert!(rms < 0.005 && worst < 0.03);
+                }
+            }
+        }
     }
 
     #[test]
@@ -2716,6 +3202,9 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(200));
             assert!(maps.settled() && server.hits().is_empty(), "{mode:?}: with the air a map of the thermal sky is asked for: {:?}", server.hits());
             world.sky = air.without_air();
+            sky_shot(&world, &milky, mode, (-60.0, 1.0), true);
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(maps.settled() && server.hits().is_empty(), "{mode:?} asked for sky completely behind the ground");
             let start = Instant::now();
             while !server.hits().iter().any(|p| p.starts_with("/wise_w3/Norder5/")) {
                 assert!(start.elapsed() < Duration::from_secs(20), "{mode:?}: without the air the map of order 5 is not asked for: {:?}", server.hits());

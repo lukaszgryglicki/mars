@@ -1,10 +1,8 @@
-//! The memory cap: the most memory the data conversions and the caches of the game may use (`--memory-cap GB` on any
-//! command, or $MARS_MEMORY_CAP), 32 GB by default. The conversions keep within it (a raster too big to work on in it is
-//! cut into 2x2 parts until each part fits, and no more parts are made at once than fit), so a computer with less memory
-//! makes the same data in more, smaller parts (the game reads either); the caches of the game keep more or less decoded
-//! data in step with it. At the default every size is what it always was; the data of this folder were made with it.
+mod pool;
+pub use pool::{stats, Stats};
+pub(crate) use pool::{reserve, Cached, Hold, Work};
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// A gigabyte of the cap (binary, like the 32 GB budget of the conversions always was).
 pub const GB: u64 = 1 << 30;
@@ -14,6 +12,26 @@ pub const DEFAULT_GB: u64 = 32;
 pub const MIN_GB: u64 = 1;
 
 static CAP: AtomicU64 = AtomicU64::new(DEFAULT_GB * GB);
+
+static BACKGROUND: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+fn play_workers(cores: usize) -> usize {
+    cores.saturating_sub((cores / 4).max(1)).max(1)
+}
+
+pub(crate) fn start_play() {
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let requested = std::env::var("RAYON_NUM_THREADS").ok().and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0);
+    if requested.is_none() {
+        let _ = rayon::ThreadPoolBuilder::new().num_threads(play_workers(cores)).build_global();
+    }
+    let render = rayon::current_num_threads().min(cores);
+    BACKGROUND.store((render / 3).clamp(1, 4), Ordering::Relaxed);
+}
+
+pub(crate) fn background() -> usize {
+    BACKGROUND.load(Ordering::Relaxed)
+}
 
 /// The cap, bytes.
 pub fn bytes() -> u64 {
@@ -107,4 +125,13 @@ mod tests {
         assert_eq!(args, ["play", "--new"]);
         assert_eq!(bytes(), 32 << 30);
     }
+    #[test]
+    fn play_leaves_room_for_the_display_and_decoders() {
+        for cores in 2..=128 {
+            let workers = play_workers(cores);
+            assert!(workers >= 1 && workers < cores && workers >= cores / 2);
+        }
+        assert_eq!(play_workers(1), 1);
+    }
+
 }

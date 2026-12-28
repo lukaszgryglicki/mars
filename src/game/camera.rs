@@ -1,0 +1,458 @@
+//! The display thread owns the live game. A single worker draws an immutable snapshot at a time.
+use super::*;
+use crate::fx::Signal;
+use crate::gfx::Canvas;
+use crate::memcap::{reserve, Hold, Work};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::time::Instant;
+
+type Finish = Box<dyn FnOnce(&mut Game) + Send>;
+type Job<T> = Box<dyn FnOnce() -> T + Send>;
+pub(super) type Draw = Job<Frame>;
+
+pub(super) struct Frame {
+    image: Image,
+    sky: SkyShot,
+    interest: Finish,
+    memory: Hold,
+    screen: Option<(Display, Canvas)>,
+}
+
+impl Frame {
+    pub(super) fn new(image: Image, sky: SkyShot, interest: impl FnOnce(&mut Game) + Send + 'static) -> Self {
+        let memory = reserve(Work::Frame, image.rgb.capacity() + image.depth.capacity() * 4);
+        Self { image, sky, interest: Box::new(interest), memory, screen: None }
+    }
+}
+
+struct Ticket {
+    started: Instant,
+    vehicle: Node,
+    generation: u64,
+    epoch: u64,
+    no_air: bool,
+    noise: f32,
+    double: bool,
+}
+
+struct Worker<T, U> {
+    send: Sender<Job<T>>,
+    receive: Mutex<Receiver<T>>,
+    busy: Option<U>,
+}
+
+impl<T: Send + 'static, U> Worker<T, U> {
+    fn new(name: &str) -> std::io::Result<Self> {
+        let (send, input) = channel::<Job<T>>();
+        let (output, receive) = channel();
+        std::thread::Builder::new().name(name.into()).spawn(move || {
+            while let Ok(draw) = input.recv() {
+                if output.send(draw()).is_err() { break; }
+            }
+        })?;
+        Ok(Self { send, receive: Mutex::new(receive), busy: None })
+    }
+
+    fn poll(&mut self) -> Result<Option<(U, T)>, ()> {
+        if self.busy.is_none() { return Ok(None); }
+        match self.receive.get_mut().unwrap_or_else(|e| e.into_inner()).try_recv() {
+            Ok(output) => Ok(Some((self.busy.take().unwrap(), output))),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => Err(()),
+        }
+    }
+
+    fn start(&mut self, ticket: U, job: Job<T>) -> bool {
+        debug_assert!(self.busy.is_none());
+        if self.send.send(job).is_err() { return false; }
+        self.busy = Some(ticket);
+        true
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Display {
+    size: (usize, usize),
+    tv: u8,
+    radio: f32,
+    scanlines: bool,
+    filtered: bool,
+    generation: u64,
+}
+
+type Exposure = (Ticket, Frame);
+type Monitor = Worker<(Canvas, Option<Exposure>), Display>;
+
+fn transmit(signal: Signal, size: (usize, usize), current: Option<&Image>, next: Option<Exposure>) -> Job<(Canvas, Option<Exposure>)> {
+    let copy = |img: &Image| {
+        let memory = reserve(Work::Frame, img.rgb.len());
+        (img.w, img.h, img.rgb.clone(), memory)
+    };
+    let held = current.map(copy);
+    Box::new(move || {
+        let (w, h, mut rgb, _memory) = held.unwrap_or_else(|| copy(&next.as_ref().unwrap().1.image));
+        signal.paint(&mut rgb, w, h);
+        (Canvas::camera(size, w, h, &rgb), next)
+    })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Capture {
+    time: f64,
+    view: [f64; 4],
+    mode: CamMode,
+    target: Option<Target>,
+    resolution: (usize, usize),
+    no_air: bool,
+    double: bool,
+    radio: f32,
+    useful: f64,
+    sky: Option<u64>,
+    imagery: u64,
+    display: Option<Display>,
+}
+
+#[derive(Default)]
+pub(super) struct CameraState {
+    worker: Option<Worker<Frame, Ticket>>,
+    monitor: Option<Monitor>,
+    failed_monitor: bool,
+    display: Option<(Display, Canvas)>,
+    generation: u64,
+    attempted: bool,
+    last: Option<Capture>,
+    memory: Option<Hold>,
+    epoch: u64,
+    direction: Option<(CameraView, (usize, usize))>,
+}
+
+impl Game {
+    pub(crate) fn interactive_camera(&mut self) {
+        if self.camera.attempted { return; }
+        self.camera.attempted = true;
+        match Worker::new("camera") {
+            Ok(worker) => self.camera.worker = Some(worker),
+            Err(e) => eprintln!("camera worker unavailable, rendering synchronously ({e})"),
+        }
+    }
+
+    pub(crate) fn interactive(&self) -> bool {
+        self.camera.attempted
+    }
+
+    pub(super) fn invalidate_camera(&mut self) {
+        self.camera.epoch = self.camera.epoch.wrapping_add(1);
+        self.camera.direction = None;
+        self.camera.last = None;
+        self.view_wanted.clear();
+    }
+
+    pub(super) fn leave_camera(&mut self) {
+        self.invalidate_camera();
+        self.camera.generation = self.camera.generation.wrapping_add(1);
+        self.camera.display = None;
+    }
+
+    pub(super) fn forget_picture(&mut self) {
+        self.leave_camera();
+        self.picture = None;
+        self.camera.memory = None;
+    }
+
+    pub(super) fn track_direction(&mut self, prefs: &Prefs) {
+        let size = self.resolution(prefs);
+        let dir = |c: CameraView| crate::sky::Projector::new(c.az * DEG, c.el * DEG, c.fov * DEG, size.0, size.1).rolled(c.roll * DEG);
+        let b = dir(self.cam);
+        let controls = self.views.controls(self.real_t, prefs.detail_use_time_s, b);
+        if let Some((old, dims)) = self.camera.direction {
+            let f = self.cam.fov.min(old.fov);
+            let a = dir(old);
+            let obsolete = !controls.fetch && self.following().is_none() && controls.seconds.is_finite();
+            if !obsolete && size == dims && (old.fov - self.cam.fov).abs() < f * 0.125
+                && (a.fwd - b.fwd).norm() < f * DEG * 0.125 && (a.right - b.right).norm() < 0.25 {
+                return;
+            }
+            self.invalidate_camera();
+            if let Some(maps) = self.sky_maps() { maps.turn_away(); }
+        }
+        self.camera.direction = Some((self.cam, size));
+    }
+
+    fn sky_maps(&self) -> Option<&crate::skymaps::SkyMaps> {
+        self.assets.sky.as_ref()?.milkyway.as_ref()?.maps.as_deref()
+    }
+
+    fn prepare(&mut self, prefs: &Prefs) -> Option<(Ticket, Draw)> {
+        let ticket = Ticket {
+            started: Instant::now(), vehicle: self.vehicle, epoch: self.camera.epoch, generation: self.camera.generation,
+            no_air: prefs.no_air(), noise: crate::radio::noise(prefs.radio), double: self.cam.two_exposures,
+        };
+        self.detail_time = prefs.detail_use_time_s;
+        let epoch = self.sky_maps().map(|m| m.epoch());
+        let draw = if self.on_orbiter() { self.prepare_orbit(prefs, epoch)? } else { self.prepare_rover(prefs, epoch)? };
+        Some((ticket, draw))
+    }
+
+    fn present(&mut self, prefs: &Prefs, ticket: Ticket, frame: Frame) -> bool {
+        if ticket.generation != self.camera.generation || ticket.vehicle != self.vehicle || frame.image.mode != self.cam.mode || ticket.no_air != prefs.no_air()
+            || ticket.double != self.cam.two_exposures || ticket.noise != crate::radio::noise(prefs.radio)
+            || (frame.image.w, frame.image.h) != self.resolution(prefs) {
+            self.dirty = true;
+            return false;
+        }
+        let first = self.picture.is_none();
+        let same = ticket.epoch == self.camera.epoch;
+        self.dirty = !same || frame.sky.az != self.cam.az || frame.sky.el != self.cam.el || frame.sky.fov != self.cam.fov || frame.sky.roll != self.cam.roll;
+        self.camera.display = frame.screen;
+        self.picture = Some(frame.image);
+        self.camera.memory = Some(frame.memory);
+        self.sky_shot = Some(frame.sky);
+        self.picture_at = self.real_t;
+        if same { (frame.interest)(self); }
+        let ms = ticket.started.elapsed().as_secs_f32() * 1000.0;
+        self.render_ms = if first { ms } else { 0.8 * self.render_ms + 0.2 * ms };
+        self.adapt_resolution(prefs);
+        true
+    }
+
+    /// Synchronous for exports, screenshots and callers that need this exact instant.
+    pub fn render_camera(&mut self, prefs: &Prefs) -> bool {
+        let Some((mut ticket, draw)) = self.prepare(prefs) else { return false };
+        self.camera.generation = self.camera.generation.wrapping_add(1);
+        self.camera.display = None;
+        ticket.generation = self.camera.generation;
+        self.present(prefs, ticket, draw())
+    }
+
+    fn exposure(&mut self, prefs: &Prefs, live: bool) -> Option<Exposure> {
+        if !live { return None; }
+        let Some(worker) = self.camera.worker.as_mut() else {
+            if self.render_due() { self.render_camera(prefs); }
+            return None;
+        };
+        match worker.poll() {
+            Ok(result) => result,
+            Err(()) => {
+                self.camera.worker = None;
+                self.say("Camera worker stopped, switching to synchronous rendering");
+                None
+            }
+        }
+    }
+
+    fn start_exposure(&mut self, prefs: &Prefs, ideal: Option<Display>) {
+        if !self.camera.worker.as_ref().is_some_and(|w| w.busy.is_none()) { return; }
+        let key = Capture {
+            time: self.view_time(), view: [self.cam.az, self.cam.el, self.cam.roll, self.cam.fov], mode: self.cam.mode,
+            target: self.following(), resolution: self.resolution(prefs), no_air: prefs.no_air(), double: self.cam.two_exposures,
+            radio: prefs.radio, useful: prefs.detail_use_time_s, sky: self.sky_maps().map(|m| m.epoch()),
+            imagery: self.assets.geo.ctx.epoch(), display: ideal,
+        };
+        if !self.dirty && self.picture.is_some() && self.camera.last == Some(key) && self.cam.mode != CamMode::Radar {
+            return;
+        }
+        if let Some((ticket, draw)) = self.prepare(prefs) {
+            self.camera.last = Some(key);
+            let draw: Draw = Box::new(move || {
+                let mut frame = draw();
+                if let Some(key) = ideal {
+                    let img = &frame.image;
+                    frame.screen = Some((key, Canvas::camera(key.size, img.w, img.h, &img.rgb)));
+                }
+                frame
+            });
+            if !self.camera.worker.as_mut().unwrap().start(ticket, draw) {
+                self.camera.worker = None;
+                self.say("Camera worker unavailable, switching to synchronous rendering");
+            }
+        }
+    }
+
+    pub(crate) fn camera_tick(&mut self, prefs: &Prefs, live: bool, effects: Option<(Signal, (usize, usize))>) {
+        let effects = effects.filter(|_| self.camera.worker.is_some() && !self.camera.failed_monitor);
+        let display = effects.map(|(signal, size)| Display {
+            size, tv: prefs.tv, radio: prefs.radio, scanlines: prefs.scanlines, generation: self.camera.generation, filtered: signal.active(),
+        });
+        let effects = effects.filter(|(signal, _)| signal.active());
+        if self.camera.display.as_ref().is_some_and(|(key, _)| Some(*key) != display) {
+            self.camera.display = None;
+        }
+        if let Some(monitor) = &mut self.camera.monitor {
+            match monitor.poll() {
+                Ok(Some((key, (screen, next)))) if Some(key) == display => {
+                    if next.is_none_or(|(ticket, frame)| live && self.present(prefs, ticket, frame)) {
+                        self.camera.display = Some((key, screen));
+                    }
+                }
+                Ok(None) if effects.is_some() && monitor.busy.is_some() => return,
+                Err(()) => self.monitor_failed(),
+                _ => {}
+            }
+        }
+        let next = self.exposure(prefs, live);
+        if let (Some((signal, size)), Some(key)) = (effects, display) {
+            if self.camera.monitor.is_none() && !self.camera.failed_monitor {
+                match Worker::new("radio") {
+                    Ok(worker) => self.camera.monitor = Some(worker),
+                    Err(_) => self.monitor_failed(),
+                }
+            }
+            if let Some(monitor) = &mut self.camera.monitor {
+                let current = if next.is_none() { self.picture.as_ref() } else { None };
+                if (next.is_some() || current.is_some()) && !monitor.start(key, transmit(signal, size, current, next)) {
+                    self.monitor_failed();
+                }
+            } else if let Some((ticket, frame)) = next {
+                self.present(prefs, ticket, frame);
+            }
+        } else if let Some((ticket, mut frame)) = next {
+            if frame.screen.as_ref().is_some_and(|(key, _)| Some(*key) != display) {
+                frame.screen = None;
+            }
+            self.present(prefs, ticket, frame);
+        }
+        if live { self.start_exposure(prefs, display.filter(|d| !d.filtered)); }
+    }
+
+    fn monitor_failed(&mut self) {
+        self.camera.monitor = None;
+        self.camera.failed_monitor = true;
+        self.camera.display = None;
+        self.say("Radio worker unavailable, switching to synchronous effects");
+    }
+
+    pub(crate) fn signal_picture(&self) -> Option<&Canvas> {
+        self.camera.display.as_ref().map(|(_, screen)| screen)
+    }
+
+    pub(crate) fn signal_pending(&self) -> bool {
+        self.camera.monitor.as_ref().is_some_and(|m| m.busy.is_some())
+    }
+
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn one_exposure_at_a_time_keeps_the_game_running_and_late_frames_cannot_replace_the_new_mode() {
+        let Some(mut g) = super::super::tests::gale_game(crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0)) else { return };
+        let mut prefs = Prefs { quality: 1, radio: 0.0, ..Default::default() };
+        g.interactive_camera();
+        g.page = Page::Camera;
+        g.cam.el = 50.0;
+        g.sync_view(&prefs, true);
+        let (ticket, draw) = g.prepare(&prefs).unwrap();
+        let (release, hold) = channel();
+        let worker = g.camera.worker.as_mut().unwrap();
+        worker.busy = Some(ticket);
+        worker.send.send(Box::new(move || {
+            hold.recv_timeout(Duration::from_secs(30)).unwrap();
+            draw()
+        })).unwrap();
+        let (first, clock) = (g.frame, g.sim.earth_time());
+        for i in 0..10 {
+            g.cam.turn(i as f64 * 8.0, 0.0);
+            g.update(0.1);
+            g.sync_view(&prefs, true);
+            g.camera_tick(&prefs, true, None);
+            assert!(g.picture.is_none());
+            assert_eq!(g.frame, first);
+        }
+        assert!(g.sim.earth_time() > clock);
+        g.cam.mode = CamMode::Radar;
+        g.cam.el = -35.0;
+        prefs.quality = 2;
+        g.sync_view(&prefs, true);
+        release.send(()).unwrap();
+        let t = Instant::now();
+        while g.picture.is_none() {
+            assert!(t.elapsed() < Duration::from_secs(60));
+            g.camera_tick(&prefs, true, None);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let img = g.picture.as_ref().unwrap();
+        assert_eq!((img.mode, img.w, img.h), (CamMode::Radar, 480, 252));
+        assert_eq!(g.cam.az, g.sky_shot.as_ref().unwrap().az);
+        assert!(img.rgb.iter().any(|&v| v != 0));
+        assert_eq!(g.frame, first + 2, "one drawn and one in progress, no queue of intermediate views");
+    }
+
+    #[test]
+    fn ideal_frames_are_scaled_with_their_own_direction_and_reused_only_for_an_unchanged_instant() {
+        let Some(mut g) = super::super::tests::gale_game(crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0)) else { return };
+        let prefs = Prefs { params_edit: true, no_atmosphere: true, scanlines: false, radio: 0.0, quality: 1, ..Default::default() };
+        g.interactive_camera();
+        g.page = Page::Camera;
+        g.cam.el = 50.0;
+        g.cam.two_exposures = true;
+        let signal = Signal {
+            tv: crate::fx::Tv { quality: 1.0, t: 1.0, frame: 17, scanlines: false, noise: 0.0 },
+            enabled: false, particles: 0.0,
+        };
+        let mut previous = None;
+        for (az, size) in [(0.0, (601, 316)), (1.0, (601, 316)), (1.0, (245, 128))] {
+            g.cam.az = az;
+            g.sync_view(&prefs, true);
+            let start = Instant::now();
+            let first = g.frame;
+            loop {
+                g.camera_tick(&prefs, true, Some((signal, size)));
+                if g.frame != first && g.camera.worker.as_ref().unwrap().busy.is_none() { break; }
+                assert!(start.elapsed() < Duration::from_secs(60));
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            let image = g.picture.as_ref().unwrap();
+            let mut reference = Canvas::new(size.0, size.1);
+            reference.blit_rgb_scaled(0, 0, size.0 as i32, size.1 as i32, image.w, image.h, &image.rgb);
+            assert!(reference.px == g.signal_picture().unwrap().px);
+            assert_eq!(g.sky_shot.as_ref().unwrap().az, az);
+            for _ in 0..10 { g.camera_tick(&prefs, true, Some((signal, size))); }
+            if let Some(prev) = previous { assert_eq!(first, prev); }
+            assert_eq!(g.frame, first + 1);
+            previous = Some(g.frame);
+        }
+    }
+
+    #[test]
+    fn radio_refreshes_while_held_and_cannot_replace_the_ideal_signal() {
+        let Some(mut g) = super::super::tests::gale_game(crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0)) else { return };
+        let mut prefs = Prefs { quality: 1, radio: 1.0, ..Default::default() };
+        g.interactive_camera();
+        g.page = Page::Camera;
+        g.cam.el = 50.0;
+        g.sync_view(&prefs, true);
+        let dims = (401, 211);
+        let tv = crate::fx::Tv { quality: 0.9, t: 1.0, frame: 17, scanlines: true, noise: 1.0 };
+        let mut signal = Signal { tv, enabled: true, particles: 0.0007 };
+        let start = Instant::now();
+        while g.signal_picture().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            g.camera_tick(&prefs, true, Some((signal, dims)));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let current = g.picture.as_ref().unwrap();
+        let mut rgb = current.rgb.clone();
+        signal.paint(&mut rgb, current.w, current.h);
+        let mut expected = Canvas::new(dims.0, dims.1);
+        expected.blit_rgb_scaled(0, 0, dims.0 as i32, dims.1 as i32, current.w, current.h, &rgb);
+        assert!(expected.px == g.signal_picture().unwrap().px);
+        let at = g.picture_at;
+        signal.tv.frame += 1;
+        while expected.px == g.signal_picture().unwrap().px {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            g.camera_tick(&prefs, false, Some((signal, dims)));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(g.picture_at, at);
+        prefs.radio = 0.0;
+        for _ in 0..10 {
+            g.camera_tick(&prefs, false, None);
+            assert!(g.signal_picture().is_none());
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    }
+
+}

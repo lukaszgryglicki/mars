@@ -58,7 +58,7 @@ impl Assets {
         if geo.dem.is_none() {
             return Err(format!("elevation model missing in {}; {}", data.display(), GET_THE_DATA));
         }
-        let sky = match Sky::open(data) {
+        let sky = match Sky::open_with(data, geo.ctx.transfers.clone()) {
             Ok(s) => Some(Arc::new(s)),
             Err(e) => {
                 eprintln!("note: star catalogue unavailable ({}), the night sky will be plain", e);

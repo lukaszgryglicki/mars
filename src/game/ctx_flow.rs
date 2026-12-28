@@ -784,7 +784,8 @@ fn across_the_antimeridian_the_tile_that_arrives_is_the_one_on_the_other_side_an
 fn a_paused_game_takes_in_nothing_and_its_clocks_stand_still_while_the_tile_is_made_and_it_is_worked_in_when_the_game_goes_on() {
     let Some(fx) = Fx::new("flow_pause") else { return };
     fx.have(A, &checker(70, 190, 3));
-    let len = fx.serve_sized(B, 2048, 0, &noise);
+    // The compressed noise alone can fit in curl’s output buffer on FreeBSD. Gate a real partial file.
+    let len = fx.serve_sized(B, 2048, 400_000, &noise);
     fx.server.set(B, Mode::Gate { after: len / 2 });
     let (lon, lat) = destination(LON, -4.0, 180.0, 400.0);
     let mut g = fx.game(lon, lat, 0.0);
@@ -1341,10 +1342,10 @@ fn a_quit_while_a_tile_is_on_its_way_asks_and_by_default_finishes_that_tile_drop
     assert_eq!((app.quitting(), app.quit), (Some(Quitting::Ask), false));
     app.draw();
     let acts: Vec<Act> = app.clickable().into_iter().map(|h| h.1).collect();
-    for k in [Key::Enter, Key::Char('s'), Key::Escape] {
+    for k in [Key::Enter, Key::Char('s'), Key::Char('d'), Key::Escape] {
         assert!(acts.contains(&Act::Key(k, Mods::NONE)), "the dialog has a button for {:?}: {:?}", k, acts);
     }
-    assert_eq!(acts.len(), 3, "only the dialog can be clicked");
+    assert_eq!(acts.len(), 4, "only the dialog can be clicked");
     app.handle(Ev::Key(Key::Char('n'), Mods::NONE));
     assert!(app.quitting().is_some(), "the dialog takes the keys");
     app.handle(Ev::Key(Key::Escape, Mods::NONE));
@@ -1373,6 +1374,37 @@ fn a_quit_while_a_tile_is_on_its_way_asks_and_by_default_finishes_that_tile_drop
     }
     assert!(app.quit && fx.ctx().is_ready(A), "the tile was made, then the program quit: {}", a.label());
     assert!(!fx.ctx().is_ready(B) && interrupted_tiles(&saves).is_empty(), "nothing is left for the next start");
+}
+
+#[test]
+fn discard_in_the_quit_dialog_removes_incomplete_transfers_and_conversions_only() {
+    use crate::app::{App, Quitting, INTERRUPTED_FILE};
+    use crate::ui::{Ev, Key, Mods};
+    for converting in [false, true] {
+        let Some(fx) = Fx::new(if converting { "discard_convert" } else { "discard_partial" }) else { return };
+        fx.have(B, &checker(190, 70, 3));
+        let saves = fx.dir.join("saves");
+        let mut app = App::with_assets(fx.assets.clone(), saves.clone());
+        let job = if converting {
+            fx.serve_sized(A, 2048, 0, &noise);
+            let job = fx.ctx().ensure(A);
+            wait_for("the encoder to run", 120, &|| job.stage() == Stage::Convert || job.is_finished());
+            assert_eq!(job.stage(), Stage::Convert, "{}", job.message());
+            job
+        } else {
+            half_sent(&fx, A)
+        };
+        app.handle(Ev::Quit);
+        assert_eq!(app.quitting(), Some(Quitting::Ask));
+        std::fs::create_dir_all(&saves).unwrap();
+        std::fs::write(saves.join(INTERRUPTED_FILE), A.name()).unwrap();
+        app.handle(Ev::Key(Key::Char(if converting { '3' } else { 'd' }), Mods::NONE));
+        assert!(app.quit);
+        app.shutdown();
+        assert!(job.is_finished() && !fx.ctx().is_ready(A) && fx.ctx().is_ready(B));
+        assert!(fx.leftovers().is_empty(), "{:?}", fx.leftovers());
+        assert!(!saves.join(INTERRUPTED_FILE).exists());
+    }
 }
 
 #[test]
@@ -1482,6 +1514,17 @@ fn an_orbiter_that_looks_closely_at_a_place_without_its_5_m_imagery_downloads_it
     assert!(g.render_camera(&prefs));
     let (lon2, lat2, fp2) = g.orbit_aim().unwrap();
     assert!(fp2 <= crate::orbview::GEN_FP_M && TileId::containing(lon2, lat2) == Some(t), "{:.3} m at {} {}", fp2, lon2, lat2);
+    assert!(!g.views.detail.ground.fetch && g.views.detail.ground.scale > 1.0);
+    assert!(fx.ctx().job(t).is_none());
+    eprintln!("LMO nadir {:?}", g.views.detail.ground);
+    g.take_target(Target::Ground { lon, lat, h_m: 0.0 });
+    for _ in 0..10 {
+        g.update(0.1);
+        assert!(g.render_camera(&prefs));
+        if fx.ctx().job(t).is_some() { break; }
+    }
+    eprintln!("LMO tracking {:?}", g.views.detail.ground);
+    assert!(g.views.detail.ground.fetch && g.views.detail.ground.scale == 1.0 && g.following().is_some());
     let say = g.toast_text().unwrap_or("").to_string();
     assert!(say.contains(&t.name()) && say.contains("close look of LMO"), "{:?}", say);
     let job = fx.ctx().job(t).expect("the tile is being made");
@@ -1510,6 +1553,7 @@ fn an_orbiter_that_looks_closely_across_four_tiles_downloads_each_and_draws_thei
             let loaded = session::load_blocking(fx.assets.clone(), Request::New { spec, chaos: Chaos::deterministic() }).expect("the game loads");
             let mut g = Game::new(fx.assets.clone(), loaded);
             g.look_through(Node::Lmo);
+            g.paused = true;
             (g.cam.el, g.cam.roll, g.cam.fov) = (-90.0, 0.0, CameraView::ORBIT_FOV);
             if !g.render_camera(&probe) {
                 return None;
@@ -1666,7 +1710,67 @@ fn an_arrival_forgotten_while_the_rover_was_away_never_lets_a_later_tile_change_
 }
 
 #[test]
-fn a_quit_while_a_tile_of_the_imagery_and_a_tile_of_the_sky_are_on_their_way_finishes_both_and_then_quits() {
+fn a_stopped_sky_tile_blocks_play_until_retried_and_installed_or_discarded() {
+    use crate::app::{App, Quitting, Screen, INTERRUPTED_FILE};
+    use crate::skymaps::{tests::Server, Resuming, TileKey};
+    use crate::ui::{Ev, Key, Mods};
+    let Some(fx) = Fx::new("sky_restart") else { return };
+    let stars = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data").join(crate::stars::STARS_FILE);
+    if !stars.is_file() {
+        eprintln!("skipped: the star catalogue is not here");
+        return;
+    }
+    let picture = fx.dir.join(crate::stars::MILKYWAY_FILE);
+    std::fs::create_dir_all(picture.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&stars, fx.dir.join(crate::stars::STARS_FILE)).unwrap();
+    crate::util::write_png(&picture, 64, 32, 3, &vec![20u8; 64 * 32 * 3]).unwrap();
+    let saves = fx.dir.join("saves");
+    let file = saves.join(INTERRUPTED_FILE);
+    let server = Server::start();
+    let start = |offline| {
+        let assets = Arc::new(Assets::open(&fx.dir).unwrap());
+        let maps = assets.sky.as_ref().unwrap().milkyway.as_ref().unwrap().maps.clone().unwrap();
+        maps.serve_from(&server.base);
+        maps.set_offline(offline);
+        (App::with_assets(assets, saves.clone()), maps)
+    };
+    for bad in ["sky ../../ 5 0", "sky dss2 255 0", "sky dss2 5 12288", "sky dss2 5 1 ."] {
+        assert_eq!(TileKey::from_marker(bad), None);
+    }
+    let key = TileKey::from_marker("sky dss2 5 123").unwrap();
+    server.hold_image(key, &fx.dir);
+    for discard in [true, false] {
+        let (mut app, maps) = start(false);
+        maps.resume(key);
+        let path = maps.tile_path(key);
+        wait_for("the server to hold a tile", 15, &|| maps.transfers() == 1 && path.with_extension("jpg.part").exists());
+        app.handle(Ev::Quit);
+        assert_eq!(app.quitting(), Some(Quitting::Ask));
+        app.handle(Ev::Key(Key::Char(if discard { '3' } else { '2' }), Mods::NONE));
+        assert!(app.quit);
+        app.shutdown();
+        assert_eq!(file.exists(), !discard);
+        assert!(!path.exists() && !path.with_extension("jpg.part").exists() && !path.with_extension("jxl.part").exists());
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap().trim(), key.marker().unwrap());
+    let (mut app, maps) = start(true);
+    wait_for("a clear offline failure", 10, &|| maps.resuming() == Some(Resuming::Failed));
+    let spec = StartSpec { lon: LON, lat: -4.0, unix: fx.start, heading_deg: 0.0, max_slope_deg: 45.0, mast_m: 0.0 };
+    app.begin_loading(Request::New { spec, chaos: Chaos::deterministic() }, Screen::Menu);
+    assert!(app.loading_job().is_none() && app.screen == Screen::Menu);
+    maps.set_offline(false);
+    app.handle(Ev::Key(Key::Char('t'), Mods::NONE));
+    wait_for("the exact sky tile to restart", 10, &|| maps.transfers() == 1);
+    server.open.store(true, Ordering::Relaxed);
+    wait_for("a complete sky tile", 30, &|| maps.resuming() == Some(Resuming::Done));
+    app.update(0.1);
+    assert!(!file.exists() && maps.tile_path(key).is_file() && maps.downloaded() == 1);
+    assert!(server.hits().iter().all(|h| h.ends_with("Npix123.jpg")));
+    app.shutdown();
+}
+
+#[test]
+fn sky_and_terrain_share_one_transfer_and_opening_quit_freezes_both_queues() {
     use crate::app::{interrupted_tiles, App, Quitting};
     use crate::ui::{Act, Ev, Key, Mods};
     if std::process::Command::new("curl").arg("--version").output().is_err() {
@@ -1702,19 +1806,14 @@ fn a_quit_while_a_tile_of_the_imagery_and_a_tile_of_the_sky_are_on_their_way_fin
     let a = assets.geo.ctx.ensure(A);
     wait_for("the tile of the imagery is on its way", 60, &|| a.done.load(Ordering::Relaxed) > 0 || a.is_finished());
     let d = crate::util::V3::new(0.1, 0.6, -0.79).unit();
-    wait_for("a tile of the sky is on its way", 10, &|| {
-        drop(maps.view(crate::skymaps::SkyBand::Visible, 13.0 / 206_265.0, &[d], &[]));
-        maps.transfers() == 1
-    });
-    // asked; ENTER finishes both
+    let view = || drop(maps.view(crate::skymaps::SkyBand::Visible, 13.0 / 206_265.0, &[d], &[]));
+    for _ in 0..5 { view(); }
+    assert!(maps.activity().is_some() && sky.hits().is_empty() && maps.transfers() == 0);
     app.handle(Ev::Key(Key::Char('q'), Mods::NONE));
     assert_eq!((app.quitting(), app.quit), (Some(Quitting::Ask), false));
     app.draw();
     let acts: Vec<Act> = app.clickable().into_iter().map(|h| h.1).collect();
     assert!(acts.contains(&Act::Key(Key::Enter, Mods::NONE)) && acts.contains(&Act::Key(Key::Char('s'), Mods::NONE)), "{:?}", acts);
-    app.handle(Ev::Key(Key::Enter, Mods::NONE));
-    assert_eq!((app.quitting(), app.quit), (Some(Quitting::Finishing(Some(A))), false));
-    // the tile of the imagery is made first: the program still waits for the tile of the sky
     fx.server.open(A);
     let t0 = Instant::now();
     while !assets.geo.ctx.is_ready(A) && t0.elapsed() < Duration::from_secs(120) {
@@ -1726,8 +1825,19 @@ fn a_quit_while_a_tile_of_the_imagery_and_a_tile_of_the_sky_are_on_their_way_fin
         app.update(0.1);
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(!app.quit && maps.transfers() == 1, "it waits for the tile of the sky too");
-    // that one ends too (the survey has no such tile): then it quits, and nothing is left for the next start
+    assert!(!app.quit && maps.transfers() == 0 && sky.hits().is_empty());
+    assert_eq!(app.quitting(), Some(Quitting::Ask));
+    app.handle(Ev::Key(Key::Escape, Mods::NONE));
+    wait_for("the new view admits a sky tile after Back", 10, &|| {
+        view();
+        maps.transfers() == 1 && !sky.hits().is_empty()
+    });
+    let b = assets.geo.ctx.ensure(B);
+    wait_for("the imagery waits behind the sky tile", 10, &|| b.message().contains("waiting for another download"));
+    assert_eq!(fx.server.gets(B), 0);
+    app.handle(Ev::Quit);
+    app.handle(Ev::Key(Key::Enter, Mods::NONE));
+    assert_eq!((app.quitting(), app.quit), (Some(Quitting::Finishing(None)), false));
     sky.open.store(true, Ordering::Relaxed);
     let t0 = Instant::now();
     while !app.quit && t0.elapsed() < Duration::from_secs(30) {
@@ -1736,6 +1846,7 @@ fn a_quit_while_a_tile_of_the_imagery_and_a_tile_of_the_sky_are_on_their_way_fin
     }
     assert!(app.quit && maps.transfers() == 0 && sky.hits().len() == 1, "{:?}", sky.hits());
     assert!(interrupted_tiles(&saves).is_empty());
+    assert_eq!(fx.server.gets(B), 0);
     app.shutdown();
 }
 
@@ -2083,6 +2194,100 @@ fn the_auto_camera_asks_ahead_for_a_few_tiles_of_the_places_it_is_going_to_show_
 }
 
 #[test]
+fn a_following_map_uses_the_same_detail_as_the_pinned_map_after_motion_stops() {
+    use crate::gfx::{Canvas, H, W};
+    use crate::mappage::{map, view_geom};
+    use crate::pages::Draw;
+    use crate::ui::Ui;
+    for node in [Node::Lmo, Node::Mpo] {
+        let Some(fx) = Fx::new(if node == Node::Lmo { "map_lmo" } else { "map_mpo" }) else { return };
+        fx.have(A, &checker(70, 190, 3));
+        let mut g = fx.game(LON, -4.1, 0.0);
+        g.interactive_camera();
+        g.look_through(node);
+        g.page = Page::Map;
+        g.map.extent_km = 9.0;
+        g.map.layer = crate::mapview::Layer::Colour;
+        assert!(g.map.centre.is_none());
+        let place = g.vehicle_place();
+        let wanted = TileId::containing(place.0, place.1).unwrap();
+        assert_ne!(wanted, A);
+        let n = fx.serve(wanted, &checker(50, 210, 1));
+        fx.server.set(wanted, Mode::Gate { after: n / 2 });
+        let (mut canvas, mut ui) = (Canvas::new(W, H), Ui::default());
+        let prefs = Prefs::default();
+        let mut draw = |g: &mut Game| {
+            ui.clear();
+            map(&mut Draw { c: &mut canvas, ui: &mut ui, prefs: &prefs, frame: 0, t: 0.0 }, g);
+        };
+        draw(&mut g);
+        let fp = view_geom(&mut g).m_per_px();
+        let fast = g.views.map_level;
+        assert!((fp - 20.455).abs() < 0.01 && fast.scale * fp > crate::orbview::GEN_FP_M);
+        assert!(fx.ctx().job(wanted).is_none());
+        g.paused = true;
+        for _ in 0..8 {
+            g.update(0.1);
+            draw(&mut g);
+        }
+        let fine = g.views.map_level;
+        assert!(fine.fetch && fine.scale == 1.0 && g.map.centre.is_none());
+        wait_for("the following map asked once", 30, &|| fx.server.gets(wanted) == 1);
+        let mut complete = |g: &mut Game| {
+            let start = Instant::now();
+            loop {
+                draw(g);
+                if !g.map_models().is_empty() && !g.reading_map_model() {
+                    if let Some(rgb) = g.map.completed_rgb() { break rgb; }
+                }
+                assert!(start.elapsed() < Duration::from_secs(240), "{:?}", g.downloads());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let before = complete(&mut g);
+        fx.server.open(wanted);
+        wait_for("the map tile to arrive", 90, &|| fx.ctx().is_ready(wanted));
+        let after = complete(&mut g);
+        assert!(g.map.centre.is_none());
+        let changed = before.chunks_exact(3).zip(after.chunks_exact(3)).filter(|(a, b)| a != b).count();
+        eprintln!("{node:?} {fp:.3} m/px motion {fast:?}, stopped {fine:?}, {} GET, {changed} pixels changed", fx.server.gets(wanted));
+        assert!(changed > 1000, "the native imagery must reach the final map");
+        g.map.centre = Some(place);
+        g.map.forget();
+        let pinned = complete(&mut g);
+        assert!(after == pinned);
+        assert_eq!(fx.server.gets(wanted), 1);
+    }
+}
+
+#[test]
+fn changing_the_view_drops_queued_tiles_and_keeps_the_active_transfer() {
+    let Some(fx) = Fx::new("view_jobs") else { return };
+    fx.have(A, &checker(70, 190, 3));
+    let mut g = fx.game(LON, -4.1, 0.0);
+    let n = fx.serve(B, &checker(70, 190, 3));
+    fx.server.set(B, Mode::Gate { after: n / 2 });
+    fx.serve(C, &checker(190, 70, 3));
+    fx.serve(D, &checker(60, 200, 3));
+    g.request_view(&[(B, true)], "for the map");
+    wait_for("first GET", 30, &|| fx.server.gets(B) == 1);
+    g.request_view(&[(C, true)], "for the map");
+    let stale = fx.ctx().job(C).unwrap();
+    wait_for("queued behind B", 10, &|| stale.message().contains("waiting for another"));
+    for _ in 0..60 {
+        g.request_view(&[(D, true)], "for the new view");
+    }
+    wait_for("stale request to cancel", 10, &|| stale.is_finished());
+    assert_eq!(fx.server.gets(C), 0);
+    fx.server.open(B);
+    wait_for("only the current request followed B", 90, &|| fx.ctx().is_ready(B) && fx.ctx().is_ready(D));
+    assert_eq!((fx.server.gets(B), fx.server.gets(C), fx.server.gets(D)), (1, 0, 1));
+    g.request_view(&[(C, true)], "for a return");
+    wait_for("a deliberate return can ask again", 90, &|| fx.ctx().is_ready(C));
+    assert_eq!(fx.server.gets(C), 1);
+}
+
+#[test]
 fn a_close_map_of_ground_in_another_tile_downloads_its_5_m_imagery_and_the_game_takes_it_in() {
     let (lon, lat) = (3.8, 1.0);
     let Some(fx) = Fx::at("flow_map_view", lon, lat) else { return };
@@ -2153,6 +2358,8 @@ fn save_and_quit_keeps_the_previous_games_pending_first_autosave() {
         assert_eq!(a.screen, Screen::Game, "{:?}", a.loading_error());
     };
     start(&mut app, fx.start);
+    let spec = StartSpec { lon: 77.0, lat: 0.0, unix: fx.start + 60.0, heading_deg: 0.0, max_slope_deg: 45.0, mast_m: 0.0 };
+    let second = session::load_blocking(fx.assets.clone(), Request::New { spec, chaos: Chaos::deterministic() }).unwrap();
     let slot = crate::save::slot_dir(&root, crate::save::AUTO_FIRST);
     std::fs::create_dir_all(&slot).unwrap();
     let blocker = std::fs::OpenOptions::new()
@@ -2167,22 +2374,56 @@ fn save_and_quit_keeps_the_previous_games_pending_first_autosave() {
     app.set_autosave_minutes(10);
     app.game_mut().unwrap().play_t = 601.0;
     app.update(0.0);
-    std::thread::sleep(Duration::from_millis(100));
     assert!(crate::save::list_slots(&root).is_empty(), "first autosave is held before publishing state.bin");
-    start(&mut app, fx.start + 60.0);
+    app.install_game(second);
     assert!(crate::save::list_slots(&root).is_empty(), "old save remains in flight while next game starts");
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(700));
-        blocker.unlock().unwrap();
-    });
     app.show_pause_menu();
+    app.hold_previous_autosave_until_join(blocker);
     app.handle(Ev::Key(Key::Char('q'), Mods::NONE));
-    release.join().unwrap();
     assert!(app.quit, "save and quit finished");
     let listed = crate::save::list_slots(&root);
     assert_eq!(listed.len(), 2);
     assert_ne!(listed[0].game, listed[1].game);
     for (i, time) in [first, app.game().unwrap().sim.earth_time()].into_iter().enumerate() {
         assert_eq!(crate::save::load_slot(&root, crate::save::AUTO_FIRST + i as u32).unwrap().earth, time);
+    }
+}
+
+#[test]
+fn the_automatic_camera_frames_the_mapped_sun_near_the_zenith_and_below_it() {
+    use crate::autocam::{angle_between, Stage};
+    let Some(mut fx) = Fx::at("zenith", 77.0, 0.0) else { return };
+    let maps = fx.dir.join("bodies/maps");
+    std::fs::create_dir_all(&maps).unwrap();
+    crate::util::write_png(&maps.join("sun_vis.png"), 1024, 1024, 3, &vec![150; 1024 * 1024 * 3]).unwrap();
+    std::fs::write(maps.join("bodies.json"), r#"{"bodies":{"sun":{"vis":{"file":"sun_vis.png","mean":[0.5,0.5,0.5],"rmax":1.0,"real":true}}}}"#).unwrap();
+    fx.assets = Arc::new(Assets::open(&fx.dir).unwrap());
+    fx.ctx().set_offline(true);
+    for (lat, elevation) in [(6.836342661, 89.5), (9.336342661, 87.0)] {
+        let mut g = fx.game(72.920821789, lat, 0.0);
+        let prefs = Prefs { quality: 1, radio: 0.0, ..Prefs::default() };
+        assert!(g.render_camera(&prefs));
+        g.settle_programme();
+        let sun = g.sky_items().into_iter().find(|i| i.what.name == "Sun").unwrap().what;
+        assert!((sun.el - elevation).abs() < 0.01 && sun.fov < 1.5 && sun.deep > 0.0, "{sun:?}");
+        g.auto.set_on(true);
+        g.show_these(&["Sun"]).unwrap();
+        let (mut fit, mut deep, mut closest) = (0, 0, f64::INFINITY);
+        for _ in 0..1800 {
+            g.update(0.1);
+            if !g.auto.looking_at().is_some_and(|l| l.name == "Sun") {
+                continue;
+            }
+            let (az, el) = g.anchor_dir_at(super::programme::Anchor::Body(crate::astro::BODY_SUN), g.view_time()).unwrap();
+            let error = angle_between(g.cam.az, g.cam.el, az, el);
+            closest = closest.min(g.cam.fov);
+            match g.auto.stage() {
+                Stage::Fit if g.cam.fov < 1.5 * sun.fov && error < 0.1 * sun.fov => fit += 1,
+                Stage::Deep if g.cam.fov < 1.5 * sun.deep && error < sun.radius => deep += 1,
+                _ => {}
+            }
+        }
+        eprintln!("Sun at {elevation} deg: {fit} framed, {deep} detailed, closest {closest:.6} deg");
+        assert!(fit >= 10 && deep >= 10);
     }
 }

@@ -10,7 +10,7 @@ use crate::game::{CameraView, Game, Page, CHART_WINDOW_MAX_S, CHART_WINDOW_MIN_S
 use crate::gfx::*;
 use crate::mapview::{MAX_EXTENT_KM, MIN_EXTENT_KM};
 use crate::pages::{big, txt, txt_r, LIST_ENTRY};
-use crate::panels::{LOCKED_TEXT, ROW_RADIO, ROW_RANDOM, ROW_SLOPE, ROW_VOLUME};
+use crate::panels::{LOCKED_TEXT, ROW_DETAIL, ROW_RADIO, ROW_RANDOM, ROW_SLOPE, ROW_VOLUME};
 use crate::prefs::{level_text, Prefs};
 use crate::radio;
 use crate::rover::{SLOPE_MAX_DEG, SLOPE_MIN_DEG};
@@ -31,6 +31,7 @@ pub enum Target {
     Random,
     Radio,
     Slope,
+    Detail,
     Volume,
     /// The azimuth, the elevation and the field of view of the camera.
     Aim,
@@ -48,6 +49,7 @@ impl Target {
             Target::Random => "RANDOM LEVEL",
             Target::Radio => "RADIO LEVEL",
             Target::Slope => "MAX SLOPE",
+            Target::Detail => "USEFUL VIEW TIME",
             Target::Volume => "SOUND VOLUME",
             Target::Aim => "CAMERA AIM",
             Target::Speed => "SPEED LIMIT AND CAMERA MAST",
@@ -61,6 +63,7 @@ impl Target {
             Target::Random => "0 is the same world every time, 1 the default, 2 the most random.",
             Target::Radio => "0 is an ideal link, 1 the game as it was made, 2 a rescue mode.",
             Target::Slope => "The steepest climb on loose sand: 4 hard, 14 default, 60 extreme.",
+            Target::Detail => "Longer times defer fine detail during faster motion. Default 3 seconds.",
             Target::Volume => "Percent of the full volume.",
             Target::Aim => "Where the camera looks and how wide: a narrow view is a telescope.",
             Target::Speed => "The limit of the next drive command (V sends it), the height of the next mast command (M).",
@@ -75,6 +78,7 @@ impl Target {
             ROW_RANDOM => Some(Target::Random),
             ROW_RADIO => Some(Target::Radio),
             ROW_SLOPE => Some(Target::Slope),
+            ROW_DETAIL => Some(Target::Detail),
             ROW_VOLUME => Some(Target::Volume),
             _ => None,
         }
@@ -267,11 +271,12 @@ impl Entry {
 /// unless the game allows editing them, and there is no volume to type when there is no sound.
 pub fn open(target: Target, g: &Game, prefs: &Prefs) -> Result<Entry, String> {
     let fields = match target {
-        Target::Random | Target::Radio | Target::Slope if !prefs.params_edit => return Err(LOCKED_TEXT.to_string()),
+        Target::Random | Target::Radio | Target::Slope | Target::Detail if !prefs.params_edit => return Err(LOCKED_TEXT.to_string()),
         Target::Volume if prefs.no_sound => return Err("there is no sound: the game was started with --no-sound".to_string()),
         Target::Random => vec![Field::level("RANDOM LEVEL", g.sim.chaos.level())],
         Target::Radio => vec![Field::level("RADIO LEVEL", prefs.radio)],
         Target::Slope => vec![Field::number("MAX SLOPE", "degrees", g.sim.max_slope(), 4, SLOPE_MIN_DEG, SLOPE_MAX_DEG)],
+        Target::Detail => vec![Field::number("VIEW TIME", "seconds", prefs.detail_use_time_s, 2, 0.1, 60.0)],
         Target::Volume => vec![Field::number("SOUND VOLUME", "%", prefs.volume as f64 * 100.0, 1, 0.0, 100.0)],
         Target::Aim => {
             // as many decimals as the view needs: a pixel of the one second view is 0.0000004 degree
@@ -316,7 +321,7 @@ pub fn open(target: Target, g: &Game, prefs: &Prefs) -> Result<Entry, String> {
 /// when the game does not allow editing them (the dialog could have been opened before).
 pub fn apply(e: &Entry, g: &mut Game, prefs: &mut Prefs) -> Result<String, String> {
     let v = e.values()?;
-    if matches!(e.target, Target::Random | Target::Radio | Target::Slope) && !prefs.params_edit {
+    if matches!(e.target, Target::Random | Target::Radio | Target::Slope | Target::Detail) && !prefs.params_edit {
         return Err(LOCKED_TEXT.to_string());
     }
     Ok(match e.target {
@@ -332,6 +337,10 @@ pub fn apply(e: &Entry, g: &mut Game, prefs: &mut Prefs) -> Result<String, Strin
         Target::Slope => {
             g.set_max_slope(v[0]);
             format!("max slope {}\u{b0}", trim_num(g.sim.max_slope(), 4))
+        }
+        Target::Detail => {
+            prefs.detail_use_time_s = v[0];
+            format!("useful view time {:.2} seconds", v[0])
         }
         Target::Volume => {
             prefs.set_volume((v[0] / 100.0) as f32);

@@ -164,6 +164,12 @@ impl Game {
             self.put_settings(&p);
         }
         self.vehicle = node;
+        self.views = super::motion::Views::default();
+        self.prog.ahead.clear();
+        self.request_view(&[], "");
+        if let Some(maps) = self.assets.sky.as_ref().and_then(|s| s.milkyway.as_ref()).and_then(|m| m.maps.as_ref()) {
+            maps.retain_bands(&[]);
+        }
         self.fit_el_min();
         // the camera of this vehicle follows its target; its auto camera starts again from this camera
         self.aimed = None;
@@ -173,7 +179,7 @@ impl Game {
             self.auto.set_on(p.auto);
         }
         (self.map.cursor, self.map.drag_from, self.map.drag_moved) = (None, None, false);
-        self.picture = None;
+        self.forget_picture();
         self.sky_shot = None;
         self.orbit.aim = None;
         self.chart.last_seen = 0.0;
@@ -370,58 +376,60 @@ impl Game {
         (self.sim.chaos.seed ^ (self.sim.chaos.seed >> 32)) as u32 ^ 0x0B17_C10D
     }
 
-    /// Draws the picture of the orbiter on show for its moment.
-    pub(super) fn render_orbit(&mut self, prefs: &Prefs) -> bool {
-        if self.orbiter_unheard() {
-            return false;
-        }
+    pub(super) fn prepare_orbit(&mut self, prefs: &Prefs, epoch: Option<u64>) -> Option<camera::Draw> {
+        if self.orbiter_unheard() { return None; }
         let tv = self.view_time();
         // the orbiter moves some 3 km a second: its place is that of the picture's own moment
         self.refresh_orbit(tv, 0.01);
-        let (Some(weather), Some(thermal)) = (self.orbit.weather.clone(), self.orbit.thermal.clone()) else { return false };
-        let Some(os) = self.orbit.sky.as_ref().filter(|s| s.node == self.vehicle) else { return false };
+        let (Some(weather), Some(thermal)) = (self.orbit.weather.clone(), self.orbit.thermal.clone()) else { return None };
+        let Some(os) = self.orbit.sky.as_ref().filter(|s| s.node == self.vehicle) else { return None };
         let (w, h) = self.resolution(prefs);
         let (overview, mid) = (self.assets.overview(), self.assets.mid());
         let patch = self.orbit.patch.clone();
-        let mut regions: Vec<&Region> = patch.as_deref().map(|g| &g.region).into_iter().collect();
-        regions.push(&self.terrain.gen.region);
-        let mut gens: Vec<&Generator> = patch.as_deref().into_iter().collect();
-        gens.push(&self.terrain.gen);
-        let sky = self.assets.sky.as_ref();
-        let clear = prefs.no_air().then(|| os.model.without_air());
-        let scene = OrbitScene {
-            fix: &os.fix,
-            enu: os.enu,
-            sky: clear.as_ref().unwrap_or(&os.model),
-            stars: sky.map(|s| &s.catalog),
-            milky: sky.and_then(|s| s.milkyway.as_ref()),
-            bodies: Some(&*self.assets.bodies),
-            crafts: os.crafts.clone(),
-            ground: orbview::Ground { overview: overview.as_deref(), mid: mid.as_deref(), regions, terrain: Some(&self.terrain), gens },
-            weather: &weather,
-            thermal: &thermal,
-            seed: self.orbit_seed(),
-        };
+        let model = if prefs.no_air() { os.model.without_air() } else { os.model.clone() };
         let cam = OrbitCam { yaw: self.cam.az * DEG, pitch: self.cam.el * DEG, fov: self.cam.fov * DEG, roll: self.cam.roll * DEG };
         let set = Settings { w, h, mode: self.cam.mode, gain: 1.0, frame: self.frame.wrapping_add(1), speckle: crate::radio::noise(prefs.radio), max_range: 0.0, two_exposures: self.cam.two_exposures };
-        let t0 = std::time::Instant::now();
-        let img = orbview::render(&scene, &cam, &set);
-        let ms = t0.elapsed().as_secs_f32() * 1000.0;
         let aim = orbview::aim(&os.fix, &os.enu, &cam, w, overview.as_deref());
-        let fine = orbview::ground_grid(&os.fix, &os.enu, &cam, w, h, CLOSE_GRID, overview.as_deref());
-        let bodies = os.bodies.clone();
-        let eye = Eye::Orbit { pos: os.fix.pos, enu: os.enu };
+        let target = self.following();
+        let camera = crate::sky::Projector::new(cam.yaw, cam.pitch, cam.fov, w, h).rolled(cam.roll);
+        let speed = if self.paused { 0.0 } else { os.fix.speed_kms * 1000.0 };
+        let mut detail = self.views.camera(super::motion::View { now: self.real_t, time: prefs.detail_use_time_s, camera, sky: &model, target, aim, speed, rover: None });
+        detail.sky_epoch = epoch;
+        detail.orbit_moving = !self.paused && self.sky_shot.as_ref().is_none_or(|s| !matches!(s.eye, Eye::Orbit { pos, .. } if pos == os.fix.pos));
+        let (fix, enu, crafts, seed) = (os.fix, os.enu, os.crafts.clone(), self.orbit_seed());
+        let shot = SkyShot { az: self.cam.az, el: self.cam.el, fov: self.cam.fov, roll: self.cam.roll, bodies: os.bodies.clone(), eye: Eye::Orbit { pos: fix.pos, enu } };
         self.frame = set.frame;
-        self.render_ms = if self.picture.is_some() { 0.8 * self.render_ms + 0.2 * ms } else { ms };
-        self.picture = Some(img);
-        self.sky_shot = Some(SkyShot { az: self.cam.az, el: self.cam.el, fov: self.cam.fov, roll: self.cam.roll, bodies, eye });
-        self.picture_at = self.real_t;
-        self.dirty = false;
-        self.orbit.aim = aim;
-        self.adapt_resolution(prefs);
-        self.want_patch(aim);
-        self.want_close_imagery(aim, &fine);
-        true
+        let terrain = self.terrain.snapshot();
+        let assets = self.assets.clone();
+        Some(Box::new(move || {
+            let mut regions: Vec<&Region> = patch.as_deref().map(|g| &g.region).into_iter().collect();
+            regions.push(&terrain.gen.region);
+            let mut gens: Vec<&Generator> = patch.as_deref().into_iter().collect();
+            gens.push(&terrain.gen);
+            let sky = assets.sky.as_ref();
+            let scene = OrbitScene {
+                fix: &fix, enu, sky: &model,
+                stars: sky.map(|s| &s.catalog), milky: sky.and_then(|s| s.milkyway.as_ref()),
+                bodies: Some(&assets.bodies), crafts,
+                ground: orbview::Ground { overview: overview.as_deref(), mid: mid.as_deref(), regions, terrain: Some(&terrain), gens },
+                weather: &weather, thermal: &thermal, seed,
+            };
+            let img = orbview::render_detail(&scene, &cam, &set, detail);
+            let fine = if detail.ground.fetch {
+                orbview::ground_grid(&fix, &enu, &cam, w, h, CLOSE_GRID, overview.as_deref())
+            } else { Vec::new() };
+            camera::Frame::new(img, shot, move |g| {
+                g.orbit.aim = aim;
+                if detail.ground.fetch {
+                    let filtered = |(lon, lat, fp): (f64, f64, f64)| (lon, lat, fp * detail.ground.scale);
+                    let aim = aim.map(filtered);
+                    g.want_patch(aim);
+                    g.want_close_imagery(aim, &fine.into_iter().map(filtered).collect::<Vec<_>>());
+                } else {
+                    g.request_view(&[], "");
+                }
+            })
+        }))
     }
 
     /// The 5 m imagery (CTX) under the pixels of the orbiter's picture finer than the 200 m windows can give
@@ -432,14 +440,11 @@ impl Game {
     fn want_close_imagery(&mut self, aim: Option<(f64, f64, f64)>, fine: &[(f64, f64, f64)]) {
         let why = format!("for the close look of {}", self.vehicle.short());
         let middle = aim.filter(|a| a.2 <= orbview::GEN_FP_M).and_then(|a| TileId::containing(a.0, a.1));
-        let lead = middle.and_then(|t| self.ask_tile_unsaid(t, true, &why));
         let mut more: Vec<TileId> = fine.iter().filter(|p| p.2 <= orbview::GEN_FP_M).filter_map(|p| TileId::containing(p.0, p.1)).filter(|t| Some(*t) != middle).collect();
         more.sort();
         more.dedup();
-        let said: Vec<String> = more.into_iter().filter_map(|t| self.ask_tile_unsaid(t, false, &why)).collect();
-        for m in said.iter().chain(&lead) {
-            self.say(m);
-        }
+        let tiles: Vec<_> = middle.into_iter().map(|t| (t, true)).chain(more.into_iter().map(|t| (t, false))).collect();
+        self.request_view(&tiles, &why);
     }
 
     /// The 5 m imagery (CTX) of the ground that the rover's picture shows with pixels finer than the global maps give
@@ -449,15 +454,14 @@ impl Game {
     /// seen from the top of the mast). The game takes such a tile in when it is here (`view_tiles`,
     /// `ctx::GameTiles::take_in_also`), so the picture shows it without the rover driving closer; the ones the rover's
     /// drive asked for already are not asked for again (`ask_tile`).
-    pub(super) fn want_view_imagery(&mut self) {
-        let (Some(img), Some(shot)) = (self.picture.as_ref(), self.sky_shot.as_ref()) else { return };
-        let Eye::Rover { lon, lat, .. } = shot.eye else { return };
+    pub(super) fn rover_tiles(img: &Image, shot: &SkyShot, world: World, detail: crate::detail::Level) -> Vec<(TileId, bool)> {
+        if !detail.fetch { return Vec::new(); }
+        let Eye::Rover { lon, lat, .. } = shot.eye else { return Vec::new() };
         let (w, h) = (img.w, img.h);
         if w == 0 || h == 0 || img.depth.len() != w * h {
-            return;
+            return Vec::new();
         }
         let proj = crate::sky::Projector::new(shot.az * DEG, shot.el * DEG, shot.fov * DEG, w, h).rolled(shot.roll * DEG);
-        let world = self.terrain.gen.world;
         let (ex, ey) = world.to_xy(lon, lat);
         let own = TileId::containing(lon, lat);
         let inside = own.map_or(0.0, |t| {
@@ -471,7 +475,7 @@ impl Game {
                 return None;
             }
             let (x, y) = ((k % w) as f64 + 0.5, (k / w) as f64 + 0.5);
-            if d > orbview::GEN_FP_M * proj.f && d * proj.footprint(x, y) > orbview::GEN_FP_M {
+            if d * detail.scale > orbview::GEN_FP_M * proj.f && d * detail.scale * proj.footprint(x, y) > orbview::GEN_FP_M {
                 return None;
             }
             if d < inside {
@@ -491,6 +495,17 @@ impl Game {
                 }
             }
         }
+        tiles
+    }
+
+    #[cfg(test)]
+    pub(super) fn want_view_imagery(&mut self) {
+        let (Some(img), Some(shot)) = (self.picture.as_ref(), self.sky_shot.as_ref()) else { return };
+        self.want_rover_tiles(Self::rover_tiles(img, shot, self.terrain.gen.world, self.views.detail.ground));
+    }
+
+    pub(super) fn want_rover_tiles(&mut self, mut tiles: Vec<(TileId, bool)>) {
+        let Some(SkyShot { eye: Eye::Rover { lon, lat, .. }, .. }) = &self.sky_shot else { return };
         let have = self.tiles.view();
         for (t, _) in &tiles {
             if !have.contains(*t) && !self.view_tiles.contains(t) {
@@ -498,13 +513,10 @@ impl Game {
             }
         }
         let ctx = self.assets.geo.ctx.clone();
-        let own_here = TileId::containing(lon, lat).is_none_or(|t| ctx.is_ready(t));
+        let own_here = TileId::containing(*lon, *lat).is_none_or(|t| ctx.is_ready(t));
         let why = "for the view of the rover's camera";
-        let said: Vec<String> = tiles.into_iter().filter_map(|(t, middle)| self.ask_tile_unsaid(t, middle && own_here, why)).collect();
-        // the line about the tile in the middle is the one on show
-        for m in said.iter().rev() {
-            self.say(m);
-        }
+        for (_, middle) in &mut tiles { *middle &= own_here; }
+        self.request_view(&tiles, why);
     }
 
     /// Reads the windows of the global rasters around the place the orbiter looks at closely, in the background, when
@@ -559,13 +571,12 @@ impl Game {
     /// here (`view_tiles`).
     pub fn want_map_detail(&mut self, view: &crate::mapview::Geom) {
         self.poll_map_model();
-        // a map that follows an orbiter moves on by kilometres a second: it shows what is here and asks for nothing
-        if self.map.centre.is_none() && self.on_orbiter() {
-            return;
+        let fp = view.source_mpp();
+        if !self.views.map_level.fetch {
+            return self.request_view(&[], "");
         }
-        let fp = view.m_per_px();
         if fp > self.patch_fp_m().min(crate::mapview::WINDOWS_FP_M) {
-            return;
+            return self.request_view(&[], "");
         }
         let (lon, lat) = (view.lon_c, view.lat_c);
         let holds = |g: &Generator, lon: f64, lat: f64| match fp {
@@ -595,7 +606,7 @@ impl Game {
             self.map_model.job = Some(job);
         }
         if fp > orbview::GEN_FP_M {
-            return;
+            return self.request_view(&[], "");
         }
         // the tiles under the middle of the map and under a grid of its pixels
         let n = CLOSE_GRID;
@@ -617,10 +628,7 @@ impl Game {
                 self.view_tiles.push(t);
             }
         }
-        let said: Vec<String> = tiles.into_iter().filter_map(|(t, middle)| self.ask_tile_unsaid(t, middle, "for the map")).collect();
-        for m in said.iter().rev() {
-            self.say(m);
-        }
+        self.request_view(&tiles, "for the map");
     }
 
     /// Forgets the ground models read for the map and for an orbiter's close look: they are read again when they are

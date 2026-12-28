@@ -280,8 +280,9 @@ impl SetMap {
     fn decode(&self, k: u32) -> io::Result<Tile> {
         let n = self.bx.len() - 1;
         let (i, j) = (k as usize % n, k as usize / n);
-        let img = jxl::decode_image(&self.dir.join(mosaic::tile_name(self.index.depth, i, j)))?;
         let (w, h) = (self.bx[i + 1] - self.bx[i], self.by[j + 1] - self.by[j]);
+        let _hold = crate::memcap::reserve(crate::memcap::Work::Codec, w * h * 20);
+        let img = jxl::decode_image(&self.dir.join(mosaic::tile_name(self.index.depth, i, j)))?;
         if (img.w, img.h, img.channels, img.bits) != (w, h, 3, 8) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "a tile of the Milky Way set is not the picture its index describes"));
         }
@@ -315,20 +316,47 @@ struct Want {
 
 #[derive(Default)]
 struct Cache {
-    tiles: HashMap<TileKey, (Arc<Tile>, u64)>,
-    bytes: usize,
-    tick: u64,
+    tiles: HashMap<TileKey, crate::memcap::Cached<Tile>>,
 }
 
 #[derive(Default)]
 struct Queue {
+    epoch: u64,
     /// What the latest view of every band asked for, the most wanted first.
     wanted: HashMap<SkyBand, Vec<Want>>,
+    ahead: Vec<Want>,
     busy: HashSet<TileKey>,
     /// Downloads that failed (not for a missing tile): tried again after a while.
     failed: HashMap<TileKey, Instant>,
     /// The download running now, for the badge.
     downloading: Vec<TileKey>,
+    resume: Option<(TileKey, Resuming)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Resuming {
+    Waiting,
+    Done,
+    Failed,
+}
+
+impl TileKey {
+    pub(crate) fn marker(self) -> Option<String> {
+        let Self::Hips { survey, order, npix } = self else { return None };
+        Some(format!("sky {} {order} {npix}", SURVEYS.get(survey as usize)?.key))
+    }
+
+    pub(crate) fn from_marker(line: &str) -> Option<Self> {
+        let mut words = line.split_whitespace();
+        if words.next()? != "sky" { return None; }
+        let name = words.next()?;
+        let survey = SURVEYS.iter().position(|s| s.key == name)?;
+        let s = &SURVEYS[survey];
+        let order: u32 = words.next()?.parse().ok()?;
+        let npix: u64 = words.next()?.parse().ok()?;
+        (words.next().is_none() && (s.first..=s.last).contains(&order) && npix < (12u64 << (2 * order)))
+            .then_some(Self::Hips { survey: survey as u8, order: order as u8, npix })
+    }
 }
 
 /// What the background downloads are doing, for the badge of the game.
@@ -341,8 +369,6 @@ pub struct Activity {
 }
 
 const WORKERS: usize = 4;
-/// What the cache of decoded tiles keeps at the default memory cap.
-const CACHE_BYTES: usize = 768 << 20;
 /// A download that failed is not tried again before this.
 const RETRY: Duration = Duration::from_secs(60);
 
@@ -350,10 +376,10 @@ pub struct SkyMaps {
     data: PathBuf,
     sets: Vec<Option<SetMap>>,
     cache: Mutex<Cache>,
-    limit: usize,
     absent: Mutex<HashSet<TileKey>>,
-    queue: Mutex<Queue>,
-    wake: Condvar,
+    queue: Arc<Mutex<Queue>>,
+    wake: Arc<Condvar>,
+    transfers: Arc<crate::transfers::Transfers>,
     offline: AtomicBool,
     /// Off, the views give nothing and the game draws its 4k picture (for the tests).
     enabled: AtomicBool,
@@ -378,6 +404,10 @@ impl SkyMaps {
     /// The maps of the data folder `data`, with background workers that read and download their tiles. None when the
     /// JPEG XL tools are not there (the tiles could not be read).
     pub fn open(data: &Path) -> Option<Arc<SkyMaps>> {
+        Self::open_with(data, Arc::default())
+    }
+
+    pub(crate) fn open_with(data: &Path, transfers: Arc<crate::transfers::Transfers>) -> Option<Arc<SkyMaps>> {
         if !jxl::tools_available() {
             return None;
         }
@@ -391,10 +421,10 @@ impl SkyMaps {
             data: data.to_path_buf(),
             sets,
             cache: Mutex::new(Cache::default()),
-            limit: crate::memcap::scaled(CACHE_BYTES),
             absent: Mutex::new(HashSet::new()),
-            queue: Mutex::new(Queue::default()),
-            wake: Condvar::new(),
+            queue: Arc::default(),
+            wake: Arc::default(),
+            transfers,
             // the tests download only what they ask for, from their own servers (`set_offline`, `serve_from`)
             offline: AtomicBool::new(cfg!(test) || std::env::var_os("MARS_OFFLINE").is_some_and(|v| !v.is_empty() && v != "0")),
             enabled: AtomicBool::new(true),
@@ -426,7 +456,7 @@ impl SkyMaps {
     /// Whether every tile the views asked for has been read, downloaded or found missing (for the tests).
     pub fn settled(&self) -> bool {
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        q.busy.is_empty() && self.next(&mut q).is_none()
+        q.busy.is_empty() && self.next(&mut q, false).is_none()
     }
 
     /// The downloads of tiles of the surveys running now.
@@ -436,7 +466,71 @@ impl SkyMaps {
 
     /// The program is about to close: the downloads that wait for their turn never start, those running are finished.
     pub fn finish_transfers(&self) {
+        self.transfers.freeze();
         self.closing.fetch_max(FINISHING, Ordering::Relaxed);
+        self.retain_bands(&[]);
+        self.wake.notify_all();
+    }
+
+    pub(crate) fn retain_bands(&self, bands: &[SkyBand]) {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.wanted.retain(|b, _| bands.contains(b));
+        if bands.is_empty() {
+            q.epoch = q.epoch.wrapping_add(1);
+            q.ahead.clear();
+        }
+    }
+
+    pub(crate) fn epoch(&self) -> u64 {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).epoch
+    }
+
+    pub(crate) fn turn_away(&self) {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.epoch = q.epoch.wrapping_add(1);
+        q.wanted.clear();
+    }
+
+    pub(crate) fn keep_frame_bands(&self, bands: &[SkyBand], epoch: Option<u64>) {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if epoch.is_none_or(|e| e == q.epoch) {
+            q.wanted.retain(|b, _| bands.contains(b));
+        }
+    }
+
+    pub(crate) fn clear_ahead(&self) {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).ahead.clear();
+    }
+
+    pub(crate) fn ahead(&self, band: SkyBand, footprint: f64, direction: V3) {
+        if self.offline.load(Ordering::Relaxed) || !self.enabled.load(Ordering::Relaxed) { return; }
+        let levels = self.chain(band);
+        let mut ahead = Vec::new();
+        if !levels.is_empty() && (band != SkyBand::Visible || footprint < MW4K_PIXEL) {
+            let top = levels.iter().position(|l| !l.stand_in && l.pixel <= footprint).unwrap_or(levels.len() - 1);
+            self.plan(&levels, &[direction], &[Some(top)], &mut ahead, &mut HashMap::new());
+            ahead.retain(|w| w.fetch);
+        }
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.transfers.frozen() && self.closing.load(Ordering::Relaxed) == 0 {
+            q.ahead = ahead;
+            self.wake.notify_all();
+        }
+    }
+
+    pub(crate) fn resume(&self, key: TileKey) {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.failed.remove(&key);
+        q.resume = Some((key, Resuming::Waiting));
+        self.wake.notify_all();
+    }
+
+    pub(crate) fn resuming(&self) -> Option<Resuming> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).resume.map(|(_, state)| state)
+    }
+
+    pub(crate) fn forget_resume(&self) {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).resume = None;
     }
 
     /// The program is closing: no download starts, those running are stopped (curl is killed, and what it had written is
@@ -521,23 +615,31 @@ impl SkyMaps {
     /// directions `dirs` (its middle first): asks for the tiles it needs and holds those that are there. `stars` are the
     /// stars the game draws itself (brightest first): the maps' pictures of them are left out (`Spots`).
     pub fn view(&self, band: SkyBand, footprint: f64, dirs: &[V3], stars: &[crate::stars::Star]) -> View<'_> {
-        self.view_of(band, footprint, None, dirs, stars)
+        self.view_of(band, footprint, None, dirs, stars, true, None)
     }
 
     /// `view` of a picture whose pixels span `footprints[i]` radians round the direction `dirs[i]` (a wide picture's
     /// pixels span less sky towards its edges): each direction asks for the map that its own pixels need.
     pub fn view_local(&self, band: SkyBand, footprints: &[f64], dirs: &[V3], stars: &[crate::stars::Star]) -> View<'_> {
-        self.view_of(band, footprints.iter().copied().fold(f64::INFINITY, f64::min), Some(footprints), dirs, stars)
+        self.view_moving(band, footprints, dirs, stars, true, None)
+    }
+
+    pub(crate) fn view_moving(&self, band: SkyBand, footprints: &[f64], dirs: &[V3], stars: &[crate::stars::Star], fetch: bool, epoch: Option<u64>) -> View<'_> {
+        self.view_of(band, footprints.iter().copied().fold(f64::INFINITY, f64::min), Some(footprints), dirs, stars, fetch, epoch)
     }
 
     /// `view` and `view_local`: `footprint` is the finest pixel of the picture, `local` those of its directions.
-    fn view_of(&self, band: SkyBand, footprint: f64, local: Option<&[f64]>, dirs: &[V3], stars: &[crate::stars::Star]) -> View<'_> {
+    fn view_of(&self, band: SkyBand, footprint: f64, local: Option<&[f64]>, dirs: &[V3], stars: &[crate::stars::Star], fetch: bool, epoch: Option<u64>) -> View<'_> {
         let levels = self.chain(band);
         // the 4k picture is detailed enough for pixels this wide
         let wide = |f: f64| band == SkyBand::Visible && f >= MW4K_PIXEL * (1.0 - 1e-9);
         let own = levels.iter().filter(|l| !l.stand_in).count();
         let top = if own == 0 || wide(footprint) { None } else { Some(levels.iter().position(|l| !l.stand_in && l.pixel <= footprint * (1.0 + 1e-9)).unwrap_or(levels.len() - 1)) };
-        let Some(top) = top.filter(|_| self.enabled.load(Ordering::Relaxed)) else { return View { maps: self, levels: Vec::new(), tiles: HashMap::new(), spots: Spots::default() } };
+        let Some(top) = top.filter(|_| self.enabled.load(Ordering::Relaxed)) else {
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if epoch.is_none_or(|e| e == q.epoch) { q.wanted.remove(&band); }
+            return View { maps: self, levels: Vec::new(), tiles: HashMap::new(), spots: Spots::default() };
+        };
         let finest = levels[top].pixel;
         // a stand-in finer than the map the picture needs would be no stand-in but more detail than the band has
         // where some of the picture shows the game's 4k picture, no coarser map takes its place elsewhere
@@ -570,8 +672,15 @@ impl SkyMaps {
             let absent = self.absent.lock().unwrap_or_else(|e| e.into_inner());
             wants.retain(|w| !view.tiles.contains_key(&w.key) && !absent.contains(&w.key));
         }
-        self.queue.lock().unwrap_or_else(|e| e.into_inner()).wanted.insert(band, wants);
-        self.wake.notify_all();
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if epoch.is_none_or(|e| e == q.epoch) && !self.transfers.frozen() && self.closing.load(Ordering::Relaxed) == 0 {
+            if !fetch {
+                for w in &mut wants { w.fetch = false; }
+            }
+            wants.truncate(8192);
+            q.wanted.insert(band, wants);
+            self.wake.notify_all();
+        }
         view
     }
 
@@ -617,17 +726,8 @@ impl SkyMaps {
 
     /// The tiles of `keys` that are in the cache.
     fn snapshot(&self, keys: &HashMap<TileKey, usize>) -> HashMap<TileKey, Arc<Tile>> {
-        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache.tick += 1;
-        let tick = cache.tick;
-        keys.keys()
-            .filter_map(|k| {
-                cache.tiles.get_mut(k).map(|e| {
-                    e.1 = tick;
-                    (*k, e.0.clone())
-                })
-            })
-            .collect()
+        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        keys.keys().filter_map(|k| cache.tiles.get(k)?.get().map(|t| (*k, t))).collect()
     }
 
     /// What the downloads are doing now, if any runs or waits.
@@ -638,8 +738,8 @@ impl SkyMaps {
         let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let mut waiting: Vec<TileKey> = q.downloading.clone();
-        for w in q.wanted.values().flatten() {
-            if w.fetch && !cache.tiles.contains_key(&w.key) && !waiting.contains(&w.key) && !q.failed.contains_key(&w.key) && self.wants_download(w.key) {
+        for w in q.wanted.values().flatten().chain(&q.ahead) {
+            if w.fetch && !cache.tiles.get(&w.key).is_some_and(|t| t.present()) && !waiting.contains(&w.key) && !q.failed.contains_key(&w.key) && self.wants_download(w.key) {
                 waiting.push(w.key);
             }
         }
@@ -697,7 +797,7 @@ impl SkyMaps {
                 if path.with_extension("none").exists() {
                     return Loaded::Absent;
                 }
-                if !w.fetch || self.offline.load(Ordering::Relaxed) || self.closing.load(Ordering::Relaxed) != 0 {
+                if !w.fetch || self.offline.load(Ordering::Relaxed) || self.closing.load(Ordering::Relaxed) == STOPPING {
                     return Loaded::NotHere;
                 }
                 let base = self.server.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|u| format!("{}/{}", u, SURVEYS[survey as usize].key));
@@ -718,23 +818,18 @@ impl SkyMaps {
     }
 
     fn keep(&self, key: TileKey, tile: Tile) {
+        let bytes = tile.bytes();
+        let data = crate::memcap::Cached::new(&Arc::new(tile), bytes);
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache.tick += 1;
-        let tick = cache.tick;
-        cache.bytes += tile.bytes();
-        if let Some((old, _)) = cache.tiles.insert(key, (Arc::new(tile), tick)) {
-            cache.bytes -= old.bytes();
-        }
-        while cache.bytes > self.limit && cache.tiles.len() > 1 {
-            let Some(oldest) = cache.tiles.iter().min_by_key(|(_, e)| e.1).map(|(k, _)| *k) else { break };
-            if let Some((gone, _)) = cache.tiles.remove(&oldest) {
-                cache.bytes -= gone.bytes();
-            }
-        }
+        if cache.tiles.len() % 256 == 255 { cache.tiles.retain(|_, t| t.present()); }
+        cache.tiles.insert(key, data);
     }
 
     /// The next tile a view asked for that is not being read, not here and not known to be missing.
-    fn next(&self, q: &mut Queue) -> Option<Want> {
+    fn next(&self, q: &mut Queue, local_only: bool) -> Option<Want> {
+        if let Some((key, Resuming::Waiting)) = q.resume {
+            return (!local_only && !q.busy.contains(&key)).then_some(Want { key, fetch: true });
+        }
         let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let absent = self.absent.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
@@ -746,13 +841,18 @@ impl SkyMaps {
         for i in 0..longest {
             for b in &bands {
                 if let Some(w) = q.wanted[b].get(i) {
-                    if !q.busy.contains(&w.key) && !cache.tiles.contains_key(&w.key) && !absent.contains(&w.key) && !q.failed.contains_key(&w.key) {
+                    if !q.busy.contains(&w.key) && !cache.tiles.get(&w.key).is_some_and(|t| t.present()) && !absent.contains(&w.key) && !q.failed.contains_key(&w.key) {
+                        if local_only && w.fetch && matches!(w.key, TileKey::Hips { .. }) && !self.tile_path(w.key).exists() {
+                            continue;
+                        }
                         return Some(*w);
                     }
                 }
             }
         }
-        None
+        q.ahead.iter().find(|w| {
+            !local_only && !q.busy.contains(&w.key) && !cache.tiles.get(&w.key).is_some_and(|t| t.present()) && !absent.contains(&w.key) && !q.failed.contains_key(&w.key)
+        }).copied()
     }
 }
 
@@ -766,29 +866,44 @@ enum Loaded {
 }
 
 fn worker(maps: Weak<SkyMaps>) {
+    let Some(owner) = maps.upgrade() else { return };
+    let (queue, wake) = (owner.queue.clone(), owner.wake.clone());
+    drop(owner);
     loop {
+        let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
         let Some(m) = maps.upgrade() else { return };
-        let want = {
-            let mut q = m.queue.lock().unwrap_or_else(|e| e.into_inner());
-            match m.next(&mut q) {
-                Some(w) => {
-                    q.busy.insert(w.key);
-                    if w.fetch && m.wants_download(w.key) && !m.offline.load(Ordering::Relaxed) && m.closing.load(Ordering::Relaxed) == 0 {
-                        q.downloading.push(w.key);
-                    }
-                    Some(w)
-                }
-                None => {
-                    let _ = m.wake.wait_timeout(q, Duration::from_millis(300));
-                    None
+        if m.closing.load(Ordering::Relaxed) != 0 { return; }
+        let mut want = if m.transfers.frozen() { None } else { m.next(&mut q, false) };
+        let mut permit = None;
+        let mut blocked = false;
+        if let Some(w) = want {
+            if w.fetch && m.wants_download(w.key) && !m.offline.load(Ordering::Relaxed) {
+                permit = m.transfers.try_start(crate::transfers::Item::Sky(w.key));
+                if permit.is_some() {
+                    q.downloading.push(w.key);
+                } else {
+                    blocked = true;
+                    want = m.next(&mut q, true);
                 }
             }
+        }
+        let Some(mut w) = want else {
+            drop(m);
+            let _ = wake.wait_timeout(q, Duration::from_millis(if blocked { 50 } else { 300 }));
+            continue;
         };
-        let Some(w) = want else { continue };
+        q.busy.insert(w.key);
+        drop(q);
+        let asked = w.fetch;
+        w.fetch = permit.is_some();
         let got = m.load(w);
         #[cfg(test)]
         tests::gate(&m.data, w.key);
         let mut q = m.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if q.resume == Some((w.key, Resuming::Waiting)) {
+            let done = matches!(got, Loaded::Tile(_) | Loaded::Absent);
+            q.resume = Some((w.key, if done { Resuming::Done } else { Resuming::Failed }));
+        }
         match got {
             Loaded::Tile(t) => m.keep(w.key, t),
             Loaded::Absent => {
@@ -800,13 +915,16 @@ fn worker(maps: Weak<SkyMaps>) {
             Loaded::NotHere => {
                 // nothing to do until a view may download it: it leaves the list of what is wanted, unless a view that came
                 // while it was looked for may download it (that request was not the one answered)
+                q.ahead.retain(|x| x.key != w.key || !asked);
                 for list in q.wanted.values_mut() {
-                    list.retain(|x| x.key != w.key || (x.fetch && !w.fetch));
+                    list.retain(|x| x.key != w.key || (x.fetch && !asked));
                 }
             }
         }
         q.busy.remove(&w.key);
         q.downloading.retain(|k| *k != w.key);
+        drop(permit);
+        wake.notify_all();
     }
 }
 
@@ -998,8 +1116,9 @@ pub fn hips_rel(s: &Survey, order: u32, npix: u64) -> PathBuf {
 }
 
 fn decode_hips(path: &Path, s: &Survey) -> io::Result<Tile> {
-    let img = jxl::decode_image(path)?;
     let side = 1usize << s.tile_bits;
+    let _hold = crate::memcap::reserve(crate::memcap::Work::Codec, side * side * 24);
+    let img = jxl::decode_image(path)?;
     if img.w != side || img.h != side || img.bits != 8 || !matches!(img.channels, 1 | 3 | 4) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "a survey tile of another size or kind"));
     }
@@ -1041,7 +1160,11 @@ fn download(s: &Survey, base: Option<&str>, order: u32, npix: u64, path: &Path, 
         let _ = io::Read::read_to_end(&mut o, &mut stdout);
     }
     let code = String::from_utf8_lossy(&stdout).trim().to_string();
-    if code == "404" {
+    if stop() {
+        let _ = fs::remove_file(&part);
+        return Err(io::Error::from(io::ErrorKind::Interrupted));
+    }
+    if status.success() && code == "404" {
         let _ = fs::remove_file(&part);
         fs::write(path.with_extension("none"), b"")?;
         return Ok(false);
@@ -1051,18 +1174,32 @@ fn download(s: &Survey, base: Option<&str>, order: u32, npix: u64, path: &Path, 
         return Err(io::Error::other(format!("{} gave {}", url, code)));
     }
     let jxl_part = path.with_extension("jxl.part");
+    let _hold = crate::memcap::reserve(crate::memcap::Work::Conversion, (1 << (s.tile_bits * 2)) * 80);
     let made = if s.ext == "jpg" {
-        jxl::transcode_jpeg(&part, &jxl_part, 7, 1)
+        jxl::spawn_transcode_jpeg(&part, &jxl_part, 7, 1)
     } else {
-        jxl::spawn_encode_q(&part, &jxl_part, jxl::Quality::Lossless, 5, 1, Stdio::null()).and_then(|mut c| c.wait()).and_then(|st| if st.success() { Ok(()) } else { Err(io::Error::other("cjxl failed")) })
-    };
+        jxl::spawn_encode_q(&part, &jxl_part, jxl::Quality::Lossless, 5, 1, Stdio::null())
+    }.and_then(|mut child| loop {
+        if let Some(status) = child.try_wait()? {
+            return if status.success() { Ok(()) } else { Err(io::Error::other("cjxl failed")) };
+        }
+        if stop() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    });
     let _ = fs::remove_file(&part);
-    if let Err(e) = made {
-        let _ = fs::remove_file(&jxl_part);
-        return Err(e);
-    }
-    fs::rename(&jxl_part, path)?;
-    Ok(true)
+    let result = made.and_then(|_| {
+        decode_hips(&jxl_part, s)?;
+        if stop() { return Err(io::Error::from(io::ErrorKind::Interrupted)); }
+        fs::rename(&jxl_part, path)?;
+        let _ = fs::remove_file(path.with_extension("none"));
+        Ok(true)
+    });
+    if result.is_err() { let _ = fs::remove_file(&jxl_part); }
+    result
 }
 
 /// The faintest star that stands out of the sky on a pixel of `pixel` radians: one as bright as a sky of 21 magnitudes

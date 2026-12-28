@@ -121,7 +121,7 @@ fn size(bytes: u64) -> String {
 }
 
 /// Include interrupted tiles outside the presets even when the overview itself is missing.
-fn installed_tiles(data: &Path) -> Vec<crate::ctx::TileId> {
+pub(crate) fn installed_tiles(data: &Path) -> Vec<crate::ctx::TileId> {
     let mut tiles: Vec<_> = std::fs::read_dir(data.join("ctx")).into_iter().flatten().flatten().filter_map(|e| {
         let name = e.file_name();
         let tile = crate::ctx::TileId::parse(name.to_str()?)?;
@@ -280,7 +280,7 @@ pub fn verify_tiles(data: &Path) -> usize {
     }
     let store = crate::ctx::CtxStore::new(data);
     let tiles = installed_tiles(data);
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
+    let threads = rayon::current_num_threads().clamp(1, 8);
     println!("
 verifying the {} 5 m tiles: every chunk and overview decoded ({} at once)", tiles.len(), threads);
     println!("(only the 5 m tiles are decoded: the JPEG XL sets of the other rasters and of the maps of the bodies are checked to be whole, every tile there at the size it was made with, and the sky survey tiles to be there)");

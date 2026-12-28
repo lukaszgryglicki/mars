@@ -395,6 +395,7 @@ pub struct Game {
     pub paused: bool,
     pub frame: u32,
     pub picture: Option<Image>,
+    camera: camera::CameraState,
     /// The sky of `picture`: where the camera looked and which bodies were where.
     pub sky_shot: Option<SkyShot>,
     /// Real time (seconds in this game) at which `picture` was drawn.
@@ -418,6 +419,11 @@ pub struct Game {
     /// No new terrain rebuild before this game time (after a failed one).
     rebase_retry_at: f64,
     prefetch: HashMap<TileId, f64>,
+    views: motion::Views,
+    view_jobs: HashMap<TileId, crate::ctx::Claim>,
+    view_wanted: Vec<TileId>,
+    view_page: Option<(Page, CamMode)>,
+    detail_time: f64,
     prefetch_at: f64,
     /// The tiles of the 5 m imagery that the game has not taken in and whose ground the rover's camera showed with pixels
     /// finer than the global maps: they are taken in when they are here, however far away (`want_view_imagery`).
@@ -488,6 +494,7 @@ impl Game {
             paused: false,
             frame: 0,
             picture: None,
+            camera: camera::CameraState::default(),
             sky_shot: None,
             picture_at: -1.0,
             render_ms: 50.0,
@@ -504,6 +511,11 @@ impl Game {
             rebase: None,
             rebase_retry_at: 0.0,
             prefetch: HashMap::new(),
+            views: motion::Views::default(),
+            view_jobs: HashMap::new(),
+            view_wanted: Vec::new(),
+            view_page: None,
+            detail_time: Prefs::default().detail_use_time_s,
             prefetch_at: -100.0,
             view_tiles: Vec::new(),
             ctx_retry_at: crate::ctx::RETRY_DECODE.as_secs_f64(),
@@ -872,21 +884,57 @@ impl Game {
             }
         }
         for t in wanted {
-            self.ask_tile(t, Some(t) == here, "");
+            if self.view_jobs.contains_key(&t) {
+                self.assets.geo.ctx.ensure(t);
+            }
+            if let Some(msg) = self.ask_tile_unsaid(t, Some(t) == here, "", false) {
+                self.say(&msg);
+            }
         }
+    }
+
+    fn release_obsolete(&mut self) {
+        self.view_jobs.retain(|t, claim| {
+            if claim.progress().is_finished() { return false; }
+            if self.view_wanted.contains(t) || self.prog.ahead.contains(t) { return true; }
+            self.prefetch.remove(t);
+            false
+        });
+    }
+
+    fn request_view(&mut self, tiles: &[(TileId, bool)], why: &str) {
+        self.view_wanted.clear();
+        self.view_wanted.extend(tiles.iter().map(|p| p.0).take(48));
+        self.release_obsolete();
+        let said: Vec<_> = tiles.iter().take(48).filter_map(|&(t, middle)| self.ask_tile_unsaid(t, middle, why, true)).collect();
+        for m in said.iter().rev() { self.say(m); }
+    }
+
+    pub(crate) fn sync_view(&mut self, prefs: &Prefs, showing: bool) {
+        self.detail_time = prefs.detail_use_time_s;
+        let page = showing.then_some((self.page, self.cam.mode));
+        if self.view_page != page {
+            self.view_page = page;
+            if !showing || self.page != Page::Map { self.map.leave(); }
+            self.leave_camera();
+            if let Some(maps) = self.assets.sky.as_ref().and_then(|s| s.milkyway.as_ref()).and_then(|m| m.maps.as_ref()) {
+                maps.retain_bands(&[]);
+            }
+        }
+        if showing && self.page == Page::Camera { self.track_direction(prefs); }
+        if !self.auto.on || !showing || self.page != Page::Camera {
+            self.prog.ahead.clear();
+            if let Some(maps) = self.assets.sky.as_ref().and_then(|s| s.milkyway.as_ref()).and_then(|m| m.maps.as_ref()) {
+                maps.clear_ahead();
+            }
+        }
+        self.release_obsolete();
     }
 
     /// Asks for the CTX tile `t` in the background unless it is here, is being made, or failed less than
     /// `PREFETCH_RETRY_S` ago; `first` puts it ahead of the tiles that wait for their turn (the one the rover stands on, the
     /// place an orbiter looks at closely). Offline it says once that nothing is downloaded. `why` ends the message.
-    pub(crate) fn ask_tile(&mut self, t: TileId, first: bool, why: &str) {
-        if let Some(m) = self.ask_tile_unsaid(t, first, why) {
-            self.say(&m);
-        }
-    }
-
-    /// `ask_tile` that returns what it has to say rather than saying it.
-    pub(crate) fn ask_tile_unsaid(&mut self, t: TileId, first: bool, why: &str) -> Option<String> {
+    fn ask_tile_unsaid(&mut self, t: TileId, first: bool, why: &str, for_view: bool) -> Option<String> {
         let ctx = self.assets.geo.ctx.clone();
         let why = if why.is_empty() { String::new() } else { format!(" {}", why) };
         if ctx.is_ready(t) {
@@ -905,7 +953,14 @@ impl Game {
         };
         if retry {
             self.prefetch.insert(t, self.real_t);
-            let _ = if first { ctx.ensure_first(t) } else { ctx.ensure(t) };
+            if for_view {
+                self.view_jobs.insert(t, ctx.claim_view(t));
+                if first { ctx.prioritize(t); }
+            } else if first {
+                ctx.ensure_first(t);
+            } else {
+                ctx.ensure(t);
+            }
             return Some(format!("downloading 5 m imagery {} in the background{}", t.name(), why));
         } else if first {
             // asked for earlier, and wanted first now
@@ -1091,54 +1146,52 @@ impl Game {
         self.picture.is_none() || age >= 0.12 || (self.dirty && age >= 0.04)
     }
 
-    /// Draws the camera picture for the current view time.
-    pub fn render_camera(&mut self, prefs: &Prefs) -> bool {
-        if self.on_orbiter() {
-            return self.render_orbit(prefs);
-        }
+    fn prepare_rover(&mut self, prefs: &Prefs, epoch: Option<u64>) -> Option<camera::Draw> {
         let pose = self.sim.view_pose();
         let tv = self.sim.view_time();
         let (x, y) = self.terrain.gen.world.to_xy(pose.lon, pose.lat);
         self.refresh_conditions(tv, &pose, x, y);
         self.retime_sky(tv, Self::sky_age_for(self.cam.fov));
-        let Some(cc) = self.cond.as_ref() else { return false };
+        let cc = self.cond.as_ref()?;
         let (w, h) = self.resolution(prefs);
         let world = self.terrain.gen.world;
         let cat = self.sim.catalog.clone();
         let placed = cat.near(tv, pose.lon, pose.lat, CAMERA_RANGE_M);
-        let insts: Vec<ObjInst> = placed
-            .iter()
-            .map(|p| {
-                let (ox, oy) = world.to_xy(p.lon, p.lat);
-                ObjInst { parts: &cat.items[p.idx].parts, x: ox, y: oy, z: self.terrain.height(ox, oy) as f64, heading: p.heading * DEG, dust: ((p.age_s / (SOL_S * 500.0)).min(1.0) * 0.8) as f32, warm: p.active }
-            })
-            .collect();
         // the wind carries the clouds along, so their pattern moves smoothly even when the wind changes
         if self.cloud_t.is_finite() {
             let (dx, dy) = cc.cond.model.cloud_drift((tv - self.cloud_t).clamp(0.0, 6.0 * 3600.0));
             self.cloud_shift = (self.cloud_shift.0 + dx, self.cloud_shift.1 + dy);
         }
         self.cloud_t = tv;
-        let sky = self.assets.sky.as_ref();
         let crafts = crafts_in_sky(&self.assets.astro, &cc.cond, tv, &pose, self.eye_m());
-        let clear = prefs.no_air().then(|| cc.cond.model.without_air());
-        let model = clear.as_ref().unwrap_or(&cc.cond.model);
+        let model = if prefs.no_air() { cc.cond.model.without_air() } else { cc.cond.model.clone() };
         let bodies = model.bodies(&crafts);
-        let scene = Scene { terrain: &self.terrain, sky: model, stars: sky.map(|s| &s.catalog), milky: sky.and_then(|s| s.milkyway.as_ref()), objects: &insts, env: &cc.cond.env, thermal: &cc.lut, cloud_shift: self.cloud_shift, crafts, bodies: Some(&*self.assets.bodies) };
         let cam = Camera { x, y, z: self.terrain.height(x, y) as f64 + self.eye_m(), yaw: self.cam.az * DEG, pitch: self.cam.el * DEG, fov: self.cam.fov * DEG };
         self.frame = self.frame.wrapping_add(1);
-        let set = Settings { w, h, mode: self.cam.mode, gain: auto_gain(model, self.cam.mode), frame: self.frame, speckle: crate::radio::noise(prefs.radio), max_range: CAMERA_RANGE_M, two_exposures: self.cam.two_exposures };
-        let t0 = std::time::Instant::now();
-        let img = render(&scene, &cam, &set);
-        let ms = t0.elapsed().as_secs_f32() * 1000.0;
-        self.render_ms = if self.picture.is_some() { 0.8 * self.render_ms + 0.2 * ms } else { ms };
-        self.picture = Some(img);
-        self.sky_shot = Some(SkyShot { az: self.cam.az, el: self.cam.el, fov: self.cam.fov, roll: self.cam.roll, bodies, eye: Eye::Rover { lon: pose.lon, lat: pose.lat, z: cam.z } });
-        self.picture_at = self.real_t;
-        self.dirty = false;
-        self.adapt_resolution(prefs);
-        self.want_view_imagery();
-        true
+        let set = Settings { w, h, mode: self.cam.mode, gain: auto_gain(&model, self.cam.mode), frame: self.frame, speckle: crate::radio::noise(prefs.radio), max_range: CAMERA_RANGE_M, two_exposures: self.cam.two_exposures };
+        let camera = crate::sky::Projector::new(cam.yaw, cam.pitch, cam.fov, w, h);
+        let rover = Some((V3::new(x, y, cam.z), self.rover_range(&camera)));
+        let target = self.following();
+        let mut detail = self.views.camera(motion::View { now: self.real_t, time: prefs.detail_use_time_s, camera, sky: &model, target, aim: None, speed: pose.speed.abs() as f64, rover });
+        detail.sky_epoch = epoch;
+        let terrain = self.terrain.snapshot();
+        let (env, thermal, cloud_shift) = (cc.cond.env, cc.lut, self.cloud_shift);
+        let assets = self.assets.clone();
+        let shot = SkyShot { az: self.cam.az, el: self.cam.el, fov: self.cam.fov, roll: self.cam.roll, bodies, eye: Eye::Rover { lon: pose.lon, lat: pose.lat, z: cam.z } };
+        Some(Box::new(move || {
+            let sky = assets.sky.as_ref();
+            let insts: Vec<ObjInst> = placed
+                .iter()
+                .map(|p| {
+                    let (ox, oy) = world.to_xy(p.lon, p.lat);
+                    ObjInst { parts: &cat.items[p.idx].parts, x: ox, y: oy, z: terrain.height(ox, oy) as f64, heading: p.heading * DEG, dust: ((p.age_s / (SOL_S * 500.0)).min(1.0) * 0.8) as f32, warm: p.active }
+                })
+                .collect();
+            let scene = Scene { terrain: &terrain, sky: &model, stars: sky.map(|s| &s.catalog), milky: sky.and_then(|s| s.milkyway.as_ref()), objects: &insts, env: &env, thermal: &thermal, cloud_shift, crafts, bodies: Some(&assets.bodies) };
+            let img = render_detail(&scene, &cam, &set, detail);
+            let tiles = Self::rover_tiles(&img, &shot, world, detail.ground);
+            camera::Frame::new(img, shot, move |g| g.want_rover_tiles(tiles))
+        }))
     }
 
     /// Chooses the picture size from the frame time: smaller when slow, larger when there is room.
@@ -1384,6 +1437,8 @@ pub fn build_world(assets: &Assets, tiles: Arc<TileSet>, chaos: Chaos, anchor: (
 
 #[cfg(test)]
 mod ctx_flow;
+mod camera;
+mod motion;
 mod programme;
 mod target;
 mod vehicles;

@@ -678,6 +678,38 @@ impl Generator {
     }
 }
 
+struct Grid {
+    data: Vec<Cell>,
+    _memory: crate::memcap::Hold,
+}
+
+impl Grid {
+    fn new(n: usize) -> Grid {
+        let memory = crate::memcap::reserve(crate::memcap::Work::Data, n * std::mem::size_of::<Cell>());
+        Grid { data: vec![Cell::default(); n], _memory: memory }
+    }
+}
+
+impl Clone for Grid {
+    fn clone(&self) -> Self {
+        let memory = crate::memcap::reserve(crate::memcap::Work::Data, self.data.len() * std::mem::size_of::<Cell>());
+        Self { data: self.data.clone(), _memory: memory }
+    }
+}
+
+#[derive(Clone)]
+pub struct Cells(Arc<Grid>);
+
+impl std::ops::Deref for Cells {
+    type Target = [Cell];
+    fn deref(&self) -> &[Cell] { &self.0.data }
+}
+
+impl std::ops::DerefMut for Cells {
+    fn deref_mut(&mut self) -> &mut [Cell] { &mut Arc::make_mut(&mut self.0).data }
+}
+
+#[derive(Clone)]
 pub struct Level {
     pub cell: f64,
     /// The cells along a side of the window (a power of two).
@@ -685,12 +717,12 @@ pub struct Level {
     /// Absolute index of the south-west cell of the window.
     pub ix0: i64,
     pub iy0: i64,
-    pub cells: Vec<Cell>,
+    pub cells: Cells,
 }
 
 impl Level {
     fn empty(cell: f64, n: usize) -> Level {
-        Level { cell, n, ix0: 0, iy0: 0, cells: vec![Cell::default(); n * n] }
+        Level { cell, n, ix0: 0, iy0: 0, cells: Cells(Arc::new(Grid::new(n * n))) }
     }
 
     /// Where the cell (ix, iy) (absolute indices) is in `cells`: the window goes round.
@@ -759,7 +791,7 @@ struct Rect {
     ix: i64,
     iy: i64,
     w: usize,
-    cells: Vec<Cell>,
+    cells: Grid,
 }
 
 struct Patch {
@@ -790,8 +822,8 @@ fn new_rects(ox: i64, oy: i64, nx: i64, ny: i64, size: usize) -> Vec<(i64, i64, 
 }
 
 fn fill_rect(gen: &Generator, cell: f64, ix: i64, iy: i64, w: usize, h: usize) -> Rect {
-    let mut cells = vec![Cell::default(); w * h];
-    cells.par_chunks_mut(w).enumerate().for_each_init(
+    let mut cells = Grid::new(w * h);
+    cells.data.par_chunks_mut(w).enumerate().for_each_init(
         || gen.sampler(),
         |sm, (j, row)| {
             let y = (iy + j as i64) as f64 * cell + 0.5 * cell;
@@ -813,12 +845,32 @@ fn origin_for(cam: f64, cell: f64, size: usize) -> i64 {
     c.div_euclid(16) * 16
 }
 
+/// Weak references distinguish replacements, including edits to a shared window, without pinning old ground.
+pub(crate) struct Stamp {
+    generator: std::sync::Weak<Generator>,
+    imagery: (u64, u64),
+    levels: Vec<(std::sync::Weak<Grid>, i64, i64, f64)>,
+}
+
+impl Stamp {
+    pub fn matches(&self, ground: &Terrain) -> bool {
+        self.generator.as_ptr() == Arc::as_ptr(&ground.gen)
+            && self.imagery == (ground.gen.ctx.epoch(), ground.gen.ctx.recoveries())
+            && self.levels.len() == ground.levels.len()
+            && self.levels.iter().zip(&ground.levels).all(|((cells, x, y, cell), lv)| {
+                cells.as_ptr() == Arc::as_ptr(&lv.cells.0) && (*x, *y, *cell) == (lv.ix0, lv.iy0, lv.cell)
+            })
+    }
+}
+
 pub struct Terrain {
     pub gen: Arc<Generator>,
     pub levels: Vec<Level>,
     /// Highest ground within the coarsest window (plus a margin), metres.
     pub h_ceiling: f32,
     pending: Vec<Option<Mutex<Receiver<Patch>>>>,
+    pub(crate) camera_cache: Arc<crate::render::GroundCache>,
+    pub(crate) orbit_cache: Arc<crate::orbview::RayCache>,
 }
 
 fn ceiling_of(level: &Level) -> f32 {
@@ -826,6 +878,19 @@ fn ceiling_of(level: &Level) -> f32 {
 }
 
 impl Terrain {
+    /// A frame shares immutable cells. A window that shifts while it is being drawn gets its own copy.
+    pub(crate) fn snapshot(&self) -> Self {
+        Self { gen: self.gen.clone(), levels: self.levels.clone(), h_ceiling: self.h_ceiling, pending: Vec::new(), camera_cache: self.camera_cache.clone(), orbit_cache: self.orbit_cache.clone() }
+    }
+
+    pub(crate) fn stamp(&self) -> Stamp {
+        Stamp {
+            generator: Arc::downgrade(&self.gen),
+            imagery: (self.gen.ctx.epoch(), self.gen.ctx.recoveries()),
+            levels: self.levels.iter().map(|lv| (Arc::downgrade(&lv.cells.0), lv.ix0, lv.iy0, lv.cell)).collect(),
+        }
+    }
+
     /// Fills all levels around (cx, cy); `progress(done_levels)` is called after each level.
     pub fn build(gen: Arc<Generator>, cx: f64, cy: f64, progress: &dyn Fn(usize)) -> Terrain {
         let mut levels = Vec::with_capacity(LEVELS);
@@ -842,7 +907,7 @@ impl Terrain {
             progress(k + 1);
         }
         let h_ceiling = ceiling_of(&levels[LEVELS - 1]);
-        Terrain { gen, levels, h_ceiling, pending: (0..LEVELS).map(|_| None).collect() }
+        Terrain { gen, levels, h_ceiling, pending: (0..LEVELS).map(|_| None).collect(), camera_cache: Arc::default(), orbit_cache: Arc::default() }
     }
 
     /// Applies finished window shifts and starts new ones for levels the camera has drifted away from.
@@ -887,11 +952,7 @@ impl Terrain {
 
     /// Finest level that is allowed to serve distance `d` (m) around the camera.
     pub fn level_for_distance(d: f64) -> usize {
-        let k = (d / (USE_CELLS * CELL0)).max(1.0).log2().ceil() as usize;
-        if k < FAR_LEVEL {
-            return k;
-        }
-        (FAR_LEVEL..LEVELS - 1).find(|&k| d <= FAR_REACH_M[k - FAR_LEVEL]).unwrap_or(LEVELS - 1)
+        (0..LEVELS - 1).find(|&k| d <= Self::level_reach(k)).unwrap_or(LEVELS - 1)
     }
 
     /// How far from the camera (m) the level `k` is used for rendering.
@@ -932,11 +993,14 @@ impl Terrain {
 }
 
 fn write_rect(lv: &mut Level, r: &Rect) {
-    for (j, row) in r.cells.chunks(r.w).enumerate() {
-        for (i, c) in row.iter().enumerate() {
-            let k = lv.idx(r.ix + i as i64, r.iy + j as i64);
-            lv.cells[k] = *c;
-        }
+    let n = lv.n;
+    let data = &mut *lv.cells;
+    for (j, row) in r.cells.data.chunks(r.w).enumerate() {
+        let base = ((r.iy + j as i64) as usize & (n - 1)) * n;
+        let x = r.ix as usize & (n - 1);
+        let count = (n - x).min(row.len());
+        data[base + x..base + x + count].copy_from_slice(&row[..count]);
+        data[base..base + row.len() - count].copy_from_slice(&row[count..]);
     }
 }
 
@@ -988,7 +1052,7 @@ impl Terrain {
             })
             .collect();
         let h_ceiling = ceiling_of(&levels[LEVELS - 1]);
-        Terrain { gen, levels, h_ceiling, pending: (0..LEVELS).map(|_| None).collect() }
+        Terrain { gen, levels, h_ceiling, pending: (0..LEVELS).map(|_| None).collect(), camera_cache: Arc::default(), orbit_cache: Arc::default() }
     }
 }
 

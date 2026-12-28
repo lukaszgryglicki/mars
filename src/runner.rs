@@ -173,6 +173,7 @@ fn start_audio(sdl: &sdl2::Sdl, opts: &Options, params: &audio::Shared) -> Optio
 }
 
 pub fn play(opts: Options) -> Result<(), String> {
+    crate::memcap::start_play();
     let sdl = sdl2::init()?;
     let video = sdl.video()?;
     let mut app = App::new(&opts.data, opts.saves.clone())?;
@@ -249,7 +250,6 @@ fn run(sdl: &sdl2::Sdl, video: &sdl2::VideoSubsystem, app: &mut App, opts: &Opti
     let mut last = Instant::now();
     let mut frames: u64 = 0;
     let mut window_state = (opts.fullscreen, app.prefs.size);
-    let mut surf = Surface::new(W as u32, H as u32, PixelFormatEnum::ABGR8888)?;
     'main: loop {
         let (win_w, win_h) = window.size();
         let to_picture = |x: i32, y: i32| Gl::window_to_picture_i(W, H, win_w as i32, win_h as i32, x, y);
@@ -330,6 +330,9 @@ fn run(sdl: &sdl2::Sdl, video: &sdl2::VideoSubsystem, app: &mut App, opts: &Opti
         };
         app.set_view_scale(Gl::view_scale(W, H, win_w as i32, win_h as i32, max_side));
         app.update(dt);
+        if opts.screenshot.is_none() && opts.frames.is_none() {
+            if let Some(g) = app.game_mut() { g.interactive_camera(); }
+        }
         app.draw();
         let (pw, ph) = (app.canvas.pw, app.canvas.ph);
         match &mut output {
@@ -337,24 +340,7 @@ fn run(sdl: &sdl2::Sdl, video: &sdl2::VideoSubsystem, app: &mut App, opts: &Opti
                 gl.present(app.canvas.bytes(), pw, ph, win_w as i32, win_h as i32);
                 window.gl_swap_window();
             }
-            Output::Surface => {
-                if surf.size() != (pw as u32, ph as u32) {
-                    surf = Surface::new(pw as u32, ph as u32, PixelFormatEnum::ABGR8888)?;
-                }
-                let (pitch, bytes) = (surf.pitch() as usize, app.canvas.bytes());
-                surf.with_lock_mut(|px| {
-                    for y in 0..ph {
-                        px[y * pitch..y * pitch + pw * 4].copy_from_slice(&bytes[y * pw * 4..(y + 1) * pw * 4]);
-                    }
-                });
-                let mut ws = window.surface(&pump)?;
-                let (sw, sh) = ws.size();
-                if let Some((x, y, w, h)) = Gl::letterbox(W, H, sw as i32, sh as i32) {
-                    ws.fill_rect(None, sdl2::pixels::Color::RGB(0, 0, 0))?;
-                    surf.blit_scaled(None, &mut ws, sdl2::rect::Rect::new(x, y, w as u32, h as u32))?;
-                }
-                ws.update_window()?;
-            }
+            Output::Surface => present_surface(&window, &pump, &mut app.canvas)?,
         }
         frames += 1;
         if opts.frames.is_some_and(|n| frames >= n) {
@@ -371,6 +357,26 @@ fn run(sdl: &sdl2::Sdl, video: &sdl2::VideoSubsystem, app: &mut App, opts: &Opti
         println!("screenshot written to {}", path.display());
     }
     Ok(())
+}
+
+pub(crate) fn present_surface(window: &sdl2::video::Window, pump: &sdl2::EventPump, canvas: &mut crate::gfx::Canvas) -> Result<(), String> {
+    let (pw, ph) = (canvas.pw as u32, canvas.ph as u32);
+    let mut surf = Surface::from_data(canvas.bytes_mut(), pw, ph, pw * 4, PixelFormatEnum::ABGR8888)?;
+    surf.set_blend_mode(sdl2::render::BlendMode::None)?;
+    let mut ws = window.surface(pump)?;
+    let (sw, sh) = ws.size();
+    if let Some((x, y, w, h)) = Gl::letterbox(W, H, sw as i32, sh as i32) {
+        let target = sdl2::rect::Rect::new(x, y, w as u32, h as u32);
+        if (w as u32, h as u32) != (sw, sh) {
+            ws.fill_rect(None, sdl2::pixels::Color::RGB(0, 0, 0))?;
+        }
+        if (w as u32, h as u32) == (pw, ph) {
+            surf.blit(None, &mut ws, target)?;
+        } else {
+            surf.blit_scaled(None, &mut ws, target)?;
+        }
+    }
+    ws.update_window()
 }
 
 /// The largest side of the canvas copied to a window without OpenGL.

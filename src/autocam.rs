@@ -269,7 +269,7 @@ pub struct AutoCam {
     waited: bool,
     /// Where the look at the finest aims, off the middle of the thing (degrees of azimuth and elevation), and how much
     /// wider than the finest it is.
-    spot: (f64, f64),
+    spot: V3,
     deep_zoom: f64,
     /// The kinds of picture that the look has shown the thing in.
     kinds: Vec<CamMode>,
@@ -317,7 +317,7 @@ impl AutoCam {
             arrived: false,
             gone: false,
             waited: false,
-            spot: (0.0, 0.0),
+            spot: V3::new(0.0, 0.0, 0.0),
             deep_zoom: 1.0,
             kinds: Vec::new(),
             seen: None,
@@ -502,8 +502,14 @@ impl AutoCam {
                 // the thing moves across the sky: it carries the camera with it, and only what the camera is off its aim
                 // is turned with the limits
                 if let Some((az0, el0)) = self.seen {
-                    let (d_az, d_el) = (wrap180(l.az - az0), l.el - el0);
-                    if d_az.abs().max(d_el.abs()) <= JUMP_DEG {
+                    if angle_between(az0, el0, l.az, l.el) <= JUMP_DEG {
+                        let (mut d_az, mut d_el) = (wrap180(l.az - az0), l.el - el0);
+                        // At a pole even a small step can reverse the bearing.
+                        if el0.abs().max(l.el.abs()) > 80.0 {
+                            let f = cam.frame().0 + (direction(l.az, l.el) - direction(az0, el0));
+                            let (a, e) = bearing_of(f, az);
+                            (d_az, d_el) = (wrap180(a - az), e - el);
+                        }
                         az += d_az;
                         el += d_el;
                         self.moved = (self.moved.0 + d_az, self.moved.1 + d_el);
@@ -515,7 +521,10 @@ impl AutoCam {
                 let deep = l.deepest(fit);
                 let wide = (l.wide > fit).then(|| l.wide.min(140.0));
                 let (aim_az, aim_el, frame) = match (self.stage, deep) {
-                    (Stage::Deep, Some(d)) => (l.az + self.spot.0, l.el + self.spot.1, if d == CameraView::FOV_MIN { d } else { (d * self.deep_zoom).min(fit) }),
+                    (Stage::Deep, Some(d)) => {
+                        let (a, e) = bearing_of(direction(l.az, l.el) + self.spot, l.az);
+                        (a, e, if d == CameraView::FOV_MIN { d } else { (d * self.deep_zoom).min(fit) })
+                    }
                     _ => (l.az, l.el, fit),
                 };
                 let off = angle_between(az, el, aim_az, aim_el);
@@ -610,7 +619,7 @@ impl AutoCam {
                 let on_sky = if fov < 0.9 * LOOK_FOV_MIN { 1.0 / (el * DEG).cos().abs().max(0.05) } else { 1.0 };
                 let goal_az = az + wrap180(aim_az + sway_az - az);
                 az = self.az.follow(az, goal_az, turn_cap * on_sky, turn_acc * on_sky, dt);
-                el = self.el.follow(el, (aim_el + sway_el).clamp(sur.floor, 88.0), tilt_cap, tilt_acc, dt);
+                el = self.el.follow(el, (aim_el + sway_el).clamp(cam.el_min, CameraView::EL_MAX), tilt_cap, tilt_acc, dt);
                 // a view with far to go (down to a disc of seconds of arc, and back) goes faster, and so does a close one
                 let end = match self.stage {
                     Stage::Turn | Stage::Wide | Stage::Release => goal_fov,
@@ -656,8 +665,10 @@ impl AutoCam {
         self.stay = None;
         if stage == Stage::Deep {
             let (r, a) = (self.rng.f64().sqrt(), self.rng.range(0.0, TAU));
-            let (radius, el) = self.look.as_ref().map_or((0.0, 0.0), |l| (0.6 * l.radius.max(0.0), l.el));
-            self.spot = (radius * r * a.sin() / (el * DEG).cos().abs().max(0.05), radius * r * a.cos());
+            if let Some(l) = &self.look {
+                let p = Projector::new(l.az * DEG, l.el * DEG, 1.0, 2, 2);
+                self.spot = (p.right * a.sin() + p.up * a.cos()) * (0.6 * l.radius.max(0.0) * r * DEG).tan();
+            }
             self.deep_zoom = self.rng.range(1.0, 1.4);
         }
     }
@@ -868,8 +879,8 @@ impl AutoCam {
                 self.mode_left = self.rng.range(20.0, 70.0);
             }
         }
-        self.az.v += self.rate.0;
-        self.el.v += self.rate.1;
+        self.az.v += self.rate.0.clamp(-TURN_CAP_DEG_S, TURN_CAP_DEG_S);
+        self.el.v += self.rate.1.clamp(-TILT_CAP_DEG_S, TILT_CAP_DEG_S);
         self.rate = (0.0, 0.0);
         self.seen = None;
     }
@@ -969,6 +980,17 @@ pub fn texel_fov(texel: f64) -> f64 {
 pub fn sky_mean(h: &HorizonMask, az: f64, fov: f64) -> f64 {
     let span = fov.min(120.0) * 0.3;
     (-2..=2).map(|k| h.at(az + k as f64 * span / 2.0)).sum::<f64>() / 5.0
+}
+
+fn direction(az: f64, el: f64) -> V3 {
+    let (a, b) = (az * DEG).sin_cos();
+    let (s, c) = (el * DEG).sin_cos();
+    V3::new(a * c, b * c, s)
+}
+
+fn bearing_of(f: V3, fallback: f64) -> (f64, f64) {
+    let h = f.x.hypot(f.y);
+    (if h > 1e-12 { f.x.atan2(f.y) / DEG } else { fallback }, f.z.atan2(h) / DEG)
 }
 
 /// The angle (degrees) between two directions given as an azimuth and an elevation.
@@ -1518,6 +1540,27 @@ mod tests {
             } else {
                 assert!(at_frame >= 9.9 && closest > 0.9 * fit, "the frame was on for {:.1} s and the closest view was {} of a frame of {}", at_frame, closest, fit);
             }
+        }
+    }
+
+    #[test]
+    fn tracking_survives_a_reversed_bearing_at_the_zenith() {
+        let body = thing("Body", 27.0, 89.95, CameraView::FOV_MIN);
+        let mut sur = Surroundings::flat();
+        sur.interests.push(body.clone());
+        let mut a = looking(4, &body);
+        let mut cam = CameraView::new(body.az);
+        cam.el = body.el;
+        cam.fov = body.fov;
+        a.stage = Stage::Fit;
+        a.seen = Some((body.az, body.el));
+        for n in -10..=10 {
+            let at = &mut sur.interests[0];
+            at.el = 90.0 - 0.005 * (n as f64).abs();
+            at.az = if n > 0 { 207.0 } else { 27.0 };
+            let (az, el) = (at.az, at.el);
+            a.tick(0.05, &mut cam, &sur);
+            assert!(angle_between(cam.az, cam.el, az, el) < cam.fov * 0.15, "{n} {} {}", cam.az, cam.el);
         }
     }
 

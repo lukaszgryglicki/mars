@@ -77,6 +77,7 @@ pub enum Origin {
 }
 
 pub struct Overview {
+    _memory: crate::memcap::Hold,
     /// Elevation in metres, row 0 = southernmost.
     pub dem: Vec<i16>,
     /// RGB, 3 bytes per cell.
@@ -109,7 +110,7 @@ fn join_thread<T>(h: std::thread::ScopedJoinHandle<'_, io::Result<T>>) -> io::Re
 impl Overview {
     pub fn from_parts(dem: Vec<i16>, rgb: Option<Vec<u8>>, day: Option<Vec<u8>>, night: Option<Vec<u8>>) -> Overview {
         assert_eq!(dem.len(), NX * NY);
-        Overview { dem, rgb, day, night, sources: None, old_colour: false }
+        Overview { _memory: crate::memcap::reserve(crate::memcap::Work::Data, NX * NY * 7), dem, rgb, day, night, sources: None, old_colour: false }
     }
 
     /// Reads the rasters (a few minutes the first time, they are read through once each, in parallel).
@@ -157,7 +158,7 @@ impl Overview {
             out
         });
         let gray = |p: Option<Vec<Vec<f32>>>| p.map(|p| p[0].iter().map(|v| clamp_u8(*v)).collect::<Vec<u8>>());
-        Ok(Overview { dem, rgb, day: gray(day?), night: gray(night?), sources: Some(sources), old_colour: false })
+        Ok(Overview { _memory: crate::memcap::reserve(crate::memcap::Work::Data, NX * NY * 7), dem, rgb, day: gray(day?), night: gray(night?), sources: Some(sources), old_colour: false })
     }
 
     /// Written whole to a file of its own and renamed over the cache, so the cache is either the old map or the new one
@@ -229,7 +230,7 @@ impl Overview {
         let rgb = take(has_rgb, 3 * n);
         let day = take(has_day, n);
         let night = take(has_night, n);
-        Ok(Overview { dem, rgb, day, night, sources, old_colour: has_rgb && !v3 })
+        Ok(Overview { _memory: crate::memcap::reserve(crate::memcap::Work::Data, NX * NY * 7), dem, rgb, day, night, sources, old_colour: has_rgb && !v3 })
     }
 
     /// Why this map, read from `file`, is not made from the rasters `now` (`None` when it is).

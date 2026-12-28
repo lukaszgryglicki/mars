@@ -525,7 +525,8 @@ def fetch_small(url, rel):
     part = dest + ".part"
     subprocess.run(["curl", "-fsSL", "--retry", "5", "--connect-timeout", "30", "--max-time", "600", "-o", part, url], check=True)
     if rel.endswith(".json"):
-        json.load(open(part))  # an error page or a cut-off answer is not JSON
+        with open(part) as f:
+            json.load(f)
     check_type(part, rel)
     os.replace(part, dest)
     size = os.path.getsize(dest)
@@ -543,12 +544,8 @@ def note_manifest(rel):
     size, digest, note = jxlset.manifest_fields(dest)
     name = os.path.relpath(jxlset.set_dir(dest), DATA)
     path = os.path.join(DATA, "MANIFEST.tsv")
-    try:
-        with open(path) as f:
-            if any(line.split("\t")[1:4:2] == [name, digest] for line in f):
-                return
-    except OSError:
-        pass
+    if records().get(name) == [str(size), digest]:
+        return
     with open(path, "a") as m:
         m.write("\t".join([utc(), name, str(size), digest, note]) + "\n")
 
@@ -662,15 +659,23 @@ def check_data():
     return subprocess.run([exe, "check-data", "--all", "--data", DATA]).returncode == 0
 
 
-def audit(todo):
-    """Read only. The manifest hashes the index of a set and the bytes of an unconverted download."""
-    records = {}
+def records():
+    result = {}
     try:
         with open(os.path.join(DATA, "MANIFEST.tsv")) as f:
             for line in f:
                 fields = line.rstrip().split("\t")
                 if len(fields) >= 4:
-                    records[fields[1]] = fields[2:4]
+                    result[fields[1]] = fields[2:4]
+    except FileNotFoundError:
+        pass
+    return result
+
+
+def audit(todo):
+    """Read only. The manifest hashes the index of a set and the bytes of an unconverted download."""
+    try:
+        manifest = records()
     except OSError as e:
         print(e)
         return 1
@@ -688,16 +693,16 @@ def audit(todo):
             elif (stored := jxlset.whole(path)):
                 size, digest, _ = jxlset.manifest_fields(path)
                 original = stored[1].get("source", {})
-                if rel in records and str(original.get("bytes")) != records[rel][0]:
+                if rel in manifest and str(original.get("bytes")) != manifest[rel][0]:
                     raise ValueError("original size differs from manifest")
                 rel = os.path.relpath(jxlset.set_dir(path), DATA)
             else:
                 raise ValueError("missing or incomplete")
-            if rel not in records:
+            if rel not in manifest:
                 print("%s: present, no historical digest for this representation" % rel)
                 unrecorded += 1
                 continue
-            if records[rel] != [str(size), digest]:
+            if manifest[rel] != [str(size), digest]:
                 raise ValueError("size or SHA-256 differs from manifest")
         except (ValueError, OSError) as e:
             print("%s: %s" % (rel, e))

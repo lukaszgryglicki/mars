@@ -13,6 +13,18 @@ font, DejaVu Sans Mono through `fontdue`, and the camera picture at its own reso
 and the picture is shown through one fixed-function OpenGL textured quad (no shaders, OpenGL 1.x/2.1 compatibility; a plain
 software window is the fallback).
 
+## Install, check and repair all game data
+
+Close the game, install the [build and data tools](#requirements) and run this from the repository, on a fresh install or an existing one.
+
+```sh
+make ensure-data
+```
+
+This builds the game and checks the data in `./data` (or `MARS_DATA`). It downloads missing sources, repairs damaged
+files and checks **all installed CTX tiles**, including areas explored outside the preset list. It can take hours.
+[Data](#data) describes the checks, the backups and how to resume an interrupted run.
+
 ## What you get
 
 * **Start anywhere, any time.** Longitude and latitude as degrees, minutes, seconds (`137°26'30"E`,
@@ -441,8 +453,7 @@ sudo apt install build-essential pkg-config libsdl2-dev libjxl-tools curl python
     python3-pil python3-scipy gdal-bin                                                                                # Debian, Ubuntu (Rust from rustup.rs)
 
 git clone https://github.com/lukaszgryglicki/mars && cd mars
-make data           # everything the game needs: the planetary data, the maps of the bodies, the 5 m tiles of every place of the
-                    # New game list (see Data below); resumable, run it again after an interruption or to fill in what is missing
+make ensure-data    # install and verify everything, also safe to repeat after an interruption
 make check-data     # what is on this computer, what the game does without the rest, what is still to download
 make run            # builds the optimized binary, then plays
 ```
@@ -1084,7 +1095,7 @@ once for a game; with `--allow-params-edit` the SETTINGS page (F8) can change th
 ### Window, picture and folders
 
 ```bash
-# The biggest window and the sharpest camera picture
+# A 1024x768 window with the high camera setting
 ./target/release/marsrover play --new --lon 137.4417 --lat -4.5895 --date best --size 1024x768 --resolution high
 
 # Full screen (F11 toggles it while playing)
@@ -1107,7 +1118,7 @@ once for a game; with `--allow-params-edit` the SETTINGS page (F8) can change th
 ### Everything at once
 
 ```bash
-# A winter night at 86 N for a rover that can be tuned, in the sharpest picture
+# A winter night at 86 N for a rover that can be tuned, with the high camera setting
 ./target/release/marsrover play --new --lon 45 --lat 86 --date 2026-01-29T15:40:00Z --seed 86 --random-level 1.2 \
     --radio-level 0.8 --max-slope 12 --allow-params-edit --resolution high --size 1024x768
 
@@ -1225,9 +1236,23 @@ is read again once its file changes. With words (`ARGS="dem sky"`), `--list` or 
 
 ### Checking and repairing an older data folder
 
-Stop the game and any previous fetcher before moving files. Run these commands from the repository. Set
-`MARS_DATA` to the same folder for every step if you keep data elsewhere. Back up the folder first, including
-`ctx/` and `MANIFEST.tsv`. An installation can contain tiles from play and tests that the preset list cannot recover by itself.
+Run **`make ensure-data`** with the game and other data tools closed. Use `make ensure-data ARGS="--data /path/to/data"`
+for another folder. Run the same command again after an interruption. Keep a backup of your data and local manifest.
+
+* The command checks all official source entries against the last local manifest records and refreshes the small site and
+  traverse catalogues. It decodes the retained JPEG XL sets and records the index and content digests in `verified.json`.
+  Unchanged sets are checked by SHA-256 on later runs. An old installation without a digest gains a local baseline.
+  This cannot prove a deleted original's historical contents or detect every upstream change.
+* It prepares the sky, verifies the survey tiles including finer orders from play, verifies the global map pyramid and
+  rebuilds missing or stale body maps. It checks the CTX native chunks, 20 m copies and overviews by decoding them,
+  recovers derived images from the local 5 m data and downloads a replacement if the native data is damaged.
+  The CTX list includes every preset, every installed tile and extra names retained by previous checks.
+* Replaced downloads and CTX folders are kept under `_work/replaced-*`. Inspect those backups before removing them.
+  A nonzero exit means a check or repair failed. The individual commands below help diagnose it.
+
+
+For read-only checks, set
+`MARS_DATA` to the same folder for every step if you keep data elsewhere.
 
 ```sh
 make release
@@ -1243,7 +1268,7 @@ python3 tools/fetch_data.py --audit
   records. For a converted source it checks the index hash when recorded and each tile's size. Older installations can
   lack a digest for the retained representation. The audit reports that separately. A lossy image cannot reproduce
   the deleted original's checksum. These checks cannot detect a new upstream revision at the same URL.
-* `make data-validation` runs the last check above. It checks all required body bands and tiers, the basic sky surveys
+* `make data-validation` runs the CTX and readiness check above. It checks all required body bands and tiers, the basic sky surveys
   and the preset places. It decodes every native chunk, overview and available 20 m chunk of **every installed CTX
   tile**, including those outside the presets. It can take a long time. Other sets are checked structurally and sky
   survey files for presence. A successful check alone cannot establish that every retained pixel is correct.

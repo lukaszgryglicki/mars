@@ -61,6 +61,8 @@ def whole(path):
         if idx["format"] != FORMAT or idx["complete"] is not True:
             return None
         depth, tiles = idx["depth"], idx["tiles"]
+        if type(depth) is not int or not 0 <= depth <= 31:
+            return None
         n = 1 << depth
         if len(tiles) != n * n or min(idx["width"], idx["height"]) < n:
             return None

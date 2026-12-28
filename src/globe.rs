@@ -194,7 +194,7 @@ pub fn paint(g: &Globe, buf: &mut [Rgb], proj: &Projector, look: &Look) {
     }
     let Some((cx, cy)) = proj.project(g.dir) else { return };
     let Some((x0, x1, y0, y1)) = clip(proj, cx, cy, g.reach(proj)) else { return };
-    let r_px = g.px_radius(proj);
+    let r_px = g.px_radius(proj) / proj.detail.body.scale;
     let axes = g.body.axes_km();
     let rings = g.body == Body::Saturn;
 
@@ -222,7 +222,7 @@ pub fn paint(g: &Globe, buf: &mut [Rgb], proj: &Projector, look: &Look) {
             let disc = bb * bb - aa * cc;
             // how near the line of sight comes to the middle of the body, in its radii: 1 at the edge
             let d0 = (1.0 - disc / aa).max(0.0).sqrt();
-            let cov = ((1.0 - d0) * r_px + 0.5).clamp(0.0, 1.0) as f32;
+            let cov = ((1.0 - d0) * g.px_radius(proj) + 0.5).clamp(0.0, 1.0) as f32;
             let ring = if rings { ring_hit(qb, vb) } else { None };
             let mut out = *px;
             let mut planet: Option<(f64, Rgb)> = None;
@@ -319,8 +319,8 @@ pub fn elevation_scales(globes: &[&Globe], proj: &Projector, lib: &Library, dept
 /// disc, `colour` the colour of its light.
 pub fn paint_sun(g: &Globe, buf: &mut [Rgb], proj: &Projector, look: &Look, l0: f64, colour: Rgb) {
     let Some((cx, cy)) = proj.project(g.dir) else { return };
-    let r_px = g.px_radius(proj);
-    let Some((x0, x1, y0, y1)) = clip(proj, cx, cy, r_px + 2.0) else { return };
+    let r_px = g.px_radius(proj) / proj.detail.body.scale;
+    let Some((x0, x1, y0, y1)) = clip(proj, cx, cy, g.px_radius(proj) + 2.0) else { return };
     let ang = g.angular_radius();
     // the picture has the solar north up and the west to the right, as the sky looks
     let up = (g.pole - g.dir * g.pole.dot(g.dir)).unit();
@@ -337,7 +337,7 @@ pub fn paint_sun(g: &Globe, buf: &mut [Rgb], proj: &Projector, look: &Look, l0: 
             let off = p - g.dir * p.dot(g.dir);
             let (x, y) = (off.dot(right) / ang, off.dot(up) / ang);
             let rho = x.hypot(y);
-            let cov = ((1.0 - rho) * r_px + 0.5).clamp(0.0, 1.0);
+            let cov = ((1.0 - rho) * g.px_radius(proj) + 0.5).clamp(0.0, 1.0);
             if cov <= 0.0 {
                 continue;
             }
@@ -404,7 +404,7 @@ pub fn thermal_range(g: &Globe) -> (f32, f32) {
 pub fn paint_thermal(g: &Globe, buf: &mut [[f32; 3]], proj: &Projector, lib: &Library) {
     let Some((cx, cy)) = proj.project(g.dir) else { return };
     let Some((x0, x1, y0, y1)) = clip(proj, cx, cy, g.px_radius(proj) + 2.0) else { return };
-    let r_px = g.px_radius(proj);
+    let r_px = g.px_radius(proj) / proj.detail.body.scale;
     let axes = g.body.axes_km();
     let m = g.to_body;
     let mt = m.transpose();
@@ -542,8 +542,8 @@ const PILLOW: f64 = 0.45;
 /// spots are a thousand and more kelvin cooler, the limb a little darker), T = T_eff (I / I_mean)^(1/4).
 fn paint_sun_thermal(g: &Globe, buf: &mut [[f32; 3]], proj: &Projector, lib: &Library, t_eff: f32) {
     let Some((cx, cy)) = proj.project(g.dir) else { return };
-    let r_px = g.px_radius(proj);
-    let Some((x0, x1, y0, y1)) = clip(proj, cx, cy, r_px + 2.0) else { return };
+    let r_px = g.px_radius(proj) / proj.detail.body.scale;
+    let Some((x0, x1, y0, y1)) = clip(proj, cx, cy, g.px_radius(proj) + 2.0) else { return };
     let (right, up, ang) = sun_frame(g);
     let map = lib.map_for(Body::Sun, Band::Vis, 2.0 * SUN_PICTURE_REACH * r_px);
     let lod = map.as_ref().map_or(0.0, |m| Map::lod_for(m.size().0 as f64 / (2.0 * SUN_PICTURE_REACH * r_px).max(1.0)));
@@ -632,7 +632,7 @@ fn body_shade(n: V3, light: V3, facing: V3) -> f32 {
 pub fn paint_active(g: &Globe, buf: &mut [[f32; 3]], proj: &Projector, lib: &Library, kind: Active) {
     let Some((cx, cy)) = proj.project(g.dir) else { return };
     let Some((x0, x1, y0, y1)) = clip(proj, cx, cy, g.reach(proj)) else { return };
-    let r_px = g.px_radius(proj);
+    let r_px = g.px_radius(proj) / proj.detail.body.scale;
     if g.body == Body::Sun {
         // the Sun has no surface: the radar hears its radio glow, brighter over the active regions (the ultraviolet picture
         // shows them) and towards the limb; the lidar gets no echo from it, and the 3D views show a plain disc

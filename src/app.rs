@@ -16,6 +16,8 @@ use crate::radio;
 use crate::save::{self, SlotInfo};
 use crate::screens::{self, SaveMode, MenuItem, LIST_FIELD, LIST_PRESET, LIST_SLOT, LIST_WHEN, PAUSE_ITEMS};
 use crate::session::{self, Assets, Job, Loaded, Request};
+use crate::skymaps::{Resuming, TileKey};
+use crate::transfers::Item;
 use crate::setup::{self, Preview, Setup, F_DATE, F_LON, FIELDS};
 use crate::ui::*;
 use crate::util::*;
@@ -25,25 +27,23 @@ use std::sync::Arc;
 
 /// An autosave being written in the background (`App::autosave_min`).
 struct AutosaveJob {
+    #[cfg(test)]
+    release_on_join: Option<std::fs::File>,
     slot: u32,
     /// The game it saves (`App::game_no`).
     game_no: u64,
     handle: std::thread::JoinHandle<Result<save::Written, String>>,
 }
-/// The tiles of the 5 m imagery whose making was stopped at the last quit (one name a line, in the saves folder): the next
-/// start finishes them before a game begins (`App::resume`).
 pub const INTERRUPTED_FILE: &str = "interrupted.txt";
 
-/// The program was asked to close while a tile of the 5 m imagery was being made, or tiles of the sky surveys were being
-/// downloaded (`App::request_quit`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Quitting {
-    /// The dialog asks: finish the tile that has its turn and the sky tiles on their way (those that wait for theirs are
-    /// dropped), stop now, or stay.
     Ask,
-    /// The tile that had its turn (if one had) and the sky tiles on their way are being finished; the program closes once
-    /// they are (or have failed).
     Finishing(Option<crate::ctx::TileId>),
+}
+
+fn interrupted_sky(root: &Path) -> Option<TileKey> {
+    std::fs::read_to_string(root.join(INTERRUPTED_FILE)).ok()?.lines().find_map(TileKey::from_marker)
 }
 
 /// The tiles noted in `INTERRUPTED_FILE` of the saves folder `root`.
@@ -61,7 +61,6 @@ pub fn game_name(place: &str, moment: &str, started: f64) -> String {
     format!("{}, {}, started {}.{} UTC", place, moment, clock::format_utc(tenths.div_euclid(10) as f64), tenths.rem_euclid(10))
 }
 
-/// Writes the tiles to finish at the next start (none: the file goes).
 /// A folder as the menu shows it: its whole path, or "..." and as much of its end as fits `cols` characters.
 fn tail(p: &Path, cols: usize) -> String {
     let s = p.display().to_string();
@@ -72,16 +71,24 @@ fn tail(p: &Path, cols: usize) -> String {
     format!("...{}", s.chars().skip(n + 3 - cols).collect::<String>())
 }
 
-fn write_interrupted(root: &Path, tiles: &[crate::ctx::TileId]) -> std::io::Result<()> {
+fn write_interrupted(root: &Path, tiles: &[crate::ctx::TileId], sky: Option<TileKey>) -> std::io::Result<()> {
     let path = root.join(INTERRUPTED_FILE);
-    if tiles.is_empty() {
+    if tiles.is_empty() && sky.is_none() {
         return match std::fs::remove_file(&path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         };
     }
     std::fs::create_dir_all(root)?;
-    std::fs::write(path, tiles.iter().map(|t| t.name() + "\n").collect::<String>())
+    let mut text = tiles.iter().map(|t| t.name() + "\n").collect::<String>();
+    if let Some(line) = sky.and_then(TileKey::marker) {
+        text.push_str(&line);
+        text.push('\n');
+    }
+    let tmp = root.join(format!("{}.{}.tmp", INTERRUPTED_FILE, std::process::id()));
+    let result = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, path));
+    if result.is_err() { let _ = std::fs::remove_file(tmp); }
+    result
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,6 +196,9 @@ pub struct App {
     quitting: Option<Quitting>,
     /// The tiles whose making was stopped at the last quit, finished in the background now: no game begins until they are.
     resume: Vec<(crate::ctx::TileId, Arc<crate::ctx::Progress>)>,
+    resume_sky: Option<TileKey>,
+    discard_tile: Option<crate::ctx::TileId>,
+    quit_error: Option<String>,
 }
 
 impl App {
@@ -205,6 +215,12 @@ impl App {
         assets.start_overview();
         let slots = save::list_slots(&root);
         let resume = interrupted_tiles(&root).into_iter().map(|t| (t, assets.geo.ctx.ensure(t))).collect();
+        let resume_sky = interrupted_sky(&root);
+        if let Some(key) = resume_sky {
+            if let Some(m) = assets.sky.as_ref().and_then(|s| s.milkyway.as_ref()).and_then(|m| m.maps.as_ref()) {
+                m.resume(key);
+            }
+        }
         App {
             assets,
             prefs,
@@ -260,6 +276,9 @@ impl App {
             frame: 0,
             quitting: None,
             resume,
+            resume_sky,
+            discard_tile: None,
+            quit_error: None,
         }
     }
 
@@ -283,24 +302,22 @@ impl App {
         self.sky_maps().map_or(0, |m| m.transfers())
     }
 
-    /// Closes the program, or asks first while a tile of the 5 m imagery is being made (downloaded, unpacked or converted)
-    /// or tiles of the sky surveys are being downloaded: finish them (the default; the tiles waiting for their turn are
-    /// dropped without starting), stop now (the next start finishes the tile of the imagery before a game begins; a sky
-    /// tile is fetched again when a view needs it) or stay. Asked again while it asks or finishes (the window closed
-    /// again), it stops.
     pub fn request_quit(&mut self) {
-        match self.quitting {
-            None if self.assets.geo.ctx.current().is_some() || self.sky_transfers() > 0 => {
-                self.quitting = Some(Quitting::Ask);
-                self.drag = Drag::None;
-            }
-            None => self.quit = true,
-            Some(_) => self.stop_downloads_and_quit(),
+        if self.quitting.is_some() {
+            return self.stop_downloads_and_quit(true);
+        }
+        let current = self.assets.geo.ctx.transfers.freeze();
+        if let Some(m) = self.sky_maps() {
+            m.retain_bands(&[]);
+        }
+        if current.is_some() {
+            self.quitting = Some(Quitting::Ask);
+            self.drag = Drag::None;
+        } else {
+            self.quit = true;
         }
     }
 
-    /// ENTER in the quit dialog: the tile that has its turn and the sky tiles on their way are finished, the others are
-    /// dropped, then the program closes.
     fn finish_download_and_quit(&mut self) {
         let tile = self.assets.geo.ctx.finish_current();
         if let Some(m) = self.sky_maps() {
@@ -314,40 +331,64 @@ impl App {
         }
     }
 
-    /// S in the quit dialog: the program closes now (`shutdown` stops the jobs and the downloads of the sky, whose tiles
-    /// are fetched again when a view needs them); the tile of the imagery that was being made is noted for the next start,
-    /// which finishes it before a game begins (its download is kept and resumed).
-    fn stop_downloads_and_quit(&mut self) {
-        let current = match self.quitting {
-            Some(Quitting::Finishing(t)) => t,
-            _ => self.assets.geo.ctx.current().map(|c| c.0),
-        };
-        if let Some(t) = current {
+    fn stop_downloads_and_quit(&mut self, resume: bool) {
+        let ctx = &self.assets.geo.ctx;
+        if let Some(item) = ctx.transfers.current() {
             let mut tiles = interrupted_tiles(&self.root);
-            if !tiles.contains(&t) {
-                tiles.push(t);
+            let mut sky = interrupted_sky(&self.root);
+            match item {
+                Item::Ctx(t) => {
+                    tiles.retain(|v| *v != t);
+                    if resume { tiles.push(t); }
+                }
+                Item::Sky(key) => sky = resume.then_some(key),
             }
-            if let Err(e) = write_interrupted(&self.root, &tiles) {
-                eprintln!("cannot note the tile {} to finish at the next start: {}", t.name(), e);
+            if let Err(e) = write_interrupted(&self.root, &tiles, sky) {
+                self.quit_error = Some(format!("Cannot update {}: {}", INTERRUPTED_FILE, e));
+                return;
+            }
+            if !resume {
+                if let Item::Ctx(t) = item { self.discard_tile = Some(t); }
             }
         }
+        ctx.shutdown(std::time::Duration::ZERO);
+        if let Some(m) = self.sky_maps() { m.shutdown(std::time::Duration::ZERO); }
         self.quitting = None;
         self.quit = true;
     }
 
     fn quit_key(&mut self, k: Key) {
         match (self.quitting, k) {
-            (Some(Quitting::Ask), Key::Enter | Key::Char('f')) => self.finish_download_and_quit(),
-            (Some(_), Key::Char('s')) => self.stop_downloads_and_quit(),
+            (Some(Quitting::Ask), Key::Enter | Key::Char('f' | '1')) => self.finish_download_and_quit(),
+            (Some(_), Key::Char('s' | '2')) => self.stop_downloads_and_quit(true),
+            (Some(Quitting::Ask), Key::Char('d' | '3')) => self.stop_downloads_and_quit(false),
             (Some(Quitting::Ask), Key::Escape | Key::Char('b')) => {
+                self.assets.geo.ctx.transfers.unfreeze();
                 self.quitting = None;
+                self.quit_error = None;
                 self.discard = false;
             }
             _ => {}
         }
     }
 
-    /// Follows the quit that waits for its tile, and the tiles stopped at the last quit.
+    fn downloads_ready(&self) -> bool {
+        self.resume.is_empty() && self.resume_sky.is_none()
+    }
+
+    fn sky_resume_state(&self) -> Resuming {
+        self.sky_maps().and_then(|m| m.resuming()).unwrap_or(Resuming::Failed)
+    }
+
+    fn save_resume(&mut self) -> bool {
+        let tiles: Vec<_> = self.resume.iter().map(|r| r.0).collect();
+        if let Err(e) = write_interrupted(&self.root, &tiles, self.resume_sky) {
+            self.say(&format!("Cannot update {}: {}", INTERRUPTED_FILE, e));
+            return false;
+        }
+        true
+    }
+
     fn poll_downloads(&mut self) {
         if let Some(Quitting::Finishing(t)) = self.quitting {
             if t.is_none_or(|t| self.assets.geo.ctx.job(t).is_none_or(|p| p.is_finished())) && self.sky_transfers() == 0 {
@@ -355,36 +396,54 @@ impl App {
                 self.quit = true;
             }
         }
-        if self.resume.is_empty() {
+        if self.downloads_ready() || self.quit && self.discard_tile.is_some() {
             return;
         }
-        let before = self.resume.len();
+        let before = (self.resume.len(), self.resume_sky);
         self.resume.retain(|(_, p)| p.stage() != crate::ctx::Stage::Done);
-        if self.resume.len() != before {
-            let left: Vec<crate::ctx::TileId> = self.resume.iter().map(|r| r.0).collect();
-            let _ = write_interrupted(&self.root, &left);
-            if left.is_empty() {
-                self.say("the 5 m imagery stopped at the last quit is made: a game can begin");
-            }
+        if self.resume_sky.is_some() && self.sky_resume_state() == Resuming::Done {
+            self.resume_sky = None;
+            if let Some(m) = self.sky_maps() { m.forget_resume(); }
+        }
+        if (self.resume.len(), self.resume_sky) != before && self.save_resume() && self.downloads_ready() {
+            self.say("the download stopped at the last quit is finished, a game can begin");
         }
     }
 
-    /// T and D on the main menu, for a tile stopped at the last quit that has failed to be made: try again, or discard
-    /// what was made of it (the download included), so that a game can begin.
     fn resume_key(&mut self, k: Key) -> bool {
-        let Some(i) = self.resume.iter().position(|(_, p)| p.stage() == crate::ctx::Stage::Failed) else { return false };
-        let t = self.resume[i].0;
+        if let Some(i) = self.resume.iter().position(|(_, p)| p.stage() == crate::ctx::Stage::Failed) {
+            let t = self.resume[i].0;
+            match k {
+                Key::Char('t') => self.resume[i].1 = self.assets.geo.ctx.ensure(t),
+                Key::Char('d') => match self.assets.geo.ctx.discard(t) {
+                    Ok(()) => {
+                        let old = self.resume.remove(i);
+                        if self.save_resume() {
+                            self.say(&format!("what was made of {} is discarded: it is fetched again when it is needed", t.name()));
+                        } else {
+                            self.resume.insert(i, old);
+                        }
+                    }
+                    Err(e) => self.say(&format!("{} cannot be discarded: {}", t.name(), e)),
+                },
+                _ => return false,
+            }
+            return true;
+        }
+        let Some(key) = self.resume_sky.filter(|_| self.sky_resume_state() == Resuming::Failed) else { return false };
         match k {
-            Key::Char('t') => self.resume[i].1 = self.assets.geo.ctx.ensure(t),
-            Key::Char('d') => match self.assets.geo.ctx.discard(t) {
-                Ok(()) => {
-                    self.resume.remove(i);
-                    let left: Vec<crate::ctx::TileId> = self.resume.iter().map(|r| r.0).collect();
-                    let _ = write_interrupted(&self.root, &left);
-                    self.say(&format!("what was made of {} is discarded: it is fetched again when it is needed", t.name()));
+            Key::Char('t') => {
+                if let Some(m) = self.sky_maps() { m.resume(key); }
+                else { self.say("sky maps unavailable, check the data and JPEG XL tools"); }
+            }
+            Key::Char('d') => {
+                self.resume_sky = None;
+                if self.save_resume() {
+                    if let Some(m) = self.sky_maps() { m.forget_resume(); }
+                } else {
+                    self.resume_sky = Some(key);
                 }
-                Err(e) => self.say(&format!("{} cannot be discarded: {}", t.name(), e)),
-            },
+            }
             _ => return false,
         }
         true
@@ -532,6 +591,7 @@ impl App {
             Some(g) => {
                 g.paused = self.user_pause || !playing;
                 g.update(dt);
+                g.sync_view(&self.prefs, self.screen == Screen::Game && g.sim.blackout().is_none() && g.sim.game_over().is_none());
                 if g.sim.game_over().is_some() && self.modal == Modal::None && !self.lost_seen && self.screen == Screen::Game {
                     self.modal = Modal::Lost;
                 }
@@ -541,7 +601,11 @@ impl App {
                     let slot = save::auto_slot(&self.root, &self.game_name);
                     let snap = save::snapshot(&g.sim, self.prefs.radio, self.blocks.get(&slot), &self.root, slot, &self.game_name, &self.game_name);
                     match std::thread::Builder::new().name("autosave".to_string()).spawn(move || snap.write()) {
-                        Ok(handle) => self.autosave_job = Some(AutosaveJob { slot, game_no: self.game_no, handle }),
+                        Ok(handle) => self.autosave_job = Some(AutosaveJob {
+                            #[cfg(test)]
+                            release_on_join: None,
+                            slot, game_no: self.game_no, handle,
+                        }),
                         Err(e) => g.say(&format!("autosave failed: {}", e)),
                     }
                 }
@@ -564,10 +628,23 @@ impl App {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn hold_previous_autosave_until_join(&mut self, lock: std::fs::File) {
+        let job = self.autosave_job.as_mut().expect("a pending autosave");
+        assert_ne!(job.game_no, self.game_no);
+        assert_eq!(job.slot, save::AUTO_FIRST);
+        assert!(!job.handle.is_finished());
+        job.release_on_join = Some(lock);
+    }
+
     /// Waits for the autosave being written in the background, if there is one, and keeps the blocks it wrote for the next
     /// save into its slot (unless another game is on the console now). How it went: the bytes written, or why it failed.
     fn finish_autosave(&mut self) -> Option<Result<u64, String>> {
         let job = self.autosave_job.take()?;
+        #[cfg(test)]
+        if let Some(lock) = job.release_on_join {
+            lock.unlock().unwrap();
+        }
         let r = job.handle.join().unwrap_or_else(|_| Err("the autosave stopped".to_string()));
         let ours = job.game_no == self.game_no;
         Some(match r {
@@ -631,9 +708,9 @@ impl App {
     }
 
     fn begin(&mut self, req: Request, title: String, back: Screen, slot: Option<u32>, radio: Option<f32>) {
-        if !self.resume.is_empty() {
+        if !self.downloads_ready() {
             self.screen = Screen::Menu;
-            self.say("a game begins once the 5 m imagery stopped at the last quit is made (see below)");
+            self.say("a game begins once the download from the last quit finishes (see below)");
             return;
         }
         self.job = Some(session::start(self.assets.clone(), req));
@@ -689,6 +766,11 @@ impl App {
         self.assets.geo.ctx.shutdown(crate::ctx::SHUTDOWN_WAIT);
         if let Some(m) = &sky {
             m.shutdown(crate::ctx::SHUTDOWN_WAIT);
+        }
+        if let Some(t) = self.discard_tile.take() {
+            if let Err(e) = self.assets.geo.ctx.discard(t) {
+                eprintln!("cannot discard unfinished {}: {}", t.name(), e);
+            }
         }
     }
 
@@ -1004,8 +1086,7 @@ impl App {
             v.push(MenuItem { label: "R  RESUME THE GAME".into(), act: k('r'), enabled: true });
         }
         v.push(MenuItem { label: "N  NEW GAME".into(), act: k('n'), enabled: true });
-        // no game begins while the 5 m imagery stopped at the last quit is still being made
-        let free = self.resume.is_empty();
+        let free = self.downloads_ready();
         v.push(MenuItem { label: "C  CONTINUE THE LAST SAVE".into(), act: k('c'), enabled: any && free });
         v.push(MenuItem { label: "L  LOAD A SAVED GAME".into(), act: k('l'), enabled: any && free });
         v.push(MenuItem { label: "H  HELP".into(), act: k('h'), enabled: true });
@@ -1635,8 +1716,13 @@ impl App {
                 let notice = self.notice.as_ref().map(|(s, _)| s.clone());
                 let sel = self.menu_sel.min(items.len().saturating_sub(1));
                 screens::menu(&mut self.canvas, &mut self.ui, self.frame, self.t, sel, &items, &info, notice.as_deref());
-                if !self.resume.is_empty() {
-                    let rows: Vec<(String, String, f32, bool)> = self.resume.iter().map(|(t, p)| (t.name(), p.label(), p.fraction(), p.stage() == crate::ctx::Stage::Failed)).collect();
+                if !self.downloads_ready() {
+                    let mut rows: Vec<(String, String, f32, bool)> = self.resume.iter().map(|(t, p)| (t.name(), p.label(), p.fraction(), p.stage() == crate::ctx::Stage::Failed)).collect();
+                    if let Some(key) = self.resume_sky {
+                        let failed = self.sky_resume_state() == Resuming::Failed;
+                        let label = if failed { "failed" } else { "fetching" };
+                        rows.push(("SKY".into(), format!("{} {}", label, key.marker().unwrap_or_default()), 0.0, failed));
+                    }
                     screens::resume_panel(&mut self.canvas, &mut self.ui, &rows);
                 }
             }
@@ -1669,6 +1755,9 @@ impl App {
             let (label, fraction) = p.map_or((String::new(), 0.0), |p| (p.label(), p.fraction()));
             let sky = self.sky_transfers();
             screens::quit_dialog(&mut self.canvas, &mut self.ui, q, &tile.map(|t| t.name()).unwrap_or_default(), &label, fraction, waiting, sky);
+            if let Some(e) = &self.quit_error {
+                self.canvas.text_aligned(400, 460, &ellipsize(e, 90), pal::RED, &SMALL, 1, Align::Center);
+            }
         }
         &self.canvas
     }
@@ -1831,13 +1920,14 @@ mod tests {
         press(&mut a, Char('q'));
         assert_eq!((a.quitting(), a.quit), (None, true));
         a.quit = false;
-        look(&maps, &[radec(17.3, 33.3), radec(201.7, 21.9)], 2);
-        asked(&server, 2);
+        a.assets.geo.ctx.transfers.unfreeze();
+        look(&maps, &[radec(17.3, 33.3), radec(201.7, 21.9)], 1);
+        asked(&server, 1);
         // Q asks, with a button for each choice
         press(&mut a, Char('q'));
         assert_eq!((a.quitting(), a.quit), (Some(Quitting::Ask), false));
         let acts = buttons(&mut a);
-        assert!([Enter, Char('s'), Escape].iter().all(|k| acts.contains(&Act::Key(*k, Mods::NONE))), "{:?}", acts);
+        assert!([Enter, Char('s'), Char('d'), Escape].iter().all(|k| acts.contains(&Act::Key(*k, Mods::NONE))), "{:?}", acts);
         // ENTER (the default) finishes the tiles on their way; a tile a view asks for now never starts
         press(&mut a, Enter);
         assert_eq!((a.quitting(), a.quit), (Some(Quitting::Finishing(None)), false));
@@ -1847,7 +1937,7 @@ mod tests {
             a.update(0.1);
             std::thread::sleep(Duration::from_millis(30));
         }
-        assert_eq!((server.hits().len(), maps.transfers()), (2, 2), "nothing new starts: {:?}", server.hits());
+        assert_eq!((server.hits().len(), maps.transfers()), (1, 1), "nothing new starts: {:?}", server.hits());
         assert!(!a.quit, "the program waits for them");
         assert_eq!(buttons(&mut a), vec![Act::Key(Char('s'), Mods::NONE)], "while they finish, only S (stop now)");
         // they end (the server goes; nothing is written), then the program closes
@@ -1873,6 +1963,8 @@ mod tests {
         b.shutdown();
         assert!(maps.transfers() == 0 && t0.elapsed() < Duration::from_secs(5), "stopped in {:?}", t0.elapsed());
         assert!(!server.open.load(Ordering::Relaxed) && server.hits().len() == 1);
+        let key = interrupted_sky(&b.root).expect("exact sky item saved");
+        assert_eq!(TileKey::from_marker(&key.marker().unwrap()), Some(key));
     }
 
     /// Clicks the region that does `act`; false when the screen has none.
@@ -3597,6 +3689,8 @@ mod tests {
         click_row(&mut a, LIST_SET, ROW_NO_AIR, 1);
         assert!(a.prefs.no_air(), "a click on");
         press(&mut a, Down);
+        assert_eq!(a.game().unwrap().set_sel, ROW_DETAIL);
+        press(&mut a, Down);
         assert_eq!(a.game().unwrap().set_sel, ROW_SCANLINES);
         let mut all = faults(&mut a, "settings with the row of the air");
         for vehicle in 0..3 {
@@ -3862,7 +3956,7 @@ mod tests {
             a.ui.hits.iter().filter(|h| matches!(h.act, Act::Row(LIST_SET_BTN, i) if i / 3 == row)).count()
         };
         // a row that is not a number has no buttons for one, a locked parameter has none either
-        for row in [ROW_SCANLINES, ROW_RANDOM, ROW_RADIO, ROW_SLOPE, ROW_SAVE] {
+        for row in [ROW_SCANLINES, ROW_RANDOM, ROW_RADIO, ROW_SLOPE, ROW_DETAIL, ROW_SAVE] {
             assert_eq!(buttons(&mut a, row), 0, "row {}", row);
         }
         assert_eq!(buttons(&mut a, ROW_VOLUME), 3, "[-] [+] [TYPE]");
@@ -3870,7 +3964,7 @@ mod tests {
         press(&mut a, Char('e'));
         assert_eq!(a.modal, Modal::None);
         assert!(a.game().unwrap().toast_text().is_some_and(|t| t.contains("E types a value")));
-        for row in [ROW_RANDOM, ROW_RADIO, ROW_SLOPE] {
+        for row in [ROW_RANDOM, ROW_RADIO, ROW_SLOPE, ROW_DETAIL] {
             a.game_mut().unwrap().set_sel = row;
             a.game_mut().unwrap().say("");
             for k in [Char('e'), Enter] {
@@ -3912,9 +4006,17 @@ mod tests {
 
         // with --allow-params-edit the parameters of the world have the buttons and the dialog too
         a.prefs.params_edit = true;
-        for row in [ROW_RANDOM, ROW_RADIO, ROW_SLOPE] {
+        for row in [ROW_RANDOM, ROW_RADIO, ROW_SLOPE, ROW_DETAIL] {
             assert_eq!(buttons(&mut a, row), 3, "row {}", row);
         }
+        assert_eq!(a.prefs.detail_use_time_s, 3.0);
+        a.game_mut().unwrap().set_sel = ROW_DETAIL;
+        press(&mut a, Char('e'));
+        type_text(&mut a, "4.25");
+        press(&mut a, Enter);
+        assert_eq!(a.prefs.detail_use_time_s, 4.25);
+        button(&mut a, ROW_DETAIL, 1, Mods::SHIFT);
+        assert_eq!(a.prefs.detail_use_time_s, 5.25);
         a.game_mut().unwrap().set_sel = ROW_RADIO;
         press(&mut a, Char('e'));
         type_text(&mut a, "0,002");

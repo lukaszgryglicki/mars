@@ -126,6 +126,7 @@ pub fn decode_gray(jxl: &Path) -> io::Result<(usize, usize, Vec<u8>)> {
         .arg("-")
         .arg("--output_format")
         .arg("pnm")
+        .arg("--num_threads=1")
         .arg("--quiet")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -307,8 +308,16 @@ pub fn decode_to_file(jxl: &Path, out: &Path, threads: u8) -> io::Result<()> {
 /// `cjxl` on a JPEG file, keeping the JPEG's own data: `djxl` gives the file back byte for byte (`decode_to_file` to a
 /// name that ends in `.jpg`).
 pub fn transcode_jpeg(jpeg: &Path, jxl: &Path, effort: u8, threads: u8) -> io::Result<()> {
+    let status = spawn_transcode_jpeg(jpeg, jxl, effort, threads)?.wait()?;
+    if !status.success() {
+        return Err(bad(format!("cjxl failed on {}", jpeg.display())));
+    }
+    Ok(())
+}
+
+pub(crate) fn spawn_transcode_jpeg(jpeg: &Path, jxl: &Path, effort: u8, threads: u8) -> io::Result<Child> {
     let tool = find_tool("cjxl").ok_or_else(|| bad("cjxl (libjxl tools) not found"))?;
-    let status = Command::new(tool)
+    Command::new(tool)
         .arg(jpeg)
         .arg(jxl)
         .arg("--lossless_jpeg=1")
@@ -319,11 +328,7 @@ pub fn transcode_jpeg(jpeg: &Path, jxl: &Path, effort: u8, threads: u8) -> io::R
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()?;
-    if !status.success() {
-        return Err(bad(format!("cjxl failed on {}", jpeg.display())));
-    }
-    Ok(())
+        .spawn()
 }
 
 /// Writes a picture of 32 bit floating point samples as the grey PFM that `cjxl` reads. `rows` holds the samples

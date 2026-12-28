@@ -160,6 +160,13 @@ impl Server {
         self.files.lock().unwrap().insert(Server::path_of(key), body);
     }
 
+    pub(crate) fn hold_image(&self, key: TileKey, dir: &Path) {
+        let TileKey::Hips { survey, .. } = key else { panic!() };
+        self.put(key, survey_tile(dir, &SURVEYS[survey as usize], [40, 60, 80]));
+        self.open.store(false, Ordering::Relaxed);
+        self.half.store(true, Ordering::Relaxed);
+    }
+
     pub(crate) fn hits(&self) -> Vec<String> {
         self.hits.lock().unwrap().clone()
     }
@@ -759,10 +766,11 @@ pub(super) fn gate(data: &Path, key: TileKey) {
 #[test]
 fn a_tile_not_here_for_an_earlier_view_stays_wanted_by_a_later_view_that_may_download_it() {
     if !jxl::tools_available() {
+        eprintln!("skipped: cjxl/djxl missing");
         return;
     }
     let dir = scratch("not_here_race");
-    let (maps, _server) = held(&dir);
+    let (maps, server) = held(&dir);
     let d = radec(13.2, -72.8);
     let foot = 0.01 * DEG_PER_640;
     let (top, below) = (hips_key("panstarrs", 11, d), hips_key("panstarrs", 10, d));
@@ -781,11 +789,18 @@ fn a_tile_not_here_for_an_earlier_view_stays_wanted_by_a_later_view_that_may_dow
     assert_eq!(fetched(&maps, SkyBand::Visible), [below]);
     let_go.send(()).unwrap();
     let start = Instant::now();
-    while !maps.queue.lock().unwrap().downloading.contains(&below) {
-        assert!(start.elapsed() < Duration::from_secs(10), "the download of the later view was lost: {:?}", fetched(&maps, SkyBand::Visible));
+    while maps.queue.lock().unwrap().busy.contains(&below) {
+        assert!(start.elapsed() < Duration::from_secs(10));
         std::thread::sleep(Duration::from_millis(2));
     }
     assert_eq!(fetched(&maps, SkyBand::Visible), [below]);
+    assert_eq!(maps.transfers(), 1);
+    server.open.store(true, Ordering::Relaxed);
+    while !server.hits().contains(&Server::path_of(below)) {
+        assert!(start.elapsed() < Duration::from_secs(10), "the download of the later view was lost: {:?}", server.hits());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(server.hits(), [Server::path_of(top), Server::path_of(below)]);
     maps.shutdown(Duration::from_millis(500));
     let _ = fs::remove_dir_all(&dir);
 }
@@ -796,6 +811,7 @@ fn a_tile_not_here_for_an_earlier_view_stays_wanted_by_a_later_view_that_may_dow
 #[test]
 fn a_quarter_size_copy_that_does_not_name_its_revision_is_not_used_until_convert_data_makes_it_again_from_the_set() {
     if !crate::jxl::tools_available() {
+        eprintln!("skipped: cjxl/djxl missing");
         return;
     }
     let dir = scratch("quarter_legacy");
@@ -858,6 +874,7 @@ fn a_quarter_size_copy_that_does_not_name_its_revision_is_not_used_until_convert
 #[test]
 fn a_wide_picture_asks_towards_its_corners_for_the_finer_maps_that_its_pixels_there_need() {
     if !jxl::tools_available() {
+        eprintln!("skipped: cjxl/djxl missing");
         return;
     }
     let dir = scratch("wide_corners");
@@ -897,4 +914,95 @@ fn a_wide_picture_asks_towards_its_corners_for_the_finer_maps_that_its_pixels_th
         drop(views);
     }
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rapid_pans_do_not_fetch_the_passing_sky_and_stopping_restores_the_final_pixels() {
+    use crate::detail::{Detail, Field, Motion};
+    use crate::render::{auto_gain, render_detail, CamMode, Camera, Scene, Settings, ThermalLut};
+    use crate::stars::{MilkyWay, StarCatalog};
+    if !jxl::tools_available() || std::process::Command::new("curl").arg("--version").output().is_err() {
+        eprintln!("SKIP: curl or cjxl/djxl missing");
+        return;
+    }
+    let sky = crate::sky::tests::model(-30.0, 0.0).without_air();
+    let terrain = crate::terrain::Terrain::from_fn(0.0, 0.0, |_, _| 0.0);
+    let stars = StarCatalog { stars: Vec::new(), named: Vec::new() };
+    let env = crate::env::Env::default();
+    let thermal = ThermalLut::new(0.0, 0.0, 1.52, 0.0, 600.0, 0.0, 230.0, None);
+    let (w, h) = (128, 64);
+    let fov = w as f64 * 13.0 * ARCSEC;
+    let dss = SURVEYS.iter().find(|s| s.key == "dss2").unwrap();
+    for time in [1.5, 3.0, 6.0] {
+        let dir = scratch(&format!("pan_{time}"));
+        let (maps, server) = held(&dir);
+        *server.any.lock().unwrap() = Some(("/dss2/".to_string(), survey_tile(&dir, dss, [100, 160, 230])));
+        let mut milky = MilkyWay::from_rgb(64, 32, vec![8; 64 * 32 * 3]);
+        milky.maps = Some(maps.clone());
+        let scene = Scene { terrain: &terrain, sky: &sky, stars: Some(&stars), milky: Some(&milky), objects: &[], env: &env, thermal: &thermal, cloud_shift: (0.0, 0.0), crafts: Vec::new(), bodies: None };
+        let draw = |yaw, mode, detail| {
+            let camera = Camera { x: 0.0, y: 0.0, z: 2.0, yaw, pitch: 0.8, fov };
+            let settings = Settings { w, h, mode, gain: auto_gain(&sky, mode), frame: 1, speckle: 0.0, max_range: 380_000.0, two_exposures: true };
+            render_detail(&scene, &camera, &settings, detail)
+        };
+        let mut motion = Motion::default();
+        let sample = |m: &mut Motion, step: i32| {
+            let yaw = step.min(8) as f64 * 0.25;
+            let p = crate::sky::Projector::new(yaw, 0.8, fov, w, h);
+            let f = Field { centre: p.fwd, right: p.right, width: w as f64 / p.f, pixels: (w, h) };
+            let level = m.sample(step as f64 * time / 48.0, f, 0.0, time);
+            (yaw, Detail { sky: level, sky_epoch: Some(maps.epoch()), ..Detail::default() })
+        };
+        sample(&mut motion, 0);
+        for step in 1..=8 {
+            let (yaw, detail) = sample(&mut motion, step);
+            assert!(!detail.sky.fetch && detail.sky.scale > 1.0);
+            let img = draw(yaw, CamMode::Visible, detail);
+            assert_eq!(img.rgb.len(), w * h * 3);
+            assert!(fetched(&maps, SkyBand::Visible).is_empty());
+            if step == 8 { eprintln!("pan T={time} {:?} requests={}", detail.sky, server.hits().len()); }
+        }
+        let mut back = None;
+        for step in 9..=16 {
+            let (yaw, detail) = sample(&mut motion, step);
+            let img = draw(yaw, CamMode::Visible, detail);
+            if detail.sky.fetch {
+                assert_eq!(detail.sky.scale, 1.0);
+                back = Some((yaw, detail, img));
+                break;
+            }
+            assert!(server.hits().is_empty());
+        }
+        let (yaw, detail, before) = back.expect("full resolution within T/8");
+        let wait = Instant::now();
+        while server.hits().is_empty() && wait.elapsed().as_secs() < 15 { std::thread::sleep(Duration::from_millis(10)); }
+        assert_eq!(server.hits().len(), 1);
+        assert!(server.hits()[0].starts_with("/dss2/Norder5/"));
+        // A late worker from the old spectrum cannot queue another visible tile behind the active one.
+        maps.turn_away();
+        let current = Detail { sky_epoch: Some(maps.epoch()), ..detail };
+        let other = draw(yaw, CamMode::Nir, current);
+        assert_eq!(other.mode, CamMode::Nir);
+        assert!(!fetched(&maps, SkyBand::Nir).is_empty());
+        draw(yaw + 1.0, CamMode::Visible, detail);
+        assert!(fetched(&maps, SkyBand::Visible).is_empty() && !fetched(&maps, SkyBand::Nir).is_empty());
+        maps.turn_away();
+        server.open.store(true, Ordering::Relaxed);
+        let current = Detail { sky_epoch: Some(maps.epoch()), ..detail };
+        let start = Instant::now();
+        let after = loop {
+            let image = draw(yaw, CamMode::Visible, current);
+            if maps.settled() && image.rgb != before.rgb { break image; }
+            assert!(start.elapsed().as_secs() < 40, "{:?}", server.hits());
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        let last = draw(yaw, CamMode::Visible, current);
+        let changed = after.rgb.chunks_exact(3).zip(before.rgb.chunks_exact(3)).filter(|(a, b)| a != b).count();
+        eprintln!("stop T={time} {:?} requests={:?} completed={} changed={changed}", detail.sky, server.hits(), maps.downloaded());
+        assert!(changed > w * h / 2 && after.rgb == last.rgb);
+        assert!(server.hits().iter().all(|url| url.starts_with("/dss2/Norder5/")));
+        assert_eq!(maps.downloaded(), server.hits().len());
+        assert_eq!(server.hits().iter().collect::<HashSet<_>>().len(), server.hits().len());
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

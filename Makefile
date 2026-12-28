@@ -37,6 +37,9 @@ selftest: release
 data: release
 	$(PYTHON) tools/fetch_data.py $(ARGS)
 
+ensure-data: release
+	PATH="$(BUILD_PATH)" MARSROVER=./$(BINARY) RAYON_NUM_THREADS=$(JOBS) $(PYTHON) tools/ensure_data.py --jobs $(JOBS) $(ARGS)
+
 # Makes the maps that the cameras show of the Sun, the planets and their larger moons at the highest zoom (./data/bodies/maps) from the
 # pictures that `make data` fetched into ./data/bodies; ARGS="earth jupiter" makes only those. Python 3 with numpy, OpenCV, Pillow and
 # SciPy is needed, and the game (the pictures are read from their JPEG XL sets with it); pictures still in their downloaded form
@@ -94,4 +97,4 @@ lint:
 clean:
 	PATH="$(BUILD_PATH)" $(CARGO) clean
 
-.PHONY: all build release debug run selftest data bodies convert check-data data-validation clean-data saves clean-saves test test-real-data test-tools lint clean
+.PHONY: all build release debug run selftest data ensure-data bodies convert check-data data-validation clean-data saves clean-saves test test-real-data test-tools lint clean

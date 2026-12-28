@@ -15,6 +15,7 @@ pub mod clock;
 pub mod comms;
 pub mod convert;
 pub mod ctx;
+mod detail;
 pub mod dev;
 pub mod entry;
 pub mod env;
@@ -64,6 +65,7 @@ pub mod terrain;
 pub mod tiff;
 pub mod ui;
 pub mod units;
+mod transfers;
 pub mod util;
 pub mod world;
 
@@ -144,8 +146,12 @@ pub fn run_cli() {
         Some("ctx-fetch") => {
             let store = std::sync::Arc::new(ctx::CtxStore::new(std::path::Path::new(&data)));
             store.clean_work();
-            let mut tiles: Vec<ctx::TileId> = Vec::new();
+            let repair = args[1..].iter().any(|a| a == "--repair");
+            let mut tiles = if repair { readiness::installed_tiles(std::path::Path::new(&data)) } else { Vec::new() };
             for a in &args[1..] {
+                if a == "--repair" {
+                    continue;
+                }
                 if a == "presets" || a == "all-places" {
                     for t in setup::tiles_of_places(if a == "presets" { setup::CORE_PLACES } else { setup::PRESETS.len() }) {
                         if !tiles.contains(&t) {
@@ -153,13 +159,24 @@ pub fn run_cli() {
                         }
                     }
                 } else if let Some(t) = ctx::TileId::parse(a) {
-                    tiles.push(t);
+                    if !tiles.contains(&t) {
+                        tiles.push(t);
+                    }
                 } else {
                     eprintln!("not a tile name: {} (use a name like E136_N-08, or the word presets or all-places)", a);
                     failed = true;
                 }
             }
-            for t in tiles {
+            let threads = rayon::current_num_threads().clamp(1, 8);
+            for (i, &t) in tiles.iter().enumerate() {
+                if repair && store.tile_dir(t).exists() {
+                    println!("verifying every chunk of {} ({} of {})", t.name(), i + 1, tiles.len());
+                    if let Err(e) = store.verify_or_repair(t, &t.url(), threads) {
+                        eprintln!("{}: repair failed: {}", t.name(), e);
+                        failed = true;
+                    }
+                    continue;
+                }
                 if store.is_ready(t) {
                     println!("{} ready", t.name());
                     continue;
@@ -178,13 +195,18 @@ pub fn run_cli() {
                 println!("{}: {} after {:.0} s", t.name(), progress.label(), t0.elapsed().as_secs_f64());
                 if !store.is_ready(t) {
                     failed = true;
+                } else if repair {
+                    if let Err(e) = ctx::verify_tile(&store.tile_dir(t), threads) {
+                        eprintln!("{}: verification failed: {}", t.name(), e);
+                        failed = true;
+                    }
                 }
             }
             // every tile here that has no quarter-size copy (one made before the copies were) gets it, from its own chunks
             let mut old: Vec<ctx::TileId> = std::fs::read_dir(std::path::Path::new(&data).join("ctx")).into_iter().flatten().flatten().filter_map(|e| ctx::TileId::parse(&e.file_name().to_string_lossy())).filter(|t| store.is_ready(*t) && !store.has_quarter(*t)).collect();
             old.sort_by_key(|t| t.name());
             old.dedup();
-            for (i, t) in old.iter().enumerate() {
+            for (i, t) in old.iter().filter(|_| !repair).enumerate() {
                 let t0 = std::time::Instant::now();
                 match store.add_quarter(*t, &ctx::Progress::new()) {
                     Ok(true) => println!("{}: quarter-size copy (20 m) made from the tile in {:.0} s ({} of {})", t.name(), t0.elapsed().as_secs_f64(), i + 1, old.len()),
@@ -198,7 +220,8 @@ pub fn run_cli() {
         }
         Some("prepare-overview") => {
             let rebuild = args[1..].iter().any(|a| a == "--rebuild");
-            if let Some(other) = args[1..].iter().find(|a| *a != "--rebuild") {
+            let verify = args[1..].iter().any(|a| a == "--verify");
+            if let Some(other) = args[1..].iter().find(|a| *a != "--rebuild" && *a != "--verify") {
                 eprintln!("prepare-overview: unknown option {}\n\n{}", other, cli::USAGE);
                 std::process::exit(2);
             }
@@ -255,6 +278,17 @@ pub fn run_cli() {
                             }
                             Some(overview::Origin::Cached) => println!("global map pyramid is current: it was made from the rasters that are here (--rebuild makes it again)"),
                             _ => println!("global map pyramid ready in {:.0} s", t0.elapsed().as_secs_f64()),
+                        }
+                        if verify {
+                            println!("verifying every layer of the global map pyramid");
+                            if !assets.mid().is_some_and(|m| m.verify()) {
+                                let path = mid::path(std::path::Path::new(&data));
+                                let progress = std::sync::atomic::AtomicU32::new(0);
+                                if !mid::prepare(&assets.geo, &path, true, &progress).is_ok_and(|(m, _)| m.verify()) {
+                                    eprintln!("prepare-overview: could not repair the global map pyramid");
+                                    std::process::exit(1);
+                                }
+                            }
                         }
                         break;
                     }

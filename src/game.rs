@@ -1177,9 +1177,9 @@ impl Game {
         let camera = crate::sky::Projector::new(cam.yaw, cam.pitch, cam.fov, w, h);
         let rover = Some((V3::new(x, y, cam.z), self.rover_range(&camera)));
         let target = self.camera_target();
-        let mut detail = self.views.camera(motion::View { now: self.real_t, time: prefs.detail_use_time_s, camera, sky: &model, target, aim: None, speed: pose.speed.abs() as f64, rover });
+        let mut detail = self.views.camera(motion::View { now: self.real_t, observed: self.view_time(), time: prefs.detail_use_time_s, camera, sky: &model, target, aim: None, speed: pose.speed.abs() as f64, rover });
         detail.sky_epoch = epoch;
-        detail.turning = interactive && detail.ground.seconds.is_finite() && !detail.exact;
+        detail.turning &= interactive;
         self.views.detail.turning = detail.turning;
         let terrain = self.terrain.snapshot();
         let (env, thermal, cloud_shift) = (cc.cond.env, cc.lut, self.cloud_shift);

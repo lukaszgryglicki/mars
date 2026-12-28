@@ -7,6 +7,7 @@ use crate::sky::{Projector, SkyModel};
 pub(super) struct Views {
     ground: Motion,
     previous_eye: Option<V3>,
+    previous_time: Option<f64>,
     manual: Motion,
     pub(super) controls: Level,
     sky: Motion,
@@ -20,6 +21,7 @@ pub(super) struct Views {
 
 pub(super) struct View<'a> {
     pub now: f64,
+    pub observed: f64,
     pub time: f64,
     pub camera: Projector,
     pub sky: &'a SkyModel,
@@ -37,7 +39,7 @@ impl Views {
     }
 
     pub fn camera(&mut self, view: View<'_>) -> Detail {
-        let View { now, time, camera: p, sky, target, aim, speed, rover } = view;
+        let View { now, observed, time, camera: p, sky, target, aim, speed, rover } = view;
         let width = p.w as f64 / p.f;
         let pixels = (p.w, p.h);
         let inertial = Field { centre: sky.to_icrf.mulv(p.fwd), right: sky.to_icrf.mulv(p.right), width, pixels };
@@ -52,20 +54,27 @@ impl Views {
             self.body = Motion::default();
             stars
         };
+        let elapsed = observed - self.previous_time.replace(observed).unwrap_or(observed);
+        let fixed_eye = rover.is_some_and(|(eye, _)| self.previous_eye == Some(eye));
         let ground = if let Some((eye, depth)) = rover {
             // Moving across the line of sight pans the view. Moving along it changes scale. An improved
             // depth reading alone is neither, even when the previous image showed a distant ridge.
             let delta = (eye - self.previous_eye.replace(eye).unwrap_or(eye)) * (1.0 / depth);
             let along = delta.dot(p.fwd);
             let field = Field { centre: p.fwd, right: p.right, width, pixels };
-            self.ground.displaced(now, field, speed / depth, time, delta - p.fwd * along, along.abs() * 0.5 * width)
+            let eye = (delta - p.fwd * along, along.abs() * 0.5 * width);
+            self.ground.measure(now, field, speed / depth, time, Some(eye), if fixed_eye { 0.0 } else { elapsed })
         } else if let Some((lon, lat, fp)) = aim {
             let (lon, lat, speed) = match target {
                 Some(Target::Ground { lon, lat, .. }) => (lon, lat, 0.0),
                 _ => (lon, lat, speed),
             };
             let field = Field { centre: enu(lon, lat).u * R_MARS, right: p.right, width: fp * p.w as f64, pixels };
-            if speed == 0.0 { self.ground.look(now, field, time) } else { self.ground.sample(now, field, speed, time) }
+            if speed == 0.0 {
+                self.ground.look(now, field, time)
+            } else {
+                self.ground.measure(now, field, speed, time, None, elapsed)
+            }
         } else {
             self.ground = Motion::default();
             stars
@@ -74,6 +83,7 @@ impl Views {
         let control = if time == 0.0 { Level::default() } else { self.controls };
         self.detail = Detail {
             exact: time == 0.0,
+            turning: fixed_eye && time > 0.0 && ground.seconds.is_finite(),
             ground: if matches!(target, Some(Target::Ground { .. })) { ground } else { ground.combine(control) },
             sky: if target.is_some() { stars } else { stars.combine(control) },
             body: if matches!(target, Some(Target::Body(_))) { body } else { body.combine(control) },
@@ -110,11 +120,9 @@ impl Game {
             if let (Some((_, a, w, h, _)), Some((_, b, ww, hh, _))) = (self.views.map_sample, sample) {
                 if (a, w, h) != (b, ww, hh) { self.views.map = Motion::default(); }
             }
-            let mut level = if self.on_orbiter() && follows {
-                self.views.map.sample(self.real_t, field, speed, time)
-            } else {
-                self.views.map.displaced(self.real_t, field, speed, time, V3::default(), 0.0)
-            };
+            let elapsed = sample.zip(self.views.map_sample).map_or(0.0, |(at, prev)| at.0 - prev.0);
+            let eye = (!self.on_orbiter() || !follows).then_some((V3::default(), 0.0));
+            let mut level = self.views.map.measure(self.real_t, field, speed, time, eye, elapsed);
             if follows && !self.on_orbiter() && level.fetch { level.scale = 1.0; }
             self.views.map_level = level;
             self.views.map_sample = sample;
@@ -129,5 +137,56 @@ impl Game {
         self.picture.as_ref().and_then(|i| i.depth.get(i.w * (i.h / 2) + i.w / 2))
             .copied().filter(|d| d.is_finite() && *d > 0.0).map(f64::from)
             .unwrap_or_else(|| eye / (-p.fwd.z).max(0.01)).max(0.01)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn driving_detail_uses_the_time_between_poses_even_when_exposures_are_uneven() {
+        let sky = crate::sky::tests::model(30.0, 0.5);
+        let mut views = Views::default();
+        let mut frame = |now, observed, yaw| {
+            let camera = Projector::new(yaw, 0.0, 2.0 * 0.5f64.atan(), 960, 480);
+            let rover = Some((V3::new(observed, 0.0, 1.8), 20.0));
+            views.camera(View { now, observed, time: 2.0, camera, sky: &sky, target: None, aim: None, speed: 1.0, rover })
+        };
+        let start = frame(0.0, 0.0, 0.0);
+        assert_eq!(start.ground.scale, 2.0);
+        for (now, observed) in [(0.08, 0.1), (0.25, 0.2), (0.29, 0.3), (0.45, 0.5), (0.59, 0.6)] {
+            let moving = frame(now, observed, 0.0);
+            assert!(!moving.turning);
+            assert_eq!(moving.ground.scale, start.ground.scale);
+            assert!((moving.ground.seconds - start.ground.seconds).abs() < 1e-10);
+        }
+        let turn = frame(0.61, 0.6, 0.08);
+        assert!(turn.turning && turn.ground.scale > start.ground.scale);
+    }
+
+    #[test]
+    fn only_a_turn_from_the_same_eye_can_reuse_a_picture() {
+        let sky = crate::sky::tests::model(30.0, 0.5);
+        let mut views = Views::default();
+        let mut frame = |now, time, yaw, eye| {
+            let camera = Projector::new(yaw, 0.0, 70.0 * DEG, 2048, 1075);
+            views.controls(now, time, camera);
+            views.camera(View { now, observed: now, time, camera, sky: &sky, target: None, aim: None, speed: 0.0, rover: Some((eye, 15.0)) })
+        };
+        let eye = V3::new(0.0, 0.0, 1.8);
+        let moved = V3::new(0.12, 0.0, 1.8);
+        assert!(!frame(0.0, 2.0, 0.0, eye).turning);
+        let pan = frame(0.1, 2.0, 0.008, eye);
+        assert!(pan.turning && pan.ground.scale == 1.0 && pan.ground.fetch);
+        assert!(!frame(0.2, 2.0, 0.008, eye).turning);
+        let drive = frame(0.3, 2.0, 0.008, moved);
+        assert!(!drive.turning && drive.ground.scale > 1.0 && drive.ground.fetch);
+        let stop = frame(0.4, 2.0, 0.008, moved);
+        assert!(!stop.turning && stop.ground.scale == 1.0);
+        let exact = frame(0.5, 0.0, 0.8, moved);
+        assert!(exact.exact && !exact.turning && exact.ground.fetch && exact.ground.scale == 1.0);
+        let drive = frame(0.6, 0.0, 0.8, eye);
+        assert!(drive.exact && !drive.turning && drive.ground.fetch && drive.ground.scale == 1.0);
     }
 }

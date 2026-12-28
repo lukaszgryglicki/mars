@@ -357,11 +357,11 @@ impl Generator {
         if sandy < 0.03 {
             return 0.0;
         }
-        let wind = self.chaos.noise(x / 60_000.0, y / 60_000.0, 0x5400) as f64 * std::f64::consts::TAU;
+        let wind = self.chaos.phase_noise(x / 60_000.0, y / 60_000.0, 0x5400) * std::f64::consts::TAU;
         let (s, c) = wind.sin_cos();
         let along = x * s + y * c;
         let mut h = 0.0f32;
-        let lam_d = 45.0 + 70.0 * self.chaos.noise(x / 25_000.0, y / 25_000.0, 0x5401) as f64;
+        let lam_d = 45.0 + 70.0 * self.chaos.phase_noise(x / 25_000.0, y / 25_000.0, 0x5401);
         if cell < lam_d / 2.5 {
             let mask = sstep(0.45, 0.65, self.chaos.noise(x / 7_000.0, y / 7_000.0, 0x5402) as f64) as f32 * sandy * sandy;
             if mask > 0.01 {
@@ -776,18 +776,38 @@ impl Level {
         u > 2.0 && v > 2.0 && u < (self.n - 2) as f64 && v < (self.n - 2) as f64
     }
 
-    #[inline]
+    #[inline(always)]
     fn heights(&self, x: f64, y: f64) -> ([f32; 4], f64, f64) {
         let (u, v) = (x / self.cell - 0.5, y / self.cell - 0.5);
         let (ix, iy) = (u.floor() as i64, v.floor() as i64);
+        (self.heights_at(ix, iy), u - ix as f64, v - iy as f64)
+    }
+
+    #[inline(always)]
+    fn heights_at(&self, ix: i64, iy: i64) -> [f32; 4] {
         let a = self.cells[self.idx(ix, iy)].h;
         let b = self.cells[self.idx(ix + 1, iy)].h;
         let c = self.cells[self.idx(ix, iy + 1)].h;
         let d = self.cells[self.idx(ix + 1, iy + 1)].h;
-        ([a, b, c, d], u - ix as f64, v - iy as f64)
+        [a, b, c, d]
     }
 
-    #[inline]
+    #[inline(always)]
+    pub(crate) fn height_step(&self, x: f64, y: f64, dx: f64, dy: f64) -> (f32, f64) {
+        let post = |u: f64, index: f64, delta: f64| {
+            if delta.abs() < 1e-12 { return f64::INFINITY; }
+            let (ahead, pos) = if delta > 0.0 { (index + 1.0, u) } else { (-index, -u) };
+            let next = if pos + 1e-8 >= ahead { ahead + 1.0 } else { ahead };
+            (next - pos) * self.cell / delta.abs()
+        };
+        let (u, v) = (x / self.cell - 0.5, y / self.cell - 0.5);
+        let (ix, iy) = (u.floor(), v.floor());
+        let [a, b, c, d] = self.heights_at(ix as i64, iy as i64);
+        let (fx, fy) = ((u - ix) as f32, (v - iy) as f32);
+        (lerp(lerp(a, b, fx), lerp(c, d, fx), fy), post(u, ix, dx).min(post(v, iy, dy)))
+    }
+
+    #[inline(always)]
     pub fn height(&self, x: f64, y: f64) -> f32 {
         let ([a, b, c, d], fx, fy) = self.heights(x, y);
         lerp(lerp(a, b, fx as f32), lerp(c, d, fx as f32), fy as f32)
@@ -1511,6 +1531,21 @@ mod tests {
         let (one, two) = (relief(1.0), relief(2.0));
         assert!(one > 0.02 && two > 1.3 * one, "mean slope of the relief: level 1 {}, level 2 {}", one, two);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dune_height_is_continuous_far_from_the_patch_origin() {
+        let dir = crate::ctx::fixtures::scratch("dune_phase");
+        let ctx = Arc::new(CtxStore::new(&dir));
+        let g = plain_gen(60.0, 0.0, &ctx, Chaos::new(1.0, 777));
+        for x in [-463531.4, -463536.7, -463508.1] {
+            let wave = |i| g.aeolian(x, -138.7 + i as f64 * 0.001, 0.6764, 0.75);
+            for i in -1200..1200 {
+                let jump = (wave(i + 1) - wave(i)).abs();
+                assert!(jump < 0.005, "change over 1 mm at {x}, {i}: {jump} m");
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

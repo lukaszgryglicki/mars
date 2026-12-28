@@ -28,10 +28,10 @@ fn fkey(n: u8) -> Act {
     Act::Key(Key::F(n), Mods::NONE)
 }
 
-/// A dusk scene on the Martian plain with the rover, drawn small and shown through the old-TV effect.
-pub fn backdrop(c: &mut Canvas, frame: u32, t: f64) {
-    const BW: usize = 200;
-    const BH: usize = 150;
+const BW: usize = 200;
+const BH: usize = 150;
+
+fn dusk() -> Vec<u8> {
     const HZ: usize = 98;
     let mut rgb = vec![0u8; BW * BH * 3];
     let (sun_x, sun_y) = (138.0f32, HZ as f32 - 5.0);
@@ -102,8 +102,20 @@ pub fn backdrop(c: &mut Canvas, frame: u32, t: f64) {
             }
         }
     }
+    rgb
+}
+
+fn backdrop_pixels(frame: u32, t: f64) -> Vec<u8> {
+    static SKY: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(dusk);
+    let mut rgb = SKY.clone();
     let tv = fx::Tv { quality: 0.8 + 0.1 * (t * 0.4).sin() as f32, frame, t: t as f32, scanlines: true, noise: 1.0 };
     fx::apply(&mut rgb, BW, BH, &tv);
+    rgb
+}
+
+/// A dusk scene on the Martian plain with the rover, drawn small and shown through the old-TV effect.
+pub fn backdrop(c: &mut Canvas, frame: u32, t: f64) {
+    let rgb = backdrop_pixels(frame, t);
     c.blit_rgb_scaled(0, 0, W as i32, H as i32, BW, BH, &rgb);
 }
 
@@ -317,11 +329,26 @@ pub fn setup(c: &mut Canvas, ui: &mut Ui, s: &Setup, preview: Option<&Preview>, 
 // ---------------------------------------------------------------------------------------------
 // loading
 
-pub fn loading(c: &mut Canvas, ui: &mut Ui, job: Option<&Job>, title: &str, frame: u32, t: f64, error: Option<&str>) {
-    backdrop(c, frame, t);
-    c.fill_rect_alpha(0, 0, W as i32, H as i32, pal::BLACK, 0.55);
-    let p = Rect::new(80, 80, 640, 440);
+fn loading_backdrop(c: &mut Canvas, frame: u32, t: f64, p: Rect) {
+    let rgb = backdrop_pixels(frame, t);
+    let (w, h) = (W as i32, H as i32);
+    for r in [
+        Rect::new(0, 0, w, p.y),
+        Rect::new(0, p.y, p.x, p.h),
+        Rect::new(p.right(), p.y, w - p.right(), p.h),
+        Rect::new(0, p.bottom(), w, h - p.bottom()),
+    ] {
+        c.set_clip(r.x, r.y, r.w, r.h);
+        c.blit_rgb_scaled(0, 0, w, h, BW, BH, &rgb);
+        c.fill_rect_alpha(r.x, r.y, r.w, r.h, pal::BLACK, 0.55);
+    }
+    c.reset_clip();
     c.fill_rect(p.x, p.y, p.w, p.h, pal::PANEL);
+}
+
+pub fn loading(c: &mut Canvas, ui: &mut Ui, job: Option<&Job>, title: &str, frame: u32, t: f64, error: Option<&str>) {
+    let p = Rect::new(80, 80, 640, 440);
+    loading_backdrop(c, frame, t, p);
     c.frame(p.x, p.y, p.w, p.h, pal::BORDER);
     big(c, 400, p.y + 14, "PREPARING THE ROVER", pal::AMBER, 2, Align::Center);
     for (i, line) in title.lines().take(2).enumerate() {
@@ -640,6 +667,20 @@ mod tests {
 
     fn count_non_bg(c: &Canvas) -> usize {
         c.px.iter().filter(|p| **p != pal::BG).count()
+    }
+
+    #[test]
+    fn skipping_the_hidden_part_of_the_sky_preserves_every_loading_pixel() {
+        let p = Rect::new(80, 80, 640, 440);
+        let (mut reference, mut actual) = (Canvas::new(W, H), Canvas::new(W, H));
+        for w in [400, 512, 640, 800, 1024, 1600, 2048] {
+            for c in [&mut reference, &mut actual] { c.set_scale(w as f32 / W as f32); }
+            backdrop(&mut reference, w, 1.7);
+            reference.fill_rect_alpha(0, 0, W as i32, H as i32, pal::BLACK, 0.55);
+            reference.fill_rect(p.x, p.y, p.w, p.h, pal::PANEL);
+            loading_backdrop(&mut actual, w, 1.7, p);
+            assert!(reference.px == actual.px, "loading screen at {w}");
+        }
     }
 
     #[test]

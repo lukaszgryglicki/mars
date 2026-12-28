@@ -112,17 +112,24 @@ class Maintenance(unittest.TestCase):
                        "E003_N08.zip", "E-000_N08.zip.part", "E012_N-00.zip.part"):
             (self.task.work / ("MurrayLab_GlobalCTXMosaic_V01_" + suffix)).write_bytes(b"PK")
         (self.task.work / "E012_N08.lock").touch()
+        (self.task.work / "E008_N16.tif").write_bytes(b"II")
+        (self.task.work / "E024_N08.tif").touch()
+        partial = self.root / "ctx" / "E100_N-12.partial"
+        partial.mkdir(parents=True)
+        (partial / "c_0_0.jxl").write_bytes(b"chunk")
+        (partial.parent / "E096_N00.partial").mkdir()
+        (partial.parent / "E092_N00.partial").symlink_to(partial)
         (self.task.work / "MurrayLab_GlobalCTXMosaic_V01_E012_N16.zip.part").touch()
         (self.root / "overview").mkdir()
         (self.root / "overview/overview_v1.bin").write_bytes(b"map")
         def install(command, *args):
             if command == "ctx-fetch":
-                self.assertEqual(args, ("--repair", "all-places", "E-032_N-04", "E016_N84"))
+                self.assertEqual(args, ("--repair", "all-places", "E-032_N-04", "E008_N16", "E016_N84", "E100_N-12"))
                 (self.root / "ctx" / "E012_N08").mkdir(parents=True)
         with patch.object(fetch, "FILES", []), patch.object(fetch, "SMALL", []), \
                 patch.object(self.task, "sky"), patch.object(self.task, "bodies"), patch.object(self.task, "run", side_effect=install):
             self.task.ensure()
-            self.assertEqual(json.loads(self.task.receipt.read_bytes())["ctx"], ["E-032_N-04", "E012_N08", "E016_N84"])
+            self.assertEqual(json.loads(self.task.receipt.read_bytes())["ctx"], ["E-032_N-04", "E008_N16", "E012_N08", "E016_N84", "E100_N-12"])
 
     @unittest.skipUnless(jxlset.tools_available(), "needs cjxl and djxl")
     def test_original_free_set_checked_by_decode_then_hash_and_latest_record(self):

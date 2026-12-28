@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod checksums;
 mod queue;
 
 pub const CHUNK: usize = 2048;
@@ -466,6 +467,13 @@ pub fn verify_tile(dir: &Path, threads: usize) -> Result<(usize, usize), String>
     let pool = rayon::ThreadPoolBuilder::new().num_threads(threads.max(1)).build().map_err(|e| e.to_string())?;
     let (width, height) = verify_native(dir, &pool)?;
     verify_derived(dir, &pool, width, height)?;
+    if let Some(t) = dir.file_name().and_then(|n| n.to_str()).and_then(TileId::parse) {
+        let audit = checksums::audit(dir, t).map_err(|e| e.to_string())?;
+        if audit.native_changed { return Err("native CTX checksum changed".into()); }
+        if audit.overview_changed { return Err("overview checksum changed".into()); }
+        if audit.quarter_changed { return Err("quarter-size CTX checksum changed".into()); }
+        if !audit.same && dir.join(checksums::FILE).exists() { return Err("changed CTX metadata or invalid checksums".into()); }
+    }
     Ok((width, height))
 }
 
@@ -1921,10 +1929,17 @@ impl CtxStore {
         let progress = Progress::new();
         let lock = self.lock_tile(t, &progress)?;
         let dir = self.tile_dir(t);
+        let audit = checksums::audit(&dir, t).unwrap_or_default();
+        if audit.same && self.has_quarter(t) && self.is_ready(t) { return Ok(false); }
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads.max(1)).build().map_err(io::Error::other)?;
-        let native = verify_native(&dir, &pool);
+        let native = if audit.native_changed {
+            Err("native CTX checksum changed".to_owned())
+        } else {
+            verify_native(&dir, &pool)
+        };
         if let Ok((w, h)) = native {
-            if self.has_quarter(t) && verify_derived(&dir, &pool, w, h).is_ok() {
+            if !audit.overview_changed && !audit.quarter_changed && self.has_quarter(t) && verify_derived(&dir, &pool, w, h).is_ok() {
+                checksums::record(&dir, t, &progress)?;
                 return Ok(false);
             }
         }
@@ -1933,6 +1948,7 @@ impl CtxStore {
         if next.exists() {
             fs::remove_dir_all(&next)?;
         }
+        let rebuilt = native.is_ok();
         match native {
             Ok((w, h)) => {
                 println!("{}: rebuilding derived images from native chunks", t.name());
@@ -1947,7 +1963,7 @@ impl CtxStore {
                 }
                 let ov = dir.join("ov.jxl");
                 if let Ok((ow, oh, pixels)) = jxl::decode_gray(&ov) {
-                    if (ow, oh) == (w.div_ceil(OV_FACTOR), h.div_ceil(OV_FACTOR)) && pixels.iter().any(|&v| v > 2) {
+                    if !audit.overview_changed && (ow, oh) == (w.div_ceil(OV_FACTOR), h.div_ceil(OV_FACTOR)) && pixels.iter().any(|&v| v > 2) {
                         fs::hard_link(ov, next.join("ov.jxl"))?;
                     }
                 }
@@ -1961,6 +1977,7 @@ impl CtxStore {
             }
         }
         verify_tile(&next, threads).map_err(io::Error::other)?;
+        if rebuilt { checksums::record(&next, t, &progress)?; }
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
         let backup = self.work.join(format!("replaced-{}-{}", t.name(), stamp));
         fs::rename(&dir, &backup)?;
@@ -2048,6 +2065,7 @@ impl CtxStore {
         let done = extract_mosaic(zip, &tif, progress)
             .and_then(|_| convert_tiff(&tif, &partial, &self.work, &params, progress))
             .and_then(|conv| write_manifest(&partial, t, zip, &conv, &params))
+            .and_then(|_| checksums::record(&partial, t, progress))
             .and_then(|_| {
                 // a tile directory without its overview is what an earlier, interrupted run left
                 let _ = fs::remove_dir_all(self.tile_dir(t));
@@ -2478,6 +2496,53 @@ mod tests {
         convert_tiff(&tif, &part, &data_dir.join("_work"), &ConvertParams::default(), &Progress::new()).unwrap();
         fs::rename(&part, data_dir.join("ctx").join(&name)).unwrap();
         let _ = fs::remove_file(&tif);
+    }
+
+    #[test]
+    fn checksums_detect_valid_but_substituted_pixels_and_repair_the_right_level() {
+        if !jxl::tools_available() {
+            eprintln!("skipped: cjxl/djxl missing");
+            return;
+        }
+        let dir = fixtures::scratch("swapped_images");
+        let store = CtxStore::new(&dir);
+        store.set_offline(true);
+        let a = TileId { lon0: 8, lat0: 4 };
+        let b = TileId { lon0: 12, lat0: 4 };
+        for (t, value) in [(a, 90), (b, 210)] {
+            fixtures::install(&store, &dir, t, 80, 64, &fixtures::flat(value));
+        }
+        let tile = store.tile_dir(a);
+        let native = tile.join("c_0_0.jxl");
+        let saved = fs::read(&native).unwrap();
+        assert!(checksums::audit(&tile, a).unwrap().same);
+        let reference = dir.join("from_native");
+        fs::create_dir(&reference).unwrap();
+        fs::copy(&native, reference.join("c_0_0.jxl")).unwrap();
+        add_quarter_level(&reference, &dir.join("_work"), &ConvertParams::default(), &Progress::new()).unwrap();
+        for name in ["m4_0_0.jxl", "ov.jxl"] {
+            let path = tile.join(name);
+            let expected = jxl::decode_gray(&reference.join(name)).unwrap();
+            fs::copy(store.tile_dir(b).join(name), &path).unwrap();
+            assert!(verify_tile(&tile, 1).unwrap_err().contains("checksum"));
+            assert!(store.verify_or_repair(a, "", 1).unwrap());
+            assert_eq!(verify_tile(&tile, 1), Ok((80, 64)));
+            assert_eq!(jxl::decode_gray(&path).unwrap(), expected);
+            assert_eq!(fs::read(&native).unwrap(), saved);
+        }
+        fs::remove_file(tile.join(M4_DONE)).unwrap();
+        assert!(verify_tile(&tile, 1).unwrap_err().contains("metadata"));
+        assert!(store.verify_or_repair(a, "", 1).unwrap());
+        assert_eq!(verify_tile(&tile, 1), Ok((80, 64)));
+        fs::copy(store.tile_dir(b).join("c_0_0.jxl"), &native).unwrap();
+        assert!(verify_tile(&tile, 1).unwrap_err().contains("native CTX checksum"));
+        assert!(store.verify_or_repair(a, "", 1).is_err());
+        fs::write(&native, saved).unwrap();
+        fs::write(tile.join(checksums::FILE), b"{").unwrap();
+        assert!(verify_tile(&tile, 1).unwrap_err().contains("invalid checksums"));
+        assert!(!store.verify_or_repair(a, "", 1).unwrap());
+        assert!(checksums::audit(&tile, a).unwrap().same);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// `check-data --verify`: a whole tile of 2 x 2 chunks passes with its size, and each kind of damage is found: a chunk

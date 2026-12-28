@@ -158,11 +158,16 @@ impl Gl {
     /// Draws an RGBA picture (4 bytes per pixel, at most `max_side` on a side) scaled into the window, keeping the aspect
     /// ratio. The texture grows to the next power of two that holds the picture.
     pub fn present(&self, rgba: &[u8], w: usize, h: usize, win_w: i32, win_h: i32) {
+        self.present_rows(rgba, w, h, win_w, win_h, &[]);
+    }
+
+    pub(crate) fn present_rows(&self, rgba: &[u8], w: usize, h: usize, win_w: i32, win_h: i32, rows: &[std::ops::Range<usize>]) {
         if w == 0 || h == 0 || w > self.max_side || h > self.max_side || rgba.len() < w * h * 4 || win_w <= 0 || win_h <= 0 {
             return;
         }
         let tex = self.tex_side.get();
-        if w > tex || h > tex {
+        let grow = w > tex || h > tex;
+        if grow {
             let side = w.max(h).next_power_of_two().min(self.max_side);
             (self.bind_texture)(GL_TEXTURE_2D, self.tex);
             (self.tex_image)(GL_TEXTURE_2D, 0, GL_RGBA as i32, side as i32, side as i32, 0, GL_RGBA, GL_UNSIGNED_BYTE, std::ptr::null());
@@ -187,7 +192,15 @@ impl Gl {
         (self.disable)(GL_BLEND);
         (self.enable)(GL_TEXTURE_2D);
         (self.bind_texture)(GL_TEXTURE_2D, self.tex);
-        (self.tex_sub_image)(GL_TEXTURE_2D, 0, 0, 0, w as i32, h as i32, GL_RGBA, GL_UNSIGNED_BYTE, rgba.as_ptr() as *const c_void);
+        let update = |src: std::ops::Range<usize>| {
+            let bytes = &rgba[src.start * w * 4..src.end * w * 4];
+            (self.tex_sub_image)(GL_TEXTURE_2D, 0, 0, src.start as i32, w as i32, src.len() as i32, GL_RGBA, GL_UNSIGNED_BYTE, bytes.as_ptr() as *const c_void);
+        };
+        if grow || rows.is_empty() {
+            update(0..h);
+        } else {
+            for span in rows { update(span.clone()); }
+        }
         // the texels beyond the picture repeat its last column and row, so that magnifying never blends its edge with black
         if w < tex {
             let col: Vec<u8> = (0..h).flat_map(|y| rgba[(y * w + w - 1) * 4..(y * w + w) * 4].iter().copied()).collect();

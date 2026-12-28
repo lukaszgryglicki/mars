@@ -314,7 +314,11 @@ impl TView<'_> {
     /// Finest usable level for a point at camera distance `d`, and the weight of the next coarser level (cross-fade).
     #[inline]
     fn pick(&self, x: f64, y: f64, d: f64) -> (usize, f64) {
-        let mut k = Terrain::level_for_distance(d);
+        self.pick_level(x, y, d, Terrain::level_for_distance(d))
+    }
+
+    #[inline(always)]
+    fn pick_level(&self, x: f64, y: f64, d: f64, mut k: usize) -> (usize, f64) {
         let mut t = 0.0;
         if k + 1 < LEVELS {
             let b = Terrain::level_reach(k);
@@ -351,8 +355,35 @@ impl TView<'_> {
         if t > 0.0 { a + t * (self.lv[k + 1].precise_height(x, y) - a) } else { a }
     }
 
+    #[cfg(test)]
     fn sample(&self, x: f64, y: f64, d: f64) -> (Sample, f64) {
         let (k, t) = self.pick(x, y, d);
+        self.sample_level(x, y, k, t)
+    }
+
+    fn stencil(&self, x: f64, y: f64, d: f64) -> (Sample, f64, [f32; 4]) {
+        let k0 = Terrain::level_for_distance(d);
+        let (k, t) = self.pick_level(x, y, d, k0);
+        let (s, step) = self.sample_level(x, y, k, t);
+        let e = step.max(0.1);
+        let pair = [(x + e, y), (x - e, y), (x, y + e), (x, y - e)];
+        let inside = |l: &Level| l.covers(x - e, y - e) && l.covers(x + e, y + e);
+        let side = if k == k0 && inside(&self.lv[k]) && (k + 1 >= LEVELS || d <= 0.8 * Terrain::level_reach(k) || inside(&self.lv[k + 1])) {
+            let at = |l: &Level| pair.map(|(x, y)| l.height(x, y));
+            let a = at(&self.lv[k]);
+            if t > 0.0 {
+                let b = at(&self.lv[k + 1]);
+                std::array::from_fn(|i| lerp(a[i], b[i], t as f32))
+            } else {
+                a
+            }
+        } else {
+            pair.map(|(x, y)| self.height(x, y, d))
+        };
+        (s, step, side)
+    }
+
+    fn sample_level(&self, x: f64, y: f64, k: usize, t: f64) -> (Sample, f64) {
         let a = self.lv[k].sample(x, y);
         if t <= 0.0 {
             return (a, self.lv[k].cell);
@@ -462,11 +493,18 @@ impl GroundCache {
         Some(pass)
     }
 
-    fn recycle(&self, size: (usize, usize)) -> Option<(Vec<Surface>, Vec<GPix>)> {
+    fn recycle(&self, size: (usize, usize), full: bool) -> Option<(Vec<Surface>, Vec<GPix>)> {
         let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
-        let old = recent.first()?.get()?;
-        if (!old.preview && old.key.scale <= 1.0) || old.key.size != size { return None; }
-        recent.remove(0);
+        let first = recent.first()?.get()?;
+        let (index, old) = if first.preview || first.key.scale > 1.0 {
+            (0, first)
+        } else if full && recent.len() >= 3 {
+            (recent.len() - 1, recent.last()?.get()?)
+        } else {
+            return None;
+        };
+        if old.key.size != size || Arc::strong_count(&old) > 2 { return None; }
+        recent.remove(index);
         drop(recent);
         let pass = Arc::try_unwrap(old).ok()?;
         Some((pass.surfaces, pass.material))
@@ -499,7 +537,7 @@ impl March<'_> {
         }
         let sun = if moving.is_some() || overlap.is_some() { self.sun() } else { None };
         let preview = overlap.is_some();
-        let buffers = if moving.is_some() || preview { ground.camera_cache.recycle(key.size) } else { None };
+        let buffers = ground.camera_cache.recycle(key.size, moving.is_none() && !preview);
         let grid_memory = crate::memcap::reserve(crate::memcap::Work::Frame, geo.cells * 4);
         let memory = crate::memcap::reserve(crate::memcap::Work::Frame, w * h * (std::mem::size_of::<Surface>() + std::mem::size_of::<GPix>()));
         let mut grid = vec![-1.0f32; geo.cells];
@@ -529,25 +567,30 @@ impl March<'_> {
                 if let Some(sample) = old.sample(proj, k) { return sample; }
                 let d = proj.dir((k % w) as f64 + 0.5, (k / w) as f64 + 0.5);
                 let s = self.intersect(d, &grid);
-                let hit = self.material(proj, k, s, key.scale, Some(d), sm);
-                (s, if sun.is_some() && s.depth >= 0.0 { self.light(hit, || d, SUN_STEPS) } else { hit })
+                let mut hit = self.material(proj, k, s, key.scale, Some(d), sm);
+                if s.depth >= 0.0 && self.sun_up { hit.shadow = -1.0; }
+                (s, hit)
             }).unzip_into_vecs(&mut surfaces, &mut material);
+            self.light_samples(proj, &mut material, |k| k, cancel);
             let ground_seen = surfaces.par_iter().any(|s| s.depth >= 0.0);
             (surfaces, material, ground_seen)
         } else {
-            let surfaces: Vec<Surface> = (0..w * h).into_par_iter().map(|k| {
+            let (mut surfaces, mut material) = buffers.unwrap_or_default();
+            (0..w * h).into_par_iter().map(|k| {
                 if cancel.stopped() { return Surface::SKY; }
                 let dir = proj.dir((k % w) as f64 + 0.5, (k / w) as f64 + 0.5);
                 self.intersect(dir, &grid)
-            }).collect();
+            }).collect_into_vec(&mut surfaces);
             cancel.check()?;
             let ground_seen = surfaces.par_iter().any(|s| s.depth >= 0.0);
-            let material = if ground_seen {
+            if ground_seen {
                 surfaces.par_iter().enumerate().map_init(|| self.gen.sampler(), |sm, (k, s)| {
                     if cancel.stopped() { return GPix::default(); }
                     self.material(proj, k, *s, key.scale, None, sm)
-                }).collect()
-            } else { Vec::new() };
+                }).collect_into_vec(&mut material);
+            } else {
+                material = Vec::new();
+            }
             (surfaces, material, ground_seen)
         };
         drop(grid);
@@ -582,23 +625,43 @@ impl March<'_> {
             }
         }
         let groups = proj.w.div_ceil(SUN_GROUP);
-        let steps = (0..groups * proj.h).into_par_iter().map(|k| self.shadow_steps(proj, pass, k / groups, (k % groups) * SUN_GROUP)).collect();
+        let steps = (0..groups * proj.h).into_par_iter().map(|k| {
+            let (row, first) = (k / groups, (k % groups) * SUN_GROUP);
+            let start = row * proj.w + first;
+            let n = SUN_GROUP.min(proj.w - first);
+            self.shadow_steps(&pass.material[start..start + n], |i| proj.dir((first + i) as f64 + 0.5, row as f64 + 0.5))
+        }).collect();
         let sun = Arc::new(Sunlight { horizontal: self.sun_h, min_tan: self.sun_tan - SUN_DRIFT, steps });
         *pass.sunlight.lock().unwrap_or_else(|e| e.into_inner()) = Some(sun.clone());
         sun
     }
 
+    fn light_samples(&self, proj: &Projector, samples: &mut [GPix], index: impl Fn(usize) -> usize + Sync, cancel: &crate::detail::Cancel) {
+        if !self.sun_up { return; }
+        samples.par_chunks_mut(SUN_GROUP).enumerate().for_each(|(group, span)| {
+            if cancel.stopped() || span.iter().all(|hit| hit.shadow >= 0.0) { return; }
+            let direction = |i| {
+                let k = index(group * SUN_GROUP + i);
+                proj.dir((k % proj.w) as f64 + 0.5, (k / proj.w) as f64 + 0.5)
+            };
+            let steps = self.shadow_steps(span, direction);
+            for (i, hit) in span.iter_mut().enumerate() {
+                if hit.shadow < 0.0 {
+                    *hit = self.light(*hit, || direction(i), steps);
+                }
+            }
+        });
+    }
+
     // Only skip the tail where every supporting terrain vertex clears every ray's penumbra.
-    fn shadow_steps(&self, proj: &Projector, pass: &GroundPass, row: usize, first: usize) -> u8 {
-        let start = row * proj.w + first;
-        let n = SUN_GROUP.min(proj.w - first);
-        let hit = pass.material[start];
+    fn shadow_steps(&self, span: &[GPix], direction: impl Fn(usize) -> V3) -> u8 {
+        let hit = span[0];
         if hit.cell == 0.0 { return SUN_STEPS; }
         let mut lo = [f64::MAX; 3];
         let mut hi = [f64::MIN; 2];
-        for (i, p) in pass.material[start..start + n].iter().enumerate() {
+        for (i, p) in span.iter().enumerate() {
             if hit.cell != p.cell { return SUN_STEPS; }
-            let dir = proj.dir((first + i) as f64 + 0.5, row as f64 + 0.5);
+            let dir = direction(i);
             let (x, y) = (self.cam.x + dir.x * p.depth as f64, self.cam.y + dir.y * p.depth as f64);
             lo[0] = lo[0].min(x);
             lo[1] = lo[1].min(y);
@@ -677,16 +740,18 @@ impl March<'_> {
             if let Some(hit) = overlap.and_then(|old| old.sample(proj, k)) { return hit; }
             let d = proj.dir((k % proj.w) as f64 + 0.5, (k / proj.w) as f64 + 0.5);
             let surface = self.intersect(d, depth);
-            let hit = self.material(proj, k, surface, proj.detail.ground.scale, Some(d), sm);
-            let hit = if surface.depth >= 0.0 && self.sun_up { self.light(hit, || d, SUN_STEPS) } else { hit };
+            let mut hit = self.material(proj, k, surface, proj.detail.ground.scale, Some(d), sm);
+            if surface.depth >= 0.0 && self.sun_up { hit.shadow = -1.0; }
             (surface, hit)
         };
-        let nodes: Vec<_> = (0..n).into_par_iter().map_init(|| self.gen.sampler(), |sm, i| sample(grid.index(i), sm)).collect();
+        let (mut points, mut hits) = (Vec::new(), Vec::new());
+        (0..n).into_par_iter().map_init(|| self.gen.sampler(), |sm, i| sample(grid.index(i), sm)).unzip_into_vecs(&mut points, &mut hits);
+        self.light_samples(proj, &mut hits, |k| grid.index(k), cancel);
         (0..proj.w * proj.h).into_par_iter().map(|k| {
             if cancel.stopped() { return (Surface::SKY, GPix::default()); }
             if let Some(hit) = overlap.and_then(|old| old.sample(proj, k)) { return hit; }
             let (idx, blend) = grid.corners(k);
-            let points = idx.map(|i| nodes[i].0);
+            let points = idx.map(|i| points[i]);
             let weights = blend.weights();
             let covered: [f32; 4] = std::array::from_fn(|i| weights[i] * points[i].cover);
             let cover = covered.iter().sum::<f32>();
@@ -697,7 +762,7 @@ impl March<'_> {
             };
             let depth = 1.0 / weighted(points.map(|p| (p.depth as f32).max(1e-6).recip()));
             let surface = Surface { depth: depth as f64, h: weighted(points.map(|p| p.h)), cover: cover.min(1.0) };
-            let hits = idx.map(|i| nodes[i].1);
+            let hits = idx.map(|i| hits[i]);
             let mut normal: [f32; 3] = std::array::from_fn(|c| weighted(hits.map(|a| a.n[c])));
             let mag = (normal[0].powi(2) + normal[1].powi(2) + normal[2].powi(2)).sqrt().max(1e-6);
             normal.iter_mut().for_each(|c| *c /= mag);
@@ -982,9 +1047,18 @@ impl March<'_> {
         let mut d = 0.0f64;
         let mut prev: Option<(f64, f64, f64)> = None;
         let mut slopes = g.slopes[r_top as usize];
+        let mut level = 0;
+        let mut reach = Terrain::level_reach(level);
         while d < self.max_range && r_top > r_lo {
             let (x, y) = (cx + sa * d, cy + ca * d);
-            let (height, cell) = self.tv.height_cell(x, y, d);
+            while d > reach && level + 1 < LEVELS {
+                level += 1;
+                reach = Terrain::level_reach(level);
+            }
+            let (k, mix) = self.tv.pick_level(x, y, d, level);
+            let lv = &self.tv.lv[k];
+            let (height, next) = lv.height_step(x, y, sa, ca);
+            let height = if mix > 0.0 { lerp(height, self.tv.lv[k + 1].height(x, y), mix as f32) } else { height };
             let h = height as f64;
             let z = h - eye - sag(d);
             if d == 0.0 || z >= slopes.0 * d {
@@ -1007,7 +1081,7 @@ impl March<'_> {
                 slopes = g.slopes[r_top as usize];
             }
             prev = Some((d, z, h));
-            d += march_step(cell, d).min(next_post(x, sa, cell)).min(next_post(y, ca, cell));
+            d += march_step(lv.cell, d).min(next);
             // nothing farther rises into the rows that are left: the highest ground there is, sunk as the planet curves
             if self.ceiling - eye - sag(d) < slopes.1 * d {
                 break;
@@ -1123,10 +1197,10 @@ impl March<'_> {
     /// Surface attributes at ground distance `d` along an azimuth.
     fn shade(&self, sa: f64, ca: f64, d: f64, h_seg: f64, angle: f64, sm: &mut Sampler) -> GPix {
         let (x, y) = (self.cam.x + sa * d, self.cam.y + ca * d);
-        let (s, cell) = self.tv.sample(x, y, d);
+        let (s, cell, [xp, xm, yp, ym]) = self.tv.stencil(x, y, d);
         let e = cell.max(0.1);
-        let hx = (self.tv.height(x + e, y, d) - self.tv.height(x - e, y, d)) as f64 / (2.0 * e);
-        let hy = (self.tv.height(x, y + e, d) - self.tv.height(x, y - e, d)) as f64 / (2.0 * e);
+        let hx = (xp - xm) as f64 / (2.0 * e);
+        let hy = (yp - ym) as f64 / (2.0 * e);
         let (mut gx, mut gy) = (hx, hy);
         let mut alb = s.albedo;
         let eye_dz = h_seg - sag(d) - self.cam.z;
@@ -2969,6 +3043,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_full_frame_reuses_only_evicted_storage_and_matches_a_fresh_render() {
+        let mut world = Lookout::new(|x, y| (0.25 * (x * 0.4).sin() + 0.11 * (y * 0.2).cos()) as f32);
+        striped(&mut world, 0.75, true);
+        let sky = world.sky.without_air();
+        let scene = Scene { terrain: &world.terrain, sky: &sky, stars: None, milky: None, objects: &[], env: &world.env,
+            thermal: &world.thermal, cloud_shift: (0.0, 0.0), crafts: vec![], bodies: None };
+        let cam = Camera { x: 0.0, y: 0.0, z: 152.0, yaw: 0.0, pitch: -85.0 * DEG, fov: 30.0 * DEG };
+        let set = Settings { w: 160, h: 84, mode: CamMode::Visible, gain: auto_gain(&sky, CamMode::Visible), frame: 1, speckle: 0.0, max_range: 80_000.0, two_exposures: true };
+        let recent = || world.terrain.camera_cache.recent.lock().unwrap()[0].get().unwrap();
+        let clear = || world.terrain.camera_cache.recent.lock().unwrap().clear();
+        let draw = |x| render(&scene, &Camera { x, ..cam }, &set);
+        let pointers = || {
+            let frame = recent();
+            (frame.surfaces.as_ptr(), frame.material.as_ptr())
+        };
+        let start = draw(0.0);
+        let storage = pointers();
+        draw(0.3);
+        draw(0.6);
+        let next = draw(0.9);
+        assert_eq!(storage, pointers());
+        assert_ne!(start.rgb, next.rgb);
+        clear();
+        let fresh = draw(0.9);
+        assert!(next.rgb == fresh.rgb && next.depth == fresh.depth);
+    }
+
+    #[test]
     fn turning_uses_the_sharp_pass_once_and_still_or_zero_time_is_native() {
         let mut world = Lookout::new(|x, y| (0.25 * (x * 0.4).sin() + 0.11 * (y * 0.2).cos()) as f32);
         striped(&mut world, 0.75, true);
@@ -3134,6 +3236,17 @@ pub(crate) mod tests {
                 march.sun_tan = slope;
                 let sun = march.sunlight(&proj, &pass);
                 partial |= sun.steps.iter().any(|&v| v > 0 && v < SUN_STEPS);
+                let mut moving: Vec<_> = pass.material.iter().step_by(3).copied().collect();
+                for (i, p) in moving.iter_mut().enumerate() {
+                    p.shadow = if i % 7 == 0 || p.cell == 0.0 { 0.375 } else { -1.0 };
+                }
+                march.light_samples(&proj, &mut moving, |i| 3 * i, &Default::default());
+                for (i, p) in moving.into_iter().enumerate() {
+                    let k = 3 * i;
+                    let dir = || proj.dir((k % w) as f64 + 0.5, (k / w) as f64 + 0.5);
+                    let want = if i % 7 == 0 || p.cell == 0.0 { 0.375 } else { march.light(p, dir, SUN_STEPS).shadow };
+                    assert_eq!(p.shadow, want, "moving node {i} at pixel {k}, base {base} slope {slope}");
+                }
                 for delta in [-SUN_DRIFT, SUN_DRIFT] {
                     march.sun_h = (az + delta).sin_cos();
                     march.sun_tan = slope + delta;
@@ -3195,6 +3308,46 @@ pub(crate) mod tests {
             let depth = 2.0 * eye / (b + (b * b - 4.0 * eye * a).sqrt());
             assert!((sample.depth - depth).abs() < 0.01 * pixel, "ray {i} landed at {} instead of {depth}", sample.depth);
             assert!((img.depth[i] as f64 - depth).abs() <= f32::EPSILON as f64 * depth);
+        }
+    }
+
+    #[test]
+    fn slope_uses_the_same_height_at_level_changes_and_window_edges() {
+        let ground = Terrain::from_fn(0.0, 0.0, |x, y| ((x * 0.9).sin() + 0.7 * (y * 0.25).cos()) as f32);
+        let tv = TView { lv: &ground.levels };
+        for (k, lv) in tv.lv.iter().enumerate() {
+            for ratio in [0.7, 0.8, 0.9, 0.99999, 1.0, 1.00001] {
+                let d = Terrain::level_reach(k) * ratio;
+                for u in [-3.1, -3.0, -2.0, 1.0, 2.0, 2.5, 3.0, 3.1, 150.25, 255.0] {
+                    let x = (lv.ix0 as f64 + u + if u < 0.0 { lv.n as f64 } else { 0.0 }) * lv.cell;
+                    for (x, y) in [(x, 0.0), (0.0, x), (x, -x)] {
+                        let (s, e, side) = tv.stencil(x, y, d);
+                        let (centre, cell) = tv.sample(x, y, d);
+                        assert_eq!((s.h, s.albedo, e), (centre.h, centre.albedo, cell));
+                        assert_eq!(side, [
+                            tv.height(x + e, y, d), tv.height(x - e, y, d),
+                            tv.height(x, y + e, d), tv.height(x, y - e, d),
+                        ]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn height_and_next_crossing_agree_on_both_sides_of_each_grid_line() {
+        let ground = Terrain::from_fn(0.0, 0.0, |x, y| (0.25 * x - y) as f32);
+        for lv in &ground.levels {
+            for i in [-2003.0, -30.0, -1.0, 0.0, 22.0, 700.0, 415763.0] {
+                for f in [-0.5, -1.1e-8, -1e-8, -0.9e-8, 0.0, 0.9e-8, 1e-8, 1.1e-8, 0.375] {
+                    let x = (i + 0.5 + f) * lv.cell;
+                    let y = (0.5 - i - f) * lv.cell;
+                    for (dx, dy) in [(1.0, 0.0), (-1.0, 1e-15), (0.0, -1.0), (0.0, 1.0), (0.6, -0.8), (-0.8, 0.6)] {
+                        let step = next_post(x, dx, lv.cell).min(next_post(y, dy, lv.cell));
+                        assert_eq!(lv.height_step(x, y, dx, dy), (lv.height(x, y), step));
+                    }
+                }
+            }
         }
     }
 

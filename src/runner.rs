@@ -6,7 +6,7 @@ use crate::gfx::{H, W};
 use crate::gl::Gl;
 use crate::prefs::WINDOW_SIZES;
 use crate::ui::{Ev, Key, Mods};
-use sdl2::event::{Event, WindowEvent};
+use sdl2::event::Event;
 use sdl2::keyboard::{Keycode, Mod};
 use sdl2::mouse::MouseButton;
 use sdl2::pixels::PixelFormatEnum;
@@ -254,6 +254,7 @@ fn run(sdl: &sdl2::Sdl, video: &sdl2::VideoSubsystem, app: &mut App, opts: &Opti
     let mut last = Instant::now();
     let mut frames: u64 = 0;
     let mut window_state = (opts.fullscreen, app.prefs.size);
+    let mut presented = Presented::default();
     'main: loop {
         let (win_w, win_h) = window.size();
         let to_picture = |x: i32, y: i32| Gl::window_to_picture_i(W, H, win_w as i32, win_h as i32, x, y);
@@ -292,7 +293,7 @@ fn run(sdl: &sdl2::Sdl, video: &sdl2::VideoSubsystem, app: &mut App, opts: &Opti
                     app.handle(Ev::Mods(mods_of(keyboard.mod_state())));
                     app.handle(Ev::Wheel { x: px, y: py, dy });
                 }
-                Event::Window { win_event: WindowEvent::Exposed, .. } => {}
+                Event::Window { .. } => presented.window = None,
                 _ => {}
             }
         }
@@ -301,6 +302,7 @@ fn run(sdl: &sdl2::Sdl, video: &sdl2::VideoSubsystem, app: &mut App, opts: &Opti
         }
         let want = (app.prefs.fullscreen, app.prefs.size);
         if want != window_state {
+            presented.window = None;
             if let (Some(on), _) = window_actions(window_state, want) {
                 match window.set_fullscreen(if on { sdl2::video::FullscreenType::Desktop } else { sdl2::video::FullscreenType::Off }) {
                     Ok(()) => window_state.0 = on,
@@ -338,12 +340,20 @@ fn run(sdl: &sdl2::Sdl, video: &sdl2::VideoSubsystem, app: &mut App, opts: &Opti
         }
         app.draw();
         let (pw, ph) = (app.canvas.pw, app.canvas.ph);
-        match &mut output {
-            Output::Gl { gl, .. } => {
-                gl.present(app.canvas.bytes(), pw, ph, win_w as i32, win_h as i32);
-                window.gl_swap_window();
+        let redraw = if app.game().is_some() {
+            presented.changed(&app.canvas, (win_w, win_h))
+        } else {
+            presented = Presented::default();
+            true
+        };
+        if redraw {
+            match &mut output {
+                Output::Gl { gl, .. } => {
+                    gl.present_rows(app.canvas.bytes(), pw, ph, win_w as i32, win_h as i32, &presented.rows);
+                    window.gl_swap_window();
+                }
+                Output::Surface => present_surface(&window, &pump, &mut app.canvas)?,
             }
-            Output::Surface => present_surface(&window, &pump, &mut app.canvas)?,
         }
         frames += 1;
         if opts.frames.is_some_and(|n| frames >= n) {
@@ -380,6 +390,40 @@ pub(crate) fn present_surface(window: &sdl2::video::Window, pump: &sdl2::EventPu
     ws.update_window()
 }
 
+#[derive(Default)]
+struct Presented {
+    rows: Vec<std::ops::Range<usize>>,
+    window: Option<(u32, u32)>,
+    image: Option<crate::gfx::Canvas>,
+}
+
+impl Presented {
+    fn changed(&mut self, canvas: &crate::gfx::Canvas, window: (u32, u32)) -> bool {
+        let (w, h) = (canvas.pw, canvas.ph);
+        if self.image.as_ref().is_some_and(|last| (last.pw, last.ph) != (w, h)) {
+            self.image = None;
+            self.window = None;
+        }
+        let last = self.image.get_or_insert_with(|| crate::gfx::Canvas::new(w, h));
+        self.rows.clear();
+        let stride = w.max(1) * 32;
+        let force = self.window != Some(window);
+        for (i, (out, src)) in last.px.chunks_mut(stride).zip(canvas.px.chunks(stride)).enumerate() {
+            if !force && out == src { continue; }
+            out.copy_from_slice(src);
+            let start = i * 32;
+            let end = (start + 32).min(h);
+            if let Some(span) = self.rows.last_mut().filter(|s| s.end == start) {
+                span.end = end;
+            } else {
+                self.rows.push(start..end);
+            }
+        }
+        self.window = Some(window);
+        !self.rows.is_empty()
+    }
+}
+
 pub(crate) const FRAME_TIME: Duration = Duration::from_nanos(1_000_000_000u64.div_ceil(60));
 
 /// Keys that act again while they are held down.
@@ -390,6 +434,51 @@ fn repeats_when_held(k: Key) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_identical_frames_in_an_unchanged_window_can_skip_the_upload() {
+        let mut shown = Presented::default();
+        let mut image = crate::gfx::Canvas::new(8, 6);
+        let win = (800, 600);
+        assert!(shown.changed(&image, win));
+        assert!(!shown.changed(&image, win));
+        image.px[47] ^= 1;
+        assert!(shown.changed(&image, win));
+        assert!(!shown.changed(&image, win));
+        assert!(shown.changed(&image, (1024, 768)));
+        assert!(shown.changed(&image, win));
+        shown.window = None;
+        assert!(shown.changed(&image, win));
+        image.set_scale(1.5);
+        assert!(shown.changed(&image, win));
+        assert!(!shown.changed(&image, win));
+    }
+
+    #[test]
+    fn only_changed_bands_of_a_visible_frame_need_an_upload() {
+        let (w, h) = (47, 131);
+        let win = (800, 600);
+        let mut frame = crate::gfx::Canvas::new(w, h);
+        let mut shown = Presented::default();
+        assert!(shown.changed(&frame, win));
+        assert_eq!(shown.rows.len(), 1);
+        assert_eq!(shown.rows[0], 0..h);
+        let mut texture = frame.px.clone();
+        for y in [0, 32, 63, 130] { frame.px[(y + 1) * w - 1] = 0xff778899; }
+        assert!(shown.changed(&frame, win));
+        assert_eq!(shown.rows, [0..64, 128..131]);
+        for span in &shown.rows {
+            let at = span.start * w..span.end * w;
+            texture[at.clone()].copy_from_slice(&frame.px[at]);
+        }
+        assert_eq!(texture, frame.px);
+        assert!(!shown.changed(&frame, win));
+        assert!(shown.rows.is_empty());
+        shown.window = None;
+        assert!(shown.changed(&frame, win));
+        assert_eq!(shown.rows.len(), 1);
+        assert_eq!(shown.rows[0], 0..h);
+    }
 
     #[test]
     fn fast_frames_leave_time_for_the_display() {

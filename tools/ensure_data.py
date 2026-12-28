@@ -401,6 +401,14 @@ class Ensure:
         installed = self.root / "ctx"
         names = set(extra_tiles)
         names.update(p.name for p in installed.glob("E*_N*") if tile_name(p.name))
+        # ctx-fetch clears abandoned conversion files before processing its queue.
+        for path in installed.glob("E*_N*.partial"):
+            if tile_name(path.stem) and not path.is_symlink() and path.is_dir() and any(
+                    not chunk.is_symlink() and chunk.is_file() and chunk.stat().st_size for chunk in path.glob("c_*_*.jxl")):
+                names.add(path.stem)
+        for path in self.work.glob("E*_N*.tif"):
+            if tile_name(path.stem) and not path.is_symlink() and path.is_file() and path.stat().st_size:
+                names.add(path.stem)
         for path in self.work.glob("MurrayLab_GlobalCTXMosaic_V01_E*_N*.zip*"):
             match = re.fullmatch(r"MurrayLab_GlobalCTXMosaic_V01_(E.+)\.zip(?:\.part)?", path.name)
             if match and tile_name(match[1]) and path.is_file() and not path.is_symlink() and path.stat().st_size:

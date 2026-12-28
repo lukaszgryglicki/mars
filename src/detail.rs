@@ -68,27 +68,26 @@ pub(crate) struct Motion {
 }
 
 impl Motion {
+    #[cfg(test)]
     pub fn sample(&mut self, now: f64, field: Field, initial_speed: f64, time: f64) -> Level {
-        self.measure(now, field, initial_speed, time, None)
+        self.measure(now, field, initial_speed, time, None, 0.0)
     }
 
     pub fn look(&mut self, now: f64, field: Field, time: f64) -> Level {
-        self.displaced(now, field, 0.0, time, V3::default(), 0.0)
+        self.measure(now, field, 0.0, time, Some((V3::default(), 0.0)), 0.0)
     }
 
-    pub fn displaced(&mut self, now: f64, field: Field, speed: f64, time: f64, drift: V3, radial: f64) -> Level {
-        self.measure(now, field, speed, time, Some((drift, radial)))
-    }
-
-    fn measure(&mut self, now: f64, field: Field, initial_speed: f64, time: f64, eye: Option<(V3, f64)>) -> Level {
-        let dt = self.last.map_or(0.0, |(at, _)| now - at);
+    pub fn measure(&mut self, now: f64, field: Field, initial_speed: f64, time: f64, eye: Option<(V3, f64)>, elapsed: f64) -> Level {
+        let wall = self.last.map_or(0.0, |(at, _)| now - at);
+        // Pose samples advance in simulation ticks. Mouse and lens controls use the real display interval.
+        let dt = if elapsed > 0.0 && wall > 0.0 { elapsed } else { wall };
         let width = field.width.max(1e-12);
         let (speed, zoom) = match self.last {
             Some((_, prev)) if dt > 0.0 => {
                 let (drift, radial) = eye.unwrap_or_default();
                 let shift = (field.centre - prev.centre + drift).norm();
                 let twist = (field.right - prev.right).norm() * 0.5 * width;
-                (shift.max(twist).max(radial) / dt, (prev.width - field.width).abs() * 0.5 / dt)
+                (shift.max(twist).max(radial) / dt, (prev.width - field.width).abs() * 0.5 / wall)
             }
             _ => (initial_speed, 0.0),
         };
@@ -103,11 +102,13 @@ impl Motion {
             return self.level;
         }
         // A mouse event can cover several display pixels in one tick. Keep the download horizon independent.
-        let (blur, release) = if eye.is_some() {
-            let span = if dt > 0.0 { (time / 256.0).min(dt * time / 6.0) } else { time / 256.0 };
+        let (blur, release) = if let Some((drift, radial)) = eye {
+            let span = if wall > 0.0 { (time / 256.0).min(wall * time / 6.0) } else { time / 256.0 };
             let pan = speed * density * span;
             let zoom = (zoom * density * span).sqrt().min(2.0);
-            (pan.max(zoom).clamp(1.0, 8.0), time / 32.0)
+            let motion = if dt > 0.0 { drift.norm().max(radial) / dt } else { initial_speed };
+            let travel = motion.min(speed) * density * time / 48.0;
+            (pan.max(zoom).max(travel).clamp(1.0, 8.0), time / 32.0)
         } else {
             ((rate * time / 48.0).clamp(1.0, 1_048_576.0), time / 8.0)
         };
@@ -118,7 +119,7 @@ impl Motion {
         } else if blur < scale * 0.8 {
             let since = *self.since.get_or_insert_with(|| {
                 self.peak = scale;
-                now - dt.min(release * if eye.is_some() { 1.0 } else { 0.25 })
+                now - wall.min(release * if eye.is_some() { 1.0 } else { 0.25 })
             });
             let progress = ((now - since) / release).clamp(0.0, 1.0);
             let log = self.peak.log2() * (1.0 - progress) + blur.log2() * progress;
@@ -251,6 +252,22 @@ mod tests {
                 let v = m.sample(step * i as f64, field(100.0 * i as f64, 0.04, w), 0.0, 0.0);
                 assert_eq!(v.scale, 1.0);
                 assert!(v.fetch && v.seconds.is_finite());
+            }
+        }
+    }
+
+    #[test]
+    fn following_motion_is_independent_of_when_the_window_refreshes() {
+        for eye in [None, Some((V3::default(), 0.0))] {
+            let mut reference = Motion::default();
+            let mut jitter = Motion::default();
+            let mut prev = 0.0;
+            for (at, wall) in [(0.0, 0.0), (0.1, 0.12), (0.2, 0.19), (0.4, 0.35), (0.5, 0.51)] {
+                let f = field(at * 3000.0, 6400.0, 1024);
+                let a = reference.measure(at, f, 3000.0, 2.0, eye, 0.0);
+                let b = jitter.measure(wall, f, 3000.0, 2.0, eye, at - prev);
+                assert_eq!((a.fetch, a.scale, a.seconds), (b.fetch, b.scale, b.seconds));
+                prev = at;
             }
         }
     }

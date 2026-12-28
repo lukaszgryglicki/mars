@@ -146,6 +146,24 @@ impl Chaos {
         (0.5 + ((1.0 - w) * a + w * b) / norm).clamp(0.0, 0.9999)
     }
 
+    // A wind angle or wavelength sets phase over hundreds of kilometres in a terrain patch.
+    pub(crate) fn phase_noise(&self, x: f64, y: f64, tag: u32) -> f64 {
+        let (ix, iy) = (x.floor(), y.floor());
+        let smooth = |t: f64| t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+        let (u, v) = (smooth(x - ix), smooth(y - iy));
+        let sample = |seed| {
+            let [a, b, c, d] = noise_corners(ix as i64, iy as i64, seed).map(f64::from);
+            let low = a + (b - a) * u;
+            low + (c + (d - c) * u - low) * v
+        };
+        let w = self.mix() as f64;
+        if w <= 0.0 { return sample(tag); }
+        let b = sample(self.world_tag(tag));
+        if w >= 1.0 { return b; }
+        let norm = ((1.0 - w) * (1.0 - w) + w * w).sqrt();
+        (0.5 + ((1.0 - w) * (sample(tag) - 0.5) + w * (b - 0.5)) / norm).clamp(0.0, 0.9999)
+    }
+
     /// Time-varying noise in [-1, 1] with the given period (seconds).
     pub fn tnoise(&self, tag: u32, t: f64, period: f64) -> f32 {
         self.noise(t / period, 3.7, tag) * 2.0 - 1.0
@@ -246,6 +264,21 @@ mod tests {
         let h = Chaos::new(0.5, 4242);
         let rerolled = (0..n).filter(|k| h.feature_seed(*k, 77) != 77).count() as f64 / n as f64;
         assert!((rerolled - 0.5).abs() < 0.02, "{}", rerolled);
+    }
+
+    #[test]
+    fn phase_noise_uses_the_same_field_and_world_blend() {
+        for level in [0.0, 0.1, 0.5, 0.95, 1.0, 2.0] {
+            let chaos = Chaos::new(level, 777);
+            for i in -250..250 {
+                for tag in [0x5400, 0x5401] {
+                    let (x, y) = (i as f64 * 0.057, i as f64 * -0.035);
+                    let value = chaos.phase_noise(x, y, tag);
+                    assert!((value - chaos.noise(x, y, tag) as f64).abs() < 3e-6);
+                    assert_eq!(value, chaos.phase_noise(x, y, tag));
+                }
+            }
+        }
     }
 
     #[test]

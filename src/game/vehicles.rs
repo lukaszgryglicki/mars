@@ -393,7 +393,7 @@ impl Game {
         let target = self.camera_target();
         let camera = crate::sky::Projector::new(cam.yaw, cam.pitch, cam.fov, w, h).rolled(cam.roll);
         let speed = if self.paused { 0.0 } else { os.fix.speed_kms * 1000.0 };
-        let mut detail = self.views.camera(super::motion::View { now: self.real_t, time: prefs.detail_use_time_s, camera, sky: &model, target, aim, speed, rover: None });
+        let mut detail = self.views.camera(super::motion::View { now: self.real_t, observed: self.view_time(), time: prefs.detail_use_time_s, camera, sky: &model, target, aim, speed, rover: None });
         detail.sky_epoch = epoch;
         detail.orbit_moving = !self.paused && self.sky_shot.as_ref().is_none_or(|s| !matches!(s.eye, Eye::Orbit { pos, .. } if pos == os.fix.pos));
         let (fix, enu, crafts, seed) = (os.fix, os.enu, os.crafts.clone(), self.orbit_seed());

@@ -20,7 +20,7 @@ make ensure-data
 
 This builds the game and checks the data in `./data` (or `MARS_DATA`). It downloads missing sources, repairs damaged
 files and checks **all installed CTX tiles**, including areas explored outside the preset list. It also picks up
-interrupted CTX archives in `_work`. It can take hours.
+interrupted CTX downloads and conversions. It can take hours.
 [Data](#data) describes the checks, the backups and how to resume an interrupted run.
 
 ## What you get
@@ -160,10 +160,11 @@ interrupted CTX archives in `_work`. It can take hours.
   after upgrading to build missing tiers from the retained data. These include Titan radar (46080), Vesta colour (26704), the relief
   of Ceres, Vesta, Pluto and Charon, and the original mosaics of the smaller moons. Earth colour and near infrared reach 21600 pixels round
   (the Blue Marble at every one of its pixels in the gaps of VIIRS, VIIRS resampled from its 16384 and counted as no finer), read a
-  tile at a time in the background for the part of the disc in view (at most 384 MB of tiles, the finer copy standing in until
-  they are read). Finer than that the data on this computer do not go (the Earth fills the picture far beyond them at one arc second: up to 300,000 pixels round at its closest; Jupiter's HST
-  maps are 3600; a test checks every map against its largest disc from 2025 to 2041 and its data, the Blue Marble included), and
-  below the pixels of the finest map the game **makes up the detail**, fading in where a texel is larger than a pixel: small
+  tile at a time in the background for the part of the disc in view. The finer copy stands in until the native tiles
+  arrive. All maps and tiles share the memory budget. At a one-arcsecond field of view, the closest views of Earth
+  can span the equivalent of 300,000 pixels around the planet. Jupiter's HST maps are 3600 pixels wide. Tests compare
+  each map with its source resolution and its largest apparent disc from 2025 to 2041, including the Blue Marble.
+  When one texel covers more than one screen pixel, the game gradually adds **simulated detail**. This includes small
   craters and rough ground on solid bodies (also in the relief and the radar echo of the radar, the lidar and the 3D views),
   clouds on the Earth, a faint haze on Venus and Titan, eddies drawn out along the belts of the giant planets, and some tenths
   of a kelvin to the thermal camera; it is the same at the same place of a body, made from the seed of the game as the
@@ -1260,8 +1261,10 @@ for another folder. Run the same command again after an interruption. Keep a bac
   An old installation without a digest gains a local baseline.
   This cannot prove a deleted original's historical contents or detect every upstream change.
 * It prepares the sky, verifies the survey tiles including finer orders from play, verifies the global map pyramid and
-  rebuilds missing or stale body maps. It checks the CTX native chunks, 20 m copies and overviews by decoding them,
-  recovers derived images from the local 5 m data and downloads a replacement if the native data is damaged.
+  rebuilds missing or stale body maps. New CTX conversions and the first check of an older tile decode the
+  5 m chunks, 20 m copies and overview. Each tile gets a `checksums.json` file. Later runs read every chunk and
+  check its CRC32 group. A changed native image needs a fresh download. Damaged copies and overviews
+  can be rebuilt locally. Use `make data-validation` to force another full decode.
   The CTX list includes every preset, every installed tile and extra names retained by previous checks.
   To include areas explored on another machine, use e.g. `make ensure-data ARGS="--ctx E016_N84 E-032_N-04"`.
   The names are saved before transfer, so a plain `make ensure-data` will include them on later runs.
@@ -1614,8 +1617,9 @@ current already), `marsrover prepare-overview --rebuild` makes it again even the
   * The real CTX tiles were registered one by one: a few pixels of seam at a border are in the data, and the sampler's bilinear taps stop at the edge of a tile (a sub-pixel effect). Where a tile begins, the texture changes with it.
   * The time a ground takes to build is estimated for a rover that drives at the speed of the clock. A blackout (which skips the clock) or a very long build can take the rover farther than that:
     the ground is then built again for where it is, at once three times in a row and then a little later each time; a ground that would change what is under the rover is never put in use.
-  * A tile is ready when its overview is there; its folder only ever appears whole (by a rename), so an interruption cannot leave one without. A chunk that someone deletes by hand is not repaired by the game
-    (a chunk that cannot be decoded is tried again every 60 s while the rover is more than 150 m from it, and fails again): delete the folder of the tile, and it is fetched again.
+  * The game recognizes a published CTX tile by its overview. It retries failed decodes, but a missing or damaged
+    chunk may still need repair. Close the game and run `make ensure-data`. Keep the tile folder in place so the tool
+    can reuse intact 5 m imagery, including areas outside the starting locations.
   * The read-back that proves a lossless set runs on all the cores whatever `--jobs` says; the memory it holds is at most one part of 32 MiB per core.
   * Bodies: the maps are single snapshots, only the Earth's thermal map is measured, the librations of the moons and the periodic terms of the IAU rotation models are left out, the moons of Jupiter and Saturn
     are lit by the Sun without the eclipses of their planet or of each other, the Milky Way is not hidden behind a disc, a planet is not seen in a bright daytime sky, and small bodies are not included.
@@ -1626,8 +1630,12 @@ current already), `marsrover prepare-overview --rebuild` makes it again even the
     the Moon (8192 of up to 81,000: the LROC colour map; the 100 m WAC mosaic is shaded by its own low sun and is not used), Mercury
     (23040 of 45,000: all of its 665 m mosaic), Venus' clouds (2880), the giant planets (the HST maps,
     3600 for Jupiter), Ganymede (11520 of 13,300) and Ceres (7680 of 8,900), the latter two all their data, and Phobos and Deimos seen
-    from an orbiter (all of their Viking maps). A finer copy, once read, stays in memory.
-  * `make bodies` needs Python 3 with numpy, OpenCV, Pillow and SciPy, and the GDAL command-line tools (`gdal_translate`, `gdalinfo`, with NetCDF) for the pictures not yet stored as JPEG XL; with all the maps loaded the game holds about 2.1 GB more, and up to 6.6 GB more with every finer copy (a copy is read only for a body whose disc its map is too coarse for, and stays: a close look at one body in one camera adds 0.01 to 0.80 GB, the most Mercury in colour; its relief, 0.53 GB, is read by the radar, the lidar and the 3D views); native copies are read a tile at a time and hold at most 384 MB of tiles per map).
+    from an orbiter (all of their Viking maps).
+  * `make bodies` needs Python 3 with numpy, OpenCV, Pillow and SciPy. It needs the GDAL command-line tools
+    (`gdal_translate` and `gdalinfo`, with NetCDF) for pictures still in the source format. Loading all base maps
+    adds about 2.1 GB. Higher resolution copies can add up to 6.6 GB. A close look at one body in a single camera
+    adds 0.01 to 0.80 GB. Mercury's colour map is the largest. Radar, lidar and 3D views use its 0.53 GB relief map.
+    The game loads higher resolutions on demand and can evict unused data under memory pressure.
 
 ## Source layout
 

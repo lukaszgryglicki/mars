@@ -384,12 +384,18 @@ impl Live {
 
     fn install(sheets: &mut Vec<(Arc<Key>, Stored<Sheet>)>, key: &Arc<Key>, sheet: Stored<Sheet>) {
         let Some(incoming) = sheet.get() else { return };
-        // One draft, and at most two finished views per layer. Travel on one layer leaves the others usable.
+        // A scrolling view can use its previous sheet without displacing all the other zooms.
         let mut finished = usize::from(incoming.complete);
+        let mut same_zoom = finished;
         sheets.retain(|(old, prev)| {
             if Arc::ptr_eq(old, key) || !prev.get().is_some_and(|s| s.complete) { return false; }
-            if old.layer == key.layer { finished += 1; }
-            old.layer != key.layer || finished <= 2
+            if old.layer != key.layer { return true; }
+            if (old.geom.ppd - key.geom.ppd).abs() < 1e-9 {
+                same_zoom += 1;
+                if same_zoom > 2 { return false; }
+            }
+            finished += 1;
+            finished <= EXTENTS_KM.len() + 1
         });
         sheets.insert(0, (key.clone(), sheet));
     }
@@ -458,7 +464,8 @@ impl MapState {
             }
         }
         live.range = None;
-        let provisional = draw.as_ref().is_none_or(|(_, s)| !s.complete);
+        let shown = draw.as_ref().filter(|(_, s)| s.complete)
+            .map_or(f64::INFINITY, |(index, _)| live.sheets[*index].0.geom.source_mpp());
         if let Some((index, sheet)) = draw {
             let key = &live.sheets[index].0;
             canvas.blit_packed(pos, (view.w, view.h), (key.geom.w, key.geom.h), key.geom.offset(view), &sheet.pixels);
@@ -479,9 +486,15 @@ impl MapState {
                 });
             canvas.blit_packed(pos, (view.w, view.h), (geom.w, geom.h), geom.offset(view), &pixels);
         }
-        if provisional {
-            for (key, stored) in &live.sheets {
-                if key.layer != self.layer { continue; }
+        if shown > view.source_mpp() {
+            let mut candidates: Vec<_> = live.sheets.iter()
+                .filter(|(k, _)| k.layer == self.layer && k.geom.source_mpp() < shown).collect();
+            let scale = |g: Geom| (g.ppd / view.ppd).max(view.ppd / g.ppd);
+            candidates.sort_by(|(a, _), (b, _)| {
+                let quality = |g: Geom| g.source_mpp().max(view.source_mpp());
+                quality(a.geom).total_cmp(&quality(b.geom)).then_with(|| scale(a.geom).total_cmp(&scale(b.geom)))
+            });
+            for (key, stored) in candidates {
                 let Some(sheet) = stored.get() else { continue };
                 if sheet.overlap(key.geom, view, canvas, pos) {
                     live.range = sheet.range;
@@ -490,7 +503,11 @@ impl MapState {
             }
         }
         if let Some(job) = &live.job {
-            if job.key.layer != self.layer || !job.key.geom.covers(view, 0) || job.key.geom.filter_width > view.filter_width
+            // On a slow machine a first detailed pass can take longer than the travel margin.
+            // Finish it while its pixels can still seed the next strip.
+            let rolling = self.travel_px > 0.0 && view.filter_width == 1.0 && self.layer != Layer::Elevation;
+            let margin = if rolling { -view.w.min(view.h) / 2 } else { 0 };
+            if job.key.layer != self.layer || !job.key.geom.covers(view, margin) || job.key.geom.filter_width > view.filter_width
                 || !job.key.data.terrain.same_sources(data.terrain) || !data.same_maps(&job.key.data) {
                 job.stop.store(true, Ordering::Relaxed);
             }
@@ -559,6 +576,77 @@ mod tests {
         canvas.px.fill(0);
         map.draw_live(&mut canvas, (0, 0), moving, &data);
         assert!(!canvas.px.contains(&fine));
+    }
+
+    #[test]
+    fn travelling_keeps_sharp_overlap_while_a_complete_coarser_map_covers_the_edges() {
+        let terrain = Terrain::from_fn(0.0, 0.0, |_, _| 0.0);
+        let data = MapInput { terrain: &terrain, overview: None, mid: None, models: Vec::new() };
+        let mut map = MapState { travel_px: 25.0, ..Default::default() };
+        let mut canvas = Canvas::new(192, 156);
+        let view = Geom::local(0.0, 0.0, 0.03, 192, 156);
+        let moved = Geom { lon_c: view.to_lonlat(120.0, 78.0).0, ..view };
+        let key = |geom| Arc::new(Key { geom, layer: Layer::Colour, data: data.key() });
+        let (sharp, coarse, current) = (rgb(136, 74, 16), rgb(55, 55, 55), rgb(12, 150, 210));
+        let (sender, receive) = channel();
+        let wanted = key(moved.grown(64));
+        let live = map.live.get_or_insert_with(Live::default);
+        live.job = Some(Job { key: wanted.clone(), stop: Arc::new(AtomicBool::new(false)), receive });
+        let sheet = |g: Geom, colour| {
+            let n = g.w as usize * g.h as usize;
+            Stored::new(&Arc::new(Sheet { pixels: vec![colour; n], range: None, complete: true }), n * 4)
+        };
+        let recent = Geom { filter_width: 4.0, ..moved.grown(64) };
+        Live::install(&mut live.sheets, &key(view), sheet(view, sharp));
+        Live::install(&mut live.sheets, &key(recent), sheet(recent, coarse));
+        map.draw_live(&mut canvas, (0, 0), moved, &data);
+        for row in canvas.px.chunks_exact(192) {
+            assert!(row[..168].iter().all(|&p| p == sharp));
+            assert!(row[168..].iter().all(|&p| p == coarse));
+        }
+        sender.send(sheet(wanted.geom, current)).unwrap();
+        drop(sender);
+        map.draw_live(&mut canvas, (0, 0), moved, &data);
+        assert!(canvas.px.iter().all(|&p| p == current));
+        assert!(!map.refining());
+    }
+
+    #[test]
+    fn slow_travelling_maps_finish_while_their_pixels_still_help() {
+        let terrain = Terrain::from_fn(0.0, 0.0, |_, _| 0.0);
+        let data = MapInput { terrain: &terrain, overview: None, mid: None, models: Vec::new() };
+        let mut map = MapState { travel_px: 25.0, layer: Layer::IrDay, ..Default::default() };
+        let mut canvas = Canvas::new(192, 156);
+        let view = Geom::local(0.0, 0.0, 0.03, 192, 156);
+        let geom = view.grown(50);
+        let shifted = |pixels| Geom { lon_c: view.to_lonlat(96.0 + pixels, 78.0).0, ..view };
+        for (next, travel, cancelled) in [(shifted(60.0), 25.0, false), (shifted(150.0), 25.0, true),
+                (shifted(60.0), 0.0, true), (Geom { ppd: view.ppd * 2.0, ..view }, 25.0, true)] {
+            map.travel_px = travel;
+            let key = Arc::new(Key { geom, layer: map.layer, data: data.key() });
+            let stop = Arc::new(AtomicBool::new(false));
+            let (_send, receive) = channel();
+            map.live = Some(Live { job: Some(Job { key, stop: stop.clone(), receive }), ..Default::default() });
+            map.draw_live(&mut canvas, (0, 0), next, &data);
+            assert_eq!(stop.load(Ordering::Relaxed), cancelled);
+        }
+    }
+
+    #[test]
+    fn cycling_through_presets_keeps_each_finished_scale_within_the_budget() {
+        let terrain = Terrain::from_fn(0.0, 0.0, |_, _| 0.0);
+        let data = MapInput { terrain: &terrain, overview: None, mid: None, models: Vec::new() };
+        let mut sheets = Vec::new();
+        let mut install = |geom| {
+            let key = Arc::new(Key { geom, layer: Layer::Colour, data: data.key() });
+            let sheet = Arc::new(Sheet { pixels: vec![0; 144], range: None, complete: true });
+            Live::install(&mut sheets, &key, Stored::new(&sheet, 4 * 144));
+        };
+        for extent in EXTENTS_KM {
+            install(if extent == 0.0 { Geom::global(12, 12) } else { Geom::local(0.0, 0.0, extent, 12, 12) });
+        }
+        install(Geom::local(0.0, 0.0, 0.03, 12, 12));
+        assert_eq!(sheets.len(), EXTENTS_KM.len() + 1);
     }
 
     #[test]

@@ -5,6 +5,7 @@ use super::*;
 pub(super) struct Overlap {
     source: Arc<GroundPass>,
     old: Projector,
+    pinhole: Option<[V3; 3]>,
     shadows: Option<Arc<Shadows>>,
 }
 
@@ -31,7 +32,11 @@ impl GroundCache {
             if !(0.7..=1.5).contains(&(view.f / old.f)) || (x - old.cx).abs() > old.cx || (y - old.cy).abs() > old.cy {
                 return None;
             }
-            Some(Overlap { source, old, shadows: None })
+            let pinhole = (view.s == 1.0 && old.s == 1.0).then(|| {
+                let axes = |v: V3| V3::new(v.dot(old.right) * old.f, -v.dot(old.up) * old.f, v.dot(old.fwd));
+                [axes(view.fwd), axes(view.right) * view.f.recip(), axes(view.up) * view.f.recip()]
+            });
+            Some(Overlap { source, old, shadows: None, pinhole })
         })
     }
 }
@@ -67,12 +72,14 @@ impl Overlap {
     pub(super) fn sample(&self, view: &Projector, k: usize) -> Option<(Surface, GPix)> {
         if k == view.h / 2 * view.w + view.w / 2 { return None; }
         let (x, y) = ((k % view.w) as f64 + 0.5, (k / view.w) as f64 + 0.5);
-        let direction = if view.s == 1.0 {
-            view.fwd + view.right * ((x - view.cx) / view.f) - view.up * ((y - view.cy) / view.f)
+        let (x, y) = if let Some([o, dx, dy]) = self.pinhole {
+            let at = o + dx * (x - view.cx) - dy * (y - view.cy);
+            if at.z <= 1e-6 { return None; }
+            let inv = at.z.recip();
+            (self.old.cx + at.x * inv, self.old.cy + at.y * inv)
         } else {
-            view.dir(x, y)
+            self.old.project(view.dir(x, y))?
         };
-        let (x, y) = self.old.project(direction)?;
         let (u, v) = (x - 0.5, y - 0.5);
         let w = self.old.w;
         if !(u >= 0.0 && v >= 0.0 && u < (w - 1) as f64 && v < (self.old.h - 1) as f64) { return None; }
@@ -81,13 +88,16 @@ impl Overlap {
         let z = j * w + i;
         let idx = [z, z + 1, z + w, z + w + 1];
         let surface = idx.map(|i| self.source.surfaces[i]);
+        if surface.iter().all(|a| a.depth < 0.0) {
+            return Some((Surface::SKY, GPix::default()));
+        }
         if surface.iter().any(|a| a.cover < 0.999 || a.depth <= 0.0) { return None; }
         let lo = surface.iter().map(|a| a.depth).fold(f64::INFINITY, f64::min);
         if surface.iter().any(|a| a.depth > lo * 1.05) { return None; }
         let mix = |[a, b, c, d]: [f32; 4]| lerp(lerp(a, b, s), lerp(c, d, s), t);
         let depth = mix(surface.map(|a| (a.depth as f32).recip())).recip();
         let h = mix(surface.map(|a| a.h));
-        let m = idx.map(|i| self.source.material[i]);
+        let m = idx.map(|i| &self.source.material[i]);
         let mut n: [f32; 3] = std::array::from_fn(|c| mix(m.map(|a| a.n[c])));
         let norm = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
         if norm < 0.5 { return None; }

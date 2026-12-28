@@ -565,8 +565,10 @@ impl App {
     /// Draws from now on at `scale` pixels for a pixel of the 800x600 layout (`gfx::Canvas::set_scale`): those that the
     /// window has for it.
     pub fn set_view_scale(&mut self, scale: f32) {
-        self.canvas.set_scale(scale);
+        use crate::pages::{CAM_H, CONTENT_Y};
+        self.canvas.set_scale(scale.min(crate::prefs::MAX_SIZE.0 as f32 / crate::gfx::W as f32));
         self.prefs.view_scale = self.canvas.scale();
+        self.prefs.camera_pixels = Some((self.canvas.pw, (self.canvas.sy(CONTENT_Y + CAM_H) - self.canvas.sy(CONTENT_Y)) as usize));
     }
 
     // ---------------------------------------------------------------------------------------------

@@ -8,7 +8,7 @@ pub(super) struct Views {
     ground: Motion,
     previous_eye: Option<V3>,
     manual: Motion,
-    controls: Level,
+    pub(super) controls: Level,
     sky: Motion,
     body: Motion,
     map: Motion,

@@ -253,7 +253,7 @@ impl Overview {
 
     /// Grid position (cell centres at integers) of a longitude/latitude.
     fn grid(lon: f64, lat: f64) -> (f64, f64) {
-        let x = (lon + 180.0).rem_euclid(360.0) / D - 0.5;
+        let x = crate::util::wrap360(lon + 180.0) / D - 0.5;
         let y = (lat.clamp(-90.0, 90.0) + 90.0) / D - 0.5;
         (x, y.clamp(0.0, NY as f64 - 1.0))
     }

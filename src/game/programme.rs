@@ -9,7 +9,7 @@
 
 use super::*;
 use crate::astro::{enu, surface_radius, Enu, BODY_CALLISTO, BODY_DEIMOS, BODY_EARTH, BODY_EUROPA, BODY_GANYMEDE, BODY_IO, BODY_MOON, BODY_PHOBOS, BODY_SUN, BODY_TITAN, MARS_A};
-use crate::autocam::{fit_fov, texel_fov};
+use crate::autocam::{fit_fov, texel_fov_at};
 use crate::bodies::{Band, Body, Library};
 use crate::clock::et_from_unix;
 use crate::globe::Globe;
@@ -657,7 +657,7 @@ impl Game {
                     // a texel of a map round the body, or of the picture of the Sun's disc, as the camera sees it
                     let texel = texels.map(|n| (if g.body == Body::Sun { 2.0 * crate::globe::SUN_PICTURE_REACH * r } else { TAU * r }) / n as f64);
                     let (note, wide) = Self::company(model, g, fov);
-                    put(b.name, at, b.dir, Interest { fov, radius: r, deep: texel.map_or(0.0, texel_fov), wide, weight: 1.5 * weight, modes, note, ..Interest::default() }, true);
+                    put(b.name, at, b.dir, Interest { fov, radius: r, deep: texel.map_or(0.0, |t| texel_fov_at(t, self.auto_width)), wide, weight: 1.5 * weight, modes, note, ..Interest::default() }, true);
                 }
                 None => put(b.name, at, b.dir, Interest { fov: POINT_FOV, wide: WIDE_FOV, weight, modes: vec![CamMode::LowLight], ..Interest::default() }, dark),
             }
@@ -986,9 +986,9 @@ impl Game {
         let fix = &os.fix;
         let dip = (MARS_A / 1000.0 / fix.pos.norm()).clamp(-1.0, 1.0).acos() / DEG;
         let limb = -dip;
-        let w = crate::gfx::W as f64;
-        let floor_fov = (2.0 * (vehicles::AUTO_ORBIT_FP_M * w / 2.0 / fix.alt_m.max(1.0)).atan() / DEG).max(1.0);
-        let disc_fov = (2.4 * (90.0 - dip)).clamp(2.0 * floor_fov, 70.0);
+        let w = self.auto_width as f64;
+        let floor_fov = (2.0 * (vehicles::AUTO_ORBIT_FP_M * w / 2.0 / fix.alt_m.max(1.0)).atan() / DEG).clamp(1.0, 60.0);
+        let disc_fov = (2.4 * (90.0 - dip)).max(2.0 * floor_fov).min(70.0);
         let tv = self.view_time();
         let overview = self.assets.overview();
         let height = |lon: f64, lat: f64| overview.as_ref().map_or(0.0, |o| o.elevation(lon, lat) as f64);
@@ -1002,7 +1002,7 @@ impl Game {
             })
         };
         // the view in which a pixel of the picture is `fp_m` metres of ground that far away
-        let view = |fp_m: f64, range_m: f64| (fp_m * w / range_m / DEG).clamp(CameraView::FOV_MIN, 60.0);
+        let view = |fp_m: f64, range_m: f64| texel_fov_at(fp_m / range_m / DEG, self.auto_width).min(60.0);
         let ctx = &self.assets.geo.ctx;
         let mut budget = 3;
         let mut items = self.sky_items();
@@ -1167,7 +1167,7 @@ impl Game {
                 let i = &sur.interests[k];
                 let band = i.modes.first().and_then(|m| crate::skymaps::band_of_mode(*m)).unwrap_or(crate::skymaps::SkyBand::Visible);
                 if self.views.detail.sky.seconds >= self.detail_time {
-                    maps.ahead(band, i.fov * DEG / crate::gfx::W as f64, *icrf);
+                    maps.ahead(band, i.fov * DEG / self.auto_width as f64, *icrf);
                 }
             }
         }
@@ -1247,6 +1247,19 @@ impl Game {
                 self.prog.current = None;
             }
         }
+    }
+
+    pub(super) fn camera_target(&self) -> Option<Target> {
+        self.following().or_else(|| {
+            let look = self.auto.inspecting()?;
+            let (_, anchor) = self.prog.current.as_ref().filter(|(i, _)| i.name == look.name)?;
+            match *anchor {
+                Anchor::Ground { lon, lat, h_m } => Some(Target::Ground { lon, lat, h_m }),
+                Anchor::Body(_) => Some(Target::Body(Body::from_name(&look.name)?.name())),
+                Anchor::Stars(dir) => Some(Target::Stars(dir)),
+                _ => None,
+            }
+        })
     }
 
     /// Tells the console what the auto camera turns to and what comes after it, once for each look, when no other

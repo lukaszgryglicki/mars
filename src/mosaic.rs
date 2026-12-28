@@ -565,7 +565,12 @@ impl Mosaic {
             }
             if !mine.is_empty() {
                 drop(cache);
-                let decoded: Vec<io::Result<Vec<u8>>> = if mine.len() > 1 { mine.par_iter().map(|&t| self.decode(ks[t])).collect() } else { vec![self.decode(ks[mine[0]])] };
+                // A window worker must finish its own pending tiles before waiting on another window.
+                let decoded: Vec<io::Result<Vec<u8>>> = if mine.len() > 1 && rayon::current_thread_index().is_none() {
+                    mine.par_iter().map(|&t| self.decode(ks[t])).collect()
+                } else {
+                    mine.iter().map(|&t| self.decode(ks[t])).collect()
+                };
                 cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
                 let mut failure = None;
                 for (&t, result) in mine.iter().zip(decoded) {

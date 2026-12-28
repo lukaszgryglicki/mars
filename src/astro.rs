@@ -422,8 +422,12 @@ pub fn lmst_hours(unix: f64, lon_east_deg: f64) -> f64 {
 
 /// Local true solar time in hours from the body-fixed Sun vector.
 pub fn ltst_hours(sun_bf: V3, lon_east_deg: f64) -> f64 {
-    let lon_ss = sun_bf.y.atan2(sun_bf.x) / DEG;
-    (12.0 + wrap180(lon_east_deg - lon_ss) / 15.0).rem_euclid(24.0)
+    local_hours(sun_bf.y.atan2(sun_bf.x) / DEG, lon_east_deg)
+}
+
+pub(crate) fn local_hours(lon_ss: f64, lon_east_deg: f64) -> f64 {
+    let h = 12.0 + wrap180(lon_east_deg - lon_ss) / 15.0;
+    if h < 24.0 { h } else { h.rem_euclid(24.0) }
 }
 
 /// Mars time zone: whole hours from MTC.

@@ -213,57 +213,76 @@ impl Layer {
         ((rel + self.half_lon) / self.dlon - 0.5, (lat - self.lat0) / self.dlat - 0.5)
     }
 
-    fn at(&self, plane: usize, x: i64, y: i64) -> f32 {
+    #[inline]
+    fn index(&self, x: i64, y: i64) -> usize {
         let xx = if self.full { x.rem_euclid(self.nx as i64) } else { x.clamp(0, self.nx as i64 - 1) } as usize;
         let yy = y.clamp(0, self.ny as i64 - 1) as usize;
-        self.planes[plane][yy * self.nx + xx]
+        yy * self.nx + xx
     }
 
-    /// Bilinear sample; NaN where the raster has no data.
-    pub fn sample(&self, plane: usize, lon: f64, lat: f64) -> f32 {
+    #[inline]
+    fn bilinear<const N: usize>(&self, planes: [usize; N], lon: f64, lat: f64) -> [f32; N] {
         let (gx, gy) = self.grid(lon, lat);
-        let (x0, y0) = (gx.floor(), gy.floor());
-        let (fx, fy) = ((gx - x0) as f32, (gy - y0) as f32);
-        let (x0, y0) = (x0 as i64, y0 as i64);
-        let (a, b, c, d) = (self.at(plane, x0, y0), self.at(plane, x0 + 1, y0), self.at(plane, x0, y0 + 1), self.at(plane, x0 + 1, y0 + 1));
-        lerp(lerp(a, b, fx), lerp(c, d, fx), fy)
+        let (x, y) = (gx.floor(), gy.floor());
+        let (fx, fy) = ((gx - x) as f32, (gy - y) as f32);
+        let (x, y) = (x as i64, y as i64);
+        let (a, b, c, d) = (self.index(x, y), self.index(x + 1, y), self.index(x, y + 1), self.index(x + 1, y + 1));
+        planes.map(|i| {
+            let p = &self.planes[i];
+            lerp(lerp(p[a], p[b], fx), lerp(p[c], p[d], fx), fy)
+        })
     }
 
-    /// Steepness |grad z| (rise over run) of a plane: central differences at the four surrounding grid nodes, blended
-    /// bilinearly so the result is continuous across cell boundaries.
-    pub fn slope(&self, plane: usize, lon: f64, lat: f64) -> f32 {
+    pub fn sample(&self, plane: usize, lon: f64, lat: f64) -> f32 {
+        self.bilinear([plane], lon, lat)[0]
+    }
+
+    pub(crate) fn rgb(&self, lon: f64, lat: f64) -> [f32; 3] {
+        self.bilinear([0, 1, 2], lon, lat)
+    }
+
+    #[inline]
+    pub(crate) fn height_slope(&self, plane: usize, lon: f64, lat: f64) -> (f32, f32) {
         let (gx, gy) = self.grid(lon, lat);
         let (fx, fy) = (gx.floor(), gy.floor());
         let (tx, ty) = ((gx - fx) as f32, (gy - fy) as f32);
         let (x0, y0) = (fx as i64, fy as i64);
-        let cell_h = (self.dlat * M_PER_DEG) as f32;
-        let node = |x: i64, y: i64| -> f32 {
-            let lat_here = self.lat0 + (y as f64 + 0.5) * self.dlat;
-            let cell_w = (self.dlon * M_PER_DEG * (lat_here * DEG).cos().abs().max(0.02)) as f32;
-            let dzdx = (self.at(plane, x + 1, y) - self.at(plane, x - 1, y)) / (2.0 * cell_w);
-            let dzdy = (self.at(plane, x, y + 1) - self.at(plane, x, y - 1)) / (2.0 * cell_h);
-            dzdx.hypot(dzdy)
-        };
-        lerp(lerp(node(x0, y0), node(x0 + 1, y0), tx), lerp(node(x0, y0 + 1), node(x0 + 1, y0 + 1), tx), ty)
-    }
-
-    /// Catmull-Rom bicubic sample (smooth elevation from coarse posts).
-    pub fn sample_cubic(&self, plane: usize, lon: f64, lat: f64) -> f32 {
-        let (gx, gy) = self.grid(lon, lat);
-        let (x0, y0) = (gx.floor(), gy.floor());
-        let (tx, ty) = ((gx - x0) as f32, (gy - y0) as f32);
-        let (x0, y0) = (x0 as i64, y0 as i64);
+        let xs: [usize; 4] = std::array::from_fn(|i| self.index(x0 - 1 + i as i64, 0));
+        let p = &self.planes[plane];
+        let z: [[f32; 4]; 4] = std::array::from_fn(|j| {
+            let row = (y0 - 1 + j as i64).clamp(0, self.ny as i64 - 1) as usize * self.nx;
+            xs.map(|i| p[row + i])
+        });
         let wx = cubic_weights(tx);
         let wy = cubic_weights(ty);
         let mut acc = 0.0;
-        for (j, wyj) in wy.iter().enumerate() {
-            let mut row = 0.0;
-            for (i, wxi) in wx.iter().enumerate() {
-                row += wxi * self.at(plane, x0 - 1 + i as i64, y0 - 1 + j as i64);
+        for (row, wyj) in z.iter().zip(wy) {
+            let mut height = 0.0;
+            for (v, wxi) in row.iter().zip(wx) {
+                height += wxi * *v;
             }
-            acc += row * wyj;
+            acc += height * wyj;
         }
-        acc
+        let cell_h = (self.dlat * M_PER_DEG) as f32;
+        let slope = |j: usize| {
+            let lat_here = self.lat0 + ((y0 + j as i64 - 1) as f64 + 0.5) * self.dlat;
+            let cell_w = (self.dlon * M_PER_DEG * (lat_here * DEG).cos().abs().max(0.02)) as f32;
+            let node = |i: usize| {
+                let dzdx = (z[j][i + 1] - z[j][i - 1]) / (2.0 * cell_w);
+                let dzdy = (z[j + 1][i] - z[j - 1][i]) / (2.0 * cell_h);
+                dzdx.hypot(dzdy)
+            };
+            lerp(node(1), node(2), tx)
+        };
+        (acc, lerp(slope(1), slope(2), ty))
+    }
+
+    pub fn slope(&self, plane: usize, lon: f64, lat: f64) -> f32 {
+        self.height_slope(plane, lon, lat).1
+    }
+
+    pub fn sample_cubic(&self, plane: usize, lon: f64, lat: f64) -> f32 {
+        self.height_slope(plane, lon, lat).0
     }
 
     /// Fills holes (NaN) from their neighbours so bilinear sampling never sees them.
@@ -342,14 +361,6 @@ pub struct Region {
     pub night_far: Option<Layer>,
     pub day_near: Option<Layer>,
     pub day_far: Option<Layer>,
-}
-
-type LayerJob<'s> = std::thread::ScopedJoinHandle<'s, io::Result<Option<Layer>>>;
-
-fn spawn_pair<'s, 'e>(s: &'s std::thread::Scope<'s, 'e>, r: Option<&'e GeoRaster>, lon: f64, lat: f64, near_half: f64) -> (LayerJob<'s>, LayerJob<'s>) {
-    let near = s.spawn(move || r.map(|r| Layer::load(r, lon, lat, near_half, 0.0)).transpose());
-    let far = s.spawn(move || r.map(|r| Layer::load(r, lon, lat, FAR_HALF_M, FAR_RES_M)).transpose());
-    (near, far)
 }
 
 /// Half the side of the fine windows (m): the distant ground that the rover's camera draws from cells of 128 m lies
@@ -434,23 +445,39 @@ const POLE_FLAT_M: f64 = 800.0;
 impl Region {
     pub fn load(geo: &Geo, lon: f64, lat: f64) -> io::Result<Region> {
         let dem = geo.dem.as_ref().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "elevation model (DEM) is missing"))?;
-        type Pair = (Option<Layer>, Option<Layer>);
-        let half = near_half(geo, lat);
-        // every raster and both window sizes load on their own thread
-        let (dem_pair, rgb, night, day, wide, rgb_wide): (Pair, Pair, Pair, Pair, Option<Layer>, Option<Layer>) = std::thread::scope(|s| {
-            let handles = [spawn_pair(s, Some(dem), lon, lat, half), spawn_pair(s, geo.mdim.as_ref(), lon, lat, half), spawn_pair(s, geo.themis_night.as_ref(), lon, lat, half), spawn_pair(s, geo.themis_day.as_ref(), lon, lat, half)];
-            let wide = [Some(dem), geo.mdim.as_ref()].map(|r| s.spawn(move || r.map(|r| load_wide(r, lon, lat)).transpose().map(Option::flatten)));
-            let mut out: Vec<Pair> = Vec::new();
-            for (n, f) in handles {
-                let n = n.join().map_err(|_| io::Error::other("terrain loader thread panicked")).and_then(|r| r);
-                let f = f.join().map_err(|_| io::Error::other("terrain loader thread panicked")).and_then(|r| r);
-                out.push((n.map_err(|e| eprintln!("note: raster window failed: {}", e)).unwrap_or(None), f.map_err(|e| eprintln!("note: raster window failed: {}", e)).unwrap_or(None)));
-            }
-            let [wide, rgb_wide] = wide.map(|w| w.join().map_err(|_| io::Error::other("terrain loader thread panicked")).and_then(|r| r).map_err(|e| eprintln!("note: raster window failed: {}", e)).unwrap_or(None));
-            let mut it = out.into_iter();
-            (it.next().unwrap(), it.next().unwrap(), it.next().unwrap(), it.next().unwrap(), wide, rgb_wide)
+        use rayon::prelude::*;
+        static READERS: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+        let readers = READERS.get_or_init(|| {
+            let count = crate::memcap::background().min(rayon::current_num_threads()).min(10);
+            rayon::ThreadPoolBuilder::new().num_threads(count).thread_name(|i| format!("raster-{i}")).build().ok()
         });
-        let (Some(mut dem_near), Some(mut dem_far)) = dem_pair else {
+        let half = near_half(geo, lat);
+        let (rgb, night, day) = (geo.mdim.as_ref(), geo.themis_night.as_ref(), geo.themis_day.as_ref());
+        enum Window { Near, Far, Wide }
+        use Window::*;
+        let jobs = [
+            (Some(dem), Near), (Some(dem), Far), (rgb, Near), (rgb, Far),
+            (night, Near), (night, Far), (day, Near), (day, Far),
+            (Some(dem), Wide), (rgb, Wide),
+        ];
+        let mut parts: [Option<Layer>; 10] = Default::default();
+        let read = |((raster, window), part): ((Option<&GeoRaster>, Window), &mut Option<Layer>)| {
+            let Some(r) = raster else { return };
+            *part = std::panic::catch_unwind(|| match window {
+                Near => Layer::load(r, lon, lat, half, 0.0).map(Some),
+                Far => Layer::load(r, lon, lat, FAR_HALF_M, FAR_RES_M).map(Some),
+                Wide => load_wide(r, lon, lat),
+            })
+            .unwrap_or_else(|_| Err(io::Error::other("terrain loader thread panicked")))
+            .unwrap_or_else(|e| { eprintln!("note: raster window failed: {e}"); None });
+        };
+        if let Some(pool) = readers {
+            pool.install(|| jobs.into_par_iter().zip(&mut parts).for_each(read));
+        } else {
+            jobs.into_iter().zip(&mut parts).for_each(read);
+        }
+        let [near, far, mut rgb_near, mut rgb_far, night_near, night_far, day_near, day_far, wide, mut rgb_wide] = parts;
+        let (Some(mut dem_near), Some(mut dem_far)) = (near, far) else {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "elevation window could not be read"));
         };
         dem_near.fill_holes();
@@ -461,10 +488,6 @@ impl Region {
             l.fill_holes();
             l
         });
-        let (mut rgb_near, mut rgb_far) = rgb;
-        let mut rgb_wide = rgb_wide;
-        let (night_near, night_far) = night;
-        let (day_near, day_far) = day;
         // the infrared mosaics keep their holes (the night one ends at 60 degrees of latitude): what is made up there
         // would depend on the window, and a map or a thermal model must be able to tell that there is no data
         for l in [&mut rgb_near, &mut rgb_far, &mut rgb_wide].into_iter().flatten() {
@@ -555,6 +578,27 @@ mod tests {
             return None;
         }
         Some(g)
+    }
+
+    #[test]
+    fn colour_and_relief_share_grid_coordinates_at_the_edge_and_the_seam() {
+        let mut l = Region::flat(180.0, 0.0, 0.0).dem_near;
+        l.planes = (0..3).map(|p| (0..16).map(|k| (4 * (k % 4) + 8 * (k / 4) + p) as f32).collect()).collect();
+        let (height, slope) = l.height_slope(0, -180.0, 0.0);
+        let expected = (4.0 / (0.5 * M_PER_DEG * (0.25 * DEG).cos())).hypot(8.0 / (0.5 * M_PER_DEG));
+        assert_eq!(height, 18.0);
+        assert!((slope as f64 - expected).abs() < 1e-10);
+        assert_eq!(l.rgb(180.0, 0.0), [18.0, 19.0, 20.0]);
+        for full in [false, true] {
+            l.full = full;
+            for x in [-1.0, -0.75, -0.5, 0.0, 0.67, 1.0] {
+                for y in [-1.0, -0.48, 0.2, 1.0] {
+                    let lon = 180.0 + x;
+                    assert_eq!(l.rgb(lon, y), [0, 1, 2].map(|i| l.sample(i, lon, y)));
+                    assert_eq!(l.height_slope(0, lon, y), l.height_slope(0, lon - 360.0, y));
+                }
+            }
+        }
     }
 
     #[test]

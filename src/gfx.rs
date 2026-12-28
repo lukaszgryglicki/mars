@@ -188,7 +188,7 @@ impl Canvas {
     /// drawn at `scale` times its pixels: boxes, lines and discs at the finer pixels, text in an outline font of that size
     /// and pictures at as many of their pixels as the canvas has. At 1 it is the canvas it always was.
     pub fn set_scale(&mut self, scale: f32) {
-        let scale = if scale.is_finite() { scale.clamp(1.0, 8.0) } else { 1.0 };
+        let scale = if scale.is_finite() { scale.clamp(0.5, 8.0) } else { 1.0 };
         let (pw, ph) = ((self.w as f32 * scale).round() as usize, (self.h as f32 * scale).round() as usize);
         if scale == self.scale && (pw, ph) == (self.pw, self.ph) {
             return;
@@ -307,7 +307,7 @@ impl Canvas {
         if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 {
             return 0;
         }
-        self.px[self.sy(y) as usize * self.pw + self.sx(x) as usize]
+        self.px[(self.sy(y) as usize).min(self.ph - 1) * self.pw + (self.sx(x) as usize).min(self.pw - 1)]
     }
 
     /// Alpha blend (`a` in 0..1) of colour `c` over the pixel.
@@ -352,11 +352,21 @@ impl Canvas {
     }
 
     pub fn hline(&mut self, x: i32, y: i32, w: i32, c: Color) {
-        self.fill_rect(x, y, w, 1, c);
+        if w <= 0 { return; }
+        if self.scale < 1.0 {
+            self.fine_line(x, y, x + w - 1, y, c);
+        } else {
+            self.fill_rect(x, y, w, 1, c);
+        }
     }
 
     pub fn vline(&mut self, x: i32, y: i32, h: i32, c: Color) {
-        self.fill_rect(x, y, 1, h, c);
+        if h <= 0 { return; }
+        if self.scale < 1.0 {
+            self.fine_line(x, y, x, y + h - 1, c);
+        } else {
+            self.fill_rect(x, y, 1, h, c);
+        }
     }
 
     pub fn line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, c: Color) {

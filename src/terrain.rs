@@ -55,7 +55,7 @@ const PATCH_FRAME_M: f64 = 1_500_000.0;
 /// detail at a place, wherever its windows are centred and however often they are read again; farther away the frame of
 /// the nearest point of a fixed lattice over the planet (30 degrees apart, 60 in the high latitudes, and the poles).
 pub(crate) fn patch_frame(rover: Option<&World>, lon: f64, lat: f64) -> World {
-    if let Some(rover) = rover.filter(|r| dist_bearing(r.lon0, r.lat0, lon, lat).0 <= PATCH_FRAME_M) {
+    if let Some(rover) = rover.filter(|r| (r.lat0 - lat).abs() * M_PER_DEG <= PATCH_FRAME_M && dist_bearing(r.lon0, r.lat0, lon, lat).0 <= PATCH_FRAME_M) {
         return *rover;
     }
     let node_lat = (lat / 30.0).round() * 30.0;
@@ -97,12 +97,37 @@ impl World {
     }
 
     pub fn to_xy(&self, lon: f64, lat: f64) -> (f64, f64) {
+        let (x, y, _) = self.project(lon, lat, false);
+        (x, y)
+    }
+
+    pub(crate) fn projected_basis(&self, lon: f64, lat: f64) -> (f64, f64, (f64, f64)) {
+        self.project(lon, lat, true)
+    }
+
+    #[inline]
+    fn project(&self, lon: f64, lat: f64, basis: bool) -> (f64, f64, (f64, f64)) {
         let (p, dl) = (lat * DEG, wrap180(lon - self.lon0) * DEG);
         let (sp, cp) = p.sin_cos();
         let hav = ((p - self.lat0 * DEG) / 2.0).sin().powi(2) + self.cos0 * cp * (dl / 2.0).sin().powi(2);
         let c = 2.0 * hav.sqrt().min(1.0).asin();
         let k = if c < 1e-9 { 1.0 } else { c / c.sin() };
-        (R_MARS * k * cp * dl.sin(), R_MARS * k * (self.cos0 * sp - self.sin0 * cp * dl.cos()))
+        let (sl, cl) = dl.sin_cos();
+        let (x, y) = (R_MARS * k * cp * sl, R_MARS * k * (self.cos0 * sp - self.sin0 * cp * cl));
+        if !basis { return (x, y, (0.0, 1.0)); }
+        let r2 = x * x + y * y;
+        if r2 < 1e-12 || cp.abs() < 1e-7 || c > std::f64::consts::PI - 1e-3 {
+            return (x, y, self.convergence(x, y).sin_cos());
+        }
+        // Derivative of the inverse azimuthal projection along grid north, resolved in local east and north.
+        let sinc = 1.0 / k;
+        let delta = (1.0 - 2.0 * hav - sinc) / r2;
+        let (dx, dy, du) = (x * y * delta, sinc + y * y * delta, -y * sinc / R_MARS);
+        let m = self.sin0 * dy - self.cos0 * du;
+        let east = dx * cl + m * sl;
+        let north = sp * (m * cl - dx * sl) + cp * (self.cos0 * dy + self.sin0 * du);
+        let len = (east * east + north * north).sqrt();
+        (x, y, (east / len, north / len))
     }
 
     /// The true azimuth (radians clockwise from north) of the grid's north, +y, at (x, y): the convergence of the
@@ -164,14 +189,10 @@ fn thermal_anomaly(near: f32, far: f32) -> f64 {
     }
 }
 
-fn rot(x: f64, y: f64, a: f64) -> (f64, f64) {
-    let (s, c) = a.sin_cos();
-    (x * c - y * s, x * s + y * c)
-}
-
 const ROCK_CLASSES: usize = 7;
 const CRATER_CLASSES: usize = 8;
 const OCTAVES: usize = 12;
+static ROTATIONS: std::sync::LazyLock<[(f64, f64); OCTAVES]> = std::sync::LazyLock::new(|| std::array::from_fn(|o| (0.7 * o as f64 + 0.3).sin_cos()));
 
 /// The octaves (wavelength m, amplitude) of procedural brightness below the finest imagery of a place
 /// (`Generator::fine_albedo`).
@@ -199,8 +220,7 @@ fn vnoise_grad(x: f64, y: f64, seed: u32) -> (f32, f32, f32) {
     let uy = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0);
     let dux = 30.0 * fx * fx * (fx - 1.0) * (fx - 1.0);
     let duy = 30.0 * fy * fy * (fy - 1.0) * (fy - 1.0);
-    let (a, b) = (hash2f(ix, iy, seed), hash2f(ix + 1, iy, seed));
-    let (c, d) = (hash2f(ix, iy + 1, seed), hash2f(ix + 1, iy + 1, seed));
+    let [a, b, c, d] = noise_corners(ix, iy, seed);
     let (lo, hi) = (lerp(a, b, ux), lerp(c, d, ux));
     (lerp(lo, hi, uy), dux * lerp(b - a, d - c, uy), duy * (hi - lo))
 }
@@ -296,11 +316,11 @@ impl Generator {
     fn fractal(&self, x: f64, y: f64, cell: f64, rf: f32) -> f32 {
         let mut h = 0.0f32;
         let mut lam = 400.0f64;
-        for o in 0..OCTAVES {
+        for (o, &(s, c)) in ROTATIONS.iter().enumerate() {
             if lam < 2.2 * cell {
                 break;
             }
-            let (u, v) = rot(x, y, 0.7 * o as f64 + 0.3);
+            let (u, v) = (x * c - y * s, x * s + y * c);
             let n = vnoise(u / lam, v / lam, self.seed_fbm.wrapping_add(o as u32 * 7919)) - 0.5;
             h += 2.0 * self.amp[o] * rf * n;
             lam *= 0.5;
@@ -313,14 +333,12 @@ impl Generator {
     fn fractal_slope(&self, x: f64, y: f64, cell: f64, px: f64, rf: f32) -> (f64, f64) {
         let (mut gx, mut gy) = (0.0f64, 0.0f64);
         let mut lam = 400.0f64;
-        for o in 0..OCTAVES {
+        for (o, &(s, c)) in ROTATIONS.iter().enumerate() {
             if lam < 2.2 * cell {
                 let k = sstep(2.2 * px, 4.4 * px, lam);
                 if k <= 0.0 {
                     break;
                 }
-                // the octave turned as `fractal` turns it (`rot`)
-                let (s, c) = (0.7 * o as f64 + 0.3).sin_cos();
                 let (u, v) = (x * c - y * s, x * s + y * c);
                 let seed = self.seed_fbm.wrapping_add(o as u32 * 7919);
                 let (_, du, dv) = vnoise_grad(u / lam, v / lam, seed);
@@ -368,7 +386,7 @@ impl Generator {
     fn craters(&self, x: f64, y: f64, cell: f64, density: f64) -> (f32, f32) {
         let (mut dh, mut boost) = (0.0f32, 1.0f32);
         for (c, &seed) in self.seed_crater.iter().enumerate() {
-            let dc = 6.0 * 2f64.powi(c as i32);
+            let dc = 6.0 * (1u32 << c) as f64;
             if dc < 3.0 * cell {
                 continue;
             }
@@ -403,25 +421,28 @@ impl Generator {
     /// Boulders from 0.25 m: (height above ground, rock tone 0..1 or -1 for none).
     fn rocks(&self, x: f64, y: f64, cell: f64, k: f32) -> (f32, f32) {
         // the landing site is chosen clear of big boulders
-        let r0 = x.hypot(y);
+        static LARGE: std::sync::LazyLock<[f64; ROCK_CLASSES - 4]> = std::sync::LazyLock::new(|| std::array::from_fn(|i| (1.0 / (1 << i) as f64).powf(1.6)));
+        let r0 = if x.abs() < 60.0 && y.abs() < 60.0 { x.hypot(y) } else { f64::INFINITY };
         let q = 1.79 + 0.152 / k as f64;
         let big = k as f64 / 0.1;
         let (mut best_h, mut tone) = (0.0f32, -1.0f32);
         for (c, &seed) in self.seed_rock.iter().enumerate() {
-            let ds = 0.25 * 2f64.powi(c as i32);
+            let ds = 0.25 * (1u32 << c) as f64;
             if ds < 2.0 * cell || (ds > 0.9 && r0 < 12.0 + 3.0 * ds) {
                 continue;
             }
-            // fraction of the ground covered by rocks with a diameter in [ds, 2 ds)
+            let s = 2.2 * 2.0 * ds;
+            let (ix, iy) = ((x / s).floor() as i64, (y / s).floor() as i64);
+            let draw = hash2f(ix, iy, seed) as f64;
             let frac = if c < 4 {
+                // Upper bounds for exp(-1.79 ds) and 4.4² / (π/4 × 2.25).
+                if draw >= k as f64 * 11.0 * [0.65, 0.42, 0.17, 0.03][c] { continue; }
                 k as f64 * ((-q * ds).exp() - (-q * 2.0 * ds).exp())
             } else {
-                0.0004 * big * (4.0 / ds).powf(1.6)
+                0.0004 * big * LARGE[c - 4]
             };
-            let s = 2.2 * 2.0 * ds;
             let p = frac * (s * s) / (std::f64::consts::FRAC_PI_4 * 2.25 * ds * ds);
-            let (ix, iy) = ((x / s).floor() as i64, (y / s).floor() as i64);
-            if hash2f(ix, iy, seed) as f64 >= p {
+            if draw >= p {
                 continue;
             }
             let u = |n: i64| hash2f(ix, iy, seed ^ (0x7F4A * n as u32 + 3)) as f64;
@@ -460,8 +481,7 @@ impl Generator {
     }
 
     /// How much the relief of `fractal` is made larger at a place of the given slope (of the elevation model).
-    fn relief_factor(&self, x: f64, y: f64, slope: f64) -> f32 {
-        let wild = self.wildness(x, y);
+    fn relief_factor(&self, x: f64, y: f64, slope: f64, wild: f32) -> f32 {
         (0.55 + 1.7 * sstep(0.02, 0.22, slope)) as f32 * (0.75 + 0.5 * self.chaos.noise(x / 3000.0, y / 3000.0, 0x5502)) * (1.0 + 1.2 * wild)
     }
 
@@ -469,19 +489,19 @@ impl Generator {
     /// much the imagery counts there: 0 without it (the procedural patchiness stands in), less than 1 for a tile that arrived
     /// while the game ran (see `TileSet`).
     fn imagery(&self, x: f64, y: f64, lon: f64, lat: f64, footprint: f64, sm: &mut Sampler) -> (f32, f32) {
-        let patch = 1.0 + 0.5 * (self.chaos.noise(x / 55.0, y / 55.0, 0x5500) - 0.5);
+        let patch = || 1.0 + 0.5 * (self.chaos.noise(x / 55.0, y / 55.0, 0x5500) - 0.5);
         match (sm.sample(lon, lat, footprint), sm.sample(lon, lat, 90.0)) {
             (Some(v), Some(ov)) => {
                 let d = (v / ov.max(8.0)).clamp(0.45, 2.1);
                 // imagery that arrived while the game ran fades in with the distance from where the rover was then
                 let w = if self.tiles.fresh().is_empty() { 1.0 } else { TileId::containing(lon, lat).map_or(1.0, |t| self.tiles.weight(t, lon, lat)) };
                 if w < 1.0 {
-                    (lerp(patch, d, w), w)
+                    (lerp(patch(), d, w), w)
                 } else {
                     (d, 1.0)
                 }
             }
-            _ => (patch, 0.0),
+            _ => (patch(), 0.0),
         }
     }
 
@@ -521,6 +541,10 @@ impl Generator {
     }
 
     pub(crate) fn detail_in(&self, frame: &World, (x, y): (f64, f64), cell_m: f64, px_m: f64, slope: f64, sm: &mut Sampler) -> SubCell {
+        self.detail_at(|| frame.to_lonlat(x, y), (x, y), cell_m, px_m, slope, sm)
+    }
+
+    fn detail_at(&self, location: impl FnOnce() -> (f64, f64), (x, y): (f64, f64), cell_m: f64, px_m: f64, slope: f64, sm: &mut Sampler) -> SubCell {
         let mut out = SubCell { shade: 1.0, gx: 0.0, gy: 0.0 };
         if px_m.is_nan() || cell_m.is_nan() {
             return out;
@@ -529,7 +553,7 @@ impl Generator {
         if !finer && px_m >= FINE_ALBEDO[0].0 {
             return out;
         }
-        let (lon, lat) = frame.to_lonlat(x, y);
+        let (lon, lat) = location();
         let (mut seen, mut native) = (0.0f32, BASE_IMAGE_M);
         // (the imagery that `sm` reads: a model drawn from every tile that is here has the tiles that came after it was made)
         if let Some(t) = TileId::containing(lon, lat) {
@@ -561,7 +585,7 @@ impl Generator {
             out.shade *= if cell_m >= 8.0 { want } else { want / (1.0 + g1 + g2) };
         }
         if finer {
-            (out.gx, out.gy) = self.fractal_slope(x, y, cell_m, px_m, self.relief_factor(x, y, slope));
+            (out.gx, out.gy) = self.fractal_slope(x, y, cell_m, px_m, self.relief_factor(x, y, slope, self.wildness(x, y)));
         }
         out
     }
@@ -572,7 +596,17 @@ impl Generator {
     }
 
     pub(crate) fn cell_in(&self, frame: &World, x: f64, y: f64, cell_m: f64, sm: &mut Sampler) -> Cell {
-        let (lon, lat) = frame.to_lonlat(x, y);
+        self.cell_at(frame.to_lonlat(x, y), x, y, cell_m, sm)
+    }
+
+    pub(crate) fn shaded_cell(&self, frame: &World, x: f64, y: f64, cell_m: f64, sm: &mut Sampler) -> (Cell, f32) {
+        let place = frame.to_lonlat(x, y);
+        let c = self.cell_at(place, x, y, cell_m, sm);
+        let shade = self.detail_at(|| place, (x, y), cell_m, cell_m, 0.0, sm).shade;
+        (c, shade)
+    }
+
+    fn cell_at(&self, (lon, lat): (f64, f64), x: f64, y: f64, cell_m: f64, sm: &mut Sampler) -> Cell {
         let reg = &self.region;
         // the fine windows serve the surroundings, the coarse ones the rest (the elevation model and the colour at their own
         // pixels there too, where their wide windows are); they are cross-faded where they meet (measured from the centre of
@@ -586,11 +620,9 @@ impl Generator {
         let w_far = sstep(fade_from, fade_to, d_reg) as f32;
         let fetch = |dem_l: &crate::region::Layer, rgb_l: Option<&crate::region::Layer>| {
             // base colour from the Viking mosaic
-            let (mr, mg, mb) = match rgb_l {
-                Some(l) => (l.sample(0, lon, lat), l.sample(1, lon, lat), l.sample(2, lon, lat)),
-                None => (118.0, 92.0, 62.0),
-            };
-            (dem_l.sample_cubic(0, lon, lat), dem_l.slope(0, lon, lat), mr, mg, mb)
+            let [mr, mg, mb] = rgb_l.map_or([118.0, 92.0, 62.0], |l| l.rgb(lon, lat));
+            let (dem, slope) = dem_l.height_slope(0, lon, lat);
+            (dem, slope, mr, mg, mb)
         };
         let (dem, slope, mr, mg, mb) = if w_far <= 0.0 {
             fetch(&reg.dem_near, reg.rgb_near.as_ref())
@@ -633,7 +665,7 @@ impl Generator {
 
         // relief
         let wild = self.wildness(x, y);
-        let rf = self.relief_factor(x, y, slope as f64);
+        let rf = self.relief_factor(x, y, slope as f64, wild);
         let age = 1.0 + 3.0 * sstep(500.0, 3000.0, dem as f64) + 1.5 * sstep(0.04, 0.15, slope as f64);
         let (dh_crater, boulder_boost) = self.craters(x, y, cell_m, 6.0 * age);
         let mut h = dem + self.fractal(x, y, cell_m, rf) + self.aeolian(x, y, cell_m, sandy) + dh_crater;
@@ -1186,6 +1218,20 @@ mod tests {
                 assert!((bx - x).hypot(by - y) < 0.01, "{:?}: ({},{}) -> ({},{}) -> ({},{})", (lon0, lat0), x, y, lon, lat, bx, by);
                 let (d, _) = dist_bearing(w.lon0, w.lat0, lon, lat);
                 assert!((d - x.hypot(y)).abs() < 0.5 + 1e-6 * d, "distance from the pole is exact: {} vs {}", d, x.hypot(y));
+            }
+        }
+    }
+
+    #[test]
+    fn the_projected_basis_matches_a_finite_difference_across_mars() {
+        for (lon0, lat0) in [(0.0, 0.0), (179.9, 60.0), (-179.9, -60.0), (20.0, 90.0), (50.0, -90.0)] {
+            let frame = World::new(lon0, lat0);
+            for (x, y) in [(0.0, 0.0), (0.1, 0.1), (48.0, 1.2), (-15700.0, 3.0), (1e6, 250_000.0), (-360_000.0, -1.2e6)] {
+                let (lon, lat) = frame.to_lonlat(x, y);
+                let (u, v, (s, c)) = frame.projected_basis(lon, lat);
+                assert_eq!((u,v), frame.to_xy(lon, lat));
+                let (a, b) = frame.convergence(u, v).sin_cos();
+                assert!((s - a).hypot(c - b) < 1e-6, "origin {lon0}, {lat0}, at {u}, {v}, {s}, {c} vs {a}, {b}");
             }
         }
     }

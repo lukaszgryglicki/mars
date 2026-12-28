@@ -869,6 +869,7 @@ fn worker(maps: Weak<SkyMaps>) {
     let Some(owner) = maps.upgrade() else { return };
     let (queue, wake) = (owner.queue.clone(), owner.wake.clone());
     drop(owner);
+    let mut waiting = None;
     loop {
         let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
         let Some(m) = maps.upgrade() else { return };
@@ -878,7 +879,15 @@ fn worker(maps: Weak<SkyMaps>) {
         let mut blocked = false;
         if let Some(w) = want {
             if w.fetch && m.wants_download(w.key) && !m.offline.load(Ordering::Relaxed) {
-                permit = m.transfers.try_start(crate::transfers::Item::Sky(w.key));
+                use crate::transfers::{Item, Priority};
+                let priority = if q.resume == Some((w.key, Resuming::Waiting)) {
+                    Priority::Focus
+                } else if q.ahead.iter().any(|v| v.key == w.key) && !q.wanted.values().flatten().any(|v| v.key == w.key) {
+                    Priority::Ahead
+                } else {
+                    Priority::View
+                };
+                permit = m.transfers.try_start(Item::Sky(w.key), priority, &mut waiting);
                 if permit.is_some() {
                     q.downloading.push(w.key);
                 } else {
@@ -887,6 +896,7 @@ fn worker(maps: Weak<SkyMaps>) {
                 }
             }
         }
+        if !blocked || want.is_some() { waiting = None; }
         let Some(mut w) = want else {
             drop(m);
             let _ = wake.wait_timeout(q, Duration::from_millis(if blocked { 50 } else { 300 }));

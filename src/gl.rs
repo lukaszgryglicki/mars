@@ -145,13 +145,9 @@ impl Gl {
         Ok(Gl { tex, ..gl })
     }
 
-    /// How many pixels of a `win_w` x `win_h` window a pixel of the `w` x `h` layout gets (`gfx::Canvas::set_scale`): those of
-    /// the letterboxed picture, never fewer than 1 (a smaller window shows the layout scaled down) and no more than a
-    /// picture of `max_side` on a side holds.
     pub fn view_scale(w: usize, h: usize, win_w: i32, win_h: i32, max_side: usize) -> f32 {
         let Some((_, _, vw, _)) = Self::letterbox(w, h, win_w, win_h) else { return 1.0 };
-        let cap = max_side as f32 / w.max(h) as f32;
-        (vw as f32 / w as f32).min(cap).max(1.0)
+        (vw as f32 / w as f32).min(max_side as f32 / w.max(h) as f32)
     }
 
     /// The largest side of a picture that `present` can show.
@@ -176,13 +172,8 @@ impl Gl {
             self.tex_side.set(side);
         }
         let tex = self.tex_side.get();
-        let aspect = w as f32 / h as f32;
-        let (mut vw, mut vh) = (win_w, (win_w as f32 / aspect) as i32);
-        if vh > win_h {
-            vh = win_h;
-            vw = (win_h as f32 * aspect) as i32;
-        }
-        let (vx, vy) = ((win_w - vw) / 2, (win_h - vh) / 2);
+        let Some((vx, top, vw, vh)) = Self::letterbox(w, h, win_w, win_h) else { return };
+        let vy = win_h - top - vh;
         (self.clear_color)(0.0, 0.0, 0.0, 1.0);
         (self.clear)(GL_COLOR_BUFFER_BIT);
         (self.viewport)(vx, vy, vw, vh);
@@ -229,12 +220,15 @@ impl Gl {
         if w == 0 || h == 0 || win_w <= 0 || win_h <= 0 {
             return None;
         }
-        let aspect = w as f32 / h as f32;
-        let (mut vw, mut vh) = (win_w, (win_w as f32 / aspect) as i32);
-        if vh > win_h {
-            vh = win_h;
-            vw = (win_h as f32 * aspect) as i32;
-        }
+        let limit = crate::prefs::MAX_SIZE;
+        let (aw, ah) = (win_w.min(limit.0 as i32), win_h.min(limit.1 as i32));
+        let (vw, vh) = if w * 3 == h * 4 && aw >= 4 && ah >= 3 {
+            let unit = (aw / 4).min(ah / 3);
+            (unit * 4, unit * 3)
+        } else {
+            let aspect = w as f32 / h as f32;
+            (aw.min((ah as f32 * aspect) as i32).max(1), ah.min((aw as f32 / aspect) as i32).max(1))
+        };
         Some(((win_w - vw) / 2, win_h - vh - (win_h - vh) / 2, vw, vh))
     }
 
@@ -277,20 +271,22 @@ mod tests {
         }
         assert_eq!(Gl::letterbox(800, 600, 1920, 1080), Some((240, 0, 1440, 1080)), "a wide screen gets bars left and right");
         assert_eq!(Gl::letterbox(800, 600, 800, 600), Some((0, 0, 800, 600)));
+        assert_eq!(Gl::letterbox(800, 600, 2880, 1800), Some((416, 132, 2048, 1536)));
+        assert_eq!(Gl::letterbox(2048, 1536, 2880, 1800), Gl::letterbox(800, 600, 2880, 1800));
+        assert_eq!(Gl::window_to_picture(800, 600, 2880, 1800, 416, 132), Some((0, 0)));
+        assert_eq!(Gl::window_to_picture(800, 600, 2880, 1800, 2463, 1667), Some((799, 599)));
+        assert_eq!(Gl::window_to_picture(800, 600, 2880, 1800, 2464, 1667), None);
         assert_eq!(Gl::letterbox(0, 600, 800, 600), None);
         assert_eq!(Gl::letterbox(800, 600, 0, 600), None);
     }
 
-    /// A window larger than the layout gets a canvas of its own pixels: 2.56 of them for a pixel of the layout in a
-    /// 2048x1536 window, 2 in a 1600x1200 one, 1.8 in full screen on 1920x1080; a smaller window keeps the layout's
-    /// pixels, and the canvas is never larger than the texture holds.
     #[test]
     fn the_canvas_has_the_pixels_of_the_window() {
         let s = |w: i32, h: i32, max: usize| Gl::view_scale(800, 600, w, h, max);
         assert_eq!((s(2048, 1536, 4096), s(1600, 1200, 4096), s(1024, 768, 4096), s(800, 600, 4096)), (2.56, 2.0, 1.28, 1.0));
         assert!((s(1920, 1080, 4096) - 1.8).abs() < 1e-6);
-        assert_eq!((s(400, 300, 4096), s(0, 0, 4096)), (1.0, 1.0));
-        assert_eq!((s(2048, 1536, 2048), s(2048, 1536, 1024), s(4000, 3000, 4096), s(8000, 6000, 4096)), (2.56, 1.28, 5.0, 4096.0 / 800.0));
+        assert_eq!((s(400, 300, 4096), s(0, 0, 4096)), (0.5, 1.0));
+        assert_eq!((s(2048, 1536, 2048), s(2048, 1536, 1024), s(4000, 3000, 4096), s(8000, 6000, 4096)), (2.56, 1.28, 2.56, 2.56));
     }
 
     #[test]

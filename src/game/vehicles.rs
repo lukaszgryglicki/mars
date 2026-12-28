@@ -376,13 +376,13 @@ impl Game {
         (self.sim.chaos.seed ^ (self.sim.chaos.seed >> 32)) as u32 ^ 0x0B17_C10D
     }
 
-    pub(super) fn prepare_orbit(&mut self, prefs: &Prefs, epoch: Option<u64>) -> Option<camera::Draw> {
+    pub(super) fn prepare_orbit(&mut self, prefs: &Prefs, epoch: Option<u64>, cancel: Arc<crate::detail::Cancel>) -> Option<camera::Draw> {
         if self.orbiter_unheard() { return None; }
         let tv = self.view_time();
         // the orbiter moves some 3 km a second: its place is that of the picture's own moment
         self.refresh_orbit(tv, 0.01);
         let (Some(weather), Some(thermal)) = (self.orbit.weather.clone(), self.orbit.thermal.clone()) else { return None };
-        let Some(os) = self.orbit.sky.as_ref().filter(|s| s.node == self.vehicle) else { return None };
+        let os = self.orbit.sky.as_ref().filter(|s| s.node == self.vehicle)?;
         let (w, h) = self.resolution(prefs);
         let (overview, mid) = (self.assets.overview(), self.assets.mid());
         let patch = self.orbit.patch.clone();
@@ -390,7 +390,7 @@ impl Game {
         let cam = OrbitCam { yaw: self.cam.az * DEG, pitch: self.cam.el * DEG, fov: self.cam.fov * DEG, roll: self.cam.roll * DEG };
         let set = Settings { w, h, mode: self.cam.mode, gain: 1.0, frame: self.frame.wrapping_add(1), speckle: crate::radio::noise(prefs.radio), max_range: 0.0, two_exposures: self.cam.two_exposures };
         let aim = orbview::aim(&os.fix, &os.enu, &cam, w, overview.as_deref());
-        let target = self.following();
+        let target = self.camera_target();
         let camera = crate::sky::Projector::new(cam.yaw, cam.pitch, cam.fov, w, h).rolled(cam.roll);
         let speed = if self.paused { 0.0 } else { os.fix.speed_kms * 1000.0 };
         let mut detail = self.views.camera(super::motion::View { now: self.real_t, time: prefs.detail_use_time_s, camera, sky: &model, target, aim, speed, rover: None });
@@ -414,11 +414,11 @@ impl Game {
                 ground: orbview::Ground { overview: overview.as_deref(), mid: mid.as_deref(), regions, terrain: Some(&terrain), gens },
                 weather: &weather, thermal: &thermal, seed,
             };
-            let img = orbview::render_detail(&scene, &cam, &set, detail);
+            let img = orbview::render_live(&scene, &cam, &set, detail, &cancel)?;
             let fine = if detail.ground.fetch {
                 orbview::ground_grid(&fix, &enu, &cam, w, h, CLOSE_GRID, overview.as_deref())
             } else { Vec::new() };
-            camera::Frame::new(img, shot, move |g| {
+            Some(camera::Frame::new(img, shot, move |g| {
                 g.orbit.aim = aim;
                 if detail.ground.fetch {
                     let filtered = |(lon, lat, fp): (f64, f64, f64)| (lon, lat, fp * detail.ground.scale);
@@ -428,7 +428,7 @@ impl Game {
                 } else {
                     g.request_view(&[], "");
                 }
-            })
+            }))
         }))
     }
 

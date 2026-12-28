@@ -666,6 +666,14 @@ fn the_ground_model_of_a_place_an_orbiter_looks_at_closely_has_the_frame_of_the_
         eprintln!("SKIP: LMO is over the rover's own ground at this moment");
         return;
     }
+    assert!(!g.views.detail.ground.fetch && !g.reading_patch());
+    g.take_target(Target::Ground { lon: fix.lon, lat: fix.lat, h_m: 0.0 });
+    for _ in 0..10 {
+        g.update(0.1);
+        assert!(g.render_camera(&prefs()));
+        if g.reading_patch() { break; }
+    }
+    assert!(g.views.detail.ground.fetch && g.views.detail.ground.scale == 1.0 && g.following().is_some());
     assert!(g.reading_patch(), "the windows of the place below are read");
     let t0 = std::time::Instant::now();
     while g.orbit_patch().is_none() {

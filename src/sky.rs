@@ -497,6 +497,7 @@ impl SkyModel {
 
     /// Clear-sky radiance (cd/m^2, linear RGB) towards a unit direction (east, north, up).
     pub fn radiance(&self, d: V3) -> Rgb {
+        if self.ambient_lux == 0.0 && self.aur_amp == 0.0 { return [0.0; 3]; }
         let e = (d.z.clamp(-1.0, 1.0).asin() as f32).max(0.0);
         let amb = self.ambient_lux / std::f32::consts::PI * shape(e) / self.shape_norm;
         let cs = d.dot(self.sun) as f32;
@@ -533,6 +534,7 @@ impl SkyModel {
     /// Fraction of the light of something beyond the atmosphere that dust lets through towards a direction whose
     /// vertical component is `z` (the sine of its elevation).
     pub fn extinction(&self, z: f64) -> f64 {
+        if self.tau == 0.0 { return 1.0; }
         (-(self.tau as f64) / z.max(0.05)).exp()
     }
 
@@ -574,11 +576,13 @@ impl SkyModel {
     }
 
     pub(crate) fn sky_views_where<'m>(&self, mw: Option<&'m MilkyWay>, stars: Option<&crate::stars::StarCatalog>, proj: &Projector,
-        bands: &[crate::skymaps::SkyBand], visible: impl Fn(usize, usize) -> bool) -> Vec<(crate::skymaps::SkyBand, crate::skymaps::View<'m>)> {
+        bands: &[crate::skymaps::SkyBand], visible: impl Fn(usize, usize) -> bool + Sync) -> Vec<(crate::skymaps::SkyBand, crate::skymaps::View<'m>)> {
         let Some(maps) = mw.and_then(|m| m.maps.as_deref()) else { return Vec::new() };
         maps.keep_frame_bands(bands, proj.detail.sky_epoch);
         if bands.is_empty() { return Vec::new(); }
-        let points = crate::skymaps::grid(proj.w, proj.h, 24, |x, y| {
+        use rayon::prelude::*;
+        let cells = crate::skymaps::grid(proj.w, proj.h, 24, |x, y| (x, y));
+        let points: Vec<_> = cells.par_iter().with_min_len(32).map(|&(x, y)| {
             let (i, j) = (x as usize, y as usize);
             if visible(i, j) { return Some((x, y)); }
             for b in j.saturating_sub(12)..(j + 13).min(proj.h) {
@@ -587,7 +591,7 @@ impl SkyModel {
                 }
             }
             None
-        });
+        }).collect();
         let (dirs, footprints): (Vec<V3>, Vec<f64>) = points.into_iter().flatten().map(|(x, y)| {
             (self.to_icrf.mulv(proj.dir(x, y)), proj.footprint(x, y).max(1e-12) * proj.detail.sky.scale)
         }).unzip();

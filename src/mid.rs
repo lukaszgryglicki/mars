@@ -540,7 +540,7 @@ impl Mid {
     fn grid(&self, level: usize, lon: f64, lat: f64) -> (f64, f64) {
         let lv = &self.levels[level];
         let d = 360.0 / lv.nx as f64;
-        let x = (lon + 180.0).rem_euclid(360.0) / d - 0.5;
+        let x = crate::util::wrap360(lon + 180.0) / d - 0.5;
         let y = (lat.clamp(-90.0, 90.0) + 90.0) / d - 0.5;
         (x, y.clamp(0.0, lv.ny as f64 - 1.0))
     }
@@ -552,8 +552,8 @@ impl Mid {
         let (gx, gy) = self.grid(level, lon, lat);
         let (x0, y0) = (gx.floor(), gy.floor());
         let (fx, fy) = ((gx - x0) as f32, (gy - y0) as f32);
-        let xa = (x0 as i64).rem_euclid(lv.nx as i64) as usize;
-        let xb = (xa + 1) % lv.nx;
+        let xa = if x0 < 0.0 { lv.nx - 1 } else { x0 as usize };
+        let xb = if xa + 1 == lv.nx { 0 } else { xa + 1 };
         let ya = (y0 as usize).min(lv.ny - 1);
         let yb = (ya + 1).min(lv.ny - 1);
         let mix = |a: [f32; N], b: [f32; N], c: [f32; N], d: [f32; N]| -> [f32; N] {

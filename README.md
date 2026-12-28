@@ -7,11 +7,8 @@ one light time ago. Real Mars data is used wherever it exists (elevation, colour
 the planets' real positions, the stars, the machines that landed there); where there is no data the game
 interpolates and invents plausible detail.
 
-Written in Rust. The 3D view is a software renderer; SDL2 only opens the window (an 800x600 layout, shown in a window from
-400x300 to 2048x1536 or in full screen; a window larger than 800x600 gets a canvas of its own pixels, the text drawn in an outline
-font, DejaVu Sans Mono through `fontdue`, and the camera picture at its own resolution up to 2048x1075, so nothing is enlarged)
-and the picture is shown through one fixed-function OpenGL textured quad (no shaders, OpenGL 1.x/2.1 compatibility; a plain
-software window is the fallback).
+Written in Rust with a software renderer, an SDL2 window and OpenGL presentation (or an SDL software surface).
+The 800x600 layout fits windows from 400x300 to 2048x1536. Controls and text are drawn at the displayed size.
 
 ## Install, check and repair all game data
 
@@ -22,7 +19,8 @@ make ensure-data
 ```
 
 This builds the game and checks the data in `./data` (or `MARS_DATA`). It downloads missing sources, repairs damaged
-files and checks **all installed CTX tiles**, including areas explored outside the preset list. It can take hours.
+files and checks **all installed CTX tiles**, including areas explored outside the preset list. It also picks up
+interrupted CTX archives in `_work`. It can take hours.
 [Data](#data) describes the checks, the backups and how to resume an interrupted run.
 
 ## What you get
@@ -62,9 +60,9 @@ files and checks **all installed CTX tiles**, including areas explored outside t
   beside it), frames it (a disc fills three quarters of the height of the picture, down to the narrowest view of one arc second; a
   machine by its size, a place by 400 m, a galaxy by its size in the catalogue, a star in 1.5 degrees with its surroundings), shows
   it in each kind of picture that has data of it (20 seconds each at the least: Venus in visible light, in the ultraviolet, by its
-  temperatures and by radar), then goes down to **the finest that its data hold** - one texel of the finest map of the body, or one
-  pixel of the 5 m imagery, to a pixel of the picture - on a spot of it, stays there, and widens again. Where the thing is, is worked
-  out in every frame, so a planet, a moon or an orbiter that crosses the sky stays in the middle of a view of one arc second. The
+  temperatures and by radar), then inspects a spot and widens again. Some stops hold **one map texel or one 5 m imagery pixel per
+  camera pixel**, using the current picture width and zoom limits. Others take in a little more of the surroundings. The camera
+  follows its target in every frame, even when a planet, moon or orbiter crosses a view just one arc second wide. The
   line in the picture says what is shown, why, and what comes next (`AUTO CAMERA: LOOKING AT JUPITER WITH IO AND EUROPA, 37° UP,
   SETS IN 2 H 10 MIN - NEXT: PHOBOS`), and the console says it once for each look. Between the looks the kind of picture changes
   by chance and rarely (never more often than every 15 seconds, the night camera more often after dark). Every movement is smooth:
@@ -491,21 +489,36 @@ make test-tools # the tests of the Python tools (the body-map converter's skip t
 | `--radio-level X` | radio level of new games, 0 (an ideal link, no picture effects) .. 2 (a rescue mode), default 1; the New game form starts with it, and a saved game keeps its own |
 | `--max-slope DEG` | the steepest slope the rover climbs on loose sand, 4 (a hard game) .. 60 (an extreme climber), default 14; chosen once for a game and saved with it |
 | `--camera-elevation M` | the height of the camera mast at the start, 0 .. 150 m, default 0 (the New game form starts with it); a mast command changes it in the game |
-| `--allow-params-edit` | the SETTINGS page may change the random level, the radio level and the max slope while playing, and shows the row that removes the air from the pictures; off by default, fixed for the run |
+| `--allow-params-edit` | the SETTINGS page may change the random level, the radio level and the max slope while playing, and shows the atmosphere and useful view time controls; off by default, fixed for the run |
 | `--seed N` | the same number repeats a random game |
 | `--lon L --lat L` | start place, e.g. `137.4417`, `137d26m30sE`, `-4.5895`, `4d35m22sS` or `random` |
 | `--date D` | start moment in UTC, `random` or `best` |
 | `--new` | skip the menu and start with these values |
-| `--fullscreen`, `--software` | full screen (F11 toggles it while playing); no OpenGL, copy the picture to the window |
+| `--fullscreen`, `--software` | F11 switches full screen on or off. Use `--software` to present without OpenGL |
 | `--size WxH` | window: 400x300, 512x384, 640x480, 800x600 (the default), 1024x768, 1600x1200 or 2048x1536 (the largest); remembered |
-| `--resolution R` | camera picture: `auto`, `low` 320x168, `medium` 480x252, `high` 640x336, 800x420, 1024x538, 1280x672, 1536x806, 1600x840 or 2048x1075 (the largest); remembered. `auto` grows up to the picture's pixels in the window (at least 640x336) while the frames are quick |
+| `--resolution R` | camera picture: `auto`, `low` 320x168, `medium` 480x252, `high` 640x336, 800x420, 1024x538, 1280x672, 1536x806, 1600x840 or 2048x1075 (the largest); remembered. `auto` adjusts to rendering time up to the available pixels |
+| `--memory-cap N` | shared working budget in GiB, minimum 1, default 32. Applies to any command. `MARS_MEMORY_CAP` sets the default for a process and its children |
 | `--no-sound` | silent: the sound system is never opened (no sound card needed) |
 | `--autosave N` | autosave every N minutes of play, written in the background while the game goes on: 0 (none, the default) or 10 and more; the AUTOSAVE field of the new game form starts with it and sets it for the rest of the run. The game is saved when the program ends either way |
 | `--frames N --screenshot F.png` | leave after N frames and save the last picture |
 | `--data DIR`, `--saves DIR` | data and save folders (`$MARS_DATA`, `$MARS_SAVES`; default `./data` and `./saves`); `--data` also goes with `prepare-sky`, `prepare-overview`, `ctx-fetch`, `ctx-import`, `convert-data` and `check-data` |
 
-Environment: `MARS_DATA` and `MARS_SAVES` (folders), `MARS_OFFLINE=1` (never download a CTX tile; the 232 m maps are used
-where a tile is missing), `MARS_SHOTS` (where F12 saves pictures), `MARS_TRACE=1` (timings of loading and tile decoding), `MARS_JXL_DISTANCE` (JPEG XL quality of newly converted tiles, default 1.5; lower is better and bigger).
+F11 and `--fullscreen` center the largest 4:3 view that fits, up to 2048x1536. The game presents at most 60 frames
+per second. The camera occupies part of that view, up to 2048x1075. A fixed camera setting stays selected across
+window changes. If its image would exceed the available pixels, the camera renders at the smaller size.
+A smaller camera image can be enlarged. The controls and simulation continue while a new exposure is in progress.
+
+With `--allow-params-edit`, F8 offers **Useful view time for detail** (0.1 to 60 seconds, default 3). A larger
+value filters more detail during fast motion and defers more short-lived downloads. This is a prediction, so
+stopping or locking onto a target with C can bring back fine detail immediately. The full view keeps its pixels.
+The finest data can take longer to load or draw than a screen refresh.
+
+The memory budget covers shared map and image caches, their active references, terrain, and estimated rendering,
+decoding and conversion buffers. The game evicts idle data first. Leave room for the operating system, ZFS,
+graphics drivers and external tools. The budget cannot enforce a hard limit on process memory.
+Use `MARS_OFFLINE=1` to play with the installed imagery, `MARS_SHOTS` to choose the F12 folder and `MARS_TRACE=1`
+for loading and tile timings. `MARS_JXL_DISTANCE` sets JPEG XL quality for new conversions (default 1.5, lower
+values use more space).
 
 Without a window, `marsrover screenshot --out F.png --page 3 --map-zoom 3 --lon 137.4417 --lat=-4.5895 --advance 70`
 renders one console page (`--screen menu|setup|help`, `--overlay pause|help|saves`, `--mode 1..11`, `--az --el --fov` with `--el 90`
@@ -1162,7 +1175,7 @@ once for a game; with `--allow-params-edit` the SETTINGS page (F8) can change th
 | sensors | Up/Down pick a reading, U change its unit (on the camera FOV: deg min sec / decimal degrees), S metric/imperial/SI, C coordinate style |
 | charts | Up/Down pick a channel, 1..7 window, + / - stretch or shrink it, Left/Right scroll (Shift faster, Ctrl slower), Home oldest, End live, **E types the length of the window (minutes, 0 for all the history) and how far back it ends (days before the newest sample, decimals for hours: 0.5 is 12 hours; 0 is the newest)**, U change the unit, L log scale on / off (readings that are never negative) |
 | objects | Up/Down, G drive next to it, M show on the map, C look at it |
-| settings | Up/Down pick a row, Left/Right, a click or Enter change it (Shift: big steps, Ctrl: tiny ones; E or the TYPE button types a number): unit system, coordinates, old-TV effect, random level, radio level and max slope (all three locked unless the game was started with `--allow-params-edit`), Atmosphere in the views (only with `--allow-params-edit`: off removes the air from the pictures), scan lines, camera resolution, volume, sound, window size, full screen, Save game and Load game (Enter opens the slot list), then every display unit |
+| settings | Up/Down pick a row, Left/Right, a click or Enter change it (Shift: big steps, Ctrl: tiny ones; E or the TYPE button types a number): unit system, coordinates, old-TV effect, random level, radio level and max slope (all three locked unless the game was started with `--allow-params-edit`), Atmosphere in the views and Useful view time for detail (both require `--allow-params-edit`), scan lines, camera resolution, volume, sound, window size, full screen, Save game and Load game (Enter opens the slot list), then every display unit |
 | new game | Tab / Up / Down pick a field (the last, AUTOSAVE, beside the random seed: minutes between two autosaves, 0 for none or 10 and more), F2 random place, F3 random date, F4 best date, F5 / F6 randomness, **F1 / F12 radio level**, F9 / F10 max slope (Shift: big steps, Ctrl: tiny ones), F7 / F8 or PageUp / PageDown the 89 places (the wheel scrolls the list, a click picks), **Shift+F7 / F8 or Shift+PageUp / PageDown the 42 dates** (landing days with their places, dust storms, the strongest solar particle events, closest approaches, solar conjunctions, seasons, polar nights and polar days with a link, and moments of the relay orbiters five minutes before they happen), Enter starts |
 
 ## Saving and loading
@@ -1464,27 +1477,23 @@ What a tile goes through, and what the game sees of it:
    A tile made before the quarter-size copy existed (or whose copy cannot be read) gives the same 20 m means from its own 5 m chunks
    until it has one, and a copy that another program (`ctx-fetch`) adds while the game runs is noticed and read from then on.
 
-Crossing a border again and again asks for the tile once (one job serves every crossing); a failed download is asked for again 10
-minutes later (the page says when); several tiles can be queued, the one under the rover jumps the queue, and the others
-are fetched one at a time in no fixed order. **The orbiters** use the 5 m tiles too, at their full resolution: a close look from
-orbit (pixels of 100 m or finer, down to the narrowest field of one arc second) draws every tile here at once, across the whole
-picture, and asks for every missing tile under its fine pixels, the one under the middle of the picture first (it jumps the
-queue) and the others after it. An orbiter moves fast, so it may queue many: the queue has no limit, and the tiles still waiting
-when the game ends are dropped. **The rover's camera** does the same for what it looks at: a zoom onto ground whose pixels are 100 m or finer
-asks for the missing tiles under them, the one under the cross first, however far away that ground is (a mountain 200 km off, seen
-from the top of the mast); the game takes such a tile in when it arrives, and the picture, which keeps the coarser imagery meanwhile,
-shows it then, without a restart and without driving closer. A close map (F3) does the same for the ground it shows. To watch one place while its tile comes, lock onto it with C: the camera follows it as the orbiter flies over (F stops and resumes that). A game that is paused takes nothing in, and the clocks stand still. Leaving a game, saving or
-loading it does not touch a download (the job belongs to the store, not to the game: loading a game that starts on a tile that
-is being fetched waits for the same job). **Quitting while a tile is being made**, or while tiles of the sky surveys are being downloaded (Q, the window's close button, or Save and quit), asks
-first: ENTER (the default) finishes the tile that is being downloaded, unpacked or converted and the sky tiles on their way, drops the tiles that wait for their turn
-without starting them (they are fetched again when needed) and quits once they are done (a progress bar shows the 5 m tile; S still stops it); S stops
-now and notes the 5 m tile in `saves/interrupted.txt` (a sky tile stopped half way is removed, curl killed, and downloaded again when a view needs it); ESC stays. Closing the window again while it asks or finishes is S. The next start
-finishes a noted tile first (its partial download is resumed, not begun again; a cyan panel on the main menu shows it), and no game
-begins until it is made: CONTINUE and LOAD are greyed out and a new game is refused with a word. A noted tile that cannot be made
-(offline, refused by the server) offers T (try again) and D (discard what was made of it, the partial download included). A tile is put
-in place only when it is whole, so nothing half made is ever used; a program that is killed leaves only scratch files, which the next start removes. With `MARS_OFFLINE=1` (or when
-the download is impossible) nothing is asked for: the game says once that the tile is not here, plays on with the 232 m colour map, and still finds a tile that
-another program puts into `data/ctx/`. The real tiles of the Murray Lab were registered one by one, so the images do not line up
+The rover, orbiters and F3 map can request missing CTX tiles for distant ground with pixels of 100 m or finer.
+This includes the view of a ridge from the 150 m mast. Press C to hold a target while the orbiter moves, F to
+stop or resume tracking. A new tile appears as soon as the game can use it. The coarser imagery remains visible
+while it loads. With `MARS_OFFLINE=1` the game can still pick up tiles installed by another program.
+
+During play, CTX and sky surveys share one active download or conversion. Repeated requests share the same job.
+The game gives priority to the rover and the center of the view and drops obsolete waiting requests. A change of
+view leaves the active item running. Quitting freezes the queue before showing these choices.
+
+| Key | What happens to the active item |
+|---|---|
+| 1, Enter or F | Finish this item and quit. No waiting item starts. |
+| 2 or S | Stop and record the item in `saves/interrupted.txt`. The next launch retries it, including a sky tile. |
+| 3 or D | Stop and discard this unfinished item. Completed data stays in place. |
+| Esc or B | Return to the game and reopen the queue. |
+
+Only complete tiles become available. The real tiles of the Murray Lab were registered one by one, so the images do not line up
 perfectly across a tile border (a few pixels, measured on six borders of this computer's data): that is the data, not the game.
 
 To fetch tiles ahead of time: `marsrover ctx-fetch presets` (the tiles of the first 14 places of the New game list, the classic ones),

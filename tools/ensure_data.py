@@ -40,14 +40,23 @@ class Damaged(ValueError):
     pass
 
 
-def decode(tile):
-    result = subprocess.run([jxlset.tool("djxl"), str(tile), "--disable_output", "--quiet", "--num_threads=1"],
-                            stderr=subprocess.PIPE, text=True)
+def decode(tile, expected):
+    result = subprocess.run([jxlset.tool("djxl"), str(tile), "--disable_output", "--num_threads=1"],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if result.returncode:
-        reason = f"djxl failed ({result.returncode}) on {tile}: {result.stderr.strip()}"
-        if result.returncode < 0 or "option" in result.stderr.lower() or "argument" in result.stderr.lower():
+        reason = f"djxl failed ({result.returncode}) on {tile}: {result.stdout.strip()}"
+        if result.returncode < 0 or "option" in result.stdout.lower() or "argument" in result.stdout.lower():
             raise RuntimeError(reason)
         raise Damaged(reason)
+    size = re.search(r"(?m)^\s*(\d+)\s*x\s*(\d+)(?:,|\s|$)", result.stdout)
+    if not size and shutil.which("jxlinfo"):
+        info = subprocess.check_output(["jxlinfo", str(tile)], text=True)
+        size = re.search(r"JPEG XL image, (\d+)x(\d+)", info)
+    if not size:
+        raise RuntimeError(f"cannot read dimensions of {tile} from djxl or jxlinfo")
+    actual = tuple(map(int, size.groups()))
+    if actual != expected:
+        raise Damaged(f"{tile}: decoded dimensions {actual} differ from {expected}")
 
 
 def verify_set(path, previous, jobs):
@@ -59,6 +68,11 @@ def verify_set(path, previous, jobs):
     source = index.get("source")
     if not isinstance(source, dict) or source.get("name") != path.name or not source.get("bytes"):
         raise Damaged(f"{folder} has the wrong source")
+    if (any(type(index.get(k)) is not int for k in ("width", "height", "bits", "channels", "sample_format", "offset"))
+            or index["channels"] not in (1, 2, 3, 4) or index["bits"] not in (8, 16, 32)
+            or index["sample_format"] not in (1, 2, 3) or index.get("kind") not in ("lossy", "lossless")
+            or any(not isinstance(t, list) or len(t) != 4 for t in index["tiles"])):
+        raise Damaged(f"{folder} has an invalid raster layout")
     sidecars = [folder / "index.json"]
     if path.suffix == ".fits":
         sidecars.append(folder / jxlset.FITS_HEADER)
@@ -86,8 +100,10 @@ def verify_set(path, previous, jobs):
         return record
     workers = min(jobs, len(tiles)) if index["width"] * index["height"] // len(tiles) < 16_000_000 else 1
     fetch.log(f"decoding {len(tiles)} tiles of {folder.name}")
+    xs, ys = (jxlset.bounds(index[k], n) for k in ("width", "height"))
+    sizes = ((xs[x + 1] - xs[x], ys[y + 1] - ys[y]) for y in range(n) for x in range(n))
     with concurrent.futures.ThreadPoolExecutor(workers) as pool:
-        for _ in pool.map(decode, tiles):
+        for _ in pool.map(decode, tiles, sizes):
             pass
     return record
 
@@ -101,6 +117,15 @@ def check_raw(path, record):
             json.loads(path.read_bytes())
         except ValueError as exc:
             raise Damaged(f"{path}: invalid JSON") from exc
+
+
+def tile_name(name):
+    match = re.fullmatch(r"E(-?\d{3})_N(-?\d{2})", name)
+    if not match:
+        return False
+    lon, lat = map(int, match.groups())
+    return (-180 <= lon <= 176 and -88 <= lat <= 84 and lon % 4 == 0 and lat % 4 == 0
+            and "-000" not in name and not name.endswith("N-00"))
 
 
 class Ensure:
@@ -133,7 +158,7 @@ class Ensure:
                     if not isinstance(value, list):
                         valid = False
                         continue
-                    tiles = [t for t in value if isinstance(t, str) and re.fullmatch(r"E-?\d{3}_N-?\d{2}", t)]
+                    tiles = [t for t in value if isinstance(t, str) and tile_name(t)]
                     self.verified[name] = tiles
                     valid &= len(tiles) == len(value)
                     continue
@@ -302,19 +327,27 @@ class Ensure:
         inventory = json.loads(Path(__file__).with_name("body_maps.json").read_bytes())
         if not fetch.make_body_maps():
             raise RuntimeError("body repair failed")
+        damaged = []
+        rebuild = []
         for name, levels in inventory.items():
             files = [maps / f"{name}{'' if level == 'file' else '_' + level}_{band}.png"
                      for level, bands in levels.items() for band in bands]
-            try:
-                for path in files:
+            before = len(damaged)
+            for path in files:
+                try:
                     self.check_set(path)
-            except Damaged as exc:
-                fetch.log(str(exc))
+                except Damaged as exc:
+                    fetch.log(str(exc))
+                    damaged.append(path)
+            if len(damaged) != before:
+                rebuild.extend(files)
+        if damaged:
+            for path in damaged:
                 self.backup_file(path.with_suffix(".jxlset"))
-                if not fetch.make_body_maps():
-                    raise RuntimeError(f"cannot rebuild {name}") from exc
-                for path in files:
-                    self.check_set(path, reset=True)
+            if not fetch.make_body_maps():
+                raise RuntimeError("cannot rebuild the damaged body maps")
+            for path in rebuild:
+                self.check_set(path, reset=True)
 
     def ensure(self):
         self.load_receipt()
@@ -334,14 +367,20 @@ class Ensure:
         self.bodies()
         self.save()
         installed = self.root / "ctx"
-        names = {p.name for p in installed.glob("E*_N*") if re.fullmatch(r"E-?\d{3}_N-?\d{2}", p.name)}
+        names = {p.name for p in installed.glob("E*_N*") if tile_name(p.name)}
+        for path in self.work.glob("MurrayLab_GlobalCTXMosaic_V01_E*_N*.zip*"):
+            match = re.fullmatch(r"MurrayLab_GlobalCTXMosaic_V01_(E.+)\.zip(?:\.part)?", path.name)
+            if match and tile_name(match[1]) and path.is_file() and not path.is_symlink() and path.stat().st_size:
+                names.add(match[1])
         for name in self.verified.get("ctx", []):
-            if not isinstance(name, str) or not re.fullmatch(r"E-?\d{3}_N-?\d{2}", name):
+            if not isinstance(name, str) or not tile_name(name):
                 raise Damaged(f"invalid CTX tile name in {self.receipt}")
             names.add(name)
         self.verified["ctx"] = sorted(names)
         self.save()
         self.run("ctx-fetch", "--repair", "all-places", *sorted(n for n in names if not (installed / n).exists()))
+        self.verified["ctx"] = sorted(names | {p.name for p in installed.glob("E*_N*") if tile_name(p.name)})
+        self.save()
         self.run("check-data", "--all")
         fetch.log("all data checks complete")
 

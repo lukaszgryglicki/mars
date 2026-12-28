@@ -1,5 +1,22 @@
 use crate::util::V3;
 
+#[derive(Default)]
+pub(crate) struct Cancel(std::sync::atomic::AtomicBool);
+
+impl Cancel {
+    pub fn stop(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn check(&self) -> Option<()> {
+        (!self.stopped()).then_some(())
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Level {
     pub scale: f64,
@@ -194,13 +211,27 @@ mod tests {
         assert!(first(2048, 20.0, 3.0).scale > first(640, 20.0, 3.0).scale);
         assert!(first(640, 20.0, 3.0).scale > first(640, 100.0, 3.0).scale);
         assert!(first(640, 20.0, 3.0).scale < first(640, 20.0, 6.0).scale);
-        let mut m = Motion::default();
-        for i in 0..30 {
-            let rate = if i % 2 == 0 { 1.01 } else { 0.99 };
-            let v = m.sample(0.0, field(0.0, 6.0, 640), rate, 3.0);
-            assert!(!v.fetch && v.scale > 1.0);
+        for time in [1.5, 3.0, 6.0] {
+            let mut m = Motion::default();
+            let dt = time / 60.0;
+            let threshold = 3.0 / time;
+            let mut x = 0.0;
+            let initial = m.sample(0.0, field(x, 6.0, 640), threshold * 1.01, time);
+            assert!(!initial.fetch && initial.scale > 1.0);
+            for i in 1..=30 {
+                let speed = threshold * if i % 2 == 0 { 1.01 } else { 0.99 };
+                x += dt * speed;
+                let v = m.sample(i as f64 * dt, field(x, 6.0, 640), 0.0, time);
+                assert_eq!(v.seconds > time, i % 2 == 1);
+                assert!(!v.fetch && v.scale == initial.scale);
+            }
+            x += dt * threshold * 0.8;
+            let slow = m.sample(31.0 * dt, field(x, 6.0, 640), 0.0, time);
+            assert!(slow.fetch && slow.seconds > time);
+            eprintln!("T={time} crossing {initial:?}, slowed {slow:?}");
         }
     }
+
     #[test]
     fn motion_samples_include_the_edges_and_target_and_blend_without_steps() {
         for (w, h) in [(640, 336), (801, 421), (2048, 1075)] {

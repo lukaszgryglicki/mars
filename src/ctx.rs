@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod queue;
+
 pub const CHUNK: usize = 2048;
 pub const OV_FACTOR: usize = 16;
 /// The extra copy of a tile at a quarter of its width and height (`m4_<row>_<col>.jxl`, some 20 m a pixel, cut into chunks
@@ -147,6 +149,7 @@ pub struct Progress {
     kept: AtomicBool,
     /// Set when the rover is on the tile: it goes first among the jobs that wait for their turn.
     urgent: AtomicBool,
+    view_priority: AtomicU8,
     /// Set while the job waits for its turn to download.
     queued: AtomicBool,
 }
@@ -163,6 +166,7 @@ impl Progress {
             claims: AtomicUsize::new(0),
             kept: AtomicBool::new(false),
             urgent: AtomicBool::new(false),
+            view_priority: AtomicU8::new(0),
             queued: AtomicBool::new(false),
         }
     }
@@ -186,7 +190,7 @@ impl Progress {
     }
     fn set_message(&self, m: &str) {
         if let Ok(mut g) = self.msg.lock() {
-            *g = m.to_string();
+            if g.as_str() != m { m.clone_into(&mut g); }
         }
     }
     /// Overall fraction 0..1 (download 60 %, extraction 5 %, conversion 35 %).
@@ -1405,6 +1409,7 @@ pub struct CtxStore {
     cache: Mutex<Cache>,
     meta: Mutex<HashMap<TileId, Option<TileMeta>>>,
     jobs: Mutex<HashMap<TileId, Arc<Progress>>>,
+    pending: Mutex<Option<Vec<queue::Pending>>>,
     /// Jobs that were cancelled and replaced by a new one for the same tile while their workers were still stopping.
     retired: Mutex<Vec<Arc<Progress>>>,
     /// Held while a chunk is being decoded, so threads that need the same chunk wait for it instead of decoding it again.
@@ -1434,23 +1439,6 @@ pub const RETRY_DECODE: Duration = Duration::from_secs(60);
 /// How long a closing program waits for its downloads and encoders to stop.
 pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 
-/// A job waiting for its turn to download (see `CtxStore::ensure_first`): the flag is down again when the turn has come
-/// or the job ends.
-struct Queued<'a>(&'a Progress);
-
-impl<'a> Queued<'a> {
-    fn new(p: &'a Progress) -> Queued<'a> {
-        p.queued.store(true, Ordering::Relaxed);
-        Queued(p)
-    }
-}
-
-impl Drop for Queued<'_> {
-    fn drop(&mut self) {
-        self.0.queued.store(false, Ordering::Relaxed);
-    }
-}
-
 /// Shuts the store down when it is dropped, so that a tool stops its downloads whichever way it ends, a failure included.
 pub struct ShutdownOnDrop(pub Arc<CtxStore>);
 
@@ -1469,6 +1457,20 @@ pub struct Claim {
 }
 
 impl Claim {
+    pub(crate) fn visible(&self, centre: Option<bool>) {
+        use crate::transfers::Priority;
+        let rank = match centre {
+            Some(true) => Priority::Focus,
+            Some(false) => Priority::View,
+            None => Priority::Ahead,
+        };
+        self.progress.view_priority.store(rank as u8, Ordering::Relaxed);
+    }
+
+    pub(crate) fn keep(&self) {
+        self.progress.kept.store(true, Ordering::Release);
+    }
+
     pub fn progress(&self) -> &Arc<Progress> {
         &self.progress
     }
@@ -1479,6 +1481,7 @@ impl Drop for Claim {
         // under the lock that joins requesters to jobs, so that one that joins at this moment is not cut off
         let _joining = self.store.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let p = &self.progress;
+        if self.view.is_some() { self.visible(None); }
         if self.view.is_some_and(|t| self.store.transfers.current() == Some(crate::transfers::Item::Ctx(t))) {
             p.kept.store(true, Ordering::Release);
         }
@@ -1498,6 +1501,7 @@ impl CtxStore {
             cache: Mutex::new(Cache::default()),
             meta: Mutex::new(HashMap::new()),
             jobs: Mutex::new(HashMap::new()),
+            pending: Mutex::default(),
             retired: Mutex::new(Vec::new()),
             decoding: Mutex::default(),
             failed: Mutex::new(HashMap::new()),
@@ -1681,7 +1685,7 @@ impl CtxStore {
             .map(|j| j.iter().filter(|(_, p)| !p.is_finished() && !p.cancel.load(Ordering::Relaxed)).map(|(t, p)| (*t, p.clone())).collect())
             .unwrap_or_default();
         v.sort_by(|a, b| {
-            let urgent = |p: &Progress| p.urgent.load(Ordering::Relaxed);
+            let urgent = |p: &Progress| p.priority();
             urgent(&b.1).cmp(&urgent(&a.1)).then(b.1.fraction().total_cmp(&a.1.fraction())).then_with(|| a.0.name().cmp(&b.0.name()))
         });
         v
@@ -1749,11 +1753,13 @@ impl CtxStore {
     /// such as a game that is being loaded: when the last of such requesters lets go of its claim (the loading was
     /// cancelled) the download stops and its locks are released, unless the tile is wanted otherwise too (`ensure`).
     pub fn claim(self: &Arc<Self>, t: TileId) -> Claim {
-        self.claim_from(t, &self.url_of(t))
+        let claim = self.claim_from(t, &self.url_of(t));
+        claim.progress.urgent.store(true, Ordering::Relaxed);
+        claim
     }
 
     pub(crate) fn claim_view(self: &Arc<Self>, t: TileId) -> Claim {
-        let mut claim = self.claim(t);
+        let mut claim = self.claim_from(t, &self.url_of(t));
         claim.view = Some(t);
         claim
     }
@@ -1775,10 +1781,6 @@ impl CtxStore {
     }
 
     /// A tile that is wanted first waits for its turn.
-    fn urgent_waiting(&self) -> bool {
-        self.jobs.lock().map(|j| j.values().any(|p| p.urgent.load(Ordering::Relaxed) && p.queued.load(Ordering::Relaxed) && !p.cancel.load(Ordering::Relaxed))).unwrap_or(false)
-    }
-
     fn claim_from(self: &Arc<Self>, t: TileId, url: &str) -> Claim {
         Claim { store: self.clone(), progress: self.job_from(t, url, true), view: None }
     }
@@ -1834,20 +1836,7 @@ impl CtxStore {
             p.cancel.store(true, Ordering::Relaxed);
         }
         jobs.insert(t, p.clone());
-        let (store, prog, url) = (self.clone(), p.clone(), url.to_string());
-        std::thread::spawn(move || {
-            // a bug in here must not leave the screen waiting for ever
-            let failure = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.fetch_tile_from(t, &url, &prog))) {
-                Ok(Ok(())) => None,
-                Ok(Err(e)) => Some(e.to_string()),
-                Err(_) => Some("internal error while preparing the tile".to_string()),
-            };
-            if let Some(msg) = failure {
-                prog.set_message(&msg);
-                prog.stage.store(Stage::Failed as u8, Ordering::Relaxed);
-            }
-            prog.ended.store(true, Ordering::Relaxed);
-        });
+        self.enqueue(t, url, p.clone());
         p
     }
 
@@ -1977,6 +1966,12 @@ impl CtxStore {
     }
 
     fn fetch_tile_from(&self, t: TileId, url: &str, progress: &Progress) -> io::Result<()> {
+        self.can_fetch()?;
+        let lock = self.lock_tile(t, progress)?;
+        self.fetch_locked(t, url, progress, lock)
+    }
+
+    fn can_fetch(&self) -> io::Result<()> {
         if self.offline.load(Ordering::Relaxed) {
             return Err(io::Error::other("offline mode: nothing is downloaded"));
         }
@@ -1986,41 +1981,10 @@ impl CtxStore {
                 "cjxl/djxl not found (install libjxl tools: libjxl-tools, jpeg-xl or libjxl)",
             ));
         }
-        // One tile at a time in this program, and a tile is locked only on its turn: a job that waits for its turn locks
-        // nothing, and a tile that another program works on does not hold up this program's other tiles. A job that is
-        // cancelled does not wait. The tile the rover is on takes the next turn, ahead of the tiles that wait for the
-        // running one to finish.
-        let queued = Queued::new(progress);
-        let (lock, _one_at_a_time) = loop {
-            let waiting = self.transfers.waiting_for_ctx();
-            let turn = loop {
-                progress.check()?;
-                if !progress.urgent.load(Ordering::Relaxed) && self.urgent_waiting() {
-                    progress.set_message("waiting: the tile under the rover goes first");
-                } else if let Some(permit) = self.transfers.try_start(crate::transfers::Item::Ctx(t)) {
-                    break permit;
-                } else {
-                    progress.set_message("waiting for another download to finish");
-                    if self.is_ready(t) {
-                        self.forget(t);
-                        progress.set_stage(Stage::Done, 1);
-                        return Ok(());
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            };
-            drop(waiting);
-            match self.try_lock_tile(t)? {
-                Some(lock) => break (lock, turn),
-                None => {
-                    drop(turn);
-                    progress.set_message("another program is preparing this tile");
-                    progress.check()?;
-                    std::thread::sleep(Duration::from_millis(500));
-                }
-            }
-        };
-        drop(queued);
+        Ok(())
+    }
+
+    fn fetch_locked(&self, t: TileId, url: &str, progress: &Progress, lock: TileLock) -> io::Result<()> {
         progress.check()?;
         if self.is_ready(t) {
             // another program made it while this one waited

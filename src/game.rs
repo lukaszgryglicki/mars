@@ -29,12 +29,7 @@ use std::sync::{Arc, Mutex};
 pub const EYE_M: f64 = 2.0;
 /// How far a camera-direction waypoint goes (cycled with a key).
 pub const AHEAD_M: [f64; 6] = [30.0, 100.0, 300.0, 1000.0, 3000.0, 10_000.0];
-/// Picture sizes (width, height) the camera is rendered at, all of the shape of the 800x420 picture of the screen (the
-/// height rounded to a pixel). The screen draws them at the pixels of the window (`gfx::Canvas::scale`): the 1024x538 one
-/// fills a 1024x768 window pixel for pixel, the 1600x840 one a 1600x1200 window and the 2048x1075 one a 2048x1536 window.
 pub const RESOLUTIONS: [(usize, usize); 9] = [(320, 168), (480, 252), (640, 336), (800, 420), (1024, 538), (1280, 672), (1536, 806), (1600, 840), (2048, 1075)];
-/// The size that the automatic choice may always grow to (640x336), whatever the window.
-const AUTO_TOP_MIN: usize = 2;
 pub const CHART_WINDOWS_S: [f64; 7] = [300.0, 900.0, 3600.0, 3.0 * 3600.0, 6.0 * 3600.0, 24.0 * 3600.0, 0.0];
 /// The shortest and the longest window that a chart can be zoomed or typed to, seconds: three samples of the ten-second
 /// period, and some two months.
@@ -370,6 +365,7 @@ pub struct Game {
     /// The camera that looks around by itself (key A).
     pub auto: AutoCam,
     auto_sur: Option<(f64, Surroundings)>,
+    auto_width: usize,
     /// What the auto camera has found to show from the vehicle on show (`programme`).
     prog: programme::Programme,
     /// What the cameras follow (keys C, F and K: see `target`) and whether they follow it now.
@@ -476,6 +472,7 @@ impl Game {
             cam: CameraView::new(heading),
             auto: AutoCam::new(seed),
             auto_sur: None,
+            auto_width: crate::gfx::W,
             prog: programme::Programme::default(),
             target: None,
             follow: false,
@@ -896,7 +893,11 @@ impl Game {
     fn release_obsolete(&mut self) {
         self.view_jobs.retain(|t, claim| {
             if claim.progress().is_finished() { return false; }
-            if self.view_wanted.contains(t) || self.prog.ahead.contains(t) { return true; }
+            if self.view_wanted.contains(t) { return true; }
+            if self.prog.ahead.contains(t) {
+                claim.visible(None);
+                return true;
+            }
             self.prefetch.remove(t);
             false
         });
@@ -954,17 +955,22 @@ impl Game {
         if retry {
             self.prefetch.insert(t, self.real_t);
             if for_view {
-                self.view_jobs.insert(t, ctx.claim_view(t));
-                if first { ctx.prioritize(t); }
+                let claim = ctx.claim_view(t);
+                claim.visible(self.view_wanted.contains(&t).then_some(first));
+                self.view_jobs.insert(t, claim);
             } else if first {
                 ctx.ensure_first(t);
             } else {
                 ctx.ensure(t);
             }
             return Some(format!("downloading 5 m imagery {} in the background{}", t.name(), why));
-        } else if first {
-            // asked for earlier, and wanted first now
-            ctx.prioritize(t);
+        } else if for_view {
+            if self.view_wanted.contains(&t) && ctx.job(t).is_some_and(|p| !p.is_finished()) {
+                self.view_jobs.entry(t).or_insert_with(|| ctx.claim_view(t)).visible(Some(first));
+            }
+        } else {
+            if let Some(claim) = self.view_jobs.get(&t) { claim.keep(); }
+            if first { ctx.prioritize(t); }
         }
         None
     }
@@ -1111,17 +1117,16 @@ impl Game {
 
     /// The picture size to render at under the quality preference.
     pub fn resolution(&self, prefs: &Prefs) -> (usize, usize) {
-        match prefs.quality {
+        let (w, h) = match prefs.quality {
             0 => RESOLUTIONS[self.auto_res.min(Self::auto_top(prefs))],
             q => RESOLUTIONS[(q as usize - 1).min(RESOLUTIONS.len() - 1)],
-        }
+        };
+        prefs.camera_pixels.map_or((w, h), |(cols, rows)| (w.min(cols), h.min(rows)))
     }
 
-    /// The largest picture that the automatic choice grows to: the first that has as many columns as the picture has pixels
-    /// in the window (`Prefs::view_scale`), 640x336 at least; a larger one would only be scaled down.
     pub fn auto_top(prefs: &Prefs) -> usize {
-        let cols = crate::gfx::W as f32 * prefs.view_scale.max(1.0);
-        RESOLUTIONS.iter().position(|r| r.0 as f32 >= cols - 0.5).unwrap_or(RESOLUTIONS.len() - 1).max(AUTO_TOP_MIN)
+        let cols = prefs.camera_pixels.map_or_else(|| (crate::gfx::W as f32 * prefs.view_scale).round() as usize, |p| p.0);
+        RESOLUTIONS.iter().position(|r| r.0 >= cols).unwrap_or(RESOLUTIONS.len() - 1)
     }
 
     /// How high the cameras of the rover are above the ground in the pictures the operator sees now (m): on the mast.
@@ -1146,7 +1151,7 @@ impl Game {
         self.picture.is_none() || age >= 0.12 || (self.dirty && age >= 0.04)
     }
 
-    fn prepare_rover(&mut self, prefs: &Prefs, epoch: Option<u64>) -> Option<camera::Draw> {
+    fn prepare_rover(&mut self, prefs: &Prefs, epoch: Option<u64>, cancel: Arc<crate::detail::Cancel>) -> Option<camera::Draw> {
         let pose = self.sim.view_pose();
         let tv = self.sim.view_time();
         let (x, y) = self.terrain.gen.world.to_xy(pose.lon, pose.lat);
@@ -1171,7 +1176,7 @@ impl Game {
         let set = Settings { w, h, mode: self.cam.mode, gain: auto_gain(&model, self.cam.mode), frame: self.frame, speckle: crate::radio::noise(prefs.radio), max_range: CAMERA_RANGE_M, two_exposures: self.cam.two_exposures };
         let camera = crate::sky::Projector::new(cam.yaw, cam.pitch, cam.fov, w, h);
         let rover = Some((V3::new(x, y, cam.z), self.rover_range(&camera)));
-        let target = self.following();
+        let target = self.camera_target();
         let mut detail = self.views.camera(motion::View { now: self.real_t, time: prefs.detail_use_time_s, camera, sky: &model, target, aim: None, speed: pose.speed.abs() as f64, rover });
         detail.sky_epoch = epoch;
         let terrain = self.terrain.snapshot();
@@ -1188,9 +1193,9 @@ impl Game {
                 })
                 .collect();
             let scene = Scene { terrain: &terrain, sky: &model, stars: sky.map(|s| &s.catalog), milky: sky.and_then(|s| s.milkyway.as_ref()), objects: &insts, env: &env, thermal: &thermal, cloud_shift, crafts, bodies: Some(&assets.bodies) };
-            let img = render_detail(&scene, &cam, &set, detail);
+            let img = render_live(&scene, &cam, &set, detail, &cancel)?;
             let tiles = Self::rover_tiles(&img, &shot, world, detail.ground);
-            camera::Frame::new(img, shot, move |g| g.want_rover_tiles(tiles))
+            Some(camera::Frame::new(img, shot, move |g| g.want_rover_tiles(tiles)))
         }))
     }
 
@@ -1199,6 +1204,7 @@ impl Game {
         if prefs.quality != 0 {
             return;
         }
+        self.auto_res = self.auto_res.min(Self::auto_top(prefs));
         if self.render_ms > 120.0 {
             self.slow_frames += 1;
             self.fast_frames = 0;
@@ -1466,7 +1472,7 @@ mod tests {
     #[test]
     fn the_automatic_resolution_grows_up_to_the_pixels_of_the_picture_in_the_window() {
         let top = |s: f32| RESOLUTIONS[Game::auto_top(&Prefs { view_scale: s, ..Prefs::default() })];
-        assert_eq!([top(1.0), top(1.28), top(2.0), top(2.56), top(5.12), top(0.5)], [(800, 420), (1024, 538), (1600, 840), (2048, 1075), (2048, 1075), (800, 420)]);
+        assert_eq!([top(1.0), top(1.28), top(2.0), top(2.56), top(5.12), top(0.5)], [(800, 420), (1024, 538), (1600, 840), (2048, 1075), (2048, 1075), (480, 252)]);
     }
 
     #[test]
@@ -1578,6 +1584,33 @@ mod tests {
         let spec = crate::sim::StartSpec { lon, lat, unix, heading_deg: 0.0, max_slope_deg: crate::rover::SLOPE_DEFAULT_DEG, mast_m: 0.0 };
         let loaded = session::load_blocking(assets.clone(), session::Request::New { spec, chaos: Chaos::deterministic() }).unwrap_or_else(|e| panic!("the game at Gale does not load: {}", e));
         Some(Game::new(assets, loaded))
+    }
+
+    #[test]
+    fn camera_modes_use_the_visible_pixels_and_keep_their_setting_across_fullscreen() {
+        use crate::gl::Gl;
+        use crate::gfx::{W, H};
+
+        let Some(mut g) = gale_game(crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0)) else { return };
+        let mut app = crate::app::App::with_assets(g.assets.clone(), std::env::temp_dir().join(format!("marsrover_view_test_{}", std::process::id())));
+        for quality in [0, 1, 4, RESOLUTIONS.len() as u8] {
+            app.prefs.quality = quality;
+            g.auto_res = RESOLUTIONS.len() - 1;
+            let ceiling = RESOLUTIONS[if quality == 0 { g.auto_res } else { quality as usize - 1 }];
+            for (w, h) in [(400, 300), (512, 384), (640, 480), (800, 600), (1024, 768), (1600, 1200), (2048, 1536), (2880, 1800), (1920, 1080), (1367, 841), (400, 300)] {
+                app.prefs.fullscreen = w == 2880 || w == 1920;
+                app.set_view_scale(Gl::view_scale(W, H, w, h, 4096));
+                let (_, _, vw, vh) = Gl::letterbox(W, H, w, h).unwrap();
+                let c = &app.canvas;
+                assert_eq!((c.pw, c.ph), (vw as usize, vh as usize));
+                assert!(c.pw <= 2048 && c.ph <= 1536);
+                let actual = g.resolution(&app.prefs);
+                g.track_direction(&app.prefs);
+                assert_eq!(g.auto_width, actual.0);
+                assert_eq!(actual, (ceiling.0.min(c.pw), ceiling.1.min((c.sy(462) - c.sy(42)) as usize)));
+                assert_eq!(app.prefs.quality, quality);
+            }
+        }
     }
 
     #[test]
@@ -2044,7 +2077,7 @@ mod tests {
     #[test]
     fn the_programme_of_the_rover_lists_the_whole_sky_and_the_land_in_sight_each_thing_at_its_frame_and_its_finest() {
         use super::programme::{in_sight, Anchor};
-        use crate::autocam::{fit_fov, texel_fov};
+        use crate::autocam::{fit_fov, texel_fov_at};
         use crate::bodies::{Band, Body};
         // Jupiter and Saturn are 37 and 44 degrees up in the west, the Sun is 34 degrees below the horizon
         let Some(mut g) = gale_game(crate::clock::unix_from_ymdhms(2020, 10, 15, 13, 0, 0.0)) else { return };
@@ -2084,7 +2117,7 @@ mod tests {
             let widths = super::programme::map_widths(&g.assets.data);
             let w = *widths.get(&(Body::Jupiter, Band::Vis)).expect("the size of the map of Jupiter") as f64;
             assert!(jupiter.modes.contains(&CamMode::Visible) && jupiter.deep > 0.0 && jupiter.deep < jupiter.fov, "{:?}", jupiter);
-            assert!((jupiter.deep / texel_fov(TAU * r / w)).ln().abs() < 0.7, "a texel of a map {} round to a pixel: {} against {}", w, jupiter.deep, texel_fov(TAU * r / w));
+            assert!((jupiter.deep / texel_fov_at(TAU * r / w, g.picture.as_ref().unwrap().w)).ln().abs() < 0.7, "a texel of a map {} round to a pixel: {} against {}", w, jupiter.deep, texel_fov_at(TAU * r / w, g.picture.as_ref().unwrap().w));
             assert!(jupiter.note.starts_with(" with ") || jupiter.wide == 40.0, "its moons beside it are in its wide view: {:?}", jupiter);
         } else {
             eprintln!("SKIP: the maps of the bodies are not on this computer (the finest of Jupiter is not checked)");

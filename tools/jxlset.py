@@ -60,6 +60,10 @@ def whole(path):
             idx = json.load(f)
         if idx["format"] != FORMAT or idx["complete"] is not True:
             return None
+        src = idx["source"]
+        if (not isinstance(src, dict) or not isinstance(src.get("name"), str)
+                or type(src.get("bytes")) is not int or src["bytes"] <= 0):
+            return None
         depth, tiles = idx["depth"], idx["tiles"]
         if type(depth) is not int or not 0 <= depth <= 31:
             return None
@@ -71,7 +75,7 @@ def whole(path):
                 if os.path.getsize(os.path.join(d, tile_name(depth, i, j))) != tiles[j * n + i][0]:
                     return None
         if d != path and os.path.isfile(path):
-            st, src = os.stat(path), idx["source"]
+            st = os.stat(path)
             if src.get("name") != os.path.basename(path) or st.st_size != src["bytes"]:
                 return None
             if "mtime_ns" in src:

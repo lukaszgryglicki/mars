@@ -133,7 +133,7 @@ pub fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
 }
 /// Wrap to [0, 360).
 pub fn wrap360(d: f64) -> f64 {
-    let r = d % 360.0;
+    let r = if d > -360.0 && d < 360.0 { d } else { d % 360.0 };
     let r = if r < 0.0 { r + 360.0 } else { r };
     // a tiny negative input rounds to exactly 360 above
     if r >= 360.0 {
@@ -230,6 +230,25 @@ pub fn hash2f(ix: i64, iy: i64, seed: u32) -> f32 {
     (hash2(ix, iy, seed) >> 8) as f32 / 16_777_216.0
 }
 
+pub(crate) fn noise_corners(x: i64, y: i64, seed: u32) -> [f32; 4] {
+    use std::cell::Cell;
+    type Entry = Cell<Option<(i64, i64, u32, [f32; 4])>>;
+    thread_local! {
+        static CORNERS: [Entry; 256] = const { [const { Cell::new(None) }; 256] };
+    }
+    CORNERS.with(|slots| {
+        let slot = &slots[(seed ^ (seed >> 16)) as u8 as usize];
+        if let Some((ix, iy, key, values)) = slot.get() {
+            if (ix, iy, key) == (x, y, seed) {
+                return values;
+            }
+        }
+        let values = [hash2f(x, y, seed), hash2f(x + 1, y, seed), hash2f(x, y + 1, seed), hash2f(x + 1, y + 1, seed)];
+        slot.set(Some((x, y, seed, values)));
+        values
+    })
+}
+
 /// Smooth value noise in [0,1].
 pub fn vnoise(x: f64, y: f64, seed: u32) -> f32 {
     let xi = x.floor();
@@ -239,10 +258,7 @@ pub fn vnoise(x: f64, y: f64, seed: u32) -> f32 {
     let (ix, iy) = (xi as i64, yi as i64);
     let ux = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0);
     let uy = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0);
-    let a = hash2f(ix, iy, seed);
-    let b = hash2f(ix + 1, iy, seed);
-    let c = hash2f(ix, iy + 1, seed);
-    let d = hash2f(ix + 1, iy + 1, seed);
+    let [a, b, c, d] = noise_corners(ix, iy, seed);
     lerp(lerp(a, b, ux), lerp(c, d, ux), uy)
 }
 
@@ -459,6 +475,16 @@ mod tests {
         assert_eq!(wrap360(-1e-15), 0.0);
         assert_eq!(wrap360(360.0), 0.0);
         assert!((wrap360(-90.0) - 270.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn neighbouring_noise_cells_and_colliding_seeds_always_get_their_own_corners() {
+        for seed in [7, 7, 0x10007 ^ 1, 7, u32::MAX, 7] {
+            for (x, y) in [(-2, 0), (-1, 0), (-1, 0), (-1, -1), (0, 0), (1 << 32, -1 << 32), (0, 0)] {
+                let plain = [hash2f(x, y, seed), hash2f(x + 1, y, seed), hash2f(x, y + 1, seed), hash2f(x + 1, y + 1, seed)];
+                assert_eq!(noise_corners(x, y, seed), plain);
+            }
+        }
     }
 
     #[test]

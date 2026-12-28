@@ -451,7 +451,7 @@ impl<'a> Sources<'a> {
                     _ => gen.region.rgb_far.as_ref(),
                 };
                 match l {
-                    Some(l) => from_viking(l.sample(0, lon, lat), l.sample(1, lon, lat), l.sample(2, lon, lat)),
+                    Some(l) => { let [r, g, b] = l.rgb(lon, lat); from_viking(r, g, b) },
                     None => [150, 110, 80],
                 }
             }
@@ -519,8 +519,8 @@ fn model_sampler(gen: &Generator) -> Sampler<'_> {
 /// what a pixel shows below the finest imagery of the place (`Generator::detail`), as the cameras draw it.
 fn model_colour(gen: &Generator, frame: &World, lon: f64, lat: f64, cell: f64, sm: &mut Sampler) -> [u8; 3] {
     let (x, y) = frame.to_xy(lon, lat);
-    let shade = gen.detail_in(frame, (x, y), cell, cell, 0.0, sm).shade;
-    albedo_to_srgb(gen.cell_in(frame, x, y, cell, sm).rgb.map(|v| dec_albedo(v) * shade))
+    let (c, shade) = gen.shaded_cell(frame, x, y, cell, sm);
+    albedo_to_srgb(c.rgb.map(|v| dec_albedo(v) * shade))
 }
 
 /// The brightness of an infrared mosaic (0 to 255) at a place in the fine (or the coarse) windows of a ground model; `None`

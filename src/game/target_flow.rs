@@ -394,7 +394,7 @@ fn the_programme_of_an_orbiter_lists_the_sky_and_the_places_under_it_down_to_the
         return;
     }
     let prefs = Prefs { quality: 1, ..Prefs::default() };
-    let (w, ctx) = (crate::gfx::W as f64, g.assets.geo.ctx.clone());
+    let ctx = g.assets.geo.ctx.clone();
     assert!(ctx.is_offline(), "the game of the tests downloads nothing");
     for node in crate::orbiter::ORBITERS {
         g.look_through(node);
@@ -420,31 +420,38 @@ fn the_programme_of_an_orbiter_lists_the_sky_and_the_places_under_it_down_to_the
         for c in sur.interests.iter().filter(|i| [crate::sky::ROVER_NAME, crate::sky::RELAY_NAME, crate::sky::RELAY2_NAME].contains(&i.name.as_str())) {
             assert!(c.fov < 0.01 && c.left_s >= 0.0, "{:?}", c);
         }
-        // the places: each sees the orbiter 10 degrees up at the least, is framed with the pixels of the global maps and goes
-        // down to 5 m pixels where its tile is here - and only there
-        let mut places = 0;
-        for (i, at) in sur.interests.iter().zip(&anchors) {
-            let Anchor::Ground { lon, lat, h_m } = *at else { continue };
-            let q = enu(lon, lat).u * ((surface_radius(lat) + h_m) / 1000.0);
-            let range = (q - fix.pos).norm() * 1000.0;
-            assert!((fix.pos - q).unit().dot(q.unit()) > 0.17, "{} does not see {:?} well", i.name, node);
-            if !crate::setup::PRESETS.iter().any(|p| p.name == i.name) && !g.sim.catalog.items.iter().any(|o| o.name == i.name) {
-                continue;
+        for quality in [1, 4, 9] {
+            let prefs = Prefs { quality, ..Prefs::default() };
+            g.track_direction(&prefs);
+            let w = g.resolution(&prefs).0;
+            let (sur, anchors) = g.orbit_show().unwrap();
+            assert!(sur.ground_fov.0 <= sur.ground_fov.1 && sur.ground_fov.1 <= 70.0);
+            // the places: each sees the orbiter 10 degrees up at the least, is framed with the pixels of the global maps and goes
+            // down to 5 m pixels where its tile is here - and only there
+            let mut places = 0;
+            for (i, at) in sur.interests.iter().zip(&anchors) {
+                let Anchor::Ground { lon, lat, h_m } = *at else { continue };
+                let q = enu(lon, lat).u * ((surface_radius(lat) + h_m) / 1000.0);
+                let range = (q - fix.pos).norm() * 1000.0;
+                assert!((fix.pos - q).unit().dot(q.unit()) > 0.17, "{} does not see {:?} well", i.name, node);
+                if !crate::setup::PRESETS.iter().any(|p| p.name == i.name) && !g.sim.catalog.items.iter().any(|o| o.name == i.name) {
+                    continue;
+                }
+                places += 1;
+                let ready = TileId::containing(lon, lat).is_some_and(|t| ctx.is_ready(t));
+                let pixel = |fov: f64| 2.0 * (fov * DEG * 0.5).tan() * range / w as f64;
+                assert!((pixel(i.fov) / 130.0 - 1.0).abs() < 0.01 || i.fov == 60.0, "{}: its frame has pixels of {:.0} m", i.name, pixel(i.fov));
+                assert!(!i.coming, "{}: nothing is on its way offline", i.name);
+                if ready {
+                    assert!((pixel(i.deep) / crate::ctx::PIXEL_M - 1.0).abs() < 0.01 || i.deep == CameraView::FOV_MIN, "{}: its finest has pixels of {:.2} m", i.name, pixel(i.deep));
+                } else {
+                    assert_eq!(i.deep, 0.0, "{}: no 5 m imagery of it is here", i.name);
+                }
             }
-            places += 1;
-            let ready = TileId::containing(lon, lat).is_some_and(|t| ctx.is_ready(t));
-            let pixel = |fov: f64| fov * DEG * range / w;
-            assert!((pixel(i.fov) / 130.0 - 1.0).abs() < 0.01 || i.fov == 60.0, "{}: its frame has pixels of {:.0} m", i.name, pixel(i.fov));
-            assert!(!i.coming, "{}: nothing is on its way offline", i.name);
-            if ready {
-                assert!((pixel(i.deep) / crate::ctx::PIXEL_M - 1.0).abs() < 0.01 || i.deep == CameraView::FOV_MIN, "{}: its finest has pixels of {:.2} m", i.name, pixel(i.deep));
-            } else {
-                assert_eq!(i.deep, 0.0, "{}: no 5 m imagery of it is here", i.name);
+            eprintln!("{:?}: {} places and machines under it", node, places);
+            if node == Node::Mpo {
+                assert!(places >= 3, "the high orbiter sees a good part of the planet: {:?}", ground);
             }
-        }
-        eprintln!("{:?}: {} places and machines under it", node, places);
-        if node == Node::Mpo {
-            assert!(places >= 3, "the high orbiter sees a good part of the planet: {:?}", ground);
         }
     }
 }

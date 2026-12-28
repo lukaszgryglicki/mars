@@ -367,6 +367,14 @@ impl AutoCam {
         self.stage
     }
 
+    pub(crate) fn inspecting(&self) -> Option<&Interest> {
+        self.looking_at().filter(|l| self.stage == Stage::Deep && self.stay.is_some() && self.native(l))
+    }
+
+    fn native(&self, l: &Interest) -> bool {
+        self.deep_zoom == 1.0 || l.deep == CameraView::FOV_MIN
+    }
+
     /// What the next look is planned to be (it changes when something cannot wait).
     pub fn next_up(&self) -> Option<&str> {
         self.next.as_deref()
@@ -604,7 +612,7 @@ impl AutoCam {
                         }
                     }
                 }
-                let (sway_az, sway_el) = sway(frame);
+                let (sway_az, sway_el) = if self.stage == Stage::Deep && self.native(&l) { (0.0, 0.0) } else { sway(frame) };
                 // far to go: first a wide enough view to turn in, then the views of the thing (the view closes in only as
                 // the camera nears its aim), and at the end a wider one again (the view that the next scene starts from),
                 // still on the thing
@@ -669,7 +677,7 @@ impl AutoCam {
                 let p = Projector::new(l.az * DEG, l.el * DEG, 1.0, 2, 2);
                 self.spot = (p.right * a.sin() + p.up * a.cos()) * (0.6 * l.radius.max(0.0) * r * DEG).tan();
             }
-            self.deep_zoom = self.rng.range(1.0, 1.4);
+            self.deep_zoom = self.rng.range(0.6, 1.4).max(1.0);
         }
     }
 
@@ -973,7 +981,11 @@ pub fn fit_fov(radius: f64) -> f64 {
 /// The field of view (degrees) in which a pixel of the picture is as large as a texel of `texel` degrees of the data of
 /// what it shows: a narrower view only magnifies them.
 pub fn texel_fov(texel: f64) -> f64 {
-    (texel * PICTURE_W).clamp(CameraView::FOV_MIN, CameraView::FOV_MAX)
+    texel_fov_at(texel, W)
+}
+
+pub(crate) fn texel_fov_at(texel: f64, width: usize) -> f64 {
+    (2.0 * (texel * DEG * width as f64 * 0.5).atan() / DEG).clamp(CameraView::FOV_MIN, CameraView::FOV_MAX)
 }
 
 /// The skyline's elevation (degrees) averaged over the middle of a view that looks to `az` with the field of view `fov`.
@@ -1540,6 +1552,40 @@ mod tests {
             } else {
                 assert!(at_frame >= 9.9 && closest > 0.9 * fit, "the frame was on for {:.1} s and the closest view was {} of a frame of {}", at_frame, closest, fit);
             }
+        }
+    }
+
+    #[test]
+    fn deep_stops_can_hold_one_map_texel_per_camera_pixel_at_every_size() {
+        let texel = 0.35 / 4096.0;
+        for w in [320, 400, 640, 800, 1024, 1440, 2048] {
+            let h = w * 420 / 800;
+            let deep = texel_fov_at(texel, w);
+            let target = Interest { deep, ..thing("Sun", 120.0, 40.0, fit_fov(0.175)) };
+            let mut sur = Surroundings::flat();
+            sur.interests.push(target.clone());
+            let mut native = 0;
+            for seed in 0..16 {
+                let mut a = looking(seed, &target);
+                a.enter_stage(Stage::Deep);
+                let mut cam = CameraView::new(target.az);
+                (cam.el, cam.fov) = (target.el, deep);
+                a.last = Some(Shot::of(&cam));
+                for _ in 0..160 { a.tick(0.05, &mut cam, &sur); }
+                assert_eq!(a.stage(), Stage::Deep);
+                let p = Projector::new(0.0, 0.0, cam.fov * DEG, w, h);
+                let scale = p.footprint(w as f64 * 0.5, h as f64 * 0.5) / (DEG * texel);
+                if a.inspecting().is_some() {
+                    native += 1;
+                    assert!((scale - 1.0).abs() < 1e-6, "{w}: {scale}");
+                    let before = (cam.az, cam.el, cam.fov);
+                    a.tick(0.05, &mut cam, &sur);
+                    assert_eq!((cam.az, cam.el, cam.fov), before);
+                } else {
+                    assert!((1.0..=1.401).contains(&scale));
+                }
+            }
+            assert!((1..16).contains(&native), "both native and wider looks at {w}");
         }
     }
 

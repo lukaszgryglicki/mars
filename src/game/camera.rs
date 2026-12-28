@@ -1,5 +1,6 @@
 //! The display thread owns the live game. A single worker draws an immutable snapshot at a time.
 use super::*;
+use crate::detail::Cancel;
 use crate::fx::Signal;
 use crate::gfx::Canvas;
 use crate::memcap::{reserve, Hold, Work};
@@ -8,7 +9,7 @@ use std::time::Instant;
 
 type Finish = Box<dyn FnOnce(&mut Game) + Send>;
 type Job<T> = Box<dyn FnOnce() -> T + Send>;
-pub(super) type Draw = Job<Frame>;
+pub(super) type Draw = Job<Option<Frame>>;
 
 pub(super) struct Frame {
     image: Image,
@@ -26,6 +27,10 @@ impl Frame {
 }
 
 struct Ticket {
+    cancel: Arc<Cancel>,
+    moving: bool,
+    target: Option<Target>,
+    size: (usize, usize),
     started: Instant,
     vehicle: Node,
     generation: u64,
@@ -33,6 +38,10 @@ struct Ticket {
     no_air: bool,
     noise: f32,
     double: bool,
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) { self.cancel.stop(); }
 }
 
 struct Worker<T, U> {
@@ -114,7 +123,7 @@ struct Capture {
 
 #[derive(Default)]
 pub(super) struct CameraState {
-    worker: Option<Worker<Frame, Ticket>>,
+    worker: Option<Worker<Option<Frame>, Ticket>>,
     monitor: Option<Monitor>,
     failed_monitor: bool,
     display: Option<(Display, Canvas)>,
@@ -123,7 +132,7 @@ pub(super) struct CameraState {
     last: Option<Capture>,
     memory: Option<Hold>,
     epoch: u64,
-    direction: Option<(CameraView, (usize, usize))>,
+    direction: Option<(CameraView, (usize, usize), Option<Target>)>,
 }
 
 impl Game {
@@ -148,6 +157,7 @@ impl Game {
     }
 
     pub(super) fn leave_camera(&mut self) {
+        if let Some(ticket) = self.camera.worker.as_ref().and_then(|w| w.busy.as_ref()) { ticket.cancel.stop(); }
         self.invalidate_camera();
         self.camera.generation = self.camera.generation.wrapping_add(1);
         self.camera.display = None;
@@ -159,23 +169,43 @@ impl Game {
         self.camera.memory = None;
     }
 
-    pub(super) fn track_direction(&mut self, prefs: &Prefs) {
+    fn set_camera_width(&mut self, prefs: &Prefs) -> (usize, usize) {
         let size = self.resolution(prefs);
+        if self.auto_width != size.0 {
+            self.auto_width = size.0;
+            self.auto_sur = None;
+        }
+        size
+    }
+
+    pub(super) fn track_direction(&mut self, prefs: &Prefs) {
+        let size = self.set_camera_width(prefs);
         let dir = |c: CameraView| crate::sky::Projector::new(c.az * DEG, c.el * DEG, c.fov * DEG, size.0, size.1).rolled(c.roll * DEG);
+        let target = self.camera_target();
         let b = dir(self.cam);
         let controls = self.views.controls(self.real_t, prefs.detail_use_time_s, b);
-        if let Some((old, dims)) = self.camera.direction {
+        if let Some(ticket) = self.camera.worker.as_ref().and_then(|w| w.busy.as_ref()) {
+            if ticket.target != target || ticket.size != size || ticket.double != self.cam.two_exposures || ticket.no_air != prefs.no_air() || ticket.noise != crate::radio::noise(prefs.radio) {
+                ticket.cancel.stop();
+            }
+        }
+        if let Some((old, dims, previous)) = self.camera.direction {
             let f = self.cam.fov.min(old.fov);
             let a = dir(old);
-            let obsolete = !controls.fetch && self.following().is_none() && controls.seconds.is_finite();
-            if !obsolete && size == dims && (old.fov - self.cam.fov).abs() < f * 0.125
-                && (a.fwd - b.fwd).norm() < f * DEG * 0.125 && (a.right - b.right).norm() < 0.25 {
+            let obsolete = !controls.fetch && controls.seconds.is_finite();
+            let nearby = !obsolete && (a.fwd - b.fwd).norm() < f * DEG * 0.125 && (a.right - b.right).norm() < 0.25;
+            if size == dims && target == previous && (old.fov - self.cam.fov).abs() < f * 0.125 && (target.is_some() || nearby) {
                 return;
+            }
+            if let Some(ticket) = self.camera.worker.as_ref().and_then(|w| w.busy.as_ref()) {
+                if !ticket.moving {
+                    ticket.cancel.stop();
+                }
             }
             self.invalidate_camera();
             if let Some(maps) = self.sky_maps() { maps.turn_away(); }
         }
-        self.camera.direction = Some((self.cam, size));
+        self.camera.direction = Some((self.cam, size, target));
     }
 
     fn sky_maps(&self) -> Option<&crate::skymaps::SkyMaps> {
@@ -183,18 +213,21 @@ impl Game {
     }
 
     fn prepare(&mut self, prefs: &Prefs) -> Option<(Ticket, Draw)> {
+        let size = self.set_camera_width(prefs);
+        let cancel = Arc::new(Cancel::default());
         let ticket = Ticket {
+            cancel: cancel.clone(), moving: self.views.controls.scale > 1.0, target: self.camera_target(), size,
             started: Instant::now(), vehicle: self.vehicle, epoch: self.camera.epoch, generation: self.camera.generation,
             no_air: prefs.no_air(), noise: crate::radio::noise(prefs.radio), double: self.cam.two_exposures,
         };
         self.detail_time = prefs.detail_use_time_s;
         let epoch = self.sky_maps().map(|m| m.epoch());
-        let draw = if self.on_orbiter() { self.prepare_orbit(prefs, epoch)? } else { self.prepare_rover(prefs, epoch)? };
+        let draw = if self.on_orbiter() { self.prepare_orbit(prefs, epoch, cancel)? } else { self.prepare_rover(prefs, epoch, cancel)? };
         Some((ticket, draw))
     }
 
     fn present(&mut self, prefs: &Prefs, ticket: Ticket, frame: Frame) -> bool {
-        if ticket.generation != self.camera.generation || ticket.vehicle != self.vehicle || frame.image.mode != self.cam.mode || ticket.no_air != prefs.no_air()
+        if ticket.cancel.stopped() || ticket.target != self.camera_target() || ticket.generation != self.camera.generation || ticket.vehicle != self.vehicle || frame.image.mode != self.cam.mode || ticket.no_air != prefs.no_air()
             || ticket.double != self.cam.two_exposures || ticket.noise != crate::radio::noise(prefs.radio)
             || (frame.image.w, frame.image.h) != self.resolution(prefs) {
             self.dirty = true;
@@ -221,7 +254,7 @@ impl Game {
         self.camera.generation = self.camera.generation.wrapping_add(1);
         self.camera.display = None;
         ticket.generation = self.camera.generation;
-        self.present(prefs, ticket, draw())
+        draw().is_some_and(|frame| self.present(prefs, ticket, frame))
     }
 
     fn exposure(&mut self, prefs: &Prefs, live: bool) -> Option<Exposure> {
@@ -231,7 +264,7 @@ impl Game {
             return None;
         };
         match worker.poll() {
-            Ok(result) => result,
+            Ok(result) => result.and_then(|(ticket, frame)| frame.map(|f| (ticket, f))),
             Err(()) => {
                 self.camera.worker = None;
                 self.say("Camera worker stopped, switching to synchronous rendering");
@@ -244,7 +277,7 @@ impl Game {
         if !self.camera.worker.as_ref().is_some_and(|w| w.busy.is_none()) { return; }
         let key = Capture {
             time: self.view_time(), view: [self.cam.az, self.cam.el, self.cam.roll, self.cam.fov], mode: self.cam.mode,
-            target: self.following(), resolution: self.resolution(prefs), no_air: prefs.no_air(), double: self.cam.two_exposures,
+            target: self.camera_target(), resolution: self.resolution(prefs), no_air: prefs.no_air(), double: self.cam.two_exposures,
             radio: prefs.radio, useful: prefs.detail_use_time_s, sky: self.sky_maps().map(|m| m.epoch()),
             imagery: self.assets.geo.ctx.epoch(), display: ideal,
         };
@@ -254,12 +287,12 @@ impl Game {
         if let Some((ticket, draw)) = self.prepare(prefs) {
             self.camera.last = Some(key);
             let draw: Draw = Box::new(move || {
-                let mut frame = draw();
+                let mut frame = draw()?;
                 if let Some(key) = ideal {
                     let img = &frame.image;
                     frame.screen = Some((key, Canvas::camera(key.size, img.w, img.h, &img.rgb)));
                 }
-                frame
+                Some(frame)
             });
             if !self.camera.worker.as_mut().unwrap().start(ticket, draw) {
                 self.camera.worker = None;
@@ -345,6 +378,7 @@ mod tests {
         g.cam.el = 50.0;
         g.sync_view(&prefs, true);
         let (ticket, draw) = g.prepare(&prefs).unwrap();
+        let cancelled = ticket.cancel.clone();
         let (release, hold) = channel();
         let worker = g.camera.worker.as_mut().unwrap();
         worker.busy = Some(ticket);
@@ -366,6 +400,7 @@ mod tests {
         g.cam.el = -35.0;
         prefs.quality = 2;
         g.sync_view(&prefs, true);
+        assert!(cancelled.stopped());
         release.send(()).unwrap();
         let t = Instant::now();
         while g.picture.is_none() {
@@ -378,6 +413,67 @@ mod tests {
         assert_eq!(g.cam.az, g.sky_shot.as_ref().unwrap().az);
         assert!(img.rgb.iter().any(|&v| v != 0));
         assert_eq!(g.frame, first + 2, "one drawn and one in progress, no queue of intermediate views");
+    }
+
+    #[test]
+    fn turning_interrupts_a_still_exposure_and_allows_the_next_moving_one_to_finish() {
+        let Some(mut g) = super::super::tests::gale_game(crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0)) else { return };
+        let prefs = Prefs { quality: 1, radio: 0.0, ..Default::default() };
+        g.interactive_camera();
+        g.page = Page::Camera;
+        g.cam.el = -30.0;
+        g.sync_view(&prefs, true);
+        let (ticket, still) = g.prepare(&prefs).unwrap();
+        g.camera.worker.as_mut().unwrap().busy = Some(ticket);
+        let pan = |g: &mut Game| {
+            g.cam.turn(32.0, 0.0);
+            g.update(0.1);
+            g.sync_view(&prefs, true);
+        };
+        pan(&mut g);
+        assert!(still().is_none());
+        let (ticket, moving) = g.prepare(&prefs).unwrap();
+        assert!(ticket.moving);
+        g.camera.worker.as_mut().unwrap().busy = Some(ticket);
+        pan(&mut g);
+        pan(&mut g);
+        let frame = moving().unwrap();
+        let ticket = g.camera.worker.as_mut().unwrap().busy.take().unwrap();
+        assert!(g.present(&prefs, ticket, frame));
+        assert!(g.dirty && g.view_wanted.is_empty());
+        assert_eq!(g.picture.as_ref().map(|img| img.w), Some(320));
+        g.leave_camera();
+    }
+
+    #[test]
+    fn tracking_during_a_long_exposure_keeps_the_ground_request_until_the_operator_turns_away() {
+        let Some(mut g) = super::super::tests::gale_game(crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0)) else { return };
+        if !super::super::tests::overview_ready(&g) { return; }
+        let prefs = Prefs { quality: 1, radio: 0.0, ..Default::default() };
+        g.look_through(Node::Lmo);
+        g.page = Page::Camera;
+        let f = crate::orbiter::fix(&g.assets.astro, g.view_time(), g.vehicle).unwrap();
+        let target = Target::Ground { lon: f.lon, lat: f.lat, h_m: 0.0 };
+        (g.cam.az, g.cam.el, g.cam.fov) = (0.0, -90.0, 0.2);
+        g.take_target(target);
+        g.update(0.1);
+        g.sync_view(&prefs, true);
+        let (ticket, draw) = g.prepare(&prefs).unwrap();
+        assert!(g.views.detail.ground.fetch);
+        let before = g.cam.frame().0;
+        for _ in 0..10 {
+            g.update(0.1);
+            g.sync_view(&prefs, true);
+        }
+        assert_eq!(g.following(), Some(target));
+        assert!((g.cam.frame().0 - before).norm() > g.cam.fov * DEG);
+        assert!(g.present(&prefs, ticket, draw().unwrap()));
+        assert!(g.reading_patch() || crate::orbview::within_near(&g.terrain.gen, f.lon, f.lat));
+        let (ticket, draw) = g.prepare(&prefs).unwrap();
+        g.stop_tracking();
+        g.sync_view(&prefs, true);
+        assert!(!g.present(&prefs, ticket, draw().unwrap()));
+        assert!(g.view_wanted.is_empty());
     }
 
     #[test]

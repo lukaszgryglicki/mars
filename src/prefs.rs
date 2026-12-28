@@ -9,9 +9,8 @@ pub const TV_NAMES: [&str; 5] = ["off", "very light", "light", "normal", "heavy"
 /// The Old-TV effect of a new preferences file.
 pub const TV_DEFAULT: u8 = 3;
 pub const QUALITY_NAMES: [&str; 4] = ["auto", "low", "medium", "high"];
-/// Window sizes to choose from. The picture is 800x600, which is what a new window has (`DEFAULT_SIZE`): a smaller window
-/// scales it down, the largest one (and full screen or a dragged window edge) scales it up.
 pub const WINDOW_SIZES: [(u32, u32); 7] = [(400, 300), (512, 384), (640, 480), (800, 600), (1024, 768), (1600, 1200), (2048, 1536)];
+pub const MAX_SIZE: (u32, u32) = WINDOW_SIZES[WINDOW_SIZES.len() - 1];
 /// Index of the 800x600 window in `WINDOW_SIZES`.
 pub const DEFAULT_SIZE: u8 = 3;
 
@@ -33,9 +32,8 @@ pub struct Prefs {
     pub size: u8,
     /// Full screen. For this run only, never saved: a game always opens in a window unless `--fullscreen` says otherwise.
     pub fullscreen: bool,
-    /// How many pixels of the window a pixel of the 800x600 layout has now (`gfx::Canvas::scale`, 1 in a window that is
-    /// not larger than 800x600): the automatic camera resolution grows up to the pixels of the picture. Never saved.
     pub view_scale: f32,
+    pub camera_pixels: Option<(usize, usize)>,
     /// Randomness of new games, 0 (deterministic) .. 2.
     pub level: f32,
     /// The climb ability of the rover in new games: the steepest slope on loose sand, degrees (`rover::Limits`).
@@ -89,6 +87,7 @@ impl Default for Prefs {
             size: DEFAULT_SIZE,
             fullscreen: false,
             view_scale: 1.0,
+            camera_pixels: None,
             level: crate::chaos::DEFAULT_LEVEL,
             slope: crate::rover::SLOPE_DEFAULT_DEG,
             mast: 0.0,

@@ -2261,6 +2261,33 @@ fn a_following_map_uses_the_same_detail_as_the_pinned_map_after_motion_stops() {
 }
 
 #[test]
+fn a_visible_edge_overtakes_a_planned_centre_without_losing_the_plan() {
+    let Some(fx) = Fx::new("view_order") else { return };
+    fx.have(A, &checker(70, 190, 3));
+    let mut g = fx.game(LON, -4.1, 0.0);
+    let n = fx.serve(B, &checker(70, 190, 3));
+    fx.server.set(B, Mode::Gate { after: n / 2 });
+    fx.serve(C, &checker(190, 70, 3));
+    fx.serve(D, &checker(60, 200, 3));
+    g.request_view(&[(B, true)], "for the camera");
+    wait_for("first GET", 30, &|| fx.server.gets(B) == 1);
+    g.request_view(&[(C, true)], "for the camera");
+    let planned = fx.ctx().job(C).unwrap();
+    wait_for("C waiting", 10, &|| planned.message().contains("waiting for another"));
+    g.prog.ahead.push(C);
+    for _ in 0..60 {
+        g.request_view(&[(D, false)], "at the edge");
+    }
+    let visible = fx.ctx().job(D).unwrap();
+    wait_for("D waiting", 10, &|| visible.message().starts_with("waiting"));
+    assert_eq!(fx.server.order(), vec![B.name()]);
+    fx.server.open(B);
+    wait_for("the view and the plan", 90, &|| visible.is_finished() && planned.is_finished());
+    assert_eq!(fx.server.order(), vec![B.name(), D.name(), C.name()]);
+    assert!([B, C, D].into_iter().all(|tile| fx.ctx().is_ready(tile)));
+}
+
+#[test]
 fn changing_the_view_drops_queued_tiles_and_keeps_the_active_transfer() {
     let Some(fx) = Fx::new("view_jobs") else { return };
     fx.have(A, &checker(70, 190, 3));

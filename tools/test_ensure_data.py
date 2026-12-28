@@ -79,6 +79,23 @@ class Maintenance(unittest.TestCase):
                               ("check-data", "--all")])
             self.assertEqual(json.loads(self.task.receipt.read_bytes())["ctx"], ["E-004_N-04", "E012_N16"])
 
+    def test_interrupted_ctx_archives_are_resumed_but_locks_and_unrelated_files_are_ignored(self):
+        for suffix in ("E-032_N-04.zip.part", "E016_N84.zip", "E012_N16.zip.other", "E999_N99.zip.part",
+                       "E003_N08.zip", "E-000_N08.zip.part", "E012_N-00.zip.part"):
+            (self.task.work / ("MurrayLab_GlobalCTXMosaic_V01_" + suffix)).write_bytes(b"PK")
+        (self.task.work / "E012_N08.lock").touch()
+        (self.task.work / "MurrayLab_GlobalCTXMosaic_V01_E012_N16.zip.part").touch()
+        (self.root / "overview").mkdir()
+        (self.root / "overview/overview_v1.bin").write_bytes(b"map")
+        def install(command, *args):
+            if command == "ctx-fetch":
+                self.assertEqual(args, ("--repair", "all-places", "E-032_N-04", "E016_N84"))
+                (self.root / "ctx" / "E012_N08").mkdir(parents=True)
+        with patch.object(fetch, "FILES", []), patch.object(fetch, "SMALL", []), \
+                patch.object(self.task, "sky"), patch.object(self.task, "bodies"), patch.object(self.task, "run", side_effect=install):
+            self.task.ensure()
+            self.assertEqual(json.loads(self.task.receipt.read_bytes())["ctx"], ["E-032_N-04", "E012_N08", "E016_N84"])
+
     @unittest.skipUnless(jxlset.tools_available(), "needs cjxl and djxl")
     def test_original_free_set_checked_by_decode_then_hash_and_latest_record(self):
         original = self.root / "a.png"
@@ -89,7 +106,8 @@ class Maintenance(unittest.TestCase):
         tile = folder / "q.jxl"
         subprocess.run(["cjxl", str(pgm), str(tile), "--num_threads=1", "--quiet"], check=True)
         index = {"format": 1, "complete": True, "depth": 0, "source": {"name": "a.png", "bytes": 42},
-                 "kind": "lossy", "tiles": [[tile.stat().st_size]], "width": 32, "height": 32}
+                 "kind": "lossy", "tiles": [[tile.stat().st_size, 0, 0, 0]], "width": 32, "height": 32,
+                 "bits": 8, "channels": 1, "sample_format": 1, "offset": 0}
         meta = folder / "index.json"
         meta.write_text(json.dumps(index))
         fetch.note_manifest("a.png")
@@ -103,11 +121,49 @@ class Maintenance(unittest.TestCase):
         self.task.check_set(original)
         with patch.object(ensure, "decode", side_effect=AssertionError):
             self.task.check_set(original)
+        meta.write_text(json.dumps({**index, "height": 16}))
+        with self.assertRaisesRegex(ensure.Damaged, "decoded dimensions"):
+            self.task.check_set(original)
+        meta.write_text(json.dumps({**index, "channels": 0}))
+        with self.assertRaisesRegex(ensure.Damaged, "invalid raster layout"):
+            self.task.check_set(original)
+        for damaged in (None, {}, {"name": "a.png", "bytes": "42"}):
+            meta.write_text(json.dumps({**index, "source": damaged}))
+            self.assertFalse(jxlset.present(str(original)))
+        meta.write_text(json.dumps(index))
         tile.write_bytes(bytes(tile.stat().st_size))
         with self.assertRaisesRegex(ensure.Damaged, "content changed"):
             self.task.check_set(original)
         with self.assertRaisesRegex(ensure.Damaged, "djxl failed"):
             self.task.check_set(original, reset=True)
+
+    def test_all_damaged_body_maps_are_preserved_before_a_single_rebuild(self):
+        maps = self.root / "bodies/maps"
+        files = [maps / name for name in ("ariel_nir.png", "ariel_native_vis.png", "callisto_fine_uv.png")]
+        for path in files:
+            path.with_suffix(".jxlset").mkdir(parents=True)
+        verified = set()
+
+        def verify(path, reset=False):
+            if reset:
+                verified.add(path)
+            elif path in files:
+                raise ensure.Damaged(str(path))
+
+        def repair():
+            if self.task.backup:
+                for path in files:
+                    old = path.with_suffix(".jxlset")
+                    self.assertFalse(old.exists())
+                    self.assertTrue((self.task.backup / old.relative_to(self.root)).is_dir())
+            return True
+
+        with patch.object(fetch, "make_body_maps", side_effect=repair) as make, \
+                patch.object(self.task, "check_set", side_effect=verify):
+            self.task.bodies()
+        self.assertEqual(make.call_count, 2)
+        self.assertTrue(set(files) < verified)
+        self.assertTrue(all(path.name.startswith(("ariel_", "callisto_")) for path in verified))
 
     def test_offline_never_replaces_bad_raw_with_new_baseline(self):
         self.task.offline = True

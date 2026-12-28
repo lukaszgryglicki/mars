@@ -229,6 +229,10 @@ fn run(sdl: &sdl2::Sdl, video: &sdl2::VideoSubsystem, app: &mut App, opts: &Opti
     app.prefs.params_edit = opts.allow_params_edit;
     app.prefs.fullscreen = opts.fullscreen;
     let (mut window, mut output) = open_window(video, opts, app.prefs.window_size())?;
+    let (min_w, min_h) = WINDOW_SIZES[0];
+    let (max_w, max_h) = crate::prefs::MAX_SIZE;
+    window.set_minimum_size(min_w, min_h).map_err(|e| e.to_string())?;
+    window.set_maximum_size(max_w, max_h).map_err(|e| e.to_string())?;
     let _audio_device = start_audio(sdl, opts, &app.sound);
     if opts.no_sound {
         app.prefs.no_sound = true;
@@ -323,10 +327,9 @@ fn run(sdl: &sdl2::Sdl, video: &sdl2::VideoSubsystem, app: &mut App, opts: &Opti
         let now = Instant::now();
         let dt = now.duration_since(last).as_secs_f64().min(10.0);
         last = now;
-        // the canvas has as many pixels as the window has for it: nothing is drawn small and then scaled up
-        let max_side = match &output {
-            Output::Gl { gl, .. } => gl.max_side(),
-            Output::Surface => SURFACE_MAX_SIDE,
+        let ((win_w, win_h), max_side) = match &output {
+            Output::Gl { gl, .. } => (window.drawable_size(), gl.max_side()),
+            Output::Surface => (window.size(), crate::prefs::MAX_SIZE.0 as usize),
         };
         app.set_view_scale(Gl::view_scale(W, H, win_w as i32, win_h as i32, max_side));
         app.update(dt);
@@ -346,10 +349,8 @@ fn run(sdl: &sdl2::Sdl, video: &sdl2::VideoSubsystem, app: &mut App, opts: &Opti
         if opts.frames.is_some_and(|n| frames >= n) {
             break 'main;
         }
-        // keep the loop near 60 frames a second when the driver does not wait for the display
-        let spent = now.elapsed();
-        if spent < Duration::from_millis(16) {
-            std::thread::sleep(Duration::from_millis(16) - spent);
+        if let Some(wait) = FRAME_TIME.checked_sub(now.elapsed()) {
+            std::thread::sleep(wait);
         }
     }
     if let Some(path) = &opts.screenshot {
@@ -379,8 +380,7 @@ pub(crate) fn present_surface(window: &sdl2::video::Window, pump: &sdl2::EventPu
     ws.update_window()
 }
 
-/// The largest side of the canvas copied to a window without OpenGL.
-const SURFACE_MAX_SIDE: usize = 4096;
+pub(crate) const FRAME_TIME: Duration = Duration::from_nanos(1_000_000_000u64.div_ceil(60));
 
 /// Keys that act again while they are held down.
 fn repeats_when_held(k: Key) -> bool {
@@ -390,6 +390,12 @@ fn repeats_when_held(k: Key) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_frames_leave_time_for_the_display() {
+        assert!(FRAME_TIME * 60 >= Duration::from_secs(1));
+        assert!(FRAME_TIME * 59 < Duration::from_secs(1));
+    }
 
     #[test]
     fn keys_translate_to_the_games_keys() {

@@ -32,7 +32,7 @@ pub(super) struct View<'a> {
 impl Views {
     pub fn controls(&mut self, now: f64, time: f64, p: Projector) -> Level {
         let field = Field { centre: p.fwd, right: p.right, width: p.w as f64 / p.f, pixels: (p.w, p.h) };
-        self.controls = self.manual.sample(now, field, 0.0, time);
+        self.controls = self.manual.look(now, field, time);
         self.controls
     }
 
@@ -41,13 +41,13 @@ impl Views {
         let width = p.w as f64 / p.f;
         let pixels = (p.w, p.h);
         let inertial = Field { centre: sky.to_icrf.mulv(p.fwd), right: sky.to_icrf.mulv(p.right), width, pixels };
-        let stars = self.sky.sample(now, inertial, 0.0, time);
+        let stars = self.sky.look(now, inertial, time);
         let closest = sky.globes.iter().filter(|g| g.lit && g.dir.dot(p.fwd) > p.corner_angle().cos())
             .max_by(|a, b| a.dir.dot(p.fwd).total_cmp(&b.dir.dot(p.fwd)));
         let body = if let Some(g) = closest {
             let offset = V3::new(g.dir.dot(p.right), g.dir.dot(p.up), g.dir.dot(p.fwd));
             let field = Field { centre: offset, ..inertial };
-            self.body.sample(now, field, 0.0, time)
+            self.body.look(now, field, time)
         } else {
             self.body = Motion::default();
             stars
@@ -65,14 +65,15 @@ impl Views {
                 _ => (lon, lat, speed),
             };
             let field = Field { centre: enu(lon, lat).u * R_MARS, right: p.right, width: fp * p.w as f64, pixels };
-            self.ground.sample(now, field, speed, time)
+            if speed == 0.0 { self.ground.look(now, field, time) } else { self.ground.sample(now, field, speed, time) }
         } else {
             self.ground = Motion::default();
             stars
         };
         // The controls are sampled at display cadence, including during a long exposure.
-        let control = self.controls;
+        let control = if time == 0.0 { Level::default() } else { self.controls };
         self.detail = Detail {
+            exact: time == 0.0,
             ground: if matches!(target, Some(Target::Ground { .. })) { ground } else { ground.combine(control) },
             sky: if target.is_some() { stars } else { stars.combine(control) },
             body: if matches!(target, Some(Target::Body(_))) { body } else { body.combine(control) },
@@ -85,10 +86,12 @@ impl Views {
 impl Game {
     pub(crate) fn map_detail(&mut self, view: &mut crate::mapview::Geom, prefs: &Prefs) {
         let follows = self.map.centre.is_none() && !self.map.is_global();
-        let speed = if follows && self.on_orbiter() && !self.paused {
+        let speed = if !follows || self.paused {
+            0.0
+        } else if self.on_orbiter() {
             crate::orbiter::fix(&self.assets.astro, self.view_time(), self.vehicle).map_or(0.0, |f| f.speed_kms * 1000.0)
         } else {
-            0.0
+            self.sim.view_pose().speed.abs() as f64
         };
         if self.views.map_following != Some(follows) {
             self.views.map = Motion::default();
@@ -101,11 +104,22 @@ impl Game {
             width: view.w as f64 * view.m_per_px(),
             pixels: (view.w as usize, view.h as usize),
         };
-        let sample = (speed > 0.0).then(|| (self.view_time(), view.ppd, view.w, view.h, prefs.detail_use_time_s));
+        let time = prefs.detail_use_time_s;
+        let sample = (speed > 0.0).then(|| (self.view_time(), view.ppd, view.w, view.h, time));
         if sample.is_none() || sample != self.views.map_sample {
-            self.views.map_level = self.views.map.sample(self.real_t, field, speed, prefs.detail_use_time_s);
+            if let (Some((_, a, w, h, _)), Some((_, b, ww, hh, _))) = (self.views.map_sample, sample) {
+                if (a, w, h) != (b, ww, hh) { self.views.map = Motion::default(); }
+            }
+            let mut level = if self.on_orbiter() && follows {
+                self.views.map.sample(self.real_t, field, speed, time)
+            } else {
+                self.views.map.displaced(self.real_t, field, speed, time, V3::default(), 0.0)
+            };
+            if follows && !self.on_orbiter() && level.fetch { level.scale = 1.0; }
+            self.views.map_level = level;
             self.views.map_sample = sample;
         }
+        self.map.travel_px = speed / view.m_per_px();
         view.filter_width = self.views.map_level.scale;
         self.want_map_detail(view);
     }

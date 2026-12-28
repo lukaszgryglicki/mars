@@ -732,8 +732,8 @@ pub fn change_setting(prefs: &mut Prefs, row: usize, dir: i32, pace: Pace) {
         ROW_WINDOW => prefs.size = step(prefs.size, WINDOW_SIZES.len() as u8),
         ROW_FULLSCREEN => prefs.fullscreen = if dir == 0 { !prefs.fullscreen } else { dir > 0 },
         ROW_DETAIL => {
-            let step = pace.pick(0.01, 0.1, 1.0) * if dir < 0 { -1.0 } else { 1.0 };
-            prefs.detail_use_time_s = (prefs.detail_use_time_s + step).clamp(0.1, 60.0);
+            let step = pace.pick(1.0, 5.0, 100.0) * if dir < 0 { -1.0 } else { 1.0 };
+            prefs.detail_use_time_s = ((prefs.detail_use_time_s * 100.0).round() + step).clamp(0.0, 6000.0) / 100.0;
         }
         ROW_NO_AIR => prefs.no_atmosphere = prefs.params_edit && !prefs.no_atmosphere,
         ROW_RANDOM | ROW_SLOPE | ROW_SAVE | ROW_LOAD => {}

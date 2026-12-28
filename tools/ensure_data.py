@@ -59,6 +59,52 @@ def decode(tile, expected):
         raise Damaged(f"{tile}: decoded dimensions {actual} differ from {expected}")
 
 
+def check_layout(folder, index):
+    def number(x):
+        return (type(x) is int and abs(x) < 2**64) or (type(x) is float and math.isfinite(x))
+
+    def count(x):
+        return type(x) is int and 0 <= x < 2**64
+
+    memory = index.get("memory")
+    if (any(type(index.get(k)) is not int for k in ("width", "height", "bits", "channels", "sample_format", "offset"))
+            or index["channels"] not in (1, 2, 3, 4) or index["bits"] not in (8, 16, 32)
+            or index["sample_format"] not in (1, 2, 3) or index.get("kind") not in ("lossy", "lossless")
+            or not number(index.get("distance")) or not count(index.get("effort"))
+            or not isinstance(memory, dict) or not all(count(memory.get(k)) for k in ("workers", "budget"))):
+        raise Damaged(f"{folder} has an invalid raster layout")
+    for key, size in (("pixel_scale", 3), ("tiepoint", 6)):
+        values = index.get(key)
+        if values is not None and not (isinstance(values, list) and len(values) == size and all(map(number, values))):
+            raise Damaged(f"{folder} has an invalid {key}")
+    for t in index["tiles"]:
+        if (not isinstance(t, list) or len(t) != 4 or not count(t[0]) or not t[0] or not count(t[1])
+                or t[1] > 1 or not number(t[2]) or not count(t[3])):
+            raise Damaged(f"{folder} has an invalid tile entry")
+    v = index.get("verified")
+    if v is not None and not (isinstance(v, dict) and type(v.get("exact")) is bool and number(v.get("mean_error"))
+                              and count(v.get("max_error")) and count(v.get("samples"))):
+        raise Damaged(f"{folder} has an invalid verification record")
+
+
+def check_channels(tiles, index):
+    info = shutil.which("jxlinfo")
+    if not info:
+        return
+    for start in range(0, len(tiles), 64):
+        batch = tiles[start:start + 64]
+        result = subprocess.run([info, *batch], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        headers = re.findall(r"(?m)^JPEG XL image, \d+x\d+,.*? (\d+)-bit .*(Grayscale|RGB)(\+Alpha)?\s*$", result.stdout)
+        if result.returncode or len(headers) != len(batch):
+            fetch.log(f"{info} did not report all channel counts for {batch[0].parent}")
+            return
+        for i, (bits, color, alpha) in enumerate(headers, start):
+            actual = (int(bits), (3 if color == "RGB" else 1) + bool(alpha))
+            expected = (index["bits"], index["channels"] + index["tiles"][i][1])
+            if actual != expected:
+                raise Damaged(f"{tiles[i]}: bit depth and channels {actual} differ from {expected}")
+
+
 def verify_set(path, previous, jobs):
     whole = jxlset.whole(str(path))
     if not whole:
@@ -68,11 +114,7 @@ def verify_set(path, previous, jobs):
     source = index.get("source")
     if not isinstance(source, dict) or source.get("name") != path.name or not source.get("bytes"):
         raise Damaged(f"{folder} has the wrong source")
-    if (any(type(index.get(k)) is not int for k in ("width", "height", "bits", "channels", "sample_format", "offset"))
-            or index["channels"] not in (1, 2, 3, 4) or index["bits"] not in (8, 16, 32)
-            or index["sample_format"] not in (1, 2, 3) or index.get("kind") not in ("lossy", "lossless")
-            or any(not isinstance(t, list) or len(t) != 4 for t in index["tiles"])):
-        raise Damaged(f"{folder} has an invalid raster layout")
+    check_layout(folder, index)
     sidecars = [folder / "index.json"]
     if path.suffix == ".fits":
         sidecars.append(folder / jxlset.FITS_HEADER)
@@ -97,6 +139,7 @@ def verify_set(path, previous, jobs):
     if previous and previous[0] == record[0]:
         if previous != record:
             raise Damaged(f"content changed under the same index in {folder}")
+        check_channels(tiles, index)
         return record
     workers = min(jobs, len(tiles)) if index["width"] * index["height"] // len(tiles) < 16_000_000 else 1
     fetch.log(f"decoding {len(tiles)} tiles of {folder.name}")
@@ -105,6 +148,7 @@ def verify_set(path, previous, jobs):
     with concurrent.futures.ThreadPoolExecutor(workers) as pool:
         for _ in pool.map(decode, tiles, sizes):
             pass
+    check_channels(tiles, index)
     return record
 
 
@@ -349,7 +393,10 @@ class Ensure:
             for path in rebuild:
                 self.check_set(path, reset=True)
 
-    def ensure(self):
+    def ensure(self, extra_tiles=()):
+        for name in extra_tiles:
+            if not tile_name(name):
+                raise ValueError(f"invalid CTX tile name: {name}")
         self.load_receipt()
         fetch.log(f"checking {self.root}")
         for url, rel in fetch.FILES + fetch.SMALL:
@@ -367,7 +414,8 @@ class Ensure:
         self.bodies()
         self.save()
         installed = self.root / "ctx"
-        names = {p.name for p in installed.glob("E*_N*") if tile_name(p.name)}
+        names = set(extra_tiles)
+        names.update(p.name for p in installed.glob("E*_N*") if tile_name(p.name))
         for path in self.work.glob("MurrayLab_GlobalCTXMosaic_V01_E*_N*.zip*"):
             match = re.fullmatch(r"MurrayLab_GlobalCTXMosaic_V01_(E.+)\.zip(?:\.part)?", path.name)
             if match and tile_name(match[1]) and path.is_file() and not path.is_symlink() and path.stat().st_size:
@@ -391,6 +439,7 @@ def main():
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--conns", type=int, default=12)
     parser.add_argument("--memory-cap", type=float)
+    parser.add_argument("--ctx", metavar="TILE", nargs="+", default=(), help="also install and remember these CTX tiles")
     args = parser.parse_args()
     if args.jobs < 1 or args.conns < 1:
         parser.error("--jobs and --conns must be positive")
@@ -405,7 +454,7 @@ def main():
         task = Ensure(args)
         with (task.work / "ensure-data.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            task.ensure()
+            task.ensure(args.ctx)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
         print(f"ensure-data failed: {exc}", file=sys.stderr)
         return 1

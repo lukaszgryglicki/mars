@@ -658,7 +658,6 @@ impl Game {
                 let tiles = ctx.view();
                 let world = patch_world(&self.terrain.gen.world, r.lon, r.lat);
                 self.map_model.model = Some(Arc::new(Generator::with_tiles(world, r, ctx, tiles, self.sim.chaos)));
-                self.map.forget();
             }
             _ => self.map_model.retry_at = self.real_t + PATCH_RETRY_S,
         }
@@ -681,7 +680,6 @@ impl Game {
                 let tiles = ctx.view();
                 let world = patch_world(&self.terrain.gen.world, r.lon, r.lat);
                 self.orbit.patch = Some(Arc::new(Generator::with_tiles(world, r, ctx, tiles, self.sim.chaos)));
-                self.map.forget();
                 self.dirty = true;
             }
             _ => self.orbit.patch_retry_at = self.real_t + PATCH_RETRY_S,

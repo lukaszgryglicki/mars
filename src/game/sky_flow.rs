@@ -940,6 +940,7 @@ fn the_auto_camera_frames_a_planet_goes_down_to_the_finest_of_its_map_and_stays_
     assert!(deep > 0.0 && deep < 0.6 * fit && r > 0.0, "{:?}", jupiter);
     let dt = 0.05;
     let (mut framed, mut finest, mut closest, mut worst, mut crossed, mut kinds) = (0.0, 0.0, f64::MAX, 0.0f64, 0, Vec::new());
+    let mut native = 0;
     for step in 0..10_000 {
         g.update(dt);
         if g.auto.looking_at().is_none() {
@@ -952,6 +953,13 @@ fn the_auto_camera_frames_a_planet_goes_down_to_the_finest_of_its_map_and_stays_
         let off = angle_between(g.cam.az, g.cam.el, az, el);
         if !kinds.contains(&g.cam.mode) {
             kinds.push(g.cam.mode);
+        }
+        assert_eq!(g.following(), None);
+        if g.auto.inspecting().is_some() {
+            assert_eq!(g.camera_target(), Some(Target::Body("Jupiter")));
+            native += 1;
+        } else {
+            assert_eq!(g.camera_target(), None);
         }
         match g.auto.stage() {
             Stage::Fit | Stage::Kinds if (g.cam.fov / fit).ln().abs() < 0.4 => {
@@ -975,6 +983,7 @@ fn the_auto_camera_frames_a_planet_goes_down_to_the_finest_of_its_map_and_stays_
     }
     eprintln!("Jupiter (a disc of {:.1}\" in radius): {:.0} s in its frame of {:.1}\" (at most {:.3} of the view off its middle), {:.0} s at its finest, down to {:.1}\" for a map texel of {:.1}\", in {:?}", r * 3600.0, framed, fit * 3600.0, worst, finest, closest * 3600.0, deep * 3600.0, kinds);
     assert!(framed >= 4.0 && finest >= 11.0 && crossed >= 3, "{:.1} s in its frame, {:.1} s at its finest, {} pictures", framed, finest, crossed);
+    assert!(native > 0);
     assert!(closest >= 0.97 * deep && closest < 1.45 * deep, "the closest view was {} for a finest of {}", closest, deep);
     assert!(kinds.len() >= 2 && kinds[0] == CamMode::Visible, "its kinds of picture: {:?}", kinds);
 }

@@ -731,7 +731,6 @@ impl Game {
                         let _ = self.sim.take_rebased();
                         self.terrain = terrain;
                         self.cond = None;
-                        self.map.forget();
                         self.dirty = true;
                     }
                     Some(Err(e)) => {

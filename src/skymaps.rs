@@ -752,7 +752,7 @@ impl SkyMaps {
     }
 
     /// Whether a tile would have to be downloaded (it is a survey's, not here and not known to be missing).
-    fn wants_download(&self, key: TileKey) -> bool {
+    pub(crate) fn wants_download(&self, key: TileKey) -> bool {
         match key {
             TileKey::Hips { .. } => {
                 let p = self.tile_path(key);

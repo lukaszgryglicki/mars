@@ -509,8 +509,22 @@ fn verify_native(dir: &Path, pool: &rayon::ThreadPool) -> Result<(usize, usize),
         }
     }
     let (width, height) = ((cols - 1) * CHUNK + last_w, (rows - 1) * CHUNK + last_h);
-    if let Ok(text) = fs::read_to_string(dir.join(MANIFEST)) {
-        let m: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{}: {}", MANIFEST, e))?;
+    let manifest = match fs::read(dir.join(MANIFEST)) {
+        Ok(bytes) => Some(serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|e| format!("{}: {}", MANIFEST, e))?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("cannot read {}: {}", MANIFEST, e)),
+    };
+    if let Some(m) = manifest {
+        if let Some(t) = dir.file_name().and_then(|n| n.to_str()).and_then(TileId::parse) {
+            if m.get("tile").is_some_and(|v| v.as_str() != Some(t.name().as_str())) {
+                return Err(format!("{} names {} in the folder of {}", MANIFEST, m["tile"], t.name()));
+            }
+        }
+        if m.get("verified").is_some_and(|v| v.as_bool() != Some(true))
+            || m.get("chunk").is_some_and(|v| v.as_u64() != Some(CHUNK as u64))
+            || m.get("chunks").is_some_and(|v| v.as_u64() != Some((rows * cols) as u64)) {
+            return Err(format!("{}: incorrect verification flag, chunk size or count", MANIFEST));
+        }
         let (mw, mh) = (m["width"].as_u64().unwrap_or(0) as usize, m["height"].as_u64().unwrap_or(0) as usize);
         if (mw, mh) != (width, height) {
             return Err(format!("the chunks make {} x {}, the manifest says {} x {}", width, height, mw, mh));
@@ -2508,6 +2522,20 @@ mod tests {
         assert!(e.contains("the manifest says"), "{}", e);
         fs::write(whole.join(MANIFEST), format!("{{\"width\": {}, \"height\": {}}}", w, h)).unwrap();
         assert_eq!(verify_tile(&whole, 4), Ok((w, h)), "with a manifest that agrees");
+        fs::write(whole.join(MANIFEST), [0xff]).unwrap();
+        assert!(verify_tile(&whole, 2).unwrap_err().contains(MANIFEST));
+        let mut m = serde_json::json!({"width": w, "height": h, "tile": "E008_N04", "verified": true, "chunks": 4, "chunk": CHUNK});
+        fs::write(whole.join(MANIFEST), m.to_string()).unwrap();
+        assert!(verify_tile(&whole, 2).unwrap_err().contains("E008_N04"));
+        m["tile"] = "E008_N00".into();
+        fs::write(whole.join(MANIFEST), m.to_string()).unwrap();
+        assert_eq!(verify_tile(&whole, 2), Ok((w, h)));
+        for (field, wrong) in [("verified", false.into()), ("chunks", 5.into()), ("chunk", 123.into())] {
+            let mut bad = m.clone();
+            bad[field] = wrong;
+            fs::write(whole.join(MANIFEST), bad.to_string()).unwrap();
+            assert!(verify_tile(&whole, 2).unwrap_err().contains("verification flag"));
+        }
         let e = verify_tile(&dir.join("ctx").join("E008_N04"), 1).unwrap_err();
         assert!(e.contains("no ground"), "{}", e);
         let _ = fs::remove_dir_all(&dir);

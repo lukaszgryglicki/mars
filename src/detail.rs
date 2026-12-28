@@ -47,6 +47,7 @@ pub(crate) struct Detail {
     pub body: Level,
     pub sky_epoch: Option<u64>,
     pub orbit_moving: bool,
+    pub exact: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -67,27 +68,48 @@ pub(crate) struct Motion {
 
 impl Motion {
     pub fn sample(&mut self, now: f64, field: Field, initial_speed: f64, time: f64) -> Level {
-        self.displaced(now, field, initial_speed, time, V3::default(), 0.0)
+        self.measure(now, field, initial_speed, time, None)
     }
 
-    pub fn displaced(&mut self, now: f64, field: Field, initial_speed: f64, time: f64, drift: V3, radial: f64) -> Level {
+    pub fn look(&mut self, now: f64, field: Field, time: f64) -> Level {
+        self.displaced(now, field, 0.0, time, V3::default(), 0.0)
+    }
+
+    pub fn displaced(&mut self, now: f64, field: Field, speed: f64, time: f64, drift: V3, radial: f64) -> Level {
+        self.measure(now, field, speed, time, Some((drift, radial)))
+    }
+
+    fn measure(&mut self, now: f64, field: Field, initial_speed: f64, time: f64, eye: Option<(V3, f64)>) -> Level {
         let dt = self.last.map_or(0.0, |(at, _)| now - at);
         let width = field.width.max(1e-12);
-        let speed = match self.last {
+        let (speed, zoom) = match self.last {
             Some((_, prev)) if dt > 0.0 => {
+                let (drift, radial) = eye.unwrap_or_default();
                 let shift = (field.centre - prev.centre + drift).norm();
                 let twist = (field.right - prev.right).norm() * 0.5 * width;
-                let zoom = (prev.width - field.width).abs() * 0.5;
-                shift.max(twist).max(zoom).max(radial) / dt
+                (shift.max(twist).max(radial) / dt, (prev.width - field.width).abs() * 0.5 / dt)
             }
-            _ => initial_speed,
+            _ => (initial_speed, 0.0),
         };
         self.last = Some((now, field));
         let (w, h) = field.pixels;
-        let rate = speed * w.max(1) as f64 / width;
+        let density = w.max(1) as f64 / width;
+        let rate = speed.max(zoom) * density;
         let seconds = if rate > 0.0 { w.min(h).max(1) as f64 / rate } else { f64::INFINITY };
-        // One footprint of motion over T/48, with a shorter release delay than the useful-view horizon.
-        let blur = (rate * time / 48.0).clamp(1.0, 1_048_576.0);
+        if time <= 0.0 {
+            self.since = None;
+            self.level = Level { seconds, ..Level::default() };
+            return self.level;
+        }
+        // A mouse event can cover several display pixels in one tick. Keep the download horizon independent.
+        let (blur, release) = if eye.is_some() {
+            let span = if dt > 0.0 { (time / 256.0).min(dt * time / 6.0) } else { time / 256.0 };
+            let pan = speed * density * span;
+            let zoom = (zoom * density * span).sqrt().min(2.0);
+            (pan.max(zoom).clamp(1.0, 8.0), time / 32.0)
+        } else {
+            ((rate * time / 48.0).clamp(1.0, 1_048_576.0), time / 8.0)
+        };
         let mut scale = self.level.scale;
         if blur > scale * 1.2 {
             scale = 2.0f64.powf((blur.log2() * 2.0).round() * 0.5);
@@ -95,9 +117,9 @@ impl Motion {
         } else if blur < scale * 0.8 {
             let since = *self.since.get_or_insert_with(|| {
                 self.peak = scale;
-                now - dt.min(time / 32.0)
+                now - dt.min(release * if eye.is_some() { 1.0 } else { 0.25 })
             });
-            let progress = ((now - since) * 8.0 / time).clamp(0.0, 1.0);
+            let progress = ((now - since) / release).clamp(0.0, 1.0);
             let log = self.peak.log2() * (1.0 - progress) + blur.log2() * progress;
             scale = 2.0f64.powf((log * 2.0).round() * 0.5);
         } else {
@@ -202,6 +224,33 @@ mod tests {
             }
             assert!(levels.windows(2).all(|p| p[0] >= p[1]));
             eprintln!("T={t} moving {fast:?}, stopped {levels:?}");
+        }
+    }
+
+    #[test]
+    fn small_turns_stay_sharp_and_zero_never_filters_or_defers() {
+        for w in [320, 800, 2048] {
+            let mut m = Motion::default();
+            let step = 1.0 / 60.0;
+            m.look(0.0, field(0.0, 1.0, w), 2.0);
+            for i in 1..=16 {
+                let v = m.look(step * i as f64, field(i as f64 / 800.0, 1.0, w), 2.0);
+                assert!(v.fetch && v.scale == 1.0, "{w}: {v:?}");
+            }
+            let zoom = m.look(step * 17.0, field(0.02, 0.92, w), 2.0);
+            assert!(zoom.scale <= 2.0);
+            let pan = m.look(step * 18.0, field(0.4, 0.92, w), 2.0);
+            assert!(!pan.fetch && (2.0..=8.0).contains(&pan.scale));
+            for i in 19..=23 {
+                let v = m.look(step * i as f64, field(0.4, 0.92, w), 2.0);
+                if i == 23 { assert!(v.fetch && v.scale == 1.0); }
+            }
+            m.sample(step * 24.0, field(100.0, 0.4, w), 0.0, 2.0);
+            for i in 25..=30 {
+                let v = m.sample(step * i as f64, field(100.0 * i as f64, 0.04, w), 0.0, 0.0);
+                assert_eq!(v.scale, 1.0);
+                assert!(v.fetch && v.seconds.is_finite());
+            }
         }
     }
 

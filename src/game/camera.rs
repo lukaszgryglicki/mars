@@ -216,7 +216,7 @@ impl Game {
         let size = self.set_camera_width(prefs);
         let cancel = Arc::new(Cancel::default());
         let ticket = Ticket {
-            cancel: cancel.clone(), moving: self.views.controls.scale > 1.0, target: self.camera_target(), size,
+            cancel: cancel.clone(), moving: self.views.controls.seconds.is_finite() || self.views.controls.scale > 1.0, target: self.camera_target(), size,
             started: Instant::now(), vehicle: self.vehicle, epoch: self.camera.epoch, generation: self.camera.generation,
             no_air: prefs.no_air(), noise: crate::radio::noise(prefs.radio), double: self.cam.two_exposures,
         };
@@ -281,7 +281,7 @@ impl Game {
             radio: prefs.radio, useful: prefs.detail_use_time_s, sky: self.sky_maps().map(|m| m.epoch()),
             imagery: self.assets.geo.ctx.epoch(), display: ideal,
         };
-        if !self.dirty && self.picture.is_some() && self.camera.last == Some(key) && self.cam.mode != CamMode::Radar {
+        if prefs.detail_use_time_s > 0.0 && !self.dirty && self.picture.is_some() && self.camera.last == Some(key) && self.cam.mode != CamMode::Radar {
             return;
         }
         if let Some((ticket, draw)) = self.prepare(prefs) {

@@ -63,7 +63,7 @@ impl Target {
             Target::Random => "0 is the same world every time, 1 the default, 2 the most random.",
             Target::Radio => "0 is an ideal link, 1 the game as it was made, 2 a rescue mode.",
             Target::Slope => "The steepest climb on loose sand: 4 hard, 14 default, 60 extreme.",
-            Target::Detail => "Longer times defer fine detail during faster motion. Default 3 seconds.",
+            Target::Detail => "0 draws every frame at full detail. Longer times filter more motion. Default 2 seconds.",
             Target::Volume => "Percent of the full volume.",
             Target::Aim => "Where the camera looks and how wide: a narrow view is a telescope.",
             Target::Speed => "The limit of the next drive command (V sends it), the height of the next mast command (M).",
@@ -276,7 +276,7 @@ pub fn open(target: Target, g: &Game, prefs: &Prefs) -> Result<Entry, String> {
         Target::Random => vec![Field::level("RANDOM LEVEL", g.sim.chaos.level())],
         Target::Radio => vec![Field::level("RADIO LEVEL", prefs.radio)],
         Target::Slope => vec![Field::number("MAX SLOPE", "degrees", g.sim.max_slope(), 4, SLOPE_MIN_DEG, SLOPE_MAX_DEG)],
-        Target::Detail => vec![Field::number("VIEW TIME", "seconds", prefs.detail_use_time_s, 2, 0.1, 60.0)],
+        Target::Detail => vec![Field::number("VIEW TIME", "seconds", prefs.detail_use_time_s, 2, 0.0, 60.0)],
         Target::Volume => vec![Field::number("SOUND VOLUME", "%", prefs.volume as f64 * 100.0, 1, 0.0, 100.0)],
         Target::Aim => {
             // as many decimals as the view needs: a pixel of the one second view is 0.0000004 degree

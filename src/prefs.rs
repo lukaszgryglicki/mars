@@ -95,7 +95,7 @@ impl Default for Prefs {
             radio: crate::radio::DEFAULT_LEVEL,
             params_edit: false,
             no_atmosphere: false,
-            detail_use_time_s: 3.0,
+            detail_use_time_s: 2.0,
             share_vehicles: false,
         }
     }

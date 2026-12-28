@@ -909,11 +909,12 @@ pub struct MapState {
     pub polar_up: Option<f64>,
     cache: Option<Cached>,
     live: Option<live::Live>,
+    pub(crate) travel_px: f64,
 }
 
 impl Default for MapState {
     fn default() -> Self {
-        MapState { layer: Layer::Colour, extent_km: DEFAULT_EXTENT_KM, centre: None, cursor: None, drag_from: None, drag_moved: false, last: None, polar_up: None, cache: None, live: None }
+        MapState { layer: Layer::Colour, extent_km: DEFAULT_EXTENT_KM, centre: None, cursor: None, drag_from: None, drag_moved: false, last: None, polar_up: None, cache: None, live: None, travel_px: 0.0 }
     }
 }
 

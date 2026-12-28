@@ -508,10 +508,11 @@ per second. The camera occupies part of that view, up to 2048x1075. A fixed came
 window changes. If its image would exceed the available pixels, the camera renders at the smaller size.
 A smaller camera image can be enlarged. The controls and simulation continue while a new exposure is in progress.
 
-With `--allow-params-edit`, F8 offers **Useful view time for detail** (0.1 to 60 seconds, default 3). A larger
-value filters more detail during fast motion and defers more short-lived downloads. This is a prediction, so
-stopping or locking onto a target with C can bring back fine detail immediately. The full view keeps its pixels.
-The finest data can take longer to load or draw than a screen refresh.
+With `--allow-params-edit`, F8 offers **Useful view time for detail** (0 to 60 seconds, default 2). Adjust it
+in 0.05 s steps (Ctrl for 0.01 s, Shift for 1 s). Higher values filter more detail during fast motion and defer
+more short-lived downloads. Stopping or tracking a target with C brings back fine detail. Zero disables motion
+filtering and requests full detail on every exposure. This can take longer per frame. The camera resolution
+setting still applies.
 
 The memory budget covers shared map and image caches, their active references, terrain, and estimated rendering,
 decoding and conversion buffers. The game evicts idle data first. Leave room for the operating system, ZFS,
@@ -1254,12 +1255,15 @@ for another folder. Run the same command again after an interruption. Keep a bac
 
 * The command checks all official source entries against the last local manifest records and refreshes the small site and
   traverse catalogues. It decodes the retained JPEG XL sets and records the index and content digests in `verified.json`.
-  Unchanged sets are checked by SHA-256 on later runs. An old installation without a digest gains a local baseline.
+  Unchanged sets are checked by SHA-256 on later runs. With `jxlinfo` it also checks bit depth and channels.
+  An old installation without a digest gains a local baseline.
   This cannot prove a deleted original's historical contents or detect every upstream change.
 * It prepares the sky, verifies the survey tiles including finer orders from play, verifies the global map pyramid and
   rebuilds missing or stale body maps. It checks the CTX native chunks, 20 m copies and overviews by decoding them,
   recovers derived images from the local 5 m data and downloads a replacement if the native data is damaged.
   The CTX list includes every preset, every installed tile and extra names retained by previous checks.
+  To include areas explored on another machine, use e.g. `make ensure-data ARGS="--ctx E016_N84 E-032_N-04"`.
+  The names are saved before transfer, so a plain `make ensure-data` will include them on later runs.
 * Replaced downloads and CTX folders are kept under `_work/replaced-*`. Inspect those backups before removing them.
   A nonzero exit means a check or repair failed. The individual commands below help diagnose it.
 

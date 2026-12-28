@@ -32,7 +32,7 @@ struct AutosaveJob {
     slot: u32,
     /// The game it saves (`App::game_no`).
     game_no: u64,
-    handle: std::thread::JoinHandle<Result<save::Written, String>>,
+    handle: std::thread::JoinHandle<Result<(u32, save::Written), String>>,
 }
 pub const INTERRUPTED_FILE: &str = "interrupted.txt";
 
@@ -171,8 +171,8 @@ pub struct App {
     pending_name: Option<String>,
     /// X in the pause menu asked once to quit without saving, and the next X quits.
     discard_armed: bool,
-    /// The program ends without saving the game (X X in the pause menu); a quit that is called off clears it.
-    discard: bool,
+    /// The pause menu already saved the game (Q) or the player declined to save (X X).
+    skip_exit_save: bool,
     /// Radio level of the game that is being prepared (becomes `prefs.radio` when it is installed): the one of the new
     /// game form, or the one a saved game carries. A game that is cancelled or fails changes nothing.
     pending_radio: Option<f32>,
@@ -194,6 +194,7 @@ pub struct App {
     frame: u32,
     /// Set while the program asks or waits before it closes (a tile of the 5 m imagery was being made).
     quitting: Option<Quitting>,
+    quit_item: Option<Item>,
     /// The tiles whose making was stopped at the last quit, finished in the background now: no game begins until they are.
     resume: Vec<(crate::ctx::TileId, Arc<crate::ctx::Progress>)>,
     resume_sky: Option<TileKey>,
@@ -263,7 +264,7 @@ impl App {
             game_name: String::new(),
             pending_name: None,
             discard_armed: false,
-            discard: false,
+            skip_exit_save: false,
             pending_radio: None,
             autosave: true,
             autosave_min: 0,
@@ -275,6 +276,7 @@ impl App {
             t: 0.0,
             frame: 0,
             quitting: None,
+            quit_item: None,
             resume,
             resume_sky,
             discard_tile: None,
@@ -306,11 +308,11 @@ impl App {
         if self.quitting.is_some() {
             return self.stop_downloads_and_quit(true);
         }
-        let current = self.assets.geo.ctx.transfers.freeze();
+        self.quit_item = self.assets.geo.ctx.transfers.freeze();
         if let Some(m) = self.sky_maps() {
             m.retain_bands(&[]);
         }
-        if current.is_some() {
+        if self.quit_item.is_some() {
             self.quitting = Some(Quitting::Ask);
             self.drag = Drag::None;
         } else {
@@ -333,15 +335,21 @@ impl App {
 
     fn stop_downloads_and_quit(&mut self, resume: bool) {
         let ctx = &self.assets.geo.ctx;
-        if let Some(item) = ctx.transfers.current() {
+        if let Some(item) = self.quit_item {
             let mut tiles = interrupted_tiles(&self.root);
             let mut sky = interrupted_sky(&self.root);
             match item {
                 Item::Ctx(t) => {
                     tiles.retain(|v| *v != t);
-                    if resume { tiles.push(t); }
+                    if resume && !ctx.is_ready(t) { tiles.push(t); }
                 }
-                Item::Sky(key) => sky = resume.then_some(key),
+                Item::Sky(key) => {
+                    if resume && self.sky_maps().is_none_or(|m| m.wants_download(key)) {
+                        sky = Some(key);
+                    } else if sky == Some(key) {
+                        sky = None;
+                    }
+                }
             }
             if let Err(e) = write_interrupted(&self.root, &tiles, sky) {
                 self.quit_error = Some(format!("Cannot update {}: {}", INTERRUPTED_FILE, e));
@@ -365,8 +373,9 @@ impl App {
             (Some(Quitting::Ask), Key::Escape | Key::Char('b')) => {
                 self.assets.geo.ctx.transfers.unfreeze();
                 self.quitting = None;
+                self.quit_item = None;
                 self.quit_error = None;
-                self.discard = false;
+                self.skip_exit_save = false;
             }
             _ => {}
         }
@@ -540,7 +549,7 @@ impl App {
         self.user_pause = false;
         self.lost_seen = false;
         self.autosave_at = 0.0;
-        self.discard = false;
+        self.skip_exit_save = false;
         self.last_slot = self.pending_slot.take();
         self.game_name = match self.pending_name.take() {
             Some(name) => name,
@@ -602,7 +611,7 @@ impl App {
                     self.autosave_at = g.play_t;
                     let slot = save::auto_slot(&self.root, &self.game_name);
                     let snap = save::snapshot(&g.sim, self.prefs.radio, self.blocks.get(&slot), &self.root, slot, &self.game_name, &self.game_name);
-                    match std::thread::Builder::new().name("autosave".to_string()).spawn(move || snap.write()) {
+                    match std::thread::Builder::new().name("autosave".to_string()).spawn(move || snap.write_for_game()) {
                         Ok(handle) => self.autosave_job = Some(AutosaveJob {
                             #[cfg(test)]
                             release_on_join: None,
@@ -650,9 +659,9 @@ impl App {
         let r = job.handle.join().unwrap_or_else(|_| Err("the autosave stopped".to_string()));
         let ours = job.game_no == self.game_no;
         Some(match r {
-            Ok(w) => {
+            Ok((slot, w)) => {
                 if ours {
-                    self.blocks.insert(job.slot, w.blocks);
+                    self.blocks.insert(slot, w.blocks);
                 }
                 Ok(w.bytes)
             }
@@ -672,12 +681,12 @@ impl App {
         self.finish_autosave();
         let Some(g) = self.game.as_ref() else { return Err("there is no game to save".to_string()) };
         let have = self.blocks.get(&slot);
-        let mut r = save::snapshot(&g.sim, self.prefs.radio, have, &self.root, slot, label, &self.game_name).write();
+        let mut r = save::snapshot(&g.sim, self.prefs.radio, have, &self.root, slot, label, &self.game_name).write_for_game();
         if r.is_err() && have.is_some() {
-            r = save::snapshot(&g.sim, self.prefs.radio, None, &self.root, slot, label, &self.game_name).write();
+            r = save::snapshot(&g.sim, self.prefs.radio, None, &self.root, slot, label, &self.game_name).write_for_game();
         }
         match r {
-            Ok(w) => {
+            Ok((slot, w)) => {
                 self.blocks.insert(slot, w.blocks);
                 Ok(())
             }
@@ -752,7 +761,7 @@ impl App {
         if let Some(Err(e)) = self.finish_autosave() {
             eprintln!("autosave failed: {}", e);
         }
-        if !self.discard {
+        if !self.skip_exit_save {
             if let Err(e) = self.autosave_game() {
                 eprintln!("autosave failed: {}", e);
             }
@@ -1461,6 +1470,7 @@ impl App {
             self.pause_msg = format!("NOT SAVED, SO NOT QUITTING: {}", e);
             return;
         }
+        self.skip_exit_save = true;
         self.request_quit();
     }
 
@@ -1474,7 +1484,7 @@ impl App {
         }
         self.discard_armed = false;
         self.pause_msg.clear();
-        self.discard = true;
+        self.skip_exit_save = true;
         self.request_quit();
     }
 
@@ -4011,7 +4021,7 @@ mod tests {
         for row in [ROW_RANDOM, ROW_RADIO, ROW_SLOPE, ROW_DETAIL] {
             assert_eq!(buttons(&mut a, row), 3, "row {}", row);
         }
-        assert_eq!(a.prefs.detail_use_time_s, 3.0);
+        assert_eq!(a.prefs.detail_use_time_s, 2.0);
         a.game_mut().unwrap().set_sel = ROW_DETAIL;
         press(&mut a, Char('e'));
         type_text(&mut a, "4.25");
@@ -4019,6 +4029,17 @@ mod tests {
         assert_eq!(a.prefs.detail_use_time_s, 4.25);
         button(&mut a, ROW_DETAIL, 1, Mods::SHIFT);
         assert_eq!(a.prefs.detail_use_time_s, 5.25);
+        button(&mut a, ROW_DETAIL, 0, Mods::NONE);
+        assert_eq!(a.prefs.detail_use_time_s, 5.20);
+        press(&mut a, Char('e'));
+        type_text(&mut a, "0");
+        press(&mut a, Enter);
+        assert_eq!(a.prefs.detail_use_time_s, 0.0);
+        button(&mut a, ROW_DETAIL, 1, Mods::NONE);
+        assert_eq!(a.prefs.detail_use_time_s, 0.05);
+        button(&mut a, ROW_DETAIL, 0, Mods::NONE);
+        button(&mut a, ROW_DETAIL, 0, Mods::NONE);
+        assert_eq!(a.prefs.detail_use_time_s, 0.0);
         a.game_mut().unwrap().set_sel = ROW_RADIO;
         press(&mut a, Char('e'));
         type_text(&mut a, "0,002");

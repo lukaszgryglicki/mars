@@ -1120,7 +1120,7 @@ impl Game {
             self.prog.events = self.moon_events(tv);
             self.prog.events_at = self.real_t;
         }
-        if self.page == Page::Camera && (self.real_t - self.prog.ahead_at >= self.detail_time * (2.0 / 3.0) || self.real_t < self.prog.ahead_at) {
+        if self.page == Page::Camera && (self.real_t - self.prog.ahead_at >= (self.detail_time * (2.0 / 3.0)).max(0.1) || self.real_t < self.prog.ahead_at) {
             self.prog.ahead_at = self.real_t;
             self.ask_ahead();
         }

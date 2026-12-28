@@ -21,7 +21,7 @@ use crate::telemetry::*;
 use crate::util::*;
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 
 const MAGIC: &[u8; 8] = b"MARSSAVE";
 const VERSION: u32 = 11;
@@ -1448,14 +1448,31 @@ impl Snapshot {
     /// Writes the save: the blocks of samples that settled since the slot's last save (or a link to the same block in
     /// another slot), then the state and the summary, then removes the blocks no save of the slot needs any more.
     pub fn write(self) -> Result<Written, String> {
+        self.write_for_game().map(|(_, written)| written)
+    }
+
+    pub(crate) fn write_for_game(self) -> Result<(u32, Written), String> {
         use rayon::prelude::*;
-        let Snapshot { mut state, have, root, slot, label, game } = self;
+        let Snapshot { mut state, have, root, mut slot, label, game } = self;
         if !is_manual(slot) && !is_auto(slot) {
             return Err(format!("slot {} does not exist (0..{}, {} and up)", slot, MAX_SLOT, AUTO_FIRST));
         }
-        let dir = slot_dir(&root, slot);
-        std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
-        let _lock = SlotLock::take(&dir)?;
+        // A different game may have claimed this first autosave since the snapshot was taken.
+        let (dir, _lock) = loop {
+            let dir = slot_dir(&root, slot);
+            std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+            let lock = SlotLock::take(&dir)?;
+            if slot < AUTO_FIRST || game.is_empty() || !dir.join("state.bin").try_exists().map_err(|e| format!("cannot check {}: {}", dir.display(), e))? {
+                break (dir, lock);
+            }
+            let meta = std::fs::read_to_string(dir.join("meta.txt")).map_err(|e| format!("cannot check the game in {}: {}", dir.display(), e))?;
+            if meta.lines().find_map(|l| l.strip_prefix("game=")) == Some(game.as_str()) {
+                break (dir, lock);
+            }
+            let next = auto_slot(&root, &game);
+            if next == slot { return Err(format!("cannot find a free autosave slot for {}", game)); }
+            slot = next;
+        };
         if let Some(b) = have.iter().flatten().find(|b| !dir.join(seg_name(b.hash)).is_file()) {
             return Err(format!("a block of the histories ({}) is not in {} any more", seg_name(b.hash), dir.display()));
         }
@@ -1501,7 +1518,7 @@ impl Snapshot {
                 }
             }
         }
-        Ok(Written { blocks, bytes })
+        Ok((slot, Written { blocks, bytes }))
     }
 }
 
@@ -1672,10 +1689,22 @@ fn replace_files(dir: &Path, files: &[(&str, &[u8])]) -> Result<(), String> {
     outcome
 }
 
-/// The lock of a slot: an advisory lock (`flock`) on a file in its directory, held while the files of the slot are
-/// replaced or removed. Programs (and threads) that save into one slot at the same time then take turns, and the two
-/// files of the slot always come from the same save.
-struct SlotLock(#[allow(dead_code)] std::fs::File);
+static SAVING: Mutex<Vec<Arc<Path>>> = Mutex::new(Vec::new());
+static SLOT_FREE: Condvar = Condvar::new();
+
+struct SlotTurn(Arc<Path>);
+
+impl Drop for SlotTurn {
+    fn drop(&mut self) {
+        SAVING.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| !Arc::ptr_eq(&self.0, p));
+        SLOT_FREE.notify_all();
+    }
+}
+
+struct SlotLock {
+    _file: std::fs::File,
+    _turn: SlotTurn,
+}
 
 const LOCK_FILE: &str = "save.lock";
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -1686,15 +1715,25 @@ impl SlotLock {
     }
 
     fn take_for(dir: &Path, wait: std::time::Duration) -> Result<SlotLock, String> {
+        // A writer saving repeatedly could take flock again before any sleeping waiter ran.
+        let t0 = std::time::Instant::now();
+        let busy = || format!("{} is being saved by another program", dir.display());
+        let turn = SlotTurn(Arc::from(dir));
+        let mut pending = SAVING.lock().unwrap_or_else(|e| e.into_inner());
+        pending.push(turn.0.clone());
+        let (pending, timeout) = SLOT_FREE.wait_timeout_while(pending, wait, |q| {
+            q.iter().find(|p| p.as_ref() == dir).is_some_and(|p| !Arc::ptr_eq(&turn.0, p))
+        }).unwrap_or_else(|e| e.into_inner());
+        drop(pending);
+        if timeout.timed_out() { return Err(busy()); }
         let path = dir.join(LOCK_FILE);
         let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).map_err(|e| format!("cannot open {}: {}", path.display(), e))?;
-        let t0 = std::time::Instant::now();
         loop {
             match file.try_lock() {
                 Err(std::fs::TryLockError::WouldBlock) if t0.elapsed() < wait => std::thread::sleep(std::time::Duration::from_millis(10)),
-                Err(std::fs::TryLockError::WouldBlock) => return Err(format!("{} is being saved by another program", dir.display())),
-                // a file system that cannot lock: saving goes on as it always did
-                Ok(()) | Err(std::fs::TryLockError::Error(_)) => return Ok(SlotLock(file)),
+                Err(std::fs::TryLockError::WouldBlock) => return Err(busy()),
+                Err(std::fs::TryLockError::Error(e)) if e.kind() != std::io::ErrorKind::Unsupported => return Err(format!("cannot lock {}: {}", path.display(), e)),
+                _ => return Ok(SlotLock { _file: file, _turn: turn }),
             }
         }
     }
@@ -1964,6 +2003,30 @@ mod tests {
         assert_eq!(b.history.last().unwrap().v[ch::PRESSURE], sim.history.last().unwrap().v[ch::PRESSURE]);
         delete_slot(&dir, 3).unwrap();
         assert!(list_slots(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_first_autosaves_that_chose_the_same_free_slot_preserve_both_games() {
+        let Some(a) = astro() else { return };
+        let mut state = flat_sim(&a, 77.0, 0.0, unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0), Chaos::new(1.0, 3)).state();
+        let dir = temp_dir("first_autosaves");
+        let take = |state: &SimState, game: &str| Snapshot::of_state(state, &dir, auto_slot(&dir, game), game, game);
+        let first = take(&state, "one");
+        state.odometer = 107.0;
+        let second = take(&state, "two");
+        assert_eq!(first.slot(), second.slot());
+        assert_eq!(first.write_for_game().unwrap().0, AUTO_FIRST);
+        assert_eq!(second.write_for_game().unwrap().0, AUTO_FIRST + 1);
+        let one = auto_slot(&dir, "one");
+        let two = auto_slot(&dir, "two");
+        assert_eq!((one, two), (AUTO_FIRST, AUTO_FIRST + 1));
+        assert_eq!(load_slot(&dir, one).unwrap().odometer, 0.0);
+        assert_eq!(load_slot(&dir, two).unwrap().odometer, 107.0);
+        state.odometer = 825.0;
+        take(&state, "two").write().unwrap();
+        assert_eq!(load_slot(&dir, two).unwrap().odometer, 825.0);
+        assert_eq!(list_slots(&dir).len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2263,6 +2326,45 @@ mod tests {
             assert!(gone == listed.is_empty() && (gone || (listed.len() == 1 && slot.join("meta.txt").exists() && load_slot(&dir, 4).is_ok())), "round {}", round);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeated_writes_take_turns_without_blocking_another_slot() {
+        use std::time::{Duration, Instant};
+        let dir = temp_dir("save_turns");
+        let slot = slot_dir(&dir, 4);
+        let other = slot_dir(&dir, 5);
+        std::fs::create_dir_all(&slot).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let held = SlotLock::take(&slot).unwrap();
+        let order = Mutex::new(Vec::new());
+        let queued = || SAVING.lock().unwrap().iter().filter(|p| p.as_ref() == slot).count();
+        std::thread::scope(|s| {
+            for i in 0..4 {
+                let (slot, order) = (&slot, &order);
+                s.spawn(move || {
+                    let _write = SlotLock::take(slot).unwrap();
+                    order.lock().unwrap().push(i);
+                });
+                let started = Instant::now();
+                while queued() < i + 2 {
+                    assert!(started.elapsed() < LOCK_WAIT);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            assert!(SlotLock::take_for(&slot, Duration::ZERO).is_err());
+            assert_eq!(queued(), 5);
+            drop(SlotLock::take_for(&other, Duration::ZERO).unwrap());
+            drop(held);
+        });
+        assert_eq!(*order.lock().unwrap(), [0, 1, 2, 3]);
+        let external = std::fs::File::open(slot.join(LOCK_FILE)).unwrap();
+        external.try_lock().unwrap();
+        assert!(SlotLock::take_for(&slot, Duration::ZERO).is_err());
+        assert_eq!(queued(), 0);
+        drop(external);
+        drop(SlotLock::take_for(&slot, Duration::ZERO).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

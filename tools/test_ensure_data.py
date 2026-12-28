@@ -79,6 +79,27 @@ class Maintenance(unittest.TestCase):
                               ("check-data", "--all")])
             self.assertEqual(json.loads(self.task.receipt.read_bytes())["ctx"], ["E-004_N-04", "E012_N16"])
 
+    def test_import_extra_tiles_once_and_retain_them_after_interruption(self):
+        with self.assertRaisesRegex(ValueError, "invalid CTX tile"):
+            self.task.ensure(["E000_N03"])
+        (self.root / "overview").mkdir()
+        (self.root / "overview/overview_v1.bin").write_bytes(b"map")
+        (self.root / "ctx/E000_N04").mkdir(parents=True)
+
+        def interrupted(command, *args):
+            if command == "ctx-fetch":
+                self.assertEqual(args, ("--repair", "all-places", "E-032_N-04", "E016_N84"))
+                raise RuntimeError("interrupted")
+
+        with patch.object(fetch, "FILES", []), patch.object(fetch, "SMALL", []), \
+                patch.object(self.task, "sky"), patch.object(self.task, "bodies"), patch.object(self.task, "run", side_effect=interrupted):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                self.task.ensure(["E016_N84", "E-032_N-04", "E016_N84", "E000_N04"])
+            self.task.verified.clear()
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                self.task.ensure()
+            self.assertEqual(self.task.verified["ctx"], ["E-032_N-04", "E000_N04", "E016_N84"])
+
     def test_interrupted_ctx_archives_are_resumed_but_locks_and_unrelated_files_are_ignored(self):
         for suffix in ("E-032_N-04.zip.part", "E016_N84.zip", "E012_N16.zip.other", "E999_N99.zip.part",
                        "E003_N08.zip", "E-000_N08.zip.part", "E012_N-00.zip.part"):
@@ -107,6 +128,7 @@ class Maintenance(unittest.TestCase):
         subprocess.run(["cjxl", str(pgm), str(tile), "--num_threads=1", "--quiet"], check=True)
         index = {"format": 1, "complete": True, "depth": 0, "source": {"name": "a.png", "bytes": 42},
                  "kind": "lossy", "tiles": [[tile.stat().st_size, 0, 0, 0]], "width": 32, "height": 32,
+                 "memory": {"workers": 1, "budget": 4096}, "distance": 1.0, "effort": 7,
                  "bits": 8, "channels": 1, "sample_format": 1, "offset": 0}
         meta = folder / "index.json"
         meta.write_text(json.dumps(index))
@@ -127,6 +149,16 @@ class Maintenance(unittest.TestCase):
         meta.write_text(json.dumps({**index, "channels": 0}))
         with self.assertRaisesRegex(ensure.Damaged, "invalid raster layout"):
             self.task.check_set(original)
+        for key, bad in (("tiepoint", [0]), ("pixel_scale", ["x", 1, 1]), ("memory", {}),
+                         ("verified", []), ("distance", 10**400), ("tiles", [[tile.stat().st_size, 2, 0, 0]])):
+            meta.write_text(json.dumps({**index, key: bad}))
+            with self.subTest(key=key), self.assertRaisesRegex(ensure.Damaged, "invalid"):
+                self.task.check_set(original)
+        if shutil.which("jxlinfo"):
+            for key, wrong in (("channels", 3), ("bits", 16), ("tiles", [[tile.stat().st_size, 1, 0, 0]])):
+                meta.write_text(json.dumps({**index, key: wrong}))
+                with self.subTest(key=key), self.assertRaisesRegex(ensure.Damaged, "bit depth and channels"):
+                    self.task.check_set(original)
         for damaged in (None, {}, {"name": "a.png", "bytes": "42"}):
             meta.write_text(json.dumps({**index, "source": damaged}))
             self.assertFalse(jxlset.present(str(original)))

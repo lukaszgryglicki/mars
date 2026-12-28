@@ -41,8 +41,11 @@ impl MapInput<'_> {
     }
 
     fn current(&self, key: &DataKey) -> bool {
-        key.terrain.matches(self.terrain)
-            && key.overview.as_ref().map(Weak::as_ptr) == self.overview.as_ref().map(Arc::as_ptr)
+        key.terrain.matches(self.terrain) && self.same_maps(key)
+    }
+
+    fn same_maps(&self, key: &DataKey) -> bool {
+        key.overview.as_ref().map(Weak::as_ptr) == self.overview.as_ref().map(Arc::as_ptr)
             && key.mid.as_ref().map(Weak::as_ptr) == self.mid.as_ref().map(Arc::as_ptr)
             && key.models.len() == self.models.len()
             && key.models.iter().zip(&self.models).all(|(m, g)| m.as_ptr() == Arc::as_ptr(g))
@@ -87,6 +90,50 @@ struct Sheet {
 fn interpolate(a: Color, b: Color, t: u32) -> Color {
     let pair = |x: u32, y: u32| (((x & 0xff00ff) * (256 - t) + (y & 0xff00ff) * t + 0x800080) >> 8) & 0xff00ff;
     pair(a, b) | (pair(a >> 8, b >> 8) << 8)
+}
+
+impl Sheet {
+    fn overlap(&self, src: Geom, view: Geom, canvas: &mut Canvas, pos: (i32, i32)) -> bool {
+        if !self.complete || src.pole != view.pole || src.lon_up != view.lon_up || src.source_mpp() > 3.0 * view.source_mpp() {
+            return false;
+        }
+        let sy = src.ppd / view.ppd;
+        let sx = sy * src.cos_c / view.cos_c;
+        if !(0.35..=3.0).contains(&sy) || !(0.35..=3.0).contains(&sx) { return false; }
+        let (cx, cy) = src.to_px(view.lon_c, view.lat_c);
+        let axis = |c: f64, scale: f64, n: i32, len: i32| {
+            let origin = c - scale * (n as f64 - 1.0) / 2.0;
+            let edge = |p: f64| ((p - origin) / scale).ceil().clamp(0.0, n as f64) as i32;
+            (origin, edge(0.0)..edge(len as f64))
+        };
+        let (ox, xs) = axis(cx, sx, view.w, src.w);
+        let (oy, ys) = axis(cy, sy, view.h, src.h);
+        if xs.is_empty() || ys.is_empty() { return false; }
+        if self.range.is_some() && (xs.len() != view.w as usize || ys.len() != view.h as usize) { return false; }
+        let size = (view.w, view.h);
+        if (sx - 1.0).abs() < 0.002 && sy == 1.0 {
+            canvas.blit_packed(pos, size, (src.w, src.h), src.offset(view), &self.pixels);
+            return true;
+        }
+        let at = |v: f64, n: i32| {
+            let last = (n - 1) as usize;
+            let p = (v - 0.5).clamp(0.0, last as f64);
+            (p as usize, (p as usize + 1).min(last), (p.fract() * 256.0).round() as u32)
+        };
+        let x0 = xs.start;
+        let columns: Vec<_> = xs.map(|i| at(ox + i as f64 * sx, src.w)).collect();
+        let mut row = vec![0; columns.len()];
+        for j in ys {
+            let (y, y1, t) = at(oy + j as f64 * sy, src.h);
+            let line = |y| &self.pixels[y * src.w as usize..][..src.w as usize];
+            let (a, b) = (line(y), line(y1));
+            for (p, &(x, x1, u)) in row.iter_mut().zip(&columns) {
+                *p = interpolate(interpolate(a[x], a[x1], u), interpolate(b[x], b[x1], u), t);
+            }
+            canvas.blit_packed(pos, size, (row.len() as i32, 1), (-x0, -j), &row);
+        }
+        true
+    }
 }
 
 fn expand(grid: &[Color], sw: usize, sh: usize, w: usize, h: usize) -> Vec<Color> {
@@ -298,7 +345,7 @@ impl Live {
                     if job.stop.load(Ordering::Relaxed) { continue; }
                     self.sheets.retain(|(key, prev)| !Arc::ptr_eq(key, &job.key) && prev.present());
                     self.sheets.insert(0, (job.key.clone(), sheet));
-                    self.sheets.truncate(4);
+                    self.sheets.truncate(2 * Layer::ALL.len());
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.job = None;
@@ -336,20 +383,27 @@ impl MapState {
         self.cache = None;
         let live = self.live.get_or_insert_with(Live::default);
         live.poll();
-        let current = |key: &Key| key.geom.filter_width == view.filter_width && data.current(&key.data);
-        let pad = MARGIN.max((view.filter_width * 6.0).min(view.h as f64 / 3.0) as i32);
+        let lead = (self.travel_px * 2.0).max(view.filter_width * 6.0);
+        let pad = MARGIN.max(lead.min(view.h as f64 / 3.0).ceil() as i32);
         let mut ready = false;
         let mut draw = None;
+        let mut best = None;
         for (index, (key, stored)) in live.sheets.iter().enumerate() {
             if key.layer != self.layer || !key.geom.covers(view, 0) { continue; }
-            let valid = current(key);
-            if !valid && draw.is_some() { continue; }
             let Some(sheet) = stored.get() else { continue };
-            ready = valid && sheet.complete && key.geom.covers(view, pad / 2);
-            draw = Some((index, sheet));
-            if valid { break; }
+            let current = data.current(&key.data);
+            let sharp = key.geom.filter_width <= view.filter_width;
+            let enough = current && sharp && sheet.complete && key.geom.covers(view, pad / 2);
+            ready |= enough;
+            // Keep the finished map visible until its replacement has the fine terrain too.
+            let rank = (sheet.complete, sharp, current, -key.geom.filter_width, enough);
+            if best.is_none_or(|old| rank > old) {
+                best = Some(rank);
+                draw = Some((index, sheet));
+            }
         }
         live.range = None;
+        let provisional = draw.as_ref().is_none_or(|(_, s)| !s.complete);
         if let Some((index, sheet)) = draw {
             let key = &live.sheets[index].0;
             canvas.blit_packed(pos, (view.w, view.h), (key.geom.w, key.geom.h), key.geom.offset(view), &sheet.pixels);
@@ -370,8 +424,19 @@ impl MapState {
                 });
             canvas.blit_packed(pos, (view.w, view.h), (geom.w, geom.h), geom.offset(view), &pixels);
         }
+        if provisional {
+            for (key, stored) in &live.sheets {
+                if key.layer != self.layer { continue; }
+                let Some(sheet) = stored.get() else { continue };
+                if sheet.overlap(key.geom, view, canvas, pos) {
+                    live.range = sheet.range;
+                    break;
+                }
+            }
+        }
         if let Some(job) = &live.job {
-            if job.key.layer != self.layer || !job.key.geom.covers(view, 0) || !current(&job.key) {
+            if job.key.layer != self.layer || !job.key.geom.covers(view, 0) || job.key.geom.filter_width > view.filter_width
+                || !job.key.data.terrain.same_sources(data.terrain) || !data.same_maps(&job.key.data) {
                 job.stop.store(true, Ordering::Relaxed);
             }
         } else if !ready {
@@ -390,6 +455,75 @@ mod tests {
     use super::*;
     use crate::gfx::{rgb, unpack};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_completed_map_survives_a_preview_and_travel_until_the_new_ground_is_complete() {
+        let terrain = Terrain::from_fn(0.0, 0.0, |_, _| 0.0);
+        let data = MapInput { terrain: &terrain, overview: None, mid: None, models: Vec::new() };
+        let mut map = MapState { travel_px: 25.0, ..Default::default() };
+        let mut canvas = Canvas::new(192, 156);
+        let view = Geom::local(0.0, 0.0, 0.03, 192, 156);
+        let moving = Geom { lon_c: view.to_lonlat(120.0, 78.0).0, ..view };
+        let key = |geom| Arc::new(Key { geom, layer: Layer::Colour, data: data.key() });
+        let (first, next) = (key(view.grown(MARGIN)), key(moving.grown(50)));
+        let pixels = |k: &Key, c, complete| {
+            let n = k.geom.w as usize * k.geom.h as usize;
+            Stored::new(&Arc::new(Sheet { pixels: vec![c; n], range: None, complete }), n * 4)
+        };
+        let (old, draft, fine) = (rgb(240, 24, 16), rgb(55, 55, 55), rgb(15, 110, 210));
+        let (send, receive) = channel();
+        let job = Job { key: next.clone(), stop: Arc::new(AtomicBool::new(false)), receive };
+        let stored = pixels(&first, old, true);
+        map.live = Some(Live { job: Some(job), sheets: vec![(first, stored)], ..Default::default() });
+        send.send(pixels(&next, draft, false)).unwrap();
+        map.draw_live(&mut canvas, (0, 0), moving, &data);
+        assert!(canvas.px.iter().all(|&p| p == old));
+        assert!(map.refining());
+        send.send(pixels(&next, fine, true)).unwrap();
+        drop(send);
+        map.draw_live(&mut canvas, (0, 0), moving, &data);
+        assert!(!map.refining());
+        assert!(canvas.px.iter().all(|&p| p == fine));
+        let wider = Geom { filter_width: 4.0, ..moving };
+        map.draw_live(&mut canvas, (0, 0), wider, &data);
+        assert!(canvas.px.iter().all(|&p| p == fine));
+        assert!(!map.refining(), "a wider filter cannot invalidate sharper coverage");
+        map.layer = Layer::IrDay;
+        canvas.px.fill(0);
+        map.draw_live(&mut canvas, (0, 0), moving, &data);
+        assert!(!canvas.px.contains(&fine));
+    }
+
+    #[test]
+    fn zoom_and_scroll_reuse_the_same_geographic_pixels_only_where_the_previous_map_reaches() {
+        for first in [Geom::local(179.9999, 0.0, 0.12, 95, 61), Geom::polar(22.0, 5.0, 89.99, 0.12, 95, 61)] {
+            let mut canvas = Canvas::new(101, 69);
+            let pixels = (0..95 * 61).map(|k| rgb((k % 95) as u8 * 2, (k / 95) as u8 * 4, 117)).collect();
+            let sheet = Sheet { pixels, range: None, complete: true };
+            for zoom in [0.5, 0.96, 1.0, 1.25, 2.5] {
+                canvas.px.fill(0);
+                let (lon_c, lat_c) = first.to_lonlat(58.5, 32.5);
+                let view = Geom { ppd: first.ppd * zoom, lon_c, lat_c, ..first };
+                assert!(sheet.overlap(first, view, &mut canvas, (3, 4)));
+                assert_eq!(canvas.px[0], 0);
+                for y in 0..61 {
+                    for x in 0..95 {
+                        let p = canvas.px[(y + 4) * 101 + (x + 3)];
+                        let (lon, lat) = view.to_lonlat(x as f64 + 0.5, y as f64 + 0.5);
+                        let (u, v) = first.to_px(lon, lat);
+                        if u < -0.01 || u > 95.01 || v < -0.01 || v > 61.01 {
+                            assert_eq!(p, 0);
+                        } else if (0.51..94.49).contains(&u) && (0.51..60.49).contains(&v) {
+                            let [r, g, b] = unpack(p);
+                            assert_eq!(b, 117);
+                            assert!((r as f64 - 2.0 * (u - 0.5)).abs() < 0.55);
+                            assert!((g as f64 - 4.0 * (v - 0.5)).abs() < 0.55);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn fast_map_enlargement_preserves_the_edges_and_interpolates_in_both_axes() {

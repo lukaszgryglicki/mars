@@ -1408,6 +1408,45 @@ fn discard_in_the_quit_dialog_removes_incomplete_transfers_and_conversions_only(
 }
 
 #[test]
+fn quitting_keeps_the_selected_tile_even_if_it_finishes_or_fails_while_deciding() {
+    use crate::app::{interrupted_tiles, App, Quitting, INTERRUPTED_FILE};
+    use crate::ui::{Ev, Key, Mods};
+    for (fail, choice) in [(true, '3'), (true, '2'), (false, '2'), (false, '3')] {
+        let Some(fx) = Fx::new("quit_ended") else { return };
+        let saves = fx.dir.join("saves");
+        let mut app = App::with_assets(fx.assets.clone(), saves.clone());
+        let job = half_sent(&fx, A);
+        app.handle(Ev::Quit);
+        let blocked = fx.dir.join("ctx").join(format!("{}.partial", A.name()));
+        if fail {
+            std::fs::create_dir_all(blocked.parent().unwrap()).unwrap();
+            std::fs::write(&blocked, b"cannot create the conversion directory").unwrap();
+        }
+        fx.server.open(A);
+        wait_for("the transfer to end with the dialog still open", 60, &|| job.is_finished() && fx.ctx().transfers.current().is_none());
+        app.update(0.1);
+        assert_eq!(app.quitting(), Some(Quitting::Ask));
+        if fail {
+            assert_eq!(job.stage(), Stage::Failed);
+            std::fs::remove_file(blocked).unwrap();
+            assert!(fx.leftovers().iter().any(|n| n.ends_with(".zip")));
+        }
+        if choice == '3' {
+            std::fs::create_dir_all(&saves).unwrap();
+            std::fs::write(saves.join(INTERRUPTED_FILE), A.name()).unwrap();
+        }
+        app.handle(Ev::Key(Key::Char(choice), Mods::NONE));
+        assert!(app.quit);
+        app.shutdown();
+        let retry = fail && choice == '2';
+        assert_eq!(interrupted_tiles(&saves), if retry { vec![A] } else { vec![] });
+        assert_eq!(fx.leftovers().is_empty(), !retry);
+        assert_eq!(fx.ctx().is_ready(A), !fail);
+        assert_eq!(fx.server.gets(A), 1);
+    }
+}
+
+#[test]
 fn a_tile_stopped_at_the_quit_is_finished_at_the_next_start_before_a_game_can_begin_or_discarded_if_it_cannot_be() {
     use crate::app::{interrupted_tiles, App, Quitting, Screen, INTERRUPTED_FILE};
     use crate::ui::{Act, Ev, Key, Mods};
@@ -2199,7 +2238,7 @@ fn a_following_map_uses_the_same_detail_as_the_pinned_map_after_motion_stops() {
     use crate::mappage::{map, view_geom};
     use crate::pages::Draw;
     use crate::ui::Ui;
-    for node in [Node::Lmo, Node::Mpo] {
+    for (node, time) in [(Node::Lmo, 3.0), (Node::Mpo, 3.0), (Node::Lmo, 2.0), (Node::Mpo, 2.0)] {
         let Some(fx) = Fx::new(if node == Node::Lmo { "map_lmo" } else { "map_mpo" }) else { return };
         fx.have(A, &checker(70, 190, 3));
         let mut g = fx.game(LON, -4.1, 0.0);
@@ -2215,7 +2254,7 @@ fn a_following_map_uses_the_same_detail_as_the_pinned_map_after_motion_stops() {
         let n = fx.serve(wanted, &checker(50, 210, 1));
         fx.server.set(wanted, Mode::Gate { after: n / 2 });
         let (mut canvas, mut ui) = (Canvas::new(W, H), Ui::default());
-        let prefs = Prefs::default();
+        let prefs = Prefs { detail_use_time_s: time, ..Default::default() };
         let mut draw = |g: &mut Game| {
             ui.clear();
             map(&mut Draw { c: &mut canvas, ui: &mut ui, prefs: &prefs, frame: 0, t: 0.0 }, g);
@@ -2223,8 +2262,14 @@ fn a_following_map_uses_the_same_detail_as_the_pinned_map_after_motion_stops() {
         draw(&mut g);
         let fp = view_geom(&mut g).m_per_px();
         let fast = g.views.map_level;
-        assert!((fp - 20.455).abs() < 0.01 && fast.scale * fp > crate::orbview::GEN_FP_M);
-        assert!(fx.ctx().job(wanted).is_none());
+        assert!((fp - 20.455).abs() < 0.01);
+        if node == Node::Mpo && time == 2.0 {
+            assert!(fast.fetch && fast.scale * fp <= crate::orbview::GEN_FP_M, "{fast:?}");
+            wait_for("the moving map can use the tile", 30, &|| fx.server.gets(wanted) == 1);
+        } else {
+            assert!(fast.scale * fp > crate::orbview::GEN_FP_M, "{fast:?}");
+            assert!(fx.ctx().job(wanted).is_none());
+        }
         g.paused = true;
         for _ in 0..8 {
             g.update(0.1);
@@ -2250,7 +2295,7 @@ fn a_following_map_uses_the_same_detail_as_the_pinned_map_after_motion_stops() {
         let after = complete(&mut g);
         assert!(g.map.centre.is_none());
         let changed = before.chunks_exact(3).zip(after.chunks_exact(3)).filter(|(a, b)| a != b).count();
-        eprintln!("{node:?} {fp:.3} m/px motion {fast:?}, stopped {fine:?}, {} GET, {changed} pixels changed", fx.server.gets(wanted));
+        eprintln!("{node:?} T={time} {fp:.3} m/px motion {fast:?}, stopped {fine:?}, {} GET, {changed} pixels changed", fx.server.gets(wanted));
         assert!(changed > 1000, "the native imagery must reach the final map");
         g.map.centre = Some(place);
         g.map.forget();
@@ -2408,6 +2453,16 @@ fn save_and_quit_keeps_the_previous_games_pending_first_autosave() {
     app.hold_previous_autosave_until_join(blocker);
     app.handle(Ev::Key(Key::Char('q'), Mods::NONE));
     assert!(app.quit, "save and quit finished");
+    #[cfg(unix)]
+    let published = crate::save::slot_dir(&root, crate::save::AUTO_FIRST + 1).join("state.bin");
+    #[cfg(unix)]
+    let saved = std::fs::File::open(&published).unwrap();
+    app.shutdown();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(saved.metadata().unwrap().ino(), published.metadata().unwrap().ino(), "the paused game was already saved by Q");
+    }
     let listed = crate::save::list_slots(&root);
     assert_eq!(listed.len(), 2);
     assert_ne!(listed[0].game, listed[1].game);

@@ -385,14 +385,16 @@ impl Generator {
     /// Small impact craters from 6 m to 1.5 km: (height change, boulder boost).
     fn craters(&self, x: f64, y: f64, cell: f64, density: f64) -> (f32, f32) {
         let (mut dh, mut boost) = (0.0f32, 1.0f32);
+        // Each grid doubles its spacing, so signed shifts give the same floor on either side of zero.
+        let (col, row) = ((x / 24.0).floor() as i64, (y / 24.0).floor() as i64);
+        let p = 12.0 * 3e-4 * density;
         for (c, &seed) in self.seed_crater.iter().enumerate() {
             let dc = 6.0 * (1u32 << c) as f64;
             if dc < 3.0 * cell {
                 continue;
             }
             let s = 4.0 * dc;
-            let (ix, iy) = ((x / s).floor() as i64, (y / s).floor() as i64);
-            let p = 12.0 * 3e-4 * density;
+            let (ix, iy) = (col >> c, row >> c);
             if hash2f(ix, iy, seed) as f64 >= p {
                 continue;
             }
@@ -422,6 +424,8 @@ impl Generator {
     fn rocks(&self, x: f64, y: f64, cell: f64, k: f32) -> (f32, f32) {
         // the landing site is chosen clear of big boulders
         static LARGE: std::sync::LazyLock<[f64; ROCK_CLASSES - 4]> = std::sync::LazyLock::new(|| std::array::from_fn(|i| (1.0 / (1 << i) as f64).powf(1.6)));
+        if cell > 0.125 * (1 << (ROCK_CLASSES - 1)) as f64 { return (0.0, -1.0); }
+        let (col, row) = ((x / 1.1).floor() as i64, (y / 1.1).floor() as i64);
         let r0 = if x.abs() < 60.0 && y.abs() < 60.0 { x.hypot(y) } else { f64::INFINITY };
         let q = 1.79 + 0.152 / k as f64;
         let big = k as f64 / 0.1;
@@ -432,7 +436,7 @@ impl Generator {
                 continue;
             }
             let s = 2.2 * 2.0 * ds;
-            let (ix, iy) = ((x / s).floor() as i64, (y / s).floor() as i64);
+            let (ix, iy) = (col >> c, row >> c);
             let draw = hash2f(ix, iy, seed) as f64;
             let frac = if c < 4 {
                 // Upper bounds for exp(-1.79 ds) and 4.4² / (π/4 × 2.25).
@@ -885,10 +889,13 @@ pub(crate) struct Stamp {
 }
 
 impl Stamp {
-    pub fn matches(&self, ground: &Terrain) -> bool {
+    pub fn same_sources(&self, ground: &Terrain) -> bool {
         self.generator.as_ptr() == Arc::as_ptr(&ground.gen)
             && self.imagery == (ground.gen.ctx.epoch(), ground.gen.ctx.recoveries())
-            && self.levels.len() == ground.levels.len()
+    }
+
+    pub fn matches(&self, ground: &Terrain) -> bool {
+        self.same_sources(ground) && self.levels.len() == ground.levels.len()
             && self.levels.iter().zip(&ground.levels).all(|((cells, x, y, cell), lv)| {
                 cells.as_ptr() == Arc::as_ptr(&lv.cells.0) && (*x, *y, *cell) == (lv.ix0, lv.iy0, lv.cell)
             })

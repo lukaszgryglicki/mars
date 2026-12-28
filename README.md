@@ -512,7 +512,8 @@ With `--allow-params-edit`, F8 offers **Useful view time for detail** (0 to 60 s
 in 0.05 s steps (Ctrl for 0.01 s, Shift for 1 s). Higher values filter more detail during fast motion and defer
 more short-lived downloads. Stopping or tracking a target with C brings back fine detail. Zero disables motion
 filtering and requests full detail on every exposure. This can take longer per frame. The camera resolution
-setting still applies.
+setting still applies. During small turns and zooms, the rover camera can reuse overlapping terrain from its
+last detailed view. The camera samples the center directly and redraws the full view when you stop.
 
 The memory budget covers shared map and image caches, their active references, terrain, and estimated rendering,
 decoding and conversion buffers. The game evicts idle data first. Leave room for the operating system, ZFS,
@@ -1191,7 +1192,7 @@ save it first if you want to keep it.
 
 | To | Do |
 |---|---|
-| Save at once | **F9** while playing (quick save). It writes into the slot of 1 to 20 this game was last saved to or loaded from, or, in a new game (or one loaded from its autosave), into the first free one (and keeps using that one), so one game never overwrites another; a "quick saved to slot N" message appears |
+| Quick save | **F9** saves the current state in the background. It writes into the slot of 1 to 20 this game was last saved to or loaded from, or, in a new game (or one loaded from its autosave), into the first free one (and keeps using that one), so one game never overwrites another. Wait for "quick saved to slot N" to confirm the write. Repeated presses while saving keep the latest pending state. |
 | Save into a slot you choose | **Esc** (the pause menu; the game pauses), then **S**. Pick a slot with Up/Down, PgUp/PgDn, Home/End or a click, and press **Enter** (button ENTER SAVE HERE); a game already in that slot is replaced. **N** saves into the first free slot, **D** twice deletes the selected slot, **Esc** goes back |
 | Load | **Esc**, then **L** (in the main menu: L LOAD A SAVED GAME, or C CONTINUE for the newest save). The list has the autosave of every game first (`auto` in cyan, the newest at the top), then the slots 1 to 20; it scrolls with Up/Down, PgUp/PgDn and Home/End, opens on the newest save, and under it names the whole game of the selected one. Press **Enter**: a "PREPARING THE ROVER" screen reads the maps, then the game goes on from the saved moment |
 | Save or load from the settings | **F8**, the **Save game** and **Load game** rows: **Enter** (or a click, Space) opens the same slot list as above |

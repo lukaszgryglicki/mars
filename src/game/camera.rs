@@ -130,6 +130,7 @@ pub(super) struct CameraState {
     generation: u64,
     attempted: bool,
     last: Option<Capture>,
+    sampled: Option<[f64; 4]>,
     memory: Option<Hold>,
     epoch: u64,
     direction: Option<(CameraView, (usize, usize), Option<Target>)>,
@@ -160,6 +161,7 @@ impl Game {
         if let Some(ticket) = self.camera.worker.as_ref().and_then(|w| w.busy.as_ref()) { ticket.cancel.stop(); }
         self.invalidate_camera();
         self.camera.generation = self.camera.generation.wrapping_add(1);
+        self.camera.sampled = None;
         self.camera.display = None;
     }
 
@@ -215,8 +217,11 @@ impl Game {
     fn prepare(&mut self, prefs: &Prefs) -> Option<(Ticket, Draw)> {
         let size = self.set_camera_width(prefs);
         let cancel = Arc::new(Cancel::default());
+        let angles = [self.cam.az, self.cam.el, self.cam.roll, self.cam.fov];
+        let moving = self.camera.sampled.replace(angles).is_some_and(|old| old != angles)
+            || self.views.controls.seconds.is_finite() || self.views.controls.scale > 1.0;
         let ticket = Ticket {
-            cancel: cancel.clone(), moving: self.views.controls.seconds.is_finite() || self.views.controls.scale > 1.0, target: self.camera_target(), size,
+            cancel: cancel.clone(), moving, target: self.camera_target(), size,
             started: Instant::now(), vehicle: self.vehicle, epoch: self.camera.epoch, generation: self.camera.generation,
             no_air: prefs.no_air(), noise: crate::radio::noise(prefs.radio), double: self.cam.two_exposures,
         };
@@ -281,7 +286,8 @@ impl Game {
             radio: prefs.radio, useful: prefs.detail_use_time_s, sky: self.sky_maps().map(|m| m.epoch()),
             imagery: self.assets.geo.ctx.epoch(), display: ideal,
         };
-        if prefs.detail_use_time_s > 0.0 && !self.dirty && self.picture.is_some() && self.camera.last == Some(key) && self.cam.mode != CamMode::Radar {
+        let settled = self.on_orbiter() || !self.views.detail.turning;
+        if settled && prefs.detail_use_time_s > 0.0 && !self.dirty && self.picture.is_some() && self.camera.last == Some(key) && self.cam.mode != CamMode::Radar {
             return;
         }
         if let Some((ticket, draw)) = self.prepare(prefs) {
@@ -442,6 +448,36 @@ mod tests {
         assert!(g.present(&prefs, ticket, frame));
         assert!(g.dirty && g.view_wanted.is_empty());
         assert_eq!(g.picture.as_ref().map(|img| img.w), Some(320));
+        g.leave_camera();
+    }
+
+    #[test]
+    fn wheel_events_between_exposures_do_not_keep_cancelling_the_zoom() {
+        let Some(mut g) = super::super::tests::gale_game(crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0)) else { return };
+        let prefs = Prefs { quality: 1, detail_use_time_s: 0.3, ..Default::default() };
+        g.interactive_camera();
+        g.page = Page::Camera;
+        g.sync_view(&prefs, true);
+        assert!(g.render_camera(&prefs));
+        let zoom = |g: &mut Game| {
+            g.cam.zoom(0.92);
+            for _ in 0..5 {
+                g.update(1.0 / 60.0);
+                g.sync_view(&prefs, true);
+            }
+        };
+        zoom(&mut g);
+        assert!(!g.views.controls.seconds.is_finite());
+        assert_eq!(g.views.controls.scale, 1.0);
+        let (ticket, draw) = g.prepare(&prefs).unwrap();
+        assert!(ticket.moving);
+        g.camera.worker.as_mut().unwrap().busy = Some(ticket);
+        zoom(&mut g);
+        zoom(&mut g);
+        let frame = draw().expect("show progress even while more wheel events arrive");
+        let ticket = g.camera.worker.as_mut().unwrap().busy.take().unwrap();
+        assert!(g.present(&prefs, ticket, frame));
+        assert!(g.dirty);
         g.leave_camera();
     }
 

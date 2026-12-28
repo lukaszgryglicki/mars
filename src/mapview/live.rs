@@ -44,6 +44,16 @@ impl MapInput<'_> {
         key.terrain.matches(self.terrain) && self.same_maps(key)
     }
 
+    fn current_sheet(&self, key: &Key) -> bool {
+        // IR comes from the mosaics and the generator. Scrolling the rover's elevation grid does not change it.
+        if matches!(key.layer, Layer::IrDay | Layer::IrNight)
+            || (key.layer != Layer::Elevation && key.geom.source_mpp() > GEN_FP_M) {
+            key.data.terrain.same_sources(self.terrain) && self.same_maps(&key.data)
+        } else {
+            self.current(&key.data)
+        }
+    }
+
     fn same_maps(&self, key: &DataKey) -> bool {
         key.overview.as_ref().map(Weak::as_ptr) == self.overview.as_ref().map(Arc::as_ptr)
             && key.mid.as_ref().map(Weak::as_ptr) == self.mid.as_ref().map(Arc::as_ptr)
@@ -85,6 +95,43 @@ struct Sheet {
     pixels: Vec<Color>,
     range: Option<(f32, f32)>,
     complete: bool,
+}
+
+pub(super) struct Scroll {
+    source: Arc<Sheet>,
+    width: i32,
+    offset: (i32, i32),
+}
+
+impl Scroll {
+    fn aligned(src: Geom, want: Geom, source: Arc<Sheet>) -> Option<(Geom, Self)> {
+        if !source.complete || source.range.is_some() || src.filter_width != 1.0 || want.filter_width != 1.0
+            || src.ppd != want.ppd || src.pole != want.pole || src.lon_up != want.lon_up
+            || (src.cos_c / want.cos_c - 1.0).abs() * want.w as f64 > 0.1 {
+            return None;
+        }
+        let (x, y) = src.offset(want);
+        if x <= -want.w || x >= src.w || y <= -want.h || y >= src.h { return None; }
+        // Keep the old grid phase so that the retained pixels and the new strips meet without resampling.
+        let (lon_c, lat_c) = src.to_lonlat(x as f64 + want.w as f64 / 2.0, y as f64 + want.h as f64 / 2.0);
+        let geom = Geom { lon_c, lat_c, cos_c: src.cos_c, ..want };
+        if !geom.covers(want, 0) { return None; }
+        Some((geom, Self { source, width: src.w, offset: (x, y) }))
+    }
+
+    pub(super) fn copy(&self, y: usize, row: &mut [u8]) -> std::ops::Range<usize> {
+        let (dx, dy) = self.offset;
+        let y = y as i32 + dy;
+        let pixels = &self.source.pixels;
+        if y < 0 || y as usize >= pixels.len() / self.width as usize { return 0..0; }
+        let start = (-dx).max(0) as usize;
+        let end = ((self.width - dx) as usize).min(row.len() / 3);
+        let from = (y * self.width + dx.max(0)) as usize;
+        for (out, &p) in row[3 * start..3 * end].chunks_exact_mut(3).zip(&pixels[from..]) {
+            out.copy_from_slice(&crate::gfx::unpack(p));
+        }
+        start..end
+    }
 }
 
 fn interpolate(a: Color, b: Color, t: u32) -> Color {
@@ -208,7 +255,7 @@ impl Drop for Job {
 }
 
 impl Job {
-    fn start(key: Key, inputs: Inputs) -> Self {
+    fn start(key: Key, inputs: Inputs, scroll: Option<Scroll>) -> Self {
         let (send, receive) = channel();
         let stop = Arc::new(AtomicBool::new(false));
         let job = Self { key: Arc::new(key), stop: stop.clone(), receive };
@@ -235,14 +282,12 @@ impl Job {
                 };
                 let count = grid.w as usize * grid.h as usize;
                 let _rows = reserve(Work::Frame, count * 4);
-                let (mut base, mask) = base_rows(layer, grid, &src, &stop);
+                let (mut base, mask) = base_rows(layer, grid, &src, &stop, scroll.as_ref());
                 if !send_sheet(&base, mask.is_none()) { return; }
                 let Some(mask) = mask else { return };
-                let _pixels = reserve(Work::Frame, count * (36 + inputs.models.len()));
-                for (g, remote, mine) in models_of(&src, &mask) {
+                for (g, remote, code) in models_of(&src, &mask) {
                     let rover = remote.then_some(inputs.terrain.gen.world);
-                    let Some(px) = gen_pixels(&g, rover, layer, &grid, base.range, &mine, &stop) else { return };
-                    base.put(&px);
+                    if gen_pixels(&mut base, &g, rover, layer, &mask, code, &stop).is_none() { return; }
                 }
                 send_sheet(&base, true);
             }));
@@ -337,15 +382,25 @@ impl Live {
         self.range = None;
     }
 
+    fn install(sheets: &mut Vec<(Arc<Key>, Stored<Sheet>)>, key: &Arc<Key>, sheet: Stored<Sheet>) {
+        let Some(incoming) = sheet.get() else { return };
+        // One draft, and at most two finished views per layer. Travel on one layer leaves the others usable.
+        let mut finished = usize::from(incoming.complete);
+        sheets.retain(|(old, prev)| {
+            if Arc::ptr_eq(old, key) || !prev.get().is_some_and(|s| s.complete) { return false; }
+            if old.layer == key.layer { finished += 1; }
+            old.layer != key.layer || finished <= 2
+        });
+        sheets.insert(0, (key.clone(), sheet));
+    }
+
     fn poll(&mut self) {
         let Some(job) = &self.job else { return };
         loop {
             match job.receive.try_recv() {
                 Ok(sheet) => {
                     if job.stop.load(Ordering::Relaxed) { continue; }
-                    self.sheets.retain(|(key, prev)| !Arc::ptr_eq(key, &job.key) && prev.present());
-                    self.sheets.insert(0, (job.key.clone(), sheet));
-                    self.sheets.truncate(2 * Layer::ALL.len());
+                    Self::install(&mut self.sheets, &job.key, sheet);
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.job = None;
@@ -391,7 +446,7 @@ impl MapState {
         for (index, (key, stored)) in live.sheets.iter().enumerate() {
             if key.layer != self.layer || !key.geom.covers(view, 0) { continue; }
             let Some(sheet) = stored.get() else { continue };
-            let current = data.current(&key.data);
+            let current = data.current_sheet(key);
             let sharp = key.geom.filter_width <= view.filter_width;
             let enough = current && sharp && sheet.complete && key.geom.covers(view, pad / 2);
             ready |= enough;
@@ -444,8 +499,20 @@ impl MapState {
             let mut geom = view.grown(pad);
             geom.w = (geom.w + stride - 1) / stride * stride;
             geom.h = (geom.h + stride - 1) / stride * stride;
+            let mut scroll = None;
+            if self.travel_px > 0.0 && view.filter_width == 1.0 && self.layer != Layer::Elevation {
+                for (prev, sheet) in &live.sheets {
+                    if prev.layer != self.layer || !data.current_sheet(prev) { continue; }
+                    let Some(sheet) = sheet.get() else { continue };
+                    if let Some((aligned, copy)) = Scroll::aligned(prev.geom, geom, sheet) {
+                        geom = aligned;
+                        scroll = Some(copy);
+                        break;
+                    }
+                }
+            }
             let key = Key { layer: self.layer, geom, data: data.key() };
-            live.job = Some(Job::start(key, data.snapshot()));
+            live.job = Some(Job::start(key, data.snapshot(), scroll));
         }
     }
 }
@@ -495,6 +562,27 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_previews_and_travel_on_one_layer_do_not_flush_finished_layers() {
+        let terrain = Terrain::from_fn(0.0, 0.0, |_, _| 0.0);
+        let data = MapInput { terrain: &terrain, overview: None, mid: None, models: Vec::new() };
+        let mut sheets = Vec::new();
+        let mut add = |layer, lon, complete| {
+            let key = Arc::new(Key { geom: Geom::local(lon, 0.0, 0.03, 12, 12), layer, data: data.key() });
+            let sheet = Arc::new(Sheet { pixels: vec![0; 144], range: None, complete });
+            Live::install(&mut sheets, &key, Stored::new(&sheet, 4 * 144));
+        };
+        for layer in Layer::ALL { add(layer, 0.0, true); }
+        for i in 1..25 {
+            add(Layer::Colour, i as f64, true);
+            add(Layer::IrDay, i as f64, false);
+        }
+        assert_eq!(sheets.len(), Layer::ALL.len() + 2);
+        for layer in Layer::ALL {
+            assert!(sheets.iter().any(|(key, sheet)| key.layer == layer && sheet.get().unwrap().complete));
+        }
+    }
+
+    #[test]
     fn zoom_and_scroll_reuse_the_same_geographic_pixels_only_where_the_previous_map_reaches() {
         for first in [Geom::local(179.9999, 0.0, 0.12, 95, 61), Geom::polar(22.0, 5.0, 89.99, 0.12, 95, 61)] {
             let mut canvas = Canvas::new(101, 69);
@@ -522,6 +610,28 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn travel_draws_only_the_new_strips_on_the_original_pixel_grid() {
+        let terrain = Terrain::from_fn(0.0, 0.0, |x, y| (0.25 * (x * 0.5).sin() + 0.8 * (y * 0.3).cos()) as f32);
+        let src = Sources { terrain: &terrain, overview: None, mid: None, models: &[] };
+        let view = Geom::local(0.0, 0.0, 0.02, 80, 64);
+        let before = render_raster(Layer::Slope, view, &src);
+        let pixels = before.rgb.chunks_exact(3).map(|p| rgb(p[0], p[1], p[2])).collect();
+        let sheet = Arc::new(Sheet { pixels, range: None, complete: true });
+        for (dx, dy) in [(-14, -5), (-6, 9), (8, -8), (18, 12)] {
+            let (lon, lat) = view.to_lonlat(40.2 + dx as f64, 32.3 + dy as f64);
+            let want = Geom::local(lon, lat, 0.02, 80, 64);
+            let (aligned, scroll) = Scroll::aligned(view, want, sheet.clone()).unwrap();
+            assert_eq!(scroll.offset, (dx, dy));
+            let (after, mask) = base_rows(Layer::Slope, aligned, &src, &AtomicBool::new(false), Some(&scroll));
+            assert!(mask.is_none());
+            assert!(after.rgb == render_raster(Layer::Slope, aligned, &src).rgb);
+        }
+        for other in [Geom { filter_width: 2.0, ..view }, Geom { ppd: view.ppd * 2.0, ..view }, Geom { lon_c: 3.0, ..view }] {
+            assert!(Scroll::aligned(view, other, sheet.clone()).is_none());
         }
     }
 

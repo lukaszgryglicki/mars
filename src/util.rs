@@ -374,12 +374,17 @@ pub fn parse_dms(text: &str, pos: char, neg: char) -> Option<f64> {
 
 /// Writes an 8-bit RGB (`channels` = 3) or RGBA (4) picture as PNG.
 pub fn write_png(path: &std::path::Path, w: usize, h: usize, channels: usize, data: &[u8]) -> std::io::Result<()> {
-    let file = std::io::BufWriter::new(std::fs::File::create(path)?);
+    write_png_file(std::fs::File::create(path)?, w, h, channels, data)
+}
+
+pub(crate) fn write_png_file(file: std::fs::File, w: usize, h: usize, channels: usize, data: &[u8]) -> std::io::Result<()> {
+    let file = std::io::BufWriter::new(file);
     let mut enc = png::Encoder::new(file, w as u32, h as u32);
     enc.set_color(if channels == 4 { png::ColorType::Rgba } else if channels == 1 { png::ColorType::Grayscale } else { png::ColorType::Rgb });
     enc.set_depth(png::BitDepth::Eight);
     let mut writer = enc.write_header().map_err(std::io::Error::other)?;
-    writer.write_image_data(data).map_err(std::io::Error::other)
+    writer.write_image_data(data).map_err(std::io::Error::other)?;
+    writer.finish().map_err(std::io::Error::other)
 }
 
 /// Great-circle distance (m) and initial bearing (degrees clockwise from north, 0..360) on the Mars sphere.

@@ -53,6 +53,60 @@ fn press(g: &mut Game, c: char, m: Mods) {
 }
 
 #[test]
+fn the_objects_page_looks_at_hardware_from_the_mast_and_at_its_site_from_orbit() {
+    let Some(mut g) = super::tests::gale_at_height(morning(), 150.0) else { return };
+    let p = g.sim.view_pose();
+    let mut placed = g.sim.catalog.all_at(g.sim.view_time(), p.lon, p.lat)[0];
+    assert!(placed.dist_m > 50.0 && placed.dist_m < 1000.0);
+    g.toggle_forward();
+    g.cam.fov = CameraView::FOV_MIN;
+    assert!(crate::panels::objects_key(&mut g, Key::Char('c')));
+    assert!(g.cam.forward.is_none() && g.following().is_none());
+    assert_eq!(g.cam.fov, CameraView::FOV_MIN);
+    assert!(g.cam.el < -5.0);
+    assert!(g.render_camera(&prefs()));
+    let im = g.picture.as_ref().unwrap();
+    let d = im.depth[im.h / 2 * im.w + im.w / 2] as f64;
+    let (x, y) = g.terrain.gen.world.to_xy(p.lon, p.lat);
+    let (ox, oy) = g.terrain.gen.world.to_xy(placed.lon, placed.lat);
+    let centre = V3::new(ox - x, oy - y, g.terrain.height(ox, oy) as f64 - g.terrain.height(x, y) as f64 - g.eye_m() - sag(placed.dist_m));
+    let miss = (centre - g.cam.frame().0 * d).norm();
+    assert!(miss <= g.sim.catalog.items[placed.idx].radius as f64, "missed the object by {miss} m");
+
+    for n in [Node::Lmo, Node::Mpo] {
+        g.look_through(n);
+        let f = crate::orbiter::fix(&g.assets.astro, g.view_time(), n).unwrap();
+        (placed.lon, placed.lat) = (f.lon, f.lat);
+        g.auto.set_on(true);
+        g.look_at_object(&placed);
+        let t = g.following().expect("keep the site in the picture as the orbiter moves");
+        assert!(!g.auto.on && off_target(&g, t) < 1e-8);
+        let before = g.cam.frame().0;
+        (placed.lon, placed.lat) = (wrap180(f.lon + 180.0), -f.lat);
+        g.look_at_object(&placed);
+        assert!(turned(before, g.cam.frame().0) < 1e-8);
+    }
+}
+
+#[test]
+fn locking_a_distant_ridge_from_the_high_mast_stays_on_the_rendered_surface() {
+    let Some(mut g) = super::tests::gale_at_height(morning(), 150.0) else { return };
+    (g.cam.az, g.cam.el, g.cam.fov) = (152.0, -0.68, 0.2);
+    assert!(g.render_camera(&prefs()));
+    let (target, shift) = lock(&mut g);
+    let Target::Ground { lon, lat, .. } = target else { panic!("wanted the distant ridge") };
+    let p = g.sim.view_pose();
+    let distance = dist_bearing(p.lon, p.lat, lon, lat).0;
+    assert!(distance > 2000.0, "{distance} m");
+    assert!(shift < 0.25, "C shifted the aim by {shift} pixels");
+    g.cam.fov = CameraView::FOV_MIN;
+    g.update(0.5);
+    assert!(g.render_camera(&prefs()));
+    let drift = apart(target, g.under_cross().unwrap());
+    assert!(drift < 0.01, "zoom drifted {drift} m across the ridge");
+}
+
+#[test]
 fn the_ground_under_the_cross_is_locked_and_followed_while_the_rover_drives_until_a_hand_or_f_ends_it() {
     let Some(mut g) = gale_game(morning()) else { return };
     let p0 = g.sim.view_pose();
@@ -174,6 +228,19 @@ fn an_orbiter_follows_the_ground_it_locked_as_it_flies_and_its_picture_does_not_
         f.cross(fwd0).norm().atan2(f.dot(fwd0)) / DEG
     };
     assert!(turned > 3.0, "the camera turned {:.1} degrees to stay on the place", turned);
+
+    let mut prefs = prefs();
+    let mut zoom = crate::entry::open(crate::entry::Target::Aim, &g, &prefs).unwrap();
+    zoom.set_focus(2);
+    zoom.text("0.2");
+    g.update(1.0);
+    let direction = (g.cam.az, g.cam.el, g.cam.roll);
+    crate::entry::apply(&zoom, &mut g, &mut prefs).unwrap();
+    assert_eq!((g.cam.az, g.cam.el, g.cam.roll), direction);
+    assert_eq!(g.cam.fov, 0.2);
+    g.update(1.0);
+    assert_eq!(g.following(), Some(t));
+    assert!(off_target(&g, t) < 1e-6);
 }
 
 #[test]

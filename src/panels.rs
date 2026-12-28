@@ -500,9 +500,7 @@ pub fn objects_key(g: &mut Game, k: Key) -> bool {
         }
         Key::Char('c') => {
             if let Some(p) = placed.get(g.obj_sel) {
-                g.cam.az = wrap360(p.bearing - g.grid_deg(pose.lon, pose.lat));
-                g.cam.el = 0.0;
-                g.dirty = true;
+                g.look_at_object(p);
                 g.page = Page::Camera;
             }
         }

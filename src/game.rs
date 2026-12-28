@@ -1156,6 +1156,7 @@ impl Game {
         let (x, y) = self.terrain.gen.world.to_xy(pose.lon, pose.lat);
         self.refresh_conditions(tv, &pose, x, y);
         self.retime_sky(tv, Self::sky_age_for(self.cam.fov));
+        let interactive = self.interactive();
         let cc = self.cond.as_ref()?;
         let (w, h) = self.resolution(prefs);
         let world = self.terrain.gen.world;
@@ -1178,6 +1179,8 @@ impl Game {
         let target = self.camera_target();
         let mut detail = self.views.camera(motion::View { now: self.real_t, time: prefs.detail_use_time_s, camera, sky: &model, target, aim: None, speed: pose.speed.abs() as f64, rover });
         detail.sky_epoch = epoch;
+        detail.turning = interactive && detail.ground.seconds.is_finite() && !detail.exact;
+        self.views.detail.turning = detail.turning;
         let terrain = self.terrain.snapshot();
         let (env, thermal, cloud_shift) = (cc.cond.env, cc.lut, self.cloud_shift);
         let assets = self.assets.clone();
@@ -1572,6 +1575,10 @@ mod tests {
     }
 
     pub(super) fn gale_game(unix: f64) -> Option<Game> {
+        gale_at_height(unix, 0.0)
+    }
+
+    pub(super) fn gale_at_height(unix: f64, mast_m: f64) -> Option<Game> {
         let data = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data");
         let assets = Arc::new(session::test_assets(&data)?);
         let (lon, lat) = (137.4417, -4.5895);
@@ -1580,7 +1587,7 @@ mod tests {
             return None;
         }
         assets.geo.ctx.set_offline(true);
-        let spec = crate::sim::StartSpec { lon, lat, unix, heading_deg: 0.0, max_slope_deg: crate::rover::SLOPE_DEFAULT_DEG, mast_m: 0.0 };
+        let spec = crate::sim::StartSpec { lon, lat, unix, heading_deg: 0.0, max_slope_deg: crate::rover::SLOPE_DEFAULT_DEG, mast_m };
         let loaded = session::load_blocking(assets.clone(), session::Request::New { spec, chaos: Chaos::deterministic() }).unwrap_or_else(|e| panic!("the game at Gale does not load: {}", e));
         Some(Game::new(assets, loaded))
     }

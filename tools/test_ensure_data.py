@@ -100,6 +100,13 @@ class Maintenance(unittest.TestCase):
                 self.task.ensure()
             self.assertEqual(self.task.verified["ctx"], ["E-032_N-04", "E000_N04", "E016_N84"])
 
+    def test_extra_tiles_are_remembered_even_if_the_first_source_fails(self):
+        (self.root / "ctx/E000_N04").mkdir(parents=True)
+        with patch.object(fetch, "FILES", [("url", "file")]), patch.object(self.task, "source", side_effect=OSError("offline")):
+            with self.assertRaisesRegex(OSError, "offline"):
+                self.task.ensure(["E016_N84"])
+        self.assertEqual(json.loads(self.task.receipt.read_bytes())["ctx"], ["E000_N04", "E016_N84"])
+
     def test_interrupted_ctx_archives_are_resumed_but_locks_and_unrelated_files_are_ignored(self):
         for suffix in ("E-032_N-04.zip.part", "E016_N84.zip", "E012_N16.zip.other", "E999_N99.zip.part",
                        "E003_N08.zip", "E-000_N08.zip.part", "E012_N-00.zip.part"):

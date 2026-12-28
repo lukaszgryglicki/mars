@@ -324,6 +324,7 @@ pub struct Sim {
     pub(crate) down_since: Option<f64>,
     pub(crate) mask: HorizonMask,
     pub(crate) mask_ground: u64,
+    pub(crate) mask_samples: Option<crate::ground::HorizonSamples>,
     pub(crate) tau: f32,
     pub(crate) seen: HashSet<usize>,
     pub(crate) ignored: HashSet<usize>,
@@ -363,7 +364,8 @@ impl Sim {
         let mut rover = Rover::new(&*ground, x, y, spec.heading_deg);
         rover.max_slope = Limits::new(spec.max_slope_deg, false).max_slope;
         let mast = spec.mast_m.clamp(0.0, MAST_MAX_M);
-        let mask = HorizonMask::build_at(&*ground, x, y, mast);
+        let mut mask_samples = None;
+        let mask = HorizonMask::measured(&*ground, x, y, mast, &mut mask_samples);
         let (lon, lat) = ground.to_lonlat(x, y);
         let grid_deg = ground.convergence(x, y) / DEG;
         let storm = crate::env::solar_storm(spec.unix, &chaos);
@@ -403,6 +405,7 @@ impl Sim {
             down_since: None,
             mask,
             mask_ground,
+            mask_samples,
             tau: 0.5,
             seen: HashSet::new(),
             ignored: HashSet::new(),
@@ -940,7 +943,7 @@ impl Sim {
         // the mast on its way: every metre; once it stops: from where it stopped
         let mast_off = (self.mast - self.mask.mast as f64).abs();
         if self.mask_ground != self.ground.id() || moved > MASK_REBUILD_M || mast_off > MASK_MAST_M || (self.mast == self.mast_goal && mast_off > 1e-3) {
-            self.mask = HorizonMask::build_at(&*self.ground, self.rover.x, self.rover.y, self.mast);
+            self.mask = HorizonMask::measured(&*self.ground, self.rover.x, self.rover.y, self.mast, &mut self.mask_samples);
             self.mask_ground = self.ground.id();
         }
     }

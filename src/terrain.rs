@@ -777,15 +777,28 @@ impl Level {
     }
 
     #[inline]
-    pub fn height(&self, x: f64, y: f64) -> f32 {
+    fn heights(&self, x: f64, y: f64) -> ([f32; 4], f64, f64) {
         let (u, v) = (x / self.cell - 0.5, y / self.cell - 0.5);
         let (ix, iy) = (u.floor() as i64, v.floor() as i64);
-        let (fx, fy) = ((u - ix as f64) as f32, (v - iy as f64) as f32);
         let a = self.cells[self.idx(ix, iy)].h;
         let b = self.cells[self.idx(ix + 1, iy)].h;
         let c = self.cells[self.idx(ix, iy + 1)].h;
         let d = self.cells[self.idx(ix + 1, iy + 1)].h;
-        lerp(lerp(a, b, fx), lerp(c, d, fx), fy)
+        ([a, b, c, d], u - ix as f64, v - iy as f64)
+    }
+
+    #[inline]
+    pub fn height(&self, x: f64, y: f64) -> f32 {
+        let ([a, b, c, d], fx, fy) = self.heights(x, y);
+        lerp(lerp(a, b, fx as f32), lerp(c, d, fx as f32), fy as f32)
+    }
+
+    #[inline]
+    pub(crate) fn precise_height(&self, x: f64, y: f64) -> f64 {
+        let (corners, fx, fy) = self.heights(x, y);
+        let [a, b, c, d] = corners.map(f64::from);
+        let lo = a + fx * (b - a);
+        lo + fy * (c + fx * (d - c) - lo)
     }
 
     /// Interpolated sample: smooth height and colour, nearest-cell classes.

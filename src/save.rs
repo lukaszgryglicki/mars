@@ -278,12 +278,16 @@ impl Sim {
             }
         }
         let (mast, mast_goal, mast_cmd) = st.mast.unwrap_or((0.0, 0.0, None));
+        let mut mask_samples = None;
         let mask = match st.mask {
-            Some((lon, lat, mast, el_deg)) => {
+            Some((lon, lat, saved_mast, el_deg)) => {
+                if mast_goal != mast {
+                    mask_samples = Some(crate::ground::HorizonSamples::new(&*ground, x, y));
+                }
                 let (mx, my) = ground.to_xy(lon, lat);
-                HorizonMask { x: mx, y: my, mast, el_deg }
+                HorizonMask { x: mx, y: my, mast: saved_mast, el_deg }
             }
-            None => HorizonMask::build_at(&*ground, x, y, mast),
+            None => HorizonMask::measured(&*ground, x, y, mast, &mut mask_samples),
         };
         let mask_ground = ground.id();
         let grid_deg = ground.convergence(x, y) / DEG;
@@ -339,6 +343,7 @@ impl Sim {
             down_since: st.down_since,
             mask,
             mask_ground,
+            mask_samples,
             tau: st.tau,
             seen: st.seen.into_iter().collect::<HashSet<_>>(),
             ignored: st.ignored.into_iter().collect::<HashSet<_>>(),

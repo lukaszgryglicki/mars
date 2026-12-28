@@ -283,10 +283,20 @@ impl Canvas {
     /// Blends colour `c` over the pixels of the canvas x0..x1, y0..y1 inside the clip.
     fn blend_px(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, c: Color, a: f32) {
         let (x0, y0, x1, y1) = (x0.max(self.pclip[0]), y0.max(self.pclip[1]), x1.min(self.pclip[2]), y1.min(self.pclip[3]));
-        for yy in y0..y1 {
-            for xx in x0..x1 {
-                let i = yy as usize * self.pw + xx as usize;
-                self.px[i] = mix(self.px[i], c, a);
+        if x1 <= x0 || y1 <= y0 { return; }
+        let rows = self.px[y0 as usize * self.pw..y1 as usize * self.pw].chunks_exact_mut(self.pw);
+        let x = x0 as usize..x1 as usize;
+        if x.len() * rows.len() >= 4096 {
+            let ramp: [Color; 256] = std::array::from_fn(|i| mix(rgb(i as u8, i as u8, i as u8), c, a));
+            for row in rows {
+                for p in &mut row[x.clone()] {
+                    let [r, g, b] = unpack(*p);
+                    *p = (ramp[r as usize] & 0xff) | (ramp[g as usize] & 0xff00) | (ramp[b as usize] & 0xffff0000);
+                }
+            }
+        } else {
+            for row in rows {
+                for p in &mut row[x.clone()] { *p = mix(*p, c, a); }
             }
         }
     }
@@ -662,32 +672,47 @@ impl Canvas {
             let (ix, tx) = (sx.floor(), sx - sx.floor());
             ((ix as i32).clamp(0, sw as i32 - 1) as usize, (ix as i32 + 1).clamp(0, sw as i32 - 1) as usize, tx)
         }).collect();
-        let draw = |(offset, row): (usize, &mut [Color])| {
-            let y = y0 + offset as i32;
-            let sy = ((y - dy) as f32 + 0.5) * fy - 0.5;
-            let (iy, ty) = (sy.floor(), sy - sy.floor());
-            let (ya, yb) = ((iy as i32).clamp(0, sh as i32 - 1) as usize, (iy as i32 + 1).clamp(0, sh as i32 - 1) as usize);
-            let top_row = &src[ya * sw * 3..][..sw * 3];
-            let bottom_row = &src[yb * sw * 3..][..sw * 3];
-            for (dst, &(xa, xb, tx)) in row[x0 as usize..].iter_mut().zip(&columns) {
-                let mut out = [0u8; 3];
-                for (k, o) in out.iter_mut().enumerate() {
-                    let blend = |row: &[u8]| {
-                        let a = row[xa * 3 + k] as f32;
-                        a + (row[xb * 3 + k] as f32 - a) * tx
-                    };
-                    let (top, bot) = (blend(top_row), blend(bottom_row));
-                    *o = (top + (bot - top) * ty + 0.5) as u8;
+        let expand = |y: usize, line: &mut [[f32; 3]]| {
+            let row = &src[y * sw * 3..][..sw * 3];
+            for (dst, &(xa, xb, tx)) in line.iter_mut().zip(&columns) {
+                for (k, out) in dst.iter_mut().enumerate() {
+                    let a = row[xa * 3 + k] as f32;
+                    *out = a + (row[xb * 3 + k] as f32 - a) * tx;
                 }
-                *dst = rgb(out[0], out[1], out[2]);
             }
         };
-        let rows = &mut self.px[y0 as usize * self.pw..y1 as usize * self.pw];
+        // Enlarging a small camera or the menu reuses the same two horizontal interpolations for many rows.
+        let stride = self.pw;
+        let draw = |first: usize, band: &mut [Color]| {
+            let mut top = vec![[0.0; 3]; columns.len()];
+            let mut bottom = vec![[0.0; 3]; columns.len()];
+            let mut last = None;
+            for (offset, row) in band.chunks_exact_mut(stride).enumerate() {
+                let y = y0 + (first + offset) as i32;
+                let sy = ((y - dy) as f32 + 0.5) * fy - 0.5;
+                let (iy, ty) = (sy.floor(), sy - sy.floor());
+                let (ya, yb) = ((iy as i32).clamp(0, sh as i32 - 1) as usize, (iy as i32 + 1).clamp(0, sh as i32 - 1) as usize);
+                if last != Some((ya, yb)) {
+                    if last.is_some_and(|(_, prev)| prev == ya) {
+                        std::mem::swap(&mut top, &mut bottom);
+                    } else {
+                        expand(ya, &mut top);
+                    }
+                    expand(yb, &mut bottom);
+                    last = Some((ya, yb));
+                }
+                for ((dst, a), b) in row[x0 as usize..x1 as usize].iter_mut().zip(&top).zip(&bottom) {
+                    let channel = |k: usize| (a[k] + (b[k] - a[k]) * ty + 0.5) as u8;
+                    *dst = rgb(channel(0), channel(1), channel(2));
+                }
+            }
+        };
+        let rows = &mut self.px[y0 as usize * stride..y1 as usize * stride];
         if parallel {
             use rayon::prelude::*;
-            rows.par_chunks_mut(self.pw).enumerate().for_each(draw);
+            rows.par_chunks_mut(stride * 32).enumerate().for_each(|(i, band)| draw(i * 32, band));
         } else {
-            rows.chunks_mut(self.pw).enumerate().for_each(draw);
+            draw(0, rows);
         }
     }
 
@@ -818,6 +843,36 @@ mod tests {
         c.ring(10, 10, 4, pal::CYAN);
         assert_eq!(c.get(14, 10), pal::CYAN);
         assert_eq!(c.get(10, 14), pal::CYAN);
+    }
+
+    #[test]
+    fn large_overlays_and_scaled_camera_rows_match_per_pixel_blending() {
+        let (w, h) = (31, 23);
+        let source: Vec<u8> = (0..w * h * 3).map(|k| ((k * 73) ^ (k / 7)) as u8).collect();
+        for (dw, dh) in [(321, 240), (127, 123), (98, 75), (13, 8)] {
+            let mut frame = Canvas::camera((dw, dh), w, h, &source);
+            let mut reference = frame.px.clone();
+            for (i, dst) in reference.iter_mut().enumerate() {
+                let axis = |x: usize, n: usize, m: usize| {
+                    let pos = ((x as f32 + 0.5) * (n as f32 / m as f32) - 0.5).clamp(0.0, n as f32 - 1.0);
+                    (pos as usize, (pos as usize + 1).min(n - 1), pos.fract())
+                };
+                let (xa, xb, tx) = axis(i % dw, w, dw);
+                let (ya, yb, ty) = axis(i / dw, h, dh);
+                let channel = |k: usize| {
+                    let input = |x: usize, y: usize| source[(y * w + x) * 3 + k] as f32;
+                    let blend = |y| input(xa, y) + (input(xb, y) - input(xa, y)) * tx;
+                    (blend(ya) + (blend(yb) - blend(ya)) * ty + 0.5) as u8
+                };
+                *dst = rgb(channel(0), channel(1), channel(2));
+            }
+            assert!(reference == frame.px);
+            for (colour, alpha) in [(pal::BLACK, 0.6), (pal::AMBER, 0.55), (pal::RED, 0.12)] {
+                frame.fill_rect_alpha(0, 0, dw as i32, dh as i32, colour, alpha);
+                for p in &mut reference { *p = mix(*p, colour, alpha); }
+                assert!(reference == frame.px);
+            }
+        }
     }
 
     #[test]

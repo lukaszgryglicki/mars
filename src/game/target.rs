@@ -241,15 +241,63 @@ impl Game {
                 let world = self.terrain.gen.world;
                 let (cx, cy) = world.to_xy(p.lon, p.lat);
                 let (px, py) = world.to_xy(lon, lat);
-                let h = if self.terrain.levels.iter().any(|l| l.covers(px, py)) { self.terrain.height(px, py) as f64 } else { h_m };
+                let distance = (px - cx).hypot(py - cy);
+                let h = crate::render::camera_height(&self.terrain, px, py, distance).unwrap_or(h_m);
                 let rel = V3::new(px - cx, py - cy, h - (self.terrain.height(cx, cy) as f64 + self.eye_m()));
                 // the camera stands on the target: it keeps looking where it looks
                 if rel.norm() < 0.5 {
                     return Ok((self.cam.frame().0, false));
                 }
-                Ok((V3::new(rel.x, rel.y, rel.z - sag(rel.x.hypot(rel.y))).unit(), false))
+                Ok((V3::new(rel.x, rel.y, rel.z - sag(distance)).unit(), false))
             }
         }
+    }
+
+    pub(crate) fn look_at_object(&mut self, p: &crate::objects::Placed) {
+        let (lon, lat) = (p.lon, p.lat);
+        if self.on_orbiter() {
+            let Some(f) = crate::orbiter::fix(&self.assets.astro, self.view_time(), self.vehicle) else {
+                self.say("no orbit yet");
+                return;
+            };
+            let up = enu(lon, lat).u;
+            let at = up * (surface_radius(lat) / 1000.0);
+            let h_m = self.orbit_ground_height(lon, lat, (at - f.pos).norm() * 1000.0);
+            if (f.pos - at).dot(up) * 1000.0 <= h_m {
+                self.say("the selected place is behind Mars");
+                return;
+            }
+            self.auto.set_on(false);
+            self.take_target(Target::Ground { lon, lat, h_m });
+            self.follow_target();
+            return;
+        }
+
+        self.stop_tracking();
+        self.cam.forward = None;
+        self.auto.set_on(false);
+        let pose = self.sim.view_pose();
+        if p.dist_m > CAMERA_RANGE_M {
+            self.cam.az = wrap360(p.bearing - self.grid_deg(pose.lon, pose.lat));
+            self.cam.el = 0.0;
+            self.say("looking along the bearing, beyond camera range");
+        } else {
+            let world = self.terrain.gen.world;
+            let (x, y) = world.to_xy(pose.lon, pose.lat);
+            let (ox, oy) = world.to_xy(lon, lat);
+            let (dx, dy) = (ox - x, oy - y);
+            let dz = self.terrain.height(ox, oy) as f64 - self.terrain.height(x, y) as f64 - self.eye_m() - sag(dx.hypot(dy));
+            // Even at one arcsecond aim inside a solid part, which need not be at the catalogue position.
+            let parts = &self.sim.catalog.items[p.idx].parts;
+            let [front, left, up] = parts.iter().max_by(|a, b| a.shape.extent().total_cmp(&b.shape.extent()))
+                .map_or([0.0; 3], |part| part.shape.centre()).map(f64::from);
+            let (s, c) = (p.heading * DEG).sin_cos();
+            let d = V3::new(dx + s * front - c * left, dy + c * front + s * left, dz + up);
+            if d.norm() > 0.0 {
+                self.aim_at(d);
+            }
+        }
+        self.dirty = true;
     }
 
     /// Turns the camera to the direction `d` (east, north, up). The rover's camera turns and tilts; an orbiter's turns the

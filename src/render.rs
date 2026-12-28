@@ -17,6 +17,8 @@ use crate::util::*;
 use rayon::prelude::*;
 use std::sync::Arc;
 
+mod overlap;
+
 /// Radius of Mars in the renderer: the ground far away sinks by `d^2 / 2R` below the straight line of sight.
 pub const PLANET_R: f64 = 3_396_190.0;
 
@@ -298,6 +300,12 @@ pub struct Image {
 // ---------------------------------------------------------------------------------------------
 // terrain access across the clipmap levels
 
+pub(crate) fn camera_height(terrain: &Terrain, x: f64, y: f64, distance: f64) -> Option<f64> {
+    let tv = TView { lv: &terrain.levels };
+    let (k, _) = tv.pick(x, y, distance);
+    tv.lv[k].covers(x, y).then(|| tv.precise_height(x, y, distance))
+}
+
 struct TView<'a> {
     lv: &'a [Level],
 }
@@ -305,13 +313,13 @@ struct TView<'a> {
 impl TView<'_> {
     /// Finest usable level for a point at camera distance `d`, and the weight of the next coarser level (cross-fade).
     #[inline]
-    fn pick(&self, x: f64, y: f64, d: f64) -> (usize, f32) {
+    fn pick(&self, x: f64, y: f64, d: f64) -> (usize, f64) {
         let mut k = Terrain::level_for_distance(d);
-        let mut t = 0.0f32;
+        let mut t = 0.0;
         if k + 1 < LEVELS {
             let b = Terrain::level_reach(k);
             let u = ((d - 0.8 * b) / (0.2 * b)).clamp(0.0, 1.0);
-            t = (u * u * (3.0 - 2.0 * u)) as f32;
+            t = u * u * (3.0 - 2.0 * u);
         }
         while k < LEVELS - 1 && !self.lv[k].covers(x, y) {
             k += 1;
@@ -332,8 +340,15 @@ impl TView<'_> {
     fn height_cell(&self, x: f64, y: f64, d: f64) -> (f32, f64) {
         let (k, t) = self.pick(x, y, d);
         let h0 = self.lv[k].height(x, y);
-        let h = if t > 0.0 { lerp(h0, self.lv[k + 1].height(x, y), t) } else { h0 };
+        let h = if t > 0.0 { lerp(h0, self.lv[k + 1].height(x, y), t as f32) } else { h0 };
         (h, self.lv[k].cell)
+    }
+
+    #[inline]
+    fn precise_height(&self, x: f64, y: f64, d: f64) -> f64 {
+        let (k, t) = self.pick(x, y, d);
+        let a = self.lv[k].precise_height(x, y);
+        if t > 0.0 { a + t * (self.lv[k + 1].precise_height(x, y) - a) } else { a }
     }
 
     fn sample(&self, x: f64, y: f64, d: f64) -> (Sample, f64) {
@@ -342,6 +357,7 @@ impl TView<'_> {
         if t <= 0.0 {
             return (a, self.lv[k].cell);
         }
+        let t = t as f32;
         let b = self.lv[k + 1].sample(x, y);
         let mut s = a;
         s.h = lerp(a.h, b.h, t);
@@ -377,7 +393,7 @@ struct GPix {
 
 #[derive(Clone, Copy)]
 struct Surface {
-    depth: f32,
+    depth: f64,
     h: f32,
     cover: f32,
 }
@@ -415,6 +431,7 @@ struct Sunlight {
 }
 
 struct GroundPass {
+    preview: bool,
     stamp: Stamp,
     key: GroundKey,
     surfaces: Vec<Surface>,
@@ -424,6 +441,7 @@ struct GroundPass {
     sun: Option<(f64, f64, f64)>,
     colours: std::sync::Mutex<Vec<crate::memcap::Cached<GroundColours>>>,
     sunlight: std::sync::Mutex<Option<Arc<Sunlight>>>,
+    shadows: std::sync::Mutex<Option<crate::memcap::Cached<overlap::Shadows>>>,
 }
 
 #[derive(Default)]
@@ -437,7 +455,7 @@ impl GroundCache {
         recent.retain(|entry| entry.present());
         let (at, pass) = recent.iter().enumerate().find_map(|(i, entry)| {
             let frame = entry.get()?;
-            (frame.key == key && frame.stamp.matches(ground)).then_some((i, frame))
+            (!frame.preview && frame.key == key && frame.stamp.matches(ground)).then_some((i, frame))
         })?;
         let entry = recent.remove(at);
         recent.insert(0, entry);
@@ -447,7 +465,7 @@ impl GroundCache {
     fn recycle(&self, size: (usize, usize)) -> Option<(Vec<Surface>, Vec<GPix>)> {
         let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
         let old = recent.first()?.get()?;
-        if old.key.scale <= 1.0 || old.key.size != size { return None; }
+        if (!old.preview && old.key.scale <= 1.0) || old.key.size != size { return None; }
         recent.remove(0);
         drop(recent);
         let pass = Arc::try_unwrap(old).ok()?;
@@ -458,9 +476,9 @@ impl GroundCache {
         let n = std::mem::size_of_val(pass.surfaces.as_slice()) + std::mem::size_of_val(pass.material.as_slice());
         let entry = crate::memcap::Cached::new(pass, n + pass.key.size.0.div_ceil(SUN_GROUP) * pass.key.size.1);
         let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
-        recent.retain(|v| v.get().is_some_and(|p| p.key.scale == 1.0));
+        recent.retain(|v| v.get().is_some_and(|p| !p.preview && p.key.scale == 1.0));
         recent.insert(0, entry);
-        recent.truncate(if pass.key.scale > 1.0 { 4 } else { 3 });
+        recent.truncate(if pass.preview || pass.key.scale > 1.0 { 4 } else { 3 });
     }
 }
 
@@ -475,8 +493,13 @@ impl March<'_> {
         let (w, h) = key.size;
         let geo = self.geo;
         let moving = crate::detail::Grid::moving(w, h, key.scale);
-        let sun = moving.as_ref().and_then(|_| self.sun());
-        let buffers = moving.as_ref().and_then(|_| ground.camera_cache.recycle(key.size));
+        let mut overlap = ground.camera_cache.overlap(ground, key, proj);
+        if let Some(old) = &mut overlap {
+            old.relight(self, cancel)?;
+        }
+        let sun = if moving.is_some() || overlap.is_some() { self.sun() } else { None };
+        let preview = overlap.is_some();
+        let buffers = if moving.is_some() || preview { ground.camera_cache.recycle(key.size) } else { None };
         let grid_memory = crate::memcap::reserve(crate::memcap::Work::Frame, geo.cells * 4);
         let memory = crate::memcap::reserve(crate::memcap::Work::Frame, w * h * (std::mem::size_of::<Surface>() + std::mem::size_of::<GPix>()));
         let mut grid = vec![-1.0f32; geo.cells];
@@ -496,7 +519,19 @@ impl March<'_> {
         });
         cancel.check()?;
         let (surfaces, material, ground_seen) = if let Some(nodes) = moving {
-            let (surfaces, material) = self.moving(proj, key.scale, &grid, nodes, cancel, buffers.unwrap_or_default());
+            let (surfaces, material) = self.moving(proj, &grid, nodes, cancel, buffers.unwrap_or_default(), overlap.as_ref());
+            let ground_seen = surfaces.par_iter().any(|s| s.depth >= 0.0);
+            (surfaces, material, ground_seen)
+        } else if let Some(old) = &overlap {
+            let (mut surfaces, mut material) = buffers.unwrap_or_default();
+            (0..w * h).into_par_iter().map_init(|| self.gen.sampler(), |sm, k| {
+                if cancel.stopped() { return (Surface::SKY, GPix::default()); }
+                if let Some(sample) = old.sample(proj, k) { return sample; }
+                let d = proj.dir((k % w) as f64 + 0.5, (k / w) as f64 + 0.5);
+                let s = self.intersect(d, &grid);
+                let hit = self.material(proj, k, s, key.scale, Some(d), sm);
+                (s, if sun.is_some() && s.depth >= 0.0 { self.light(hit, || d, SUN_STEPS) } else { hit })
+            }).unzip_into_vecs(&mut surfaces, &mut material);
             let ground_seen = surfaces.par_iter().any(|s| s.depth >= 0.0);
             (surfaces, material, ground_seen)
         } else {
@@ -519,7 +554,22 @@ impl March<'_> {
         drop(grid_memory);
         cancel.check()?;
         let sky_seen = surfaces.par_iter().any(|s| s.cover < 0.995);
-        let pass = Arc::new(GroundPass { stamp, key, surfaces, material, ground_seen, sky_seen, sun, colours: Default::default(), sunlight: Default::default() });
+        let mut pass = GroundPass { preview, stamp, key, surfaces, material, ground_seen, sky_seen, sun, colours: Default::default(), sunlight: Default::default(), shadows: Default::default() };
+        if !preview && key.scale == 1.0 && ground_seen && self.sun_up {
+            let light = self.sunlight(proj, &pass);
+            let groups = w.div_ceil(SUN_GROUP);
+            pass.material.par_chunks_mut(w).enumerate().for_each(|(j, row)| {
+                if cancel.stopped() { return; }
+                for (i, h) in row.iter_mut().enumerate() {
+                    if pass.surfaces[j * w + i].depth >= 0.0 {
+                        *h = self.light(*h, || proj.dir(i as f64 + 0.5, j as f64 + 0.5), light.steps[j * groups + i / SUN_GROUP]);
+                    }
+                }
+            });
+            cancel.check()?;
+            pass.sun = self.sun();
+        }
+        let pass = Arc::new(pass);
         drop(memory);
         ground.camera_cache.keep(&pass);
         Some(pass)
@@ -611,25 +661,30 @@ impl March<'_> {
         let (x, y) = ((k % proj.w) as f64 + 0.5, (k / proj.w) as f64 + 0.5);
         let dir = ray.unwrap_or_else(|| proj.dir(x, y));
         let h = (dir.x * dir.x + dir.y * dir.y).sqrt().max(1e-12);
-        let mut hit = self.shade(dir.x / h, dir.y / h, h * s.depth as f64, s.h as f64, proj.footprint(x, y) * scale, sm);
-        hit.depth = s.depth;
+        let d = h * s.depth;
+        let z = if self.fine_rays() { self.cam.z + dir.z * s.depth + sag(d) } else { s.h as f64 };
+        let mut hit = self.shade(dir.x / h, dir.y / h, d, z, proj.footprint(x, y) * scale, sm);
+        hit.depth = s.depth as f32;
         hit
     }
 
-    fn moving(&self, proj: &Projector, scale: f64, depth: &[f32], grid: crate::detail::Grid, cancel: &crate::detail::Cancel, (mut surfaces, mut material): (Vec<Surface>, Vec<GPix>)) -> (Vec<Surface>, Vec<GPix>) {
+    fn moving(&self, proj: &Projector, depth: &[f32], grid: crate::detail::Grid, cancel: &crate::detail::Cancel,
+              (mut surfaces, mut material): (Vec<Surface>, Vec<GPix>), overlap: Option<&overlap::Overlap>) -> (Vec<Surface>, Vec<GPix>) {
         let n = grid.len();
         let _memory = crate::memcap::reserve(crate::memcap::Work::Frame, n * std::mem::size_of::<(Surface, GPix)>());
         let sample = |k: usize, sm: &mut Sampler| {
             if cancel.stopped() { return (Surface::SKY, GPix::default()); }
+            if let Some(hit) = overlap.and_then(|old| old.sample(proj, k)) { return hit; }
             let d = proj.dir((k % proj.w) as f64 + 0.5, (k / proj.w) as f64 + 0.5);
             let surface = self.intersect(d, depth);
-            let hit = self.material(proj, k, surface, scale, Some(d), sm);
+            let hit = self.material(proj, k, surface, proj.detail.ground.scale, Some(d), sm);
             let hit = if surface.depth >= 0.0 && self.sun_up { self.light(hit, || d, SUN_STEPS) } else { hit };
             (surface, hit)
         };
         let nodes: Vec<_> = (0..n).into_par_iter().map_init(|| self.gen.sampler(), |sm, i| sample(grid.index(i), sm)).collect();
         (0..proj.w * proj.h).into_par_iter().map(|k| {
             if cancel.stopped() { return (Surface::SKY, GPix::default()); }
+            if let Some(hit) = overlap.and_then(|old| old.sample(proj, k)) { return hit; }
             let (idx, blend) = grid.corners(k);
             let points = idx.map(|i| nodes[i].0);
             let weights = blend.weights();
@@ -640,8 +695,8 @@ impl March<'_> {
             let weighted = |a: [f32; 4]| {
                 (covered[0] * a[0] + covered[1] * a[1] + covered[2] * a[2] + covered[3] * a[3]) / cover
             };
-            let depth = 1.0 / weighted(points.map(|p| p.depth.max(1e-6).recip()));
-            let surface = Surface { depth, h: weighted(points.map(|p| p.h)), cover: cover.min(1.0) };
+            let depth = 1.0 / weighted(points.map(|p| (p.depth as f32).max(1e-6).recip()));
+            let surface = Surface { depth: depth as f64, h: weighted(points.map(|p| p.h)), cover: cover.min(1.0) };
             let hits = idx.map(|i| nodes[i].1);
             let mut normal: [f32; 3] = std::array::from_fn(|c| weighted(hits.map(|a| a.n[c])));
             let mag = (normal[0].powi(2) + normal[1].powi(2) + normal[2].powi(2)).sqrt().max(1e-6);
@@ -960,6 +1015,11 @@ impl March<'_> {
         }
     }
 
+    // At high magnification one f32 step in altitude can move a grazing ray by hundreds of pixels.
+    fn fine_rays(&self) -> bool {
+        self.geo.da < 8e-5
+    }
+
     fn intersect(&self, dir: V3, grid: &[f32]) -> Surface {
         let az = wrap_pi(dir.x.atan2(dir.y) - self.cam.yaw);
         let el = dir.z.clamp(-1.0, 1.0).asin();
@@ -980,16 +1040,17 @@ impl March<'_> {
         let eye = self.cam.z;
         let gap = |t: f64| {
             let d = t * horizontal;
-            let h = self.tv.height(self.cam.x + dir.x * t, self.cam.y + dir.y * t, d);
-            (eye + dir.z * t + sag(d) - h as f64, h)
+            let (x, y) = (self.cam.x + dir.x * t, self.cam.y + dir.y * t);
+            let h = if self.fine_rays() { self.tv.precise_height(x, y, d) } else { self.tv.height(x, y, d) as f64 };
+            (eye + dir.z * t + sag(d) - h, h as f32)
         };
         let (near, far) = (near as f64, far as f64);
         let cell = self.tv.lv[Terrain::level_for_distance(near * horizontal)].cell;
         let pad = 2.0 * cell + near * self.geo.da * 2.0;
         let start = (near - pad).max(0.0);
         let end = (far + pad).min(self.max_range / horizontal.max(1e-12));
-        let eps = (cell * 0.0005).max(0.00001);
-        let hit = |t: f64, h| Surface { depth: t as f32, h, cover: cover.clamp(0.5, 1.0) };
+        let eps = if self.fine_rays() { (near * self.geo.da * 0.0001).clamp(1e-10, 1e-6) } else { (cell * 0.0005).max(0.00001) };
+        let hit = |t: f64, h| Surface { depth: if self.fine_rays() { t } else { t as f32 as f64 }, h, cover: cover.clamp(0.5, 1.0) };
         if cover >= 0.999 && far - near < pad * 2.0 {
             let mut t = (depth / cover) as f64;
             let mut slope = dir.z + t * horizontal * horizontal / PLANET_R;
@@ -2010,7 +2071,7 @@ pub(crate) fn render_live(scene: &Scene, cam: &Camera, set: &Settings, detail: c
             span.1 = span.1.max((v.x1 + 1).max(0) as usize);
         }
     }
-    let reusable = ground_seen && detail.ground.scale == 1.0 && (set.mode != CamMode::Radar || set.speckle == 0.0);
+    let reusable = !pass.preview && ground_seen && detail.ground.scale == 1.0 && (set.mode != CamMode::Radar || set.speckle == 0.0);
     let exposure = Exposure {
         mode: set.mode, light: sky.ground_light(), gain: set.gain, ground_k, ice: scene.env.ice_cover,
         haze: std::array::from_fn(|i| frames.get(i).map_or(0.0, |f| f.beta)),
@@ -2046,7 +2107,7 @@ pub(crate) fn render_live(scene: &Scene, cam: &Camera, set: &Settings, detail: c
             };
             if cover >= 0.995 && !(span.0..span.1).contains(&i) {
                 if saved.is_some() {
-                    drow[i] = g[k].depth;
+                    drow[i] = g[k].depth as f32;
                     continue;
                 }
                 if clear_ground {
@@ -2908,6 +2969,92 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn turning_uses_the_sharp_pass_once_and_still_or_zero_time_is_native() {
+        let mut world = Lookout::new(|x, y| (0.25 * (x * 0.4).sin() + 0.11 * (y * 0.2).cos()) as f32);
+        striped(&mut world, 0.75, true);
+        let sky = world.sky.without_air();
+        let scene = Scene { terrain: &world.terrain, sky: &sky, stars: None, milky: None, objects: &[], env: &world.env,
+            thermal: &world.thermal, cloud_shift: (0.0, 0.0), crafts: vec![], bodies: None };
+        let cam = Camera { x: 0.0, y: 0.0, z: 152.0, yaw: 0.0, pitch: -85.0 * DEG, fov: 30.0 * DEG };
+        let set = Settings { w: 480, h: 252, mode: CamMode::Visible, gain: auto_gain(&sky, CamMode::Visible), frame: 1, speckle: 0.0, max_range: 80_000.0, two_exposures: true };
+        let recent = || world.terrain.camera_cache.recent.lock().unwrap()[0].get().unwrap();
+        let clear = || world.terrain.camera_cache.recent.lock().unwrap().clear();
+        let original = render(&scene, &cam, &set);
+        let first = recent();
+        let mut motion = crate::detail::Detail { turning: true, ..Default::default() };
+        let a = Camera { yaw: 0.4 * DEG, ..cam };
+        let b = Camera { yaw: 0.8 * DEG, fov: 29.5 * DEG, ..cam };
+        let pan = render_detail(&scene, &a, &set, motion);
+        assert!(recent().preview);
+        assert!(pan.rgb != original.rgb);
+        let turn = render_detail(&scene, &b, &set, motion);
+        let pass = recent();
+        assert!(pass.preview);
+        let dir = Projector::new(b.yaw, b.pitch, b.fov, set.w, set.h);
+        let proj = Projector { detail: motion, ..dir };
+        let key = pass.key;
+        let cache = &world.terrain.camera_cache;
+        assert!(cache.overlap(&world.terrain, key, &proj).is_some());
+        for changed in [Camera { x: 0.01, ..b }, Camera { z: 152.1, ..b }, Camera { fov: 0.01, ..b }] {
+            let other = Projector { detail: motion, ..Projector::new(changed.yaw, changed.pitch, changed.fov, set.w, set.h) };
+            assert!(cache.overlap(&world.terrain, GroundKey { camera: changed, ..key }, &other).is_none());
+        }
+        let mut fast = motion;
+        fast.ground.scale = 8.0;
+        let quick = render_detail(&scene, &b, &set, fast);
+        assert!(recent().preview);
+        let still = render(&scene, &b, &set);
+        assert!(!recent().preview);
+        clear();
+        let cold = render(&scene, &b, &set);
+        assert!(still.rgb == cold.rgb && still.depth == cold.depth);
+        clear();
+        let coarse = render_detail(&scene, &b, &set, fast);
+        assert!(!recent().preview);
+        let difference = |image: &Image| image.rgb.iter().zip(&cold.rgb).map(|(&a, &b)| u64::from(a.abs_diff(b))).sum::<u64>();
+        assert!(difference(&quick) < difference(&coarse) / 2);
+        clear();
+        cache.keep(&first);
+        let direct = render_detail(&scene, &b, &set, motion);
+        assert!(direct.rgb == turn.rgb && direct.depth == turn.depth);
+        motion.exact = true;
+        let exact = render_detail(&scene, &b, &set, motion);
+        assert!(!recent().preview);
+        assert!(exact.rgb == cold.rgb && exact.depth == cold.depth);
+    }
+
+    #[test]
+    fn reprojected_shadows_follow_the_current_light_even_after_sunset() {
+        let world = Lookout::new(|x, y| (0.25 * (x * 0.4).sin() + 0.11 * (y * 0.2).cos()) as f32);
+        let cam = Camera { x: 0.0, y: 0.0, z: 15.0, yaw: 0.0, pitch: -55.0 * DEG, fov: 40.0 * DEG };
+        let turned = Camera { yaw: 0.4 * DEG, ..cam };
+        let photo = |angle, view: &Camera, scale: f64| {
+            let sky = crate::sky::tests::model(angle, 0.2).without_air();
+            let scene = Scene { terrain: &world.terrain, sky: &sky, stars: None, milky: None, objects: &[], env: &world.env,
+                thermal: &world.thermal, cloud_shift: (0.0, 0.0), crafts: Vec::new(), bodies: None };
+            let set = Settings { w: 240, h: 126, mode: CamMode::Visible, gain: auto_gain(&sky, CamMode::Visible), frame: 1, speckle: 0.0, max_range: 80_000.0, two_exposures: true };
+            let mut motion = crate::detail::Detail { turning: scale > 0.0, ..Default::default() };
+            motion.ground.scale = scale.max(1.0);
+            render_detail(&scene, view, &set, motion)
+        };
+        let cache = &world.terrain.camera_cache;
+        let clear = || cache.recent.lock().unwrap().clear();
+        for (old, now) in [(65.0, 1.0), (3.0, -6.0), (-6.0, 45.0)] {
+            clear();
+            photo(old, &cam, 0.0);
+            let fast = photo(now, &turned, 2.0);
+            let slow = photo(now, &turned, 1.0);
+            assert!(cache.recent.lock().unwrap()[0].get().unwrap().preview);
+            clear();
+            photo(now, &cam, 0.0);
+            for (scale, warm) in [(2.0, fast), (1.0, slow)] {
+                let fresh = photo(now, &turned, scale);
+                assert!(warm.rgb == fresh.rgb && warm.depth == fresh.depth, "{old} -> {now}, {scale}");
+            }
+        }
+    }
+
+    #[test]
     fn a_mast_tracking_the_moving_sun_keeps_the_same_shadows_as_a_fresh_ground_pass() {
         let mut world = Lookout::new(|x, y| (2.0 * (x * 0.02).sin() + 3.0 * (y * 0.03).cos()
             + if (8_600.0..8_775.0).contains(&y) { 38.0 } else { 0.0 }) as f32);
@@ -3028,6 +3175,27 @@ pub(crate) mod tests {
         let changed = take(&world, CamMode::Visible, 110.0);
         assert!(changed.rgb != clean.rgb);
         assert!(cached.stamp.matches(&before) && !cached.stamp.matches(&world.terrain));
+    }
+
+    #[test]
+    fn one_arcsecond_mast_view_resolves_submillimetre_steps_on_a_distant_slope() {
+        let (w, h) = (512, 96);
+        let mut world = Lookout::new(|x, y| (-4500.0 + x / 16.0 + y / 32.0) as f32);
+        world.sky = world.sky.without_air();
+        let (eye, range) = (150.0, 4200.0);
+        let pitch = ((range / 32.0 - eye - sag(range)) / range).atan() / DEG;
+        let (img, proj) = shot(&world, CamMode::Visible, eye, pitch, 1.0 / 3600.0, (w, h));
+        let pass = world.terrain.camera_cache.recent.lock().unwrap()[0].get().unwrap();
+        let pixel = range / proj.f;
+        assert!(pixel < 0.00005);
+        for (i, sample) in pass.surfaces.iter().enumerate() {
+            let d = proj.dir((i % w) as f64 + 0.5, (i / w) as f64 + 0.5);
+            let a = (d.x * d.x + d.y * d.y) / (2.0 * PLANET_R);
+            let b = d.x / 16.0 + d.y / 32.0 - d.z;
+            let depth = 2.0 * eye / (b + (b * b - 4.0 * eye * a).sqrt());
+            assert!((sample.depth - depth).abs() < 0.01 * pixel, "ray {i} landed at {} instead of {depth}", sample.depth);
+            assert!((img.depth[i] as f64 - depth).abs() <= f32::EPSILON as f64 * depth);
+        }
     }
 
     #[test]

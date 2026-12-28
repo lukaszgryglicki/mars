@@ -398,6 +398,19 @@ class Ensure:
             if not tile_name(name):
                 raise ValueError(f"invalid CTX tile name: {name}")
         self.load_receipt()
+        installed = self.root / "ctx"
+        names = set(extra_tiles)
+        names.update(p.name for p in installed.glob("E*_N*") if tile_name(p.name))
+        for path in self.work.glob("MurrayLab_GlobalCTXMosaic_V01_E*_N*.zip*"):
+            match = re.fullmatch(r"MurrayLab_GlobalCTXMosaic_V01_(E.+)\.zip(?:\.part)?", path.name)
+            if match and tile_name(match[1]) and path.is_file() and not path.is_symlink() and path.stat().st_size:
+                names.add(match[1])
+        for name in self.verified.get("ctx", []):
+            if not isinstance(name, str) or not tile_name(name):
+                raise Damaged(f"invalid CTX tile name in {self.receipt}")
+            names.add(name)
+        self.verified["ctx"] = sorted(names)
+        self.save()
         fetch.log(f"checking {self.root}")
         for url, rel in fetch.FILES + fetch.SMALL:
             self.source(url, rel)
@@ -412,19 +425,6 @@ class Ensure:
         self.run("prepare-overview", "--verify", *(["--rebuild"] if rebuild else []))
         self.verified["overview"] = fetch.sha256(overview)
         self.bodies()
-        self.save()
-        installed = self.root / "ctx"
-        names = set(extra_tiles)
-        names.update(p.name for p in installed.glob("E*_N*") if tile_name(p.name))
-        for path in self.work.glob("MurrayLab_GlobalCTXMosaic_V01_E*_N*.zip*"):
-            match = re.fullmatch(r"MurrayLab_GlobalCTXMosaic_V01_(E.+)\.zip(?:\.part)?", path.name)
-            if match and tile_name(match[1]) and path.is_file() and not path.is_symlink() and path.stat().st_size:
-                names.add(match[1])
-        for name in self.verified.get("ctx", []):
-            if not isinstance(name, str) or not tile_name(name):
-                raise Damaged(f"invalid CTX tile name in {self.receipt}")
-            names.add(name)
-        self.verified["ctx"] = sorted(names)
         self.save()
         self.run("ctx-fetch", "--repair", "all-places", *sorted(n for n in names if not (installed / n).exists()))
         self.verified["ctx"] = sorted(names | {p.name for p in installed.glob("E*_N*") if tile_name(p.name)})

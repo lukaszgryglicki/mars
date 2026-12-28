@@ -176,6 +176,49 @@ fn horizon_cell(d: f64) -> f64 {
     (d / 40.0).max(2.0)
 }
 
+pub(crate) struct HorizonSamples {
+    key: (u64, u64, u64, f64, f64),
+    steps: Vec<f64>,
+    heights: Vec<f32>,
+    _memory: crate::memcap::Hold,
+}
+
+fn ray(i: usize) -> (f64, f64) {
+    (i as f64 * MASK_STEP_DEG * DEG).sin_cos()
+}
+
+impl HorizonSamples {
+    fn key(g: &dyn Ground, x: f64, y: f64) -> (u64, u64, u64, f64, f64) {
+        let (epoch, repairs) = g.generator().map_or((0, 0), |g| (g.ctx.epoch(), g.ctx.recoveries()));
+        (g.id(), epoch, repairs, x, y)
+    }
+
+    pub(crate) fn new(g: &dyn Ground, x: f64, y: f64) -> Self {
+        use rayon::prelude::*;
+        let key = Self::key(g, x, y);
+        let steps: Vec<_> = horizon_steps(HORIZON_REACH_M).collect();
+        let count = MASK_N * steps.len();
+        let memory = crate::memcap::reserve(crate::memcap::Work::Data, count * std::mem::size_of::<f32>() + steps.capacity() * std::mem::size_of::<f64>());
+        let mut heights = vec![0.0; count];
+        if let Some(gen) = g.generator() {
+            heights.par_chunks_mut(steps.len()).enumerate().for_each_init(|| gen.sampler(), |sm, (i, row)| {
+                let (u, v) = ray(i);
+                for (h, &d) in row.iter_mut().zip(&steps) {
+                    *h = gen.cell(x + u * d, y + v * d, horizon_cell(d), sm).h;
+                }
+            });
+        } else {
+            for (i, row) in heights.chunks_exact_mut(steps.len()).enumerate() {
+                let (u, v) = ray(i);
+                for (h, &d) in row.iter_mut().zip(&steps) {
+                    *h = g.height_at(x + u * d, y + v * d, horizon_cell(d));
+                }
+            }
+        }
+        Self { key, steps, heights, _memory: memory }
+    }
+}
+
 impl HorizonMask {
     pub fn flat(x: f64, y: f64) -> HorizonMask {
         HorizonMask { x, y, mast: 0.0, el_deg: [0.0; MASK_N] }
@@ -187,18 +230,26 @@ impl HorizonMask {
 
     /// The mask from the top of a camera mast `mast` metres high.
     pub fn build_at(g: &dyn Ground, x: f64, y: f64, mast: f64) -> HorizonMask {
+        Self::measured(g, x, y, mast, &mut None)
+    }
+
+    pub(crate) fn measured(g: &dyn Ground, x: f64, y: f64, mast: f64, samples: &mut Option<HorizonSamples>) -> HorizonMask {
+        // Mast motion changes the angles and the crest to refine, but not the ground under each ray.
+        if samples.as_ref().is_some_and(|s| s.key != HorizonSamples::key(g, x, y)) {
+            *samples = None;
+        }
+        let profile = samples.get_or_insert_with(|| HorizonSamples::new(g, x, y));
         let eye = g.height_at(x, y, 4.0) as f64 + 2.0 + mast;
         let mut el_deg = [0.0f32; MASK_N];
-        for (i, e) in el_deg.iter_mut().enumerate() {
-            let az = (i as f64 * MASK_STEP_DEG) * DEG;
-            let angle = |d: f64| {
-                let (px, py) = (x + az.sin() * d, y + az.cos() * d);
-                let h = g.height_at(px, py, horizon_cell(d)) as f64 - d * d / (2.0 * R_MARS);
+        for (i, (e, row)) in el_deg.iter_mut().zip(profile.heights.chunks_exact(profile.steps.len())).enumerate() {
+            let (u, v) = ray(i);
+            let angle = |d: f64, height: f32| {
+                let h = height as f64 - d * d / (2.0 * R_MARS);
                 ((h - eye) / d).atan()
             };
             let (mut best, mut at) = (f64::MIN, 0.0);
-            for d in horizon_steps(HORIZON_REACH_M) {
-                let a = angle(d);
+            for (&d, &height) in profile.steps.iter().zip(row) {
+                let a = angle(d, height);
                 if a > best {
                     (best, at) = (a, d);
                 }
@@ -207,7 +258,7 @@ impl HorizonMask {
             let mut half = horizon_cell(at) / 2.0;
             for _ in 0..4 {
                 for d in [at - half, at + half] {
-                    let a = angle(d);
+                    let a = angle(d, g.height_at(x + u * d, y + v * d, horizon_cell(d)));
                     if d > 0.0 && a > best {
                         (best, at) = (a, d);
                     }
@@ -255,6 +306,26 @@ mod tests {
         let (x, y) = g.to_xy(lon, lat);
         assert!((x - 1234.0).abs() < 1e-3 && (y + 567.0).abs() < 1e-3);
         assert_ne!(FnGround::flat(0.0, 0.0, 0.0).id(), FnGround::flat(0.0, 0.0, 0.0).id());
+    }
+
+    #[test]
+    fn mast_motion_reuses_the_profile_but_rechecks_the_highest_crest() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let counter = calls.clone();
+        let g = FnGround::new(0.0, 0.0, move |x, y| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            let r = x.hypot(y);
+            ((28.0 - (r - 50.0).abs()).max(180.0 - (r - 900.0).abs()).max(0.0) + 0.01 * x) as f32
+        });
+        let mut profile = None;
+        for (x, y, mast, reuse) in [(0.0, 0.0, 0.0, false), (0.0, 0.0, 20.0, true), (0.0, 0.0, 150.0, true), (0.01, 0.0, 75.0, false), (0.01, 0.5, 75.0, false)] {
+            calls.store(0, Ordering::Relaxed);
+            let mask = HorizonMask::measured(&g, x, y, mast, &mut profile);
+            assert_eq!(calls.load(Ordering::Relaxed) < 2000, reuse);
+            assert_eq!(mask.el_deg, HorizonMask::build_at(&g, x, y, mast).el_deg);
+        }
+        let flat = FnGround::flat(0.0, 0.0, 0.0);
+        assert_eq!(HorizonMask::measured(&flat, 0.01, 0.5, 75.0, &mut profile).el_deg, [0.0; MASK_N]);
     }
 
     #[test]

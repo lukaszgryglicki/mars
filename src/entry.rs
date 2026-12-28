@@ -350,9 +350,10 @@ pub fn apply(e: &Entry, g: &mut Game, prefs: &mut Prefs) -> Result<String, Strin
             format!("volume {}", prefs.volume_text())
         }
         Target::Aim => {
-            g.cam.az = wrap360(v[0]);
-            g.cam.el = v[1].clamp(g.cam.el_min, CameraView::EL_MAX);
-            g.cam.fov = v[2].clamp(CameraView::FOV_MIN, CameraView::FOV_MAX);
+            // The camera can keep following a moving target while the dialog is open.
+            if e.fields[0].changed() { g.cam.az = wrap360(v[0]); }
+            if e.fields[1].changed() { g.cam.el = v[1].clamp(g.cam.el_min, CameraView::EL_MAX); }
+            if e.fields[2].changed() { g.cam.fov = v[2].clamp(CameraView::FOV_MIN, CameraView::FOV_MAX); }
             g.dirty = true;
             let dec = g.cam.aim_decimals();
             format!("camera AZ {}\u{b0} EL {}\u{b0} FOV {}", trim_num(g.cam.az, dec), trim_num(g.cam.el, dec), prefs.units.fov(g.cam.fov))

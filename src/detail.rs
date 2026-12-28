@@ -46,6 +46,7 @@ pub(crate) struct Detail {
     pub sky: Level,
     pub body: Level,
     pub sky_epoch: Option<u64>,
+    pub turning: bool,
     pub orbit_moving: bool,
     pub exact: bool,
 }

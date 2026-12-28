@@ -679,23 +679,12 @@ fn elevation_range(src: &Sources, geom: &Geom) -> Option<(f32, f32)> {
     })
 }
 
-impl Raster {
-    /// Puts in pixels (their numbers, and their colours).
-    fn put(&mut self, px: &[(usize, [u8; 3])]) {
-        for &(i, c) in px {
-            self.rgb[i * 3..i * 3 + 3].copy_from_slice(&c);
-        }
-    }
-}
-
 /// Draws a layer for a geometry from the best data (rows in parallel).
 pub fn render_raster(layer: Layer, geom: Geom, src: &Sources) -> Raster {
     let (mut raster, gen) = render_base(layer, geom, src);
     if let Some(mask) = gen {
-        for (gen, every_tile, mine) in models_of(src, &mask) {
-            if let Some(px) = gen_pixels(&gen, every_tile.then_some(src.terrain.gen.world), layer, &raster.geom, raster.range, &mine, &AtomicBool::new(false)) {
-                raster.put(&px);
-            }
+        for (gen, remote, code) in models_of(src, &mask) {
+            gen_pixels(&mut raster, &gen, remote.then_some(src.terrain.gen.world), layer, &mask, code, &AtomicBool::new(false));
         }
     }
     raster
@@ -703,20 +692,20 @@ pub fn render_raster(layer: Layer, geom: Geom, src: &Sources) -> Raster {
 
 /// The ground models that draw pixels of a map (`mask`: 0 for none, 1 for the rover's, 2 and more for the models of
 /// `Sources::models` in their order), each with whether it draws from every tile of the 5 m imagery that is here (the rover's
-/// draws from the tiles of its ground) and with the pixels that are its own.
-fn models_of(src: &Sources, mask: &[u8]) -> Vec<(Arc<Generator>, bool, Vec<bool>)> {
+/// draws from the tiles of its ground) and with its code in the mask.
+fn models_of(src: &Sources, mask: &[u8]) -> Vec<(Arc<Generator>, bool, u8)> {
     let mut all = vec![(src.terrain.gen.clone(), false, 1u8)];
     all.extend(src.models.iter().enumerate().map(|(k, g)| (g.clone(), true, 2 + k as u8)));
-    all.into_iter().filter(|m| mask.contains(&m.2)).map(|(gen, every_tile, code)| (gen, every_tile, mask.iter().map(|&m| m == code).collect())).collect()
+    all.into_iter().filter(|m| mask.contains(&m.2)).collect()
 }
 
 /// A layer drawn at once, the pixels of the ground models (`Src::Gen`, `Src::GenOf`, which take long) from the coarser data
 /// under them; and which pixels those are and whose (`models_of`; None when no ground model draws any).
 fn render_base(layer: Layer, geom: Geom, src: &Sources) -> (Raster, Option<Vec<u8>>) {
-    base_rows(layer, geom, src, &AtomicBool::new(false))
+    base_rows(layer, geom, src, &AtomicBool::new(false), None)
 }
 
-fn base_rows(layer: Layer, geom: Geom, src: &Sources, stop: &AtomicBool) -> (Raster, Option<Vec<u8>>) {
+fn base_rows(layer: Layer, geom: Geom, src: &Sources, stop: &AtomicBool, scroll: Option<&live::Scroll>) -> (Raster, Option<Vec<u8>>) {
     let (w, h) = (geom.w as usize, geom.h as usize);
     let mpp = geom.source_mpp();
     let mut rgb = vec![0u8; w * h * 3];
@@ -725,7 +714,8 @@ fn base_rows(layer: Layer, geom: Geom, src: &Sources, stop: &AtomicBool) -> (Ras
     rgb.par_chunks_mut(w * 3).zip(mask.par_chunks_mut(w)).enumerate().for_each(|(y, (row, gen_row))| {
         if stop.load(Ordering::Relaxed) { return; }
         let mut sm = None;
-        for x in 0..w {
+        let kept = scroll.map_or(0..0, |s| s.copy(y, row));
+        for x in (0..kept.start).chain(kept.end..w) {
             let (lon, lat) = geom.to_lonlat(x as f64 + 0.5, y as f64 + 0.5);
             // above the poles of the picture: black
             let c = if !geom.on_planet(x as f64 + 0.5, y as f64 + 0.5) {
@@ -750,110 +740,80 @@ fn base_rows(layer: Layer, geom: Geom, src: &Sources, stop: &AtomicBool) -> (Ras
     (Raster { geom, rgb, range }, any.then_some(mask))
 }
 
-/// The pixels of a raster of `geom` (those of `mask`) as the ground model `gen` draws them, made for the size of the pixels
-/// (with a rover frame the model draws from every installed tile, else from the tiles of its ground): their numbers
-/// and colours; None when `cancel` is set before they are all made. The relief layers and the daytime infrared take the
-/// slopes from the heights of the neighbouring pixels (one cell of the model for each pixel); an infrared layer has no pixel
-/// where its mosaic has no data.
-fn gen_pixels(gen: &Generator, rover: Option<World>, layer: Layer, geom: &Geom, range: Option<(f32, f32)>, mask: &[bool], cancel: &AtomicBool) -> Option<Vec<(usize, [u8; 3])>> {
+/// Fill the model's pixels in place. The relief and daytime infrared layers share heights between neighbouring pixels.
+fn gen_pixels(raster: &mut Raster, gen: &Generator, rover: Option<World>, layer: Layer, mask: &[u8], code: u8, cancel: &AtomicBool) -> Option<()> {
+    let (geom, range) = (raster.geom, raster.range);
     let (w, h) = (geom.w as usize, geom.h as usize);
     let cell = geom.source_mpp().max(CELL0);
     let sampler = || if rover.is_some() { model_sampler(gen) } else { gen.sampler() };
     let frame = |lon, lat| rover.as_ref().map_or(gen.world, |r| patch_frame(Some(r), lon, lat));
     if matches!(layer, Layer::Colour | Layer::IrNight) {
-        let rows: Option<Vec<Vec<(usize, [u8; 3])>>> = (0..h)
-            .into_par_iter()
-            .map(|y| {
-                if cancel.load(Ordering::Relaxed) {
-                    return None;
-                }
-                let mut sm = sampler();
-                Some(
-                    (0..w)
-                        .filter(|&x| mask[y * w + x])
-                        .filter_map(|x| {
-                            let (lon, lat) = geom.to_lonlat(x as f64 + 0.5, y as f64 + 0.5);
-                            if layer == Layer::Colour {
-                                return Some((y * w + x, model_colour(gen, &frame(lon, lat), lon, lat, cell, &mut sm)));
-                            }
-                            let v = model_infrared(gen, false, true, lon, lat)?;
-                            Some((y * w + x, infrared_colour(v + infrared_detail(gen, &frame(lon, lat), true, (lon, lat), geom.source_mpp(), None, &mut sm))))
-                        })
-                        .collect(),
-                )
-            })
-            .collect();
-        return rows.map(|r| r.concat());
+        return raster.rgb.par_chunks_mut(w * 3).enumerate().try_for_each_init(sampler, |sm, (y, row)| {
+            if cancel.load(Ordering::Relaxed) { return None; }
+            for (x, pixel) in row.chunks_exact_mut(3).enumerate() {
+                if mask[y * w + x] != code { continue; }
+                let (lon, lat) = geom.to_lonlat(x as f64 + 0.5, y as f64 + 0.5);
+                let c = if layer == Layer::Colour {
+                    model_colour(gen, &frame(lon, lat), lon, lat, cell, sm)
+                } else {
+                    let Some(v) = model_infrared(gen, false, true, lon, lat) else { continue };
+                    infrared_colour(v + infrared_detail(gen, &frame(lon, lat), true, (lon, lat), geom.source_mpp(), None, sm))
+                };
+                pixel.copy_from_slice(&c);
+            }
+            Some(())
+        });
     }
     // the heights at the centres of the pixels of the mask and of their neighbours (a grid one pixel wider all round)
     let gw = w + 2;
     let wanted = |gx: usize, gy: usize| {
         [(0i64, 0i64), (1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(dx, dy)| {
             let (px, py) = (gx as i64 - 1 + dx, gy as i64 - 1 + dy);
-            px >= 0 && py >= 0 && (px as usize) < w && (py as usize) < h && mask[py as usize * w + px as usize]
+            px >= 0 && py >= 0 && (px as usize) < w && (py as usize) < h && mask[py as usize * w + px as usize] == code
         })
     };
-    let rows: Option<Vec<Vec<f32>>> = (0..h + 2)
-        .into_par_iter()
-        .map(|gy| {
-            if cancel.load(Ordering::Relaxed) {
-                return None;
-            }
-            let mut sm = sampler();
-            Some(
-                (0..gw)
-                    .map(|gx| {
-                        if !wanted(gx, gy) {
-                            return f32::NAN;
-                        }
-                        let (lon, lat) = geom.to_lonlat(gx as f64 - 0.5, gy as f64 - 0.5);
-                        let local = frame(lon, lat);
-                        let (x, y) = local.to_xy(lon, lat);
-                        gen.cell_in(&local, x, y, cell, &mut sm).h
-                    })
-                    .collect(),
-            )
-        })
-        .collect();
-    let heights = rows?.concat();
+    let n = (h + 2) * gw;
+    let _memory = crate::memcap::reserve(crate::memcap::Work::Frame, n * std::mem::size_of::<f32>());
+    let mut heights = vec![f32::NAN; n];
+    heights.par_chunks_mut(gw).enumerate().try_for_each_init(sampler, |sm, (gy, row)| {
+        if cancel.load(Ordering::Relaxed) { return None; }
+        for (gx, v) in row.iter_mut().enumerate() {
+            if !wanted(gx, gy) { continue; }
+            let (lon, lat) = geom.to_lonlat(gx as f64 - 0.5, gy as f64 - 0.5);
+            let local = frame(lon, lat);
+            let (x, y) = local.to_xy(lon, lat);
+            *v = gen.cell_in(&local, x, y, cell, sm).h;
+        }
+        Some(())
+    })?;
     let height = |x: usize, y: usize, dx: i64, dy: i64| heights[(y as i64 + 1 + dy) as usize * gw + (x as i64 + 1 + dx) as usize] as f64;
-    let rows: Option<Vec<Vec<(usize, [u8; 3])>>> = (0..h)
-        .into_par_iter()
-        .map(|y| {
-            if cancel.load(Ordering::Relaxed) {
-                return None;
-            }
-            let mut sm = sampler();
-            Some(
-                (0..w)
-                    .filter(|&x| mask[y * w + x])
-                    .filter_map(|x| {
-                        // the rise east and north from the differences across the pixel, along its row and along its column
-                        let (lon, lat) = geom.to_lonlat(x as f64 + 0.5, y as f64 + 0.5);
-                        let en = |dx: f64, dy: f64| {
-                            let (lo, la) = geom.to_lonlat(x as f64 + 0.5 + dx, y as f64 + 0.5 + dy);
-                            (wrap180(lo - lon) * M_PER_DEG * (lat * DEG).cos(), (la - lat) * M_PER_DEG)
-                        };
-                        let (((e1, n1), (e0, n0)), ((f1, m1), (f0, m0))) = ((en(1.0, 0.0), en(-1.0, 0.0)), (en(0.0, 1.0), en(0.0, -1.0)));
-                        let (a, b) = ((e1 - e0, n1 - n0), (f1 - f0, m1 - m0));
-                        let (da, db) = (height(x, y, 1, 0) - height(x, y, -1, 0), height(x, y, 0, 1) - height(x, y, 0, -1));
-                        let det = a.0 * b.1 - a.1 * b.0;
-                        let (hx, hy) = if det.abs() > 1e-9 && (da + db).is_finite() { ((da * b.1 - a.1 * db) / det, (a.0 * db - da * b.0) / det) } else { (0.0, 0.0) };
-                        let c = match layer {
-                            Layer::Elevation => relief_colour(height(x, y, 0, 0) as f32, hx, hy, range),
-                            Layer::IrDay => {
-                                let v = model_infrared(gen, false, false, lon, lat)?;
-                                infrared_colour(v + infrared_detail(gen, &frame(lon, lat), false, (lon, lat), geom.source_mpp(), Some((hx, hy)), &mut sm))
-                            }
-                            _ => slope_colour(hx.hypot(hy).atan().to_degrees() as f32),
-                        };
-                        Some((y * w + x, c))
-                    })
-                    .collect(),
-            )
-        })
-        .collect();
-    rows.map(|r| r.concat())
+    raster.rgb.par_chunks_mut(w * 3).enumerate().try_for_each_init(sampler, |sm, (y, row)| {
+        if cancel.load(Ordering::Relaxed) { return None; }
+        for (x, pixel) in row.chunks_exact_mut(3).enumerate() {
+            if mask[y * w + x] != code { continue; }
+            // the rise east and north from the differences across the pixel, along its row and along its column
+            let (lon, lat) = geom.to_lonlat(x as f64 + 0.5, y as f64 + 0.5);
+            let en = |dx: f64, dy: f64| {
+                let (lo, la) = geom.to_lonlat(x as f64 + 0.5 + dx, y as f64 + 0.5 + dy);
+                (wrap180(lo - lon) * M_PER_DEG * (lat * DEG).cos(), (la - lat) * M_PER_DEG)
+            };
+            let (((e1, n1), (e0, n0)), ((f1, m1), (f0, m0))) = ((en(1.0, 0.0), en(-1.0, 0.0)), (en(0.0, 1.0), en(0.0, -1.0)));
+            let (a, b) = ((e1 - e0, n1 - n0), (f1 - f0, m1 - m0));
+            let (da, db) = (height(x, y, 1, 0) - height(x, y, -1, 0), height(x, y, 0, 1) - height(x, y, 0, -1));
+            let det = a.0 * b.1 - a.1 * b.0;
+            let (hx, hy) = if det.abs() > 1e-9 && (da + db).is_finite() { ((da * b.1 - a.1 * db) / det, (a.0 * db - da * b.0) / det) } else { (0.0, 0.0) };
+            let c = match layer {
+                Layer::Elevation => relief_colour(height(x, y, 0, 0) as f32, hx, hy, range),
+                Layer::IrDay => {
+                    let Some(v) = model_infrared(gen, false, false, lon, lat) else { continue };
+                    infrared_colour(v + infrared_detail(gen, &frame(lon, lat), false, (lon, lat), geom.source_mpp(), Some((hx, hy)), sm))
+                }
+                _ => slope_colour(hx.hypot(hy).atan().to_degrees() as f32),
+            };
+            pixel.copy_from_slice(&c);
+        }
+        Some(())
+    })
 }
 
 /// Whether a raster rendered for `cached` still shows `view`: the view centre is well inside its margin and the longitude
@@ -883,7 +843,7 @@ struct Cached {
 }
 
 struct Refine {
-    pixels: Receiver<Vec<(usize, [u8; 3])>>,
+    pixels: Receiver<Vec<u8>>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -980,26 +940,24 @@ impl MapState {
                 let (tx, pixels) = channel();
                 let cancel = Arc::new(AtomicBool::new(false));
                 let rover = src.terrain.gen.world;
-                let (models, stop, layer, geom, range) = (models_of(src, &mask), cancel.clone(), self.layer, raster.geom, raster.range);
-                let active = crate::memcap::reserve(crate::memcap::Work::Frame, want.w as usize * want.h as usize * (18 + models.len()));
+                let (models, stop, layer) = (models_of(src, &mask), cancel.clone(), self.layer);
+                let active = crate::memcap::reserve(crate::memcap::Work::Frame, mask.len() * 4);
+                let mut next = Raster { geom: raster.geom, rgb: raster.rgb.clone(), range: raster.range };
                 std::thread::spawn(move || {
                     let _hold = active;
-                    for (gen, every_tile, mine) in models {
-                        let Some(px) = gen_pixels(&gen, every_tile.then_some(rover), layer, &geom, range, &mine, &stop) else { break };
-                        if tx.send(px).is_err() {
-                            break;
-                        }
+                    for (gen, remote, code) in models {
+                        if gen_pixels(&mut next, &gen, remote.then_some(rover), layer, &mask, code, &stop).is_none() { return; }
                     }
+                    let _ = tx.send(next.rgb);
                 });
                 Refine { pixels, cancel }
             });
             self.cache = Some(Cached { _memory: memory, layer: self.layer, ppd: view.ppd, key, has_overview, raster, refine });
         }
         let c = self.cache.as_mut().expect("cache was just filled");
-        // the pixels of each ground model as they come, until the last has sent its own
         while let Some(r) = &c.refine {
             match r.pixels.try_recv() {
-                Ok(px) => c.raster.put(&px),
+                Ok(rgb) => c.raster.rgb = rgb,
                 Err(TryRecvError::Disconnected) => c.refine = None,
                 Err(TryRecvError::Empty) => break,
             }

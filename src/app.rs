@@ -25,8 +25,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// An autosave being written in the background (`App::autosave_min`).
-struct AutosaveJob {
+/// A periodic save or F9 snapshot being written in the background (`App::autosave_min`).
+struct SaveJob {
     #[cfg(test)]
     release_on_join: Option<std::fs::File>,
     slot: u32,
@@ -34,6 +34,17 @@ struct AutosaveJob {
     game_no: u64,
     handle: std::thread::JoinHandle<Result<(u32, save::Written), String>>,
 }
+impl SaveJob {
+    fn start(slot: u32, game_no: u64, snap: save::Snapshot) -> Result<Self, String> {
+        let handle = std::thread::Builder::new().name("save".to_string()).spawn(move || snap.write_for_game()).map_err(|e| e.to_string())?;
+        Ok(Self {
+            #[cfg(test)]
+            release_on_join: None,
+            slot, game_no, handle,
+        })
+    }
+}
+
 pub const INTERRUPTED_FILE: &str = "interrupted.txt";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -182,7 +193,9 @@ pub struct App {
     /// saved when the program ends). From `--autosave` or the AUTOSAVE field of the new game form, for the rest of the run.
     autosave_min: u32,
     autosave_at: f64,
-    autosave_job: Option<AutosaveJob>,
+    save_job: Option<SaveJob>,
+    /// When F9 repeats during a write, keep the latest requested instant for that slot.
+    queued_quick: Option<(u32, Box<save::Snapshot>)>,
     /// The blocks of history that each slot holds of the game on the console (`save::snapshot`): a save into the slot
     /// writes only what is new.
     blocks: HashMap<u32, save::Blocks>,
@@ -269,7 +282,8 @@ impl App {
             autosave: true,
             autosave_min: 0,
             autosave_at: 0.0,
-            autosave_job: None,
+            save_job: None,
+            queued_quick: None,
             blocks: HashMap::new(),
             pending_blocks: None,
             game_no: 0,
@@ -607,16 +621,12 @@ impl App {
                     self.modal = Modal::Lost;
                 }
                 // the game is taken now and written in the background while it goes on (one autosave at a time)
-                if self.autosave && self.autosave_min > 0 && self.autosave_job.is_none() && !g.paused && g.sim.blackout().is_none() && g.sim.game_over().is_none() && g.play_t - self.autosave_at >= self.autosave_min as f64 * 60.0 {
+                if self.autosave && self.autosave_min > 0 && self.save_job.is_none() && !g.paused && g.sim.blackout().is_none() && g.sim.game_over().is_none() && g.play_t - self.autosave_at >= self.autosave_min as f64 * 60.0 {
                     self.autosave_at = g.play_t;
                     let slot = save::auto_slot(&self.root, &self.game_name);
                     let snap = save::snapshot(&g.sim, self.prefs.radio, self.blocks.get(&slot), &self.root, slot, &self.game_name, &self.game_name);
-                    match std::thread::Builder::new().name("autosave".to_string()).spawn(move || snap.write_for_game()) {
-                        Ok(handle) => self.autosave_job = Some(AutosaveJob {
-                            #[cfg(test)]
-                            release_on_join: None,
-                            slot, game_no: self.game_no, handle,
-                        }),
+                    match SaveJob::start(slot, self.game_no, snap) {
+                        Ok(job) => self.save_job = Some(job),
                         Err(e) => g.say(&format!("autosave failed: {}", e)),
                     }
                 }
@@ -631,54 +641,71 @@ impl App {
         if let Ok(mut s) = self.sound.lock() {
             *s = sound;
         }
-        // an autosave that is done says only what went wrong
-        if self.autosave_job.as_ref().is_some_and(|j| j.handle.is_finished()) {
-            if let Some(Err(e)) = self.finish_autosave() {
-                self.say(&format!("autosave failed: {}", e));
+        if self.save_job.as_ref().is_some_and(|j| j.handle.is_finished()) {
+            if let Some(Err(e)) = self.finish_write() {
+                self.say(&e);
             }
         }
     }
 
     #[cfg(test)]
     pub(crate) fn hold_previous_autosave_until_join(&mut self, lock: std::fs::File) {
-        let job = self.autosave_job.as_mut().expect("a pending autosave");
+        let job = self.save_job.as_mut().expect("a pending autosave");
         assert_ne!(job.game_no, self.game_no);
         assert_eq!(job.slot, save::AUTO_FIRST);
         assert!(!job.handle.is_finished());
         job.release_on_join = Some(lock);
     }
 
-    /// Waits for the autosave being written in the background, if there is one, and keeps the blocks it wrote for the next
-    /// save into its slot (unless another game is on the console now). How it went: the bytes written, or why it failed.
-    fn finish_autosave(&mut self) -> Option<Result<u64, String>> {
-        let job = self.autosave_job.take()?;
+    fn finish_write(&mut self) -> Option<Result<u64, String>> {
+        let job = self.save_job.take()?;
         #[cfg(test)]
         if let Some(lock) = job.release_on_join {
             lock.unlock().unwrap();
         }
-        let r = job.handle.join().unwrap_or_else(|_| Err("the autosave stopped".to_string()));
         let ours = job.game_no == self.game_no;
-        Some(match r {
+        let quick = save::is_manual(job.slot);
+        let result = match job.handle.join().unwrap_or_else(|_| Err("writer stopped".to_string())) {
             Ok((slot, w)) => {
                 if ours {
                     self.blocks.insert(slot, w.blocks);
+                    if quick {
+                        self.last_slot = Some(slot);
+                        self.refresh_slots();
+                        if self.queued_quick.is_none() { self.say(&format!("quick saved to slot {slot}")); }
+                    }
                 }
                 Ok(w.bytes)
             }
             Err(e) => {
-                if ours {
-                    self.blocks.remove(&job.slot);
-                }
-                Err(e)
+                if ours { self.blocks.remove(&job.slot); }
+                Err(format!("{} failed: {e}", if quick { "quick save" } else { "autosave" }))
             }
-        })
+        };
+        if let Some((slot, snap)) = self.queued_quick.take() {
+            self.start_quick(slot, *snap);
+        }
+        Some(result)
+    }
+
+    fn finish_save(&mut self) -> Option<Result<u64, String>> {
+        let first = self.finish_write()?;
+        if self.save_job.is_none() { return Some(first); }
+        if let Err(e) = first { eprintln!("{e}"); }
+        self.finish_write()
+    }
+
+    fn finish_quick(&mut self) {
+        if self.queued_quick.is_some() || self.save_job.as_ref().is_some_and(|j| save::is_manual(j.slot)) {
+            if let Some(Err(e)) = self.finish_save() { self.say(&e); }
+        }
     }
 
     /// Saves the game on the console into a slot now, after the autosave being written in the background (the two never
     /// write a slot at once, nor the older one last). The blocks of history the slot holds already are not written again;
     /// a save that fails with them is made again whole.
     fn save_now(&mut self, slot: u32, label: &str) -> Result<(), String> {
-        self.finish_autosave();
+        self.finish_save();
         let Some(g) = self.game.as_ref() else { return Err("there is no game to save".to_string()) };
         let have = self.blocks.get(&slot);
         let mut r = save::snapshot(&g.sim, self.prefs.radio, have, &self.root, slot, label, &self.game_name).write_for_game();
@@ -724,6 +751,7 @@ impl App {
             self.say("a game begins once the download from the last quit finishes (see below)");
             return;
         }
+        self.finish_quick();
         self.job = Some(session::start(self.assets.clone(), req));
         self.pending_blocks = None;
         self.job_title = title;
@@ -744,8 +772,8 @@ impl App {
             return Ok(());
         }
         // The previous game may still be publishing its first slot.
-        if let Some(Err(e)) = self.finish_autosave() {
-            eprintln!("autosave failed: {}", e);
+        if let Some(Err(e)) = self.finish_save() {
+            eprintln!("{e}");
         }
         let name = self.game_name.clone();
         self.save_now(save::auto_slot(&self.root, &name), &name)
@@ -755,11 +783,11 @@ impl App {
     /// the program ends.
     pub fn shutdown(&mut self) {
         // an autosave being written is finished first, whatever comes next
-        if self.autosave_job.is_some() {
-            eprintln!("finishing the autosave...");
+        if self.save_job.is_some() {
+            eprintln!("finishing the save...");
         }
-        if let Some(Err(e)) = self.finish_autosave() {
-            eprintln!("autosave failed: {}", e);
+        if let Some(Err(e)) = self.finish_save() {
+            eprintln!("{e}");
         }
         if !self.skip_exit_save {
             if let Err(e) = self.autosave_game() {
@@ -1294,6 +1322,7 @@ impl App {
     // saved games
 
     fn open_saves(&mut self, mode: SaveMode, back: Screen) {
+        self.finish_quick();
         self.refresh_slots();
         self.save_mode = mode;
         self.back = back;
@@ -1675,14 +1704,33 @@ impl App {
         }
     }
 
+    fn start_quick(&mut self, slot: u32, snap: save::Snapshot) {
+        match SaveJob::start(slot, self.game_no, snap) {
+            Ok(job) => self.save_job = Some(job),
+            Err(e) => self.say(&format!("quick save failed: {e}")),
+        }
+    }
+
     fn quick_save(&mut self) {
-        let slot = self.last_slot.filter(|s| save::is_manual(*s)).or_else(|| save::next_free_slot(&self.root));
+        let active = self.save_job.as_ref().filter(|j| j.game_no == self.game_no && save::is_manual(j.slot));
+        let slot = active.map(|j| j.slot).or_else(|| self.queued_quick.as_ref().map(|q| q.0))
+            .or_else(|| self.last_slot.filter(|s| save::is_manual(*s))).or_else(|| save::next_free_slot(&self.root));
         let label = self.place_label();
         let Some(g) = self.game.as_mut() else { return };
         let Some(slot) = slot else {
             g.say("all slots are used: choose one to overwrite in the save screen (Esc, S)");
             return;
         };
+        if g.interactive() {
+            let snap = save::snapshot(&g.sim, self.prefs.radio, self.blocks.get(&slot), &self.root, slot, &label, &self.game_name);
+            g.say(&format!("saving to slot {slot}"));
+            if self.save_job.is_some() {
+                self.queued_quick = Some((slot, Box::new(snap)));
+            } else {
+                self.start_quick(slot, snap);
+            }
+            return;
+        }
         match self.save_now(slot, &label) {
             Ok(()) => {
                 self.say(&format!("quick saved to slot {}", slot));
@@ -1693,12 +1741,31 @@ impl App {
         }
     }
 
+    fn save_shot(&self, stamp: &str) -> std::io::Result<PathBuf> {
+        std::fs::create_dir_all(&self.shots_dir)?;
+        let mut path = self.shots_dir.join(format!("mars_{stamp}.png"));
+        let mut index = 0u32;
+        let file = loop {
+            match std::fs::File::create_new(&path) {
+                Ok(file) => break file,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    index += 1;
+                    path = self.shots_dir.join(format!("mars_{stamp}_{index}.png"));
+                }
+                Err(err) => return Err(err),
+            }
+        };
+        write_png_file(file, self.canvas.pw, self.canvas.ph, 3, &self.canvas.to_rgb()).inspect_err(|_| {
+            let _ = std::fs::remove_file(&path);
+        })?;
+        Ok(path)
+    }
+
     fn take_screenshot(&mut self) {
-        let name = format!("mars_{}.png", clock::format_utc(clock::now_unix()).replace([' ', ':'], "_"));
-        let path = self.shots_dir.join(name);
-        let text = match self.screenshot(&path) {
-            Ok(()) => format!("screenshot saved: {}", path.display()),
-            Err(e) => e,
+        let stamp = clock::format_utc(clock::now_unix()).replace([' ', ':'], "_");
+        let text = match self.save_shot(&stamp) {
+            Ok(path) => format!("screenshot saved: {}", path.display()),
+            Err(e) => format!("cannot write screenshot in {}: {e}", self.shots_dir.display()),
         };
         self.say(&text);
     }
@@ -2359,6 +2426,13 @@ mod tests {
         // F12 puts the picture where the app was told to
         press(&mut a, F(12));
         assert!(std::fs::read_dir(dir.path().join("shots")).is_ok_and(|rd| rd.count() == 1), "a screenshot is written to the shots directory of the app");
+        let first = a.save_shot("same_second").unwrap();
+        let data = std::fs::read(&first).unwrap();
+        a.canvas.px.fill(0);
+        let second = a.save_shot("same_second").unwrap();
+        assert_ne!(first, second);
+        assert_ne!(data, std::fs::read(second).unwrap());
+        assert_eq!(data, std::fs::read(first).unwrap());
         // the simulation moves its own ground when it skips ahead through a blackout: the picture is then built again
         // on that frame (once), so that what is drawn is what the rover drives on; a terrain job that began before
         // and ends after is out of date and is not installed over the new ground
@@ -2474,6 +2548,48 @@ mod tests {
         assert_eq!(result, Err(failure), "the failure is still reported");
         assert!(save::list_slots(dir.path()).iter().any(|s| save::is_auto(s.slot) && s.game == a.game_name), "the game is in its autosave");
         assert!(dir.path().join("prefs.txt").exists());
+    }
+
+    #[test]
+    fn quick_save_waits_off_the_live_display_and_keeps_the_last_requested_instant() {
+        let Some((mut a, dir)) = app() else { return };
+        let preset = &setup::PRESETS[0];
+        let tile = crate::ctx::TileId::containing(preset.lon, preset.lat).unwrap();
+        if !a.assets.geo.ctx.is_ready(tile) {
+            eprintln!("SKIP: the Gale CTX tile is not on this computer");
+            return;
+        }
+        a.open_setup(Screen::Menu);
+        a.setup.apply_preset(0);
+        a.setup.date.set("2021-03-10T06:00:00Z");
+        a.setup.level.set("0");
+        press(&mut a, Enter);
+        wait_for_game(&mut a, 240.0);
+        assert_eq!(a.screen, Screen::Game, "{:?}", a.job_error);
+        a.game_mut().unwrap().interactive_camera();
+        let slot = save::slot_dir(dir.path(), 1);
+        std::fs::create_dir_all(&slot).unwrap();
+        let file = std::fs::File::create(slot.join("save.lock")).unwrap();
+        file.lock().unwrap();
+        let start = std::time::Instant::now();
+        for page in [2, 6, 5] {
+            press(&mut a, F(page));
+            a.update(0.5);
+            press(&mut a, F(9));
+            assert_eq!(a.game().unwrap().page.number(), page);
+        }
+        let taken = a.game().unwrap().sim.earth_time();
+        a.update(1.0);
+        assert!(a.game().unwrap().sim.earth_time() > taken);
+        assert!(start.elapsed().as_secs_f64() < 5.0);
+        assert!(a.save_job.is_some() && a.queued_quick.is_some());
+        assert!(!slot.join("state.bin").exists());
+        file.unlock().unwrap();
+        a.open_saves(SaveMode::Load, Screen::Game);
+        assert_eq!(a.last_slot, Some(1));
+        assert_eq!(a.slots.len(), 1);
+        assert_eq!(save::load_slot(dir.path(), 1).unwrap().earth, taken);
+        assert!(a.save_job.is_none() && a.queued_quick.is_none());
     }
 
     #[test]
@@ -2757,7 +2873,7 @@ mod tests {
             a.update(0.05);
         };
         play(&mut a, 3.0 * 3600.0);
-        assert!(a.autosave_job.is_none() && auto(&a).is_none(), "three hours of play and no autosave");
+        assert!(a.save_job.is_none() && auto(&a).is_none(), "three hours of play and no autosave");
         // every ten minutes (as --autosave 10 has it): while another program holds the slot, the autosave waits for it
         // and the game goes on
         a.set_autosave_minutes(10);
@@ -2768,14 +2884,14 @@ mod tests {
         other.lock().unwrap();
         play(&mut a, 1.0);
         let taken = clock::format_utc(a.game().unwrap().sim.earth_time());
-        assert!(a.autosave_job.is_some(), "an autosave is on its way");
+        assert!(a.save_job.is_some(), "an autosave is on its way");
         let t0 = std::time::Instant::now();
         for _ in 0..10 {
             a.update(0.1);
         }
-        assert!(t0.elapsed().as_secs_f64() < 5.0 && a.autosave_job.is_some() && auto(&a).is_none(), "the game goes on while it waits: {:?}", t0.elapsed());
+        assert!(t0.elapsed().as_secs_f64() < 5.0 && a.save_job.is_some() && auto(&a).is_none(), "the game goes on while it waits: {:?}", t0.elapsed());
         other.unlock().unwrap();
-        while a.autosave_job.is_some() && t0.elapsed().as_secs_f64() < 30.0 {
+        while a.save_job.is_some() && t0.elapsed().as_secs_f64() < 30.0 {
             std::thread::sleep(std::time::Duration::from_millis(20));
             a.update(0.0);
         }
@@ -2784,10 +2900,10 @@ mod tests {
         assert!(clock::format_utc(a.game().unwrap().sim.earth_time()) > taken, "the game went on meanwhile");
         // the next one ten minutes of play later, not before
         play(&mut a, 9.0 * 60.0);
-        assert!(a.autosave_job.is_none());
+        assert!(a.save_job.is_none());
         play(&mut a, 61.0);
-        assert!(a.autosave_job.is_some(), "ten minutes of play later");
-        while a.autosave_job.is_some() && t0.elapsed().as_secs_f64() < 60.0 {
+        assert!(a.save_job.is_some(), "ten minutes of play later");
+        while a.save_job.is_some() && t0.elapsed().as_secs_f64() < 60.0 {
             std::thread::sleep(std::time::Duration::from_millis(20));
             a.update(0.0);
         }
@@ -2796,7 +2912,7 @@ mod tests {
         let other = std::fs::OpenOptions::new().read(true).write(true).open(slot_dir.join("save.lock")).unwrap();
         other.lock().unwrap();
         play(&mut a, 10.0 * 60.0);
-        assert!(a.autosave_job.is_some());
+        assert!(a.save_job.is_some());
         let release = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(700));
             other.unlock().unwrap();
@@ -2806,7 +2922,7 @@ mod tests {
         press(&mut a, Escape);
         press(&mut a, Char('q'));
         release.join().unwrap();
-        assert!(a.quit && a.autosave_job.is_none(), "{}", a.pause_msg);
+        assert!(a.quit && a.save_job.is_none(), "{}", a.pause_msg);
         assert_eq!(auto(&a).map(|s| s.game_time), Some(now));
     }
 

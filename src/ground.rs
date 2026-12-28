@@ -159,16 +159,14 @@ pub struct HorizonMask {
 pub const MASK_N: usize = 180;
 pub const MASK_STEP_DEG: f64 = 360.0 / MASK_N as f64;
 
-/// How far the horizon is looked for from an eye `eye_m` above the ground: 24 km from the camera of the rover, farther
-/// from a raised one (the distance of the horizon grows as the square root of the height), 100 km at most.
-fn horizon_reach(eye_m: f64) -> f64 {
-    (24_000.0 * (eye_m / 2.0).max(1.0).sqrt()).min(100_000.0)
-}
+/// How far the horizon is looked for: as far as the camera draws the ground, so that a mountain or the wall of a wide
+/// crater that stands in the picture hides what is behind it.
+const HORIZON_REACH_M: f64 = crate::game::CAMERA_RANGE_M;
 
 /// Sample distances along a ray, up to `reach`: every 2 m from 3 m (the ground right in front of the rover, where a bank
 /// of a few metres hides much of the sky), then every 2.5 % of the distance, the cell of the ground that far
-/// (`build_at` reads it in cells of d / 40): nothing wider than a cell of the ground falls between two samples. Some 270
-/// samples a ray out to 24 km, 330 out to 100 km.
+/// (`build_at` reads it in cells of d / 40): nothing wider than a cell of the ground falls between two samples. Some 380
+/// samples a ray out to 380 km.
 fn horizon_steps(reach: f64) -> impl Iterator<Item = f64> {
     std::iter::successors(Some(3.0f64), |d| Some(d + horizon_cell(*d))).take_while(move |d| *d <= reach)
 }
@@ -190,7 +188,6 @@ impl HorizonMask {
     /// The mask from the top of a camera mast `mast` metres high.
     pub fn build_at(g: &dyn Ground, x: f64, y: f64, mast: f64) -> HorizonMask {
         let eye = g.height_at(x, y, 4.0) as f64 + 2.0 + mast;
-        let reach = horizon_reach(2.0 + mast);
         let mut el_deg = [0.0f32; MASK_N];
         for (i, e) in el_deg.iter_mut().enumerate() {
             let az = (i as f64 * MASK_STEP_DEG) * DEG;
@@ -200,7 +197,7 @@ impl HorizonMask {
                 ((h - eye) / d).atan()
             };
             let (mut best, mut at) = (f64::MIN, 0.0);
-            for d in horizon_steps(reach) {
+            for d in horizon_steps(HORIZON_REACH_M) {
                 let a = angle(d);
                 if a > best {
                     (best, at) = (a, d);
@@ -293,6 +290,23 @@ mod tests {
         let old: Vec<f32> = (0..36).map(|i| low.at(i as f64 * 10.0) as f32 + i as f32 * 0.01).collect();
         let back = HorizonMask::from_samples(0.0, 0.0, 0.0, &old);
         assert!((0..36).all(|i| (back.at(i as f64 * 10.0) - old[i] as f64).abs() < 1e-5));
+    }
+
+    #[test]
+    fn the_wall_of_a_wide_crater_and_a_mountain_as_far_as_the_camera_draws_are_in_the_horizon_of_the_rover_s_camera() {
+        let crest = |d: f64, h: f64| ((h - 2.0 - d * d / (2.0 * R_MARS)) / d).atan() / DEG;
+        // the rover in the middle of a crater 120 km across whose rim stands 3 km high: 2.35 degrees up all round
+        let crater = FnGround::new(0.0, 0.0, |x, y| if x.hypot(y) > 60_000.0 { 3000.0 } else { 0.0 });
+        let (m, want) = (HorizonMask::build(&crater, 0.0, 0.0), crest(60_000.0, 3000.0));
+        assert!(want > 2.3 && m.el_deg.iter().all(|&e| (e as f64 - want).abs() < 0.05), "{:.3} degrees, from {:?} to {:?}", want, m.el_deg.iter().copied().reduce(f32::min), m.el_deg.iter().copied().reduce(f32::max));
+        // a massif 20 km high whose near side is 280 km away to the north stands 1.7 degrees over the horizon there, from
+        // the top of the mast as well; one beyond what the camera draws does not count
+        let far = |at: f64| FnGround::new(0.0, 0.0, move |x, y| if x.abs() < 60_000.0 && (y - at - 20_000.0).abs() < 20_000.0 { 20_000.0 } else { 0.0 });
+        let (low, high) = (HorizonMask::build(&far(280_000.0), 0.0, 0.0), HorizonMask::build_at(&far(280_000.0), 0.0, 0.0, 150.0));
+        let want = crest(280_000.0, 20_000.0);
+        assert!(want > 1.7 && (low.at(0.0) - want).abs() < 0.05 && low.at(180.0) == 0.0 && low.at(90.0) == 0.0, "{:.3} against {:.3}", low.at(0.0), want);
+        assert!((high.at(0.0) - low.at(0.0)).abs() < 0.1 && high.at(0.0) < low.at(0.0), "{:.3} from the mast", high.at(0.0));
+        assert!(HORIZON_REACH_M == crate::game::CAMERA_RANGE_M && HorizonMask::build(&far(HORIZON_REACH_M + 10_000.0), 0.0, 0.0).at(0.0) == 0.0);
     }
 
     /// A bank 15 m high and 20 m wide 40 m from the rover, and the rim of a crater 400 m high and 700 m wide 5.2 km away all

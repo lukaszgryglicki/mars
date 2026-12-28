@@ -599,6 +599,12 @@ impl GGeo {
     }
 }
 
+/// How far a column is marched on from `d` metres out over cells of `cell` metres: never more than a cell, so that no
+/// crest of the distant ground falls between two samples.
+fn march_step(cell: f64, d: f64) -> f64 {
+    (0.6 * cell).max(0.002 * d).min(cell)
+}
+
 struct March<'a> {
     tv: TView<'a>,
     /// The ground model of the terrain, for what a pixel finer than its cells shows (`Generator::detail`).
@@ -622,7 +628,7 @@ impl March<'_> {
         let (cx, cy, eye) = (self.cam.x, self.cam.y, self.cam.z);
         let (r_lo, r_hi) = (r0 as i64, (r0 + col.len()) as i64);
         let mut r_top = r_hi;
-        let mut d = 0.3f64;
+        let mut d = 0.0f64;
         let mut prev: Option<(f64, f64, f64)> = None;
         while d < self.max_range && r_top > r_lo {
             let (x, y) = (cx + sa * d, cy + ca * d);
@@ -640,13 +646,13 @@ impl March<'_> {
                         }
                         None => (d, h),
                     };
-                    col[(r - r_lo) as usize] = self.shade(sa, ca, dr, hr, sm);
+                    col[(r - r_lo) as usize] = self.shade(sa, ca, dr, hr, g.da, sm);
                 }
                 r_top = r_new;
             }
             prev = Some((d, el, h));
             let (k, _) = self.tv.pick(x, y, d);
-            d += (0.6 * self.tv.lv[k].cell).max(0.002 * d);
+            d += march_step(self.tv.lv[k].cell, d);
             // nothing farther rises into the rows that are left: the highest ground there is, sunk as the planet curves
             let el_top = g.e_hi - r_top as f64 * g.da;
             if (self.ceiling - eye - sag(d)).atan2(d) < el_top {
@@ -656,7 +662,7 @@ impl March<'_> {
     }
 
     /// Surface attributes at ground distance `d` along an azimuth.
-    fn shade(&self, sa: f64, ca: f64, d: f64, h_seg: f64, sm: &mut Sampler) -> GPix {
+    fn shade(&self, sa: f64, ca: f64, d: f64, h_seg: f64, angle: f64, sm: &mut Sampler) -> GPix {
         let (x, y) = (self.cam.x + sa * d, self.cam.y + ca * d);
         let (gx0, gy0) = (x, y);
         let (s, cell) = self.tv.sample(x, y, d);
@@ -665,7 +671,9 @@ impl March<'_> {
         let hy = (self.tv.height(x, y + e, d) - self.tv.height(x, y - e, d)) as f64 / (2.0 * e);
         let (mut gx, mut gy) = (hx, hy);
         let mut alb = s.albedo;
-        let px_m = (d * self.geo.da).max(1e-4);
+        let eye_dz = h_seg - sag(d) - self.cam.z;
+        let depth = (d * d + eye_dz * eye_dz).sqrt();
+        let px_m = (depth * angle).max(1e-4);
         // the imagery and the detail below it that the pixel resolves and the cells (the ground the rover drives on) do not
         if !self.plain {
             let sub = self.gen.detail(gx0, gy0, cell, px_m, hx.hypot(hy), sm);
@@ -705,8 +713,7 @@ impl March<'_> {
         let inv = 1.0 / (gx * gx + gy * gy + 1.0).sqrt();
         let n = [(-gx * inv) as f32, (-gy * inv) as f32, inv as f32];
         let shadow = if self.sun_up { self.shadow(gx0, gy0, s.h as f64 + 0.01, n, cell) } else { 0.0 };
-        let eye_dz = h_seg - self.cam.z;
-        GPix { depth: (d * d + eye_dz * eye_dz).sqrt() as f32, n, shadow, alb, ti: s.ti, rough: s.rough, rock: s.rock, h: h_seg as f32 }
+        GPix { depth: depth as f32, n, shadow, alb, ti: s.ti, rough: s.rough, rock: s.rock, h: h_seg as f32 }
     }
 
     /// Soft shadow of the terrain towards the Sun: 1 lit, 0 in shadow.
@@ -747,17 +754,7 @@ impl March<'_> {
 // ---------------------------------------------------------------------------------------------
 // final pixels
 
-#[derive(Clone, Copy)]
-struct Hit {
-    depth: f32,
-    n: [f32; 3],
-    shadow: f32,
-    alb: [f32; 3],
-    ti: f32,
-    rough: f32,
-    rock: f32,
-    h: f32,
-}
+type Hit = GPix;
 
 struct Visible {
     obj: usize,
@@ -784,17 +781,21 @@ fn cast_visible(objects: &[ObjInst], v: &Visible, dir: V3, i: i64, j: i64) -> Op
     let fwd = V3::new(sh, ch, 0.0);
     let left = V3::new(-ch, sh, 0.0);
     // the camera as the object sees it: the object has sunk with the ground (the same `rel` as its sphere has)
-    let rel = V3::new(-v.rel.x, -v.rel.y, -v.rel.z);
+    // Move along the ray in double precision before intersecting centimetre-scale parts on distant ground.
+    let advance = (dir.dot(v.rel) - v.rad - 1.0).max(0.0);
+    let rel = dir * advance - v.rel;
     let o = [rel.dot(fwd) as f32, rel.dot(left) as f32, rel.z as f32];
     let d = [dir.dot(fwd) as f32, dir.dot(left) as f32, dir.z as f32];
-    rayobj::cast(ob.parts, o, d).map(|hit| (hit, fwd, left))
+    rayobj::cast(ob.parts, o, d).map(|mut hit| {
+        hit.t += advance as f32;
+        (hit, fwd, left)
+    })
 }
 
 struct Frame<'a> {
     scene: &'a Scene<'a>,
     cam: &'a Camera,
     set: &'a Settings,
-    proj: &'a Projector,
     geo: &'a GGeo,
     g: &'a [GPix],
     bodies: &'a [Rgb],
@@ -1395,10 +1396,8 @@ impl Frame<'_> {
         }
     }
 
-    fn pixel(&self, i: usize, j: usize) -> (Rgb, f32) {
-        let dir = self.proj.dir(i as f64 + 0.5, j as f64 + 0.5);
+    fn pixel(&self, i: usize, j: usize, dir: V3, (hit, cover): (Option<Hit>, f32)) -> (Rgb, f32) {
         let idx = j * self.set.w + i;
-        let (hit, cover) = self.lookup(dir);
         let mut depth = f32::INFINITY;
         let mut v = match hit {
             Some(h) => {
@@ -1474,7 +1473,7 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
         plain: analysis,
         sun_h,
         sun_tan: sky.sun.z / (sky.sun.x * sky.sun.x + sky.sun.y * sky.sun.y).sqrt().max(1e-9),
-        ceiling: scene.terrain.h_ceiling as f64,
+        ceiling: (scene.terrain.h_ceiling as f64).max(cam.z),
         max_range: set.max_range,
         geo: &geo,
     };
@@ -1509,7 +1508,7 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
         let (dx, dy) = (ob.x - cam.x, ob.y - cam.y);
         let rel = V3::new(dx, dy, ob.z - cam.z - sag(dx.hypot(dy)));
         let dist = rel.norm();
-        if dist < 0.5 || dist > 20_000.0 {
+        if dist < 0.5 || dx.hypot(dy) > set.max_range {
             continue;
         }
         let Some((bx0, bx1, by0, by1)) = object_box(&proj, rel.unit(), dist, r, w as f64, h as f64) else { continue };
@@ -1604,7 +1603,6 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
             scene,
             cam,
             set: s,
-            proj: &proj,
             geo: &geo,
             g: &g,
             bodies: by_band.iter().find(|(b, _)| *b == band_of(s.mode)).map_or(&bodies[..], |(_, v)| &v[..]),
@@ -1623,14 +1621,32 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
 
     let mut rgb = vec![0u8; w * h * 3];
     let mut depth = vec![f32::INFINITY; w * h];
-    rgb.par_chunks_mut(w * 3).zip(depth.par_chunks_mut(w)).enumerate().for_each(|(j, (row, drow))| {
+    rgb.par_chunks_mut(w * 3).zip(depth.par_chunks_mut(w)).enumerate().for_each_init(|| scene.terrain.gen.sampler(), |sm, (j, (row, drow))| {
         for i in 0..w {
+            let (x, y) = (i as f64 + 0.5, j as f64 + 0.5);
+            let dir = proj.dir(x, y);
+            let (mut hit, cover) = frames[0].lookup(dir);
+            // Keep visibility from the bounded buffer, resample material at the pixel when the lens resolves more.
+            if let Some(h) = &mut hit {
+                let angle = proj.footprint(x, y);
+                if angle < geo.da {
+                    let horizontal = dir.x.hypot(dir.y).max(1e-12);
+                    let (sa, ca) = (dir.x / horizontal, dir.y / horizontal);
+                    let d = if dir.z.abs() > 0.01 {
+                        ((h.h as f64 - sag(horizontal * h.depth as f64) - cam.z) / dir.z).clamp(0.88 * h.depth as f64, 1.12 * h.depth as f64) * horizontal
+                    } else {
+                        horizontal * h.depth as f64
+                    };
+                    *h = march.shade(sa, ca, d, h.h as f64, angle, sm);
+                }
+            }
+            let sample = |f: &Frame| f.pixel(i, j, dir, (hit, cover));
             let (c, d) = match frames.as_slice() {
                 [nir, visible, uv] => {
-                    let (r, v, b) = (nir.pixel(i, j), visible.pixel(i, j), uv.pixel(i, j));
+                    let (r, v, b) = (sample(nir), sample(visible), sample(uv));
                     ([r.0[0], lum(v.0), b.0[2]], v.1)
                 }
-                _ => frames[0].pixel(i, j),
+                _ => sample(&frames[0]),
             };
             drow[i] = d;
             // dither so that dark gradients do not band
@@ -2098,6 +2114,17 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_mast_can_zoom_into_an_object_on_a_ridge_45_km_away() {
+        let world = Lookout::new(|_, y| (0.03 * (y - 30_000.0)).max(0.0) as f32);
+        let north = 45_000.0;
+        let pitch = look_at(world.ground(north) + 1.0, 152.0, north);
+        let parts = wall(2.0);
+        let with = world.picture(&[(&parts, north)], 152.0, pitch, 1.0 / 3600.0);
+        let empty = world.picture(&[], 152.0, pitch, 1.0 / 3600.0);
+        assert!(changed(&with, &empty).len() > with.w * with.h / 2);
+    }
+
+    #[test]
     fn what_the_curved_ground_hides_is_hidden_and_what_rises_above_it_is_seen() {
         let level = Lookout::new(|_, _| 0.0);
         // a ramp that rises 2 m in 100 m from 3 km on: 140 m at 10 km, 320 m at 19 km
@@ -2170,6 +2197,16 @@ pub(crate) mod tests {
         let skyline = |x: usize| (0..img.h).position(|y| img.depth[y * img.w + x].is_finite()).expect("the ridge is in the picture") as i64;
         let (inside, beside) = (skyline(320), (skyline(65) + skyline(575)) / 2);
         assert!(inside - beside >= 30, "the crest is at row {} in the notch and at row {} beside it", inside, beside);
+        // the samples along a column are never more than a cell apart, however far out
+        for (cell, d) in [(0.125, 1.0), (128.0, 100_000.0), (256.0, 230_000.0), (512.0, reach)] {
+            assert!(march_step(cell, d) <= cell && march_step(cell, d) >= 0.6 * cell, "{} m at {} m", march_step(cell, d), d);
+        }
+        // a camera higher than all the ground (the ceiling of the terrain is 300 m over its highest cell) still draws it
+        let low = Lookout::new(|_, _| 0.0);
+        let scene = Scene { terrain: &low.terrain, sky: &low.sky, stars: None, milky: None, objects: &[], env: &low.env, thermal: &low.thermal, cloud_shift: (0.0, 0.0), crafts: vec![], bodies: None };
+        let cam = Camera { x: 0.0, y: 0.0, z: low.terrain.h_ceiling as f64 + 100.0, yaw: 0.0, pitch: -30.0 * DEG, fov: 40.0 * DEG };
+        let img = render(&scene, &cam, &Settings { w: 160, h: 84, mode: CamMode::Elevation3d, gain: 1.0, frame: 1, speckle: 1.0, max_range: reach, two_exposures: false });
+        assert!(img.depth.iter().all(|d| d.is_finite()), "the ground below the camera is in the picture");
     }
 
     #[test]
@@ -2366,6 +2403,43 @@ pub(crate) mod tests {
         assert!(n[0] > 200 && n[1] > 200, "{n:?} pixels see the middle of a stripe");
         let (bright, dark) = (sum[0] / n[0] as f64, sum[1] / n[1] as f64);
         (bright - dark) / (bright + dark)
+    }
+
+    #[test]
+    fn wide_edges_resolve_the_finest_ground_stripes() {
+        let mut world = Lookout::new(|_, _| 0.0);
+        world.sky = world.sky.without_air();
+        striped(&mut world, CELL0, true);
+        for size in [(640, 336), (2048, 1075)] {
+            for fov in [110.0, 120.0, 150.0, 180.0] {
+                let eye = 12.0;
+                let (img, proj) = shot(&world, CamMode::Visible, eye, -90.0, fov, size);
+                let contrast = stripe_contrast(&img, &proj, |d| {
+                    let t = eye / -d.z;
+                    let (x, y) = (d.x * t, d.y * t);
+                    (t > 0.0 && x.abs() > 14.5 && x.abs() < 16.5 && y.abs() < 3.0).then(|| x / CELL0)
+                });
+                assert!(contrast > 0.21, "{size:?} {fov} {contrast}");
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_nadir_samples_the_cells_under_the_camera() {
+        let mut world = Lookout::new(|_, _| 0.0);
+        let lv = &mut world.terrain.levels[0];
+        for i in [0, lv.n - 1] {
+            for j in [0, lv.n - 1] {
+                lv.cells[i + j * lv.n].rgb = [255, 0, 0];
+            }
+        }
+        for eye in [2.0, 150.0] {
+            for pitch in [-90.0, -89.999] {
+                let (img, _) = shot(&world, CamMode::Visible, eye, pitch, 1.0 / 3600.0, (160, 84));
+                assert!(img.rgb.chunks_exact(3).all(|p| p[0] > p[1].saturating_mul(2)));
+                assert!(img.depth.iter().all(|d| (*d as f64 - eye).abs() < 0.0001));
+            }
+        }
     }
 
     #[test]

@@ -421,6 +421,18 @@ fn sky_fetch_downloads_the_kept_tiles_that_are_not_here_and_marks_those_the_surv
     assert_eq!(fetch_kept(&dir, Some(&server.base), &[have, lack], 2, &quiet), (1, 1, 0));
     assert!(kept_path(&dir, have.0, have.1, have.2).exists());
     assert!(kept_path(&dir, lack.0, lack.1, lack.2).with_extension("none").exists());
+    assert!(survey_ok(&dir, &have) && survey_ok(&dir, &lack));
+    let extra = (wise, 6, 235);
+    let path = kept_path(&dir, extra.0, extra.1, extra.2);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path.with_extension("jpg.part"), []).unwrap();
+    assert_eq!(installed_sky(&dir).unwrap(), vec![have, extra]);
+    assert!(!survey_ok(&dir, &extra));
+    fs::write(&path, b"broken").unwrap();
+    assert!(!survey_ok(&dir, &extra));
+    server.put(TileKey::Hips { survey: wise as u8, order: 6, npix: 235 }, survey_tile(&dir, &SURVEYS[wise], [80, 80, 80]));
+    assert_eq!(fetch_kept(&dir, Some(&server.base), &[extra], 1, &quiet), (1, 0, 0));
+    assert!(survey_ok(&dir, &extra));
     let maps = SkyMaps::open(&dir).unwrap();
     assert_eq!(maps.tile_path(TileKey::Hips { survey: wise as u8, order: 1, npix: 7 }), kept_path(&dir, have.0, have.1, have.2), "the game finds them where sky-fetch puts them");
     // a server that cannot be reached: the tiles fail and nothing is marked
@@ -683,6 +695,9 @@ fn the_quarter_size_copy_of_an_earlier_milky_way_is_never_used_with_the_new_one(
     // the blue copy left with the red picture (its removal stopped half way): not used
     std::process::Command::new("cp").arg("-a").arg(&old_qset).arg(&qset).status().unwrap();
     assert!(SkyMaps::open(&dir).unwrap().sets[SET_QUARTER as usize].is_none(), "a copy of the blue picture with the red one");
+    let out = crate::convert::run(&dir, &["sky/milkyway_2020_64k_gal_quarter.jxlset".into()], &with_copy, &|_| {});
+    assert_eq!(out.len(), 1);
+    assert!(!blueish(colour(&SkyMaps::open(&dir).unwrap(), SET_QUARTER as usize)));
     // the red copy made, the red picture not yet in place (the blue set still is): while the red original is here the blue
     // set is not whole, and the red copy is the picture; once the original is gone the blue set is used, without the copy
     fs::remove_dir_all(&qset).unwrap();

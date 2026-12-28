@@ -1490,14 +1490,17 @@ pub fn run(data: &Path, only: &[String], opts: &Options, log: &dyn Fn(&str)) -> 
     // made again from the set of its picture, whose original is usually gone
     for rel in sets(data) {
         let qset = data.join(&rel);
-        let Some(parent) = quarter_parent(&qset).filter(|_| quarter_revision(&qset).is_none()) else { continue };
+        let Some(parent) = quarter_parent(&qset).filter(|p| !p.is_empty() && Path::new(p).file_name() == Some(p.as_ref())) else { continue };
         let ppath = qset.with_file_name(&parent);
         let prel = Path::new(&rel).with_file_name(&parent).to_string_lossy().to_string();
         if !(only.is_empty() || only.iter().any(|o| rel.contains(o.as_str()) || prel.contains(o.as_str()))) || mosaic::set_path(&quarter_of(&ppath)) != qset {
             continue;
         }
         let Some((pdir, pindex)) = mosaic::whole_set(&ppath).filter(|(d, _)| d.join(TONE_FILE).is_file()) else { continue };
-        log(&format!("{}: made before the copies named the revision of their picture; made again from the set of {}", rel, prel));
+        if quarter_fits(&qset, &parent, Some((&pdir, &pindex))) {
+            continue;
+        }
+        log(&format!("{}: stale quarter, making it again from the set of {}", rel, prel));
         let status = match quarter_conflict(&quarter_of(&ppath), &parent).map_or_else(|| rebuild_quarter(&ppath, &pdir, &pindex, opts, log), |why| Err(bad(why))) {
             Ok(s) => Status::Converted(s),
             Err(e) => {

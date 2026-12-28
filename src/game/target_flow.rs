@@ -357,6 +357,7 @@ fn an_orbiters_auto_camera_looks_round_the_limb_down_at_the_ground_and_up_at_the
     press(&mut g, 'a', Mods::NONE);
     assert!(g.auto.on, "A switches the auto camera on, on an orbiter too");
     let limb = -(crate::astro::MARS_A / 1000.0 / g.orbiter_fix().unwrap().pos.norm()).acos() / DEG;
+    let asked: Vec<TileId> = g.prefetch.keys().copied().collect();
     let (mut lo, mut hi, mut finest) = (90.0f64, -90.0f64, f64::INFINITY);
     let mut scenes = std::collections::BTreeSet::new();
     for k in 0..1200 {
@@ -366,8 +367,10 @@ fn an_orbiters_auto_camera_looks_round_the_limb_down_at_the_ground_and_up_at_the
         scenes.insert(g.auto.status().split_whitespace().next().unwrap_or("").to_string());
         if k % 6 == 0 {
             assert!(g.render_camera(&prefs));
-            if let Some((_, _, fp)) = g.orbit_aim() {
+            if let Some((lon, lat, fp)) = g.orbit_aim() {
                 finest = finest.min(fp);
+                // a look goes closer than the global maps give only at a place whose 5 m imagery is on this computer
+                assert!(fp >= crate::orbview::GEN_FP_M || TileId::containing(lon, lat).is_some_and(|t| g.assets.geo.ctx.is_ready(t)), "a pixel of {:.0} m at {:.3} {:.3}, where no 5 m imagery is ({})", fp, lon, lat, g.auto.status());
             }
         }
     }
@@ -376,5 +379,72 @@ fn an_orbiters_auto_camera_looks_round_the_limb_down_at_the_ground_and_up_at_the
     assert!(hi > limb + 10.0, "and up past the limb: highest {:.1}", hi);
     assert!(scenes.len() >= 3, "{:?}", scenes);
     assert_eq!(g.cam.roll, 0.0, "the picture came upright");
-    assert!(finest >= crate::orbview::GEN_FP_M, "its own looks never asked for the 5 m imagery: a pixel of {:.0} m", finest);
+    assert!(g.prefetch.keys().all(|t| asked.contains(t)), "its own looks never asked for the 5 m imagery: {:?}", g.downloads());
+}
+
+/// What the auto camera of each orbiter has to show, on the real data: the sky that Mars does not hide, the places and the
+/// machines under it (framed with the pixels of the global maps, and down to the 5 m imagery where the tile is on this
+/// computer: offline nothing else is gone closer to), and the planet itself.
+#[test]
+fn the_programme_of_an_orbiter_lists_the_sky_and_the_places_under_it_down_to_the_5_m_imagery_that_is_here() {
+    use super::programme::Anchor;
+    use crate::astro::{enu, surface_radius};
+    let Some(mut g) = gale_game(morning()) else { return };
+    if !overview_ready(&g) {
+        return;
+    }
+    let prefs = Prefs { quality: 1, ..Prefs::default() };
+    let (w, ctx) = (crate::gfx::W as f64, g.assets.geo.ctx.clone());
+    assert!(ctx.is_offline(), "the game of the tests downloads nothing");
+    for node in crate::orbiter::ORBITERS {
+        g.look_through(node);
+        assert!(g.render_camera(&prefs));
+        let t0 = std::time::Instant::now();
+        g.settle_programme();
+        let (sur, anchors) = g.orbit_show().expect("the orbiter has drawn its picture");
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let fix = *g.orbiter_fix().unwrap();
+        let ground: Vec<&str> = sur.interests.iter().filter(|i| !i.sky).map(|i| i.name.as_str()).collect();
+        eprintln!("{:?}, {:.0} km up: {} things to show ({} of the sky), listed in {:.1} ms; not of the sky: {:?}", node, fix.alt_m / 1000.0, sur.interests.len(), sur.interests.len() - ground.len(), ms, ground);
+        assert_eq!((anchors.len(), sur.vantage), (sur.interests.len(), if node == Node::Lmo { 1 } else { 2 }));
+        let mut names: Vec<&str> = sur.interests.iter().map(|i| i.name.as_str()).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), sur.interests.len(), "a name stands for one thing");
+        // the sky: every body that K goes through from here, once; the planet itself is always there
+        let k = g.sky_bodies();
+        assert_eq!(sur.interests.iter().filter(|i| i.sky).count(), k.len());
+        assert!(k.iter().all(|b| sur.interests.iter().any(|i| i.sky && i.name == b.name)));
+        assert!(ground.contains(&"the ground below") && ground.contains(&"the limb ahead"), "{:?}", ground);
+        // another vehicle is framed by its 2 m
+        for c in sur.interests.iter().filter(|i| [crate::sky::ROVER_NAME, crate::sky::RELAY_NAME, crate::sky::RELAY2_NAME].contains(&i.name.as_str())) {
+            assert!(c.fov < 0.01 && c.left_s >= 0.0, "{:?}", c);
+        }
+        // the places: each sees the orbiter 10 degrees up at the least, is framed with the pixels of the global maps and goes
+        // down to 5 m pixels where its tile is here - and only there
+        let mut places = 0;
+        for (i, at) in sur.interests.iter().zip(&anchors) {
+            let Anchor::Ground { lon, lat, h_m } = *at else { continue };
+            let q = enu(lon, lat).u * ((surface_radius(lat) + h_m) / 1000.0);
+            let range = (q - fix.pos).norm() * 1000.0;
+            assert!((fix.pos - q).unit().dot(q.unit()) > 0.17, "{} does not see {:?} well", i.name, node);
+            if !crate::setup::PRESETS.iter().any(|p| p.name == i.name) && !g.sim.catalog.items.iter().any(|o| o.name == i.name) {
+                continue;
+            }
+            places += 1;
+            let ready = TileId::containing(lon, lat).is_some_and(|t| ctx.is_ready(t));
+            let pixel = |fov: f64| fov * DEG * range / w;
+            assert!((pixel(i.fov) / 130.0 - 1.0).abs() < 0.01 || i.fov == 60.0, "{}: its frame has pixels of {:.0} m", i.name, pixel(i.fov));
+            assert!(!i.coming, "{}: nothing is on its way offline", i.name);
+            if ready {
+                assert!((pixel(i.deep) / crate::ctx::PIXEL_M - 1.0).abs() < 0.01 || i.deep == CameraView::FOV_MIN, "{}: its finest has pixels of {:.2} m", i.name, pixel(i.deep));
+            } else {
+                assert_eq!(i.deep, 0.0, "{}: no 5 m imagery of it is here", i.name);
+            }
+        }
+        eprintln!("{:?}: {} places and machines under it", node, places);
+        if node == Node::Mpo {
+            assert!(places >= 3, "the high orbiter sees a good part of the planet: {:?}", ground);
+        }
+    }
 }

@@ -134,7 +134,7 @@ pub fn map(d: &mut Draw, g: &mut Game) {
     d.c.fill_rect(0, CONTENT_Y, W as i32, CONTENT_H, pal::BG);
     let view = view_geom(g);
     g.map.last = Some(view);
-    let ov = g.assets.overview();
+    let (ov, mid) = (g.assets.overview(), g.assets.mid());
     if ov.is_none() {
         g.assets.start_overview();
     }
@@ -145,7 +145,7 @@ pub fn map(d: &mut Draw, g: &mut Game) {
         let fine = if (pw, ph) == (MAP.w, MAP.h) { view } else { view_geom_px(g, pw, ph) };
         g.want_map_detail(&fine);
         let models = g.map_models();
-        let src = Sources { terrain: &g.terrain, overview: ov.as_deref(), models: &models };
+        let src = Sources { terrain: &g.terrain, overview: ov.as_deref(), mid: mid.as_deref(), models: &models };
         let raster = g.map.raster(fine, &src);
         blit_view(d.c, MAP.x, MAP.y, (MAP.w, MAP.h), &fine, raster);
     }
@@ -677,9 +677,9 @@ fn side(d: &mut Draw, g: &mut Game, pose: &crate::telemetry::Pose) {
     // under the mouse
     txt(c, SIDE.x + 8, y, "UNDER THE MOUSE", pal::CYAN);
     y += 14;
-    let ov = g.assets.overview();
+    let (ov, mid) = (g.assets.overview(), g.assets.mid());
     let models = g.map_models();
-    let src = Sources { terrain: &g.terrain, overview: ov.as_deref(), models: &models };
+    let src = Sources { terrain: &g.terrain, overview: ov.as_deref(), mid: mid.as_deref(), models: &models };
     match g.map.cursor {
         Some((lon, lat)) => {
             txt(c, SIDE.x + 8, y, &d.prefs.units.coord(lon, false), pal::TEXT);
@@ -760,8 +760,8 @@ fn profile_strip(d: &mut Draw, g: &mut Game, pose: &crate::telemetry::Pose, ov: 
             route.push(cur);
         }
     }
-    let models = g.map_models();
-    let src = Sources { terrain: &g.terrain, overview: ov, models: &models };
+    let (models, mid) = (g.map_models(), g.assets.mid());
+    let src = Sources { terrain: &g.terrain, overview: ov, mid: mid.as_deref(), models: &models };
     let pts = if route.len() >= 2 { profile(&src, &route, 200) } else { Vec::new() };
     if pts.len() < 2 {
         txt(c, PROF.x + 10, PROF.y + 28, "Click the map: the elevation and slope along the planned route appear here.", pal::DIM);

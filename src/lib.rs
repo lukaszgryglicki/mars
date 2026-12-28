@@ -32,6 +32,7 @@ pub mod jxl;
 pub mod mappage;
 pub mod mapview;
 pub mod memcap;
+pub mod mid;
 pub mod mosaic;
 pub mod objects;
 pub mod orbiter;
@@ -236,6 +237,36 @@ pub fn run_cli() {
                         if s != last {
                             println!("{}", s);
                             last = s;
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            // the pyramid between the global map and the rasters follows it
+            assets.start_mid();
+            let (t0, mut said) = (std::time::Instant::now(), -100.0);
+            loop {
+                match assets.mid_status() {
+                    None => {
+                        match assets.mid_origin() {
+                            Some(overview::Origin::Kept(why)) => {
+                                eprintln!("prepare-overview failed: {}; the pyramid of an earlier run is kept, it is out of date", why);
+                                std::process::exit(1);
+                            }
+                            Some(overview::Origin::Cached) => println!("global map pyramid is current: it was made from the rasters that are here (--rebuild makes it again)"),
+                            _ => println!("global map pyramid ready in {:.0} s", t0.elapsed().as_secs_f64()),
+                        }
+                        break;
+                    }
+                    Some(s) if s.contains("unavailable") => {
+                        eprintln!("prepare-overview failed: {}", s);
+                        std::process::exit(1);
+                    }
+                    Some(s) => {
+                        let now = t0.elapsed().as_secs_f64();
+                        if now - said >= 20.0 {
+                            println!("{}", s);
+                            said = now;
                         }
                     }
                 }

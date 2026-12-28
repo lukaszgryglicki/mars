@@ -236,6 +236,45 @@ fn map_detail(c: &Canvas) -> f64 {
     sum / n as f64
 }
 
+/// A map whose middle the rover's fine ground holds and whose corner it does not reads the ground of its place; the grounds
+/// read for other places are forgotten when the randomness of the game changes; and a map that follows an orbiter, which
+/// moves on by kilometres a second, asks for nothing.
+#[test]
+fn a_map_reads_the_ground_of_its_place_for_its_corners_too_and_asks_for_nothing_while_it_follows_an_orbiter() {
+    let Some(mut g) = gale_game(morning()) else { return };
+    if !super::tests::overview_ready(&g) {
+        return;
+    }
+    g.map.extent_km = 12.0;
+    let (rlon, rlat, edge) = (g.terrain.gen.region.lon, g.terrain.gen.region.lat, g.terrain.gen.region.near_fade().0);
+    let place = destination(rlon, rlat, 90.0, edge - 2_000.0);
+    assert!(crate::orbview::within_near(&g.terrain.gen, place.0, place.1), "the middle of the map is on the rover's fine ground");
+    g.map.centre = Some(place);
+    let _ = draw_map(&mut g);
+    assert!(g.reading_map_model(), "its eastern corners are beyond it");
+    let t0 = std::time::Instant::now();
+    while g.map_models().is_empty() {
+        assert!(t0.elapsed().as_secs() < 300, "the ground of the place was not read");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let _ = draw_map(&mut g);
+    }
+    let _ = draw_map(&mut g);
+    assert!(!g.reading_map_model(), "the ground read around the middle holds all of the map");
+    g.set_random_level(0.5);
+    g.set_random_level(0.25);
+    assert!(g.map_models().is_empty(), "made with the randomness the game had");
+    g.look_through(Node::Lmo);
+    assert!(g.map.centre.is_none());
+    let under = g.vehicle_place();
+    let _ = draw_map(&mut g);
+    assert!(!g.reading_map_model() && g.map_models().is_empty(), "a map that follows an orbiter asks for nothing");
+    if dist_bearing(under.0, under.1, rlon, rlat).0 > 600_000.0 {
+        g.map.centre = Some(under);
+        let _ = draw_map(&mut g);
+        assert!(g.reading_map_model(), "the same map put there by the operator reads its ground");
+    }
+}
+
 /// A map that was moved to a place far from the rover is not the whole-planet picture magnified: the ground of the place is
 /// read in the background, and the map is drawn from it as finely as a map of the rover's own ground.
 #[test]
@@ -276,7 +315,7 @@ fn a_close_map_of_a_place_far_from_the_rover_reads_its_ground_and_draws_it_from_
     let raster_detail = |models: &[Arc<crate::terrain::Generator>]| {
         let ov = g.assets.overview();
         let geom = crate::mapview::Geom::for_extent(12.0, far.0, far.1, 280, 223);
-        let r = crate::mapview::render_raster(crate::mapview::Layer::Colour, geom, &crate::mapview::Sources { terrain: &g.terrain, overview: ov.as_deref(), models });
+        let r = crate::mapview::render_raster(crate::mapview::Layer::Colour, geom, &crate::mapview::Sources { terrain: &g.terrain, overview: ov.as_deref(), mid: None, models });
         let l = |x: usize, y: usize| r.rgb[(y * 280 + x) * 3..(y * 280 + x) * 3 + 3].iter().map(|&v| v as f64).sum::<f64>() / 3.0;
         (1..222).flat_map(|y| (1..279).map(move |x| (x, y))).map(|(x, y)| (l(x, y) - 0.25 * (l(x - 1, y) + l(x + 1, y) + l(x, y - 1) + l(x, y + 1))).abs()).sum::<f64>() / (221.0 * 278.0)
     };

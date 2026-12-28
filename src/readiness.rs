@@ -42,6 +42,10 @@ const ITEMS: &[Item] = &[
 /// The list of the maps of the bodies (`tools/make_bodies.py`); its maps are checked too (`body_maps`).
 const BODIES_JSON: &str = "bodies/maps/bodies.json";
 
+fn body_inventory() -> serde_json::Value {
+    serde_json::from_str(include_str!("../tools/body_maps.json")).expect("body map recipes")
+}
+
 /// Whether a file of the data set is there: not empty, or the whole JPEG XL set made from it.
 fn there(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0) || crate::mosaic::whole_set(path).is_some()
@@ -60,20 +64,24 @@ fn body_maps(data: &Path) -> Result<(usize, usize), Vec<String>> {
         return Err(vec!["bodies.json lists no bodies".to_string()]);
     };
     let (mut problems, mut maps, mut fine) = (Vec::new(), 0, 0);
+    let inventory = body_inventory();
     for body in Body::ALL {
         let entry = bodies.get(&body.key());
         for band in Band::ALL {
+            let required = |tier: &str| inventory[body.key()][tier].as_array().unwrap().iter().any(|b| b == band.key());
             let Some(e) = entry.and_then(|e| e.get(band.key())) else {
-                if matches!(band, Band::Vis | Band::Nir | Band::Uv) {
+                if required("file") {
                     problems.push(format!("no {} map of {}", band.key(), body.key()));
                 }
                 continue;
             };
             for (k, what) in [("file", "map"), ("fine", "finer copy"), ("native", "copy at the full size of the data")] {
                 match e.get(k) {
-                    None if k != "file" => {}
+                    None if k != "file" && !required(k) => {}
                     Some(serde_json::Value::String(f)) if !f.is_empty() && Path::new(f).file_name() == Some(std::ffi::OsStr::new(f)) => {
-                        if !there(&dir.join(f)) {
+                        let path = dir.join(f);
+                        let available = if k == "native" { crate::mosaic::whole_set(&path).is_some() } else { there(&path) };
+                        if !available {
                             problems.push(format!("the {} {} of {} ({}) is missing", band.key(), what, body.key(), f));
                         } else if k != "file" {
                             fine += 1;
@@ -110,6 +118,17 @@ fn size(bytes: u64) -> String {
     } else {
         format!("{:.0} KB", (bytes as f64 / 1e3).max(1.0))
     }
+}
+
+/// Include interrupted tiles outside the presets even when the overview itself is missing.
+fn installed_tiles(data: &Path) -> Vec<crate::ctx::TileId> {
+    let mut tiles: Vec<_> = std::fs::read_dir(data.join("ctx")).into_iter().flatten().flatten().filter_map(|e| {
+        let name = e.file_name();
+        let tile = crate::ctx::TileId::parse(name.to_str()?)?;
+        (name.to_str()? == tile.name()).then_some(tile)
+    }).collect();
+    tiles.sort_by_key(|t| t.name());
+    tiles
 }
 
 /// Checks the data folder; `find` says where a tool is (`jxl::find_tool` in the program).
@@ -181,7 +200,11 @@ pub fn check(data: &Path, find: &dyn Fn(&str) -> Option<PathBuf>) -> Report {
         }
     }
     let store = crate::ctx::CtxStore::new(data);
-    let ready: Vec<crate::ctx::TileId> = std::fs::read_dir(data.join("ctx")).into_iter().flatten().flatten().filter_map(|e| crate::ctx::TileId::parse(&e.file_name().to_string_lossy())).filter(|t| store.is_ready(*t)).collect();
+    let (ready, broken): (Vec<_>, Vec<_>) = installed_tiles(data).into_iter().partition(|t| store.is_ready(*t));
+    if !broken.is_empty() {
+        complete = false;
+        let _ = writeln!(text, "  MISSING  CTX overview, run marsrover ctx-fetch {}", broken.iter().map(|t| t.name()).collect::<Vec<_>>().join(" "));
+    }
     let tiles = ready.len();
     let _ = writeln!(text, "\n5 m CTX imagery: {} tiles of 4 x 4 degrees on this computer; a tile you play in is downloaded then (about 1.8 GB, 4 to 30 minutes)", tiles);
     let without = ready.iter().filter(|t| !store.has_quarter(**t)).count();
@@ -256,9 +279,7 @@ pub fn verify_tiles(data: &Path) -> usize {
         return 1;
     }
     let store = crate::ctx::CtxStore::new(data);
-    let mut tiles: Vec<crate::ctx::TileId> = std::fs::read_dir(data.join("ctx")).into_iter().flatten().flatten().filter_map(|e| crate::ctx::TileId::parse(&e.file_name().to_string_lossy())).filter(|t| store.is_ready(*t)).collect();
-    tiles.sort_by_key(|t| t.name());
-    tiles.dedup();
+    let tiles = installed_tiles(data);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
     println!("
 verifying the {} 5 m tiles: every chunk and overview decoded ({} at once)", tiles.len(), threads);
@@ -276,7 +297,7 @@ verifying the {} 5 m tiles: every chunk and overview decoded ({} at once)", tile
     if bad.is_empty() {
         println!("5 m tiles: all {} whole", tiles.len());
     } else {
-        println!("5 m tiles: {} of {} damaged; make them again by removing their folders from {} and fetching them:", bad.len(), tiles.len(), data.join("ctx").display());
+        println!("5 m tiles: {} of {} damaged; make them again by moving their folders safely out of {} and fetching them:", bad.len(), tiles.len(), data.join("ctx").display());
         println!("  marsrover ctx-fetch {}", bad.join(" "));
     }
     bad.len()
@@ -299,24 +320,35 @@ mod tests {
         std::fs::write(p, b"x").unwrap();
     }
 
-    /// A bodies.json that lists a visible, near infrared and ultraviolet map of every body, with a finer copy of the visible map
-    /// of the Earth, and those maps.
     fn put_body_maps(dir: &Path) {
-        use crate::bodies::{Band, Body};
+        use crate::bodies::Body;
+        let inventory = body_inventory();
         let mut bodies = serde_json::Map::new();
         for body in Body::ALL {
             let mut bands = serde_json::Map::new();
-            for band in [Band::Vis, Band::Nir, Band::Uv] {
-                let file = format!("{}_{}.png", body.key(), band.key());
-                put(dir, &format!("bodies/maps/{}", file));
-                let mut e = serde_json::json!({"file": file, "rmax": 1.0, "mean": 0.1, "real": true, "note": "x"});
-                if body == Body::Earth && band == Band::Vis {
-                    put(dir, "bodies/maps/earth_fine_vis.png");
-                    e["fine"] = "earth_fine_vis.png".into();
-                    put(dir, "bodies/maps/earth_native_vis.png");
-                    e["native"] = "earth_native_vis.png".into();
+            let recipe = &inventory[body.key()];
+            for band in recipe["file"].as_array().unwrap() {
+                let mut e = serde_json::json!({"rmax": 1.0, "mean": 0.1, "real": true, "note": "x"});
+                for (tier, prefix) in [("file", ""), ("fine", "fine_"), ("native", "native_")] {
+                    if recipe[tier].as_array().unwrap().contains(band) {
+                        let file = format!("{}_{}{}.png", body.key(), prefix, band.as_str().unwrap());
+                        if tier == "native" {
+                            let set = crate::mosaic::set_path(&dir.join("bodies/maps").join(&file));
+                            put(&set, "q.jxl");
+                            let index = serde_json::json!({
+                                "format": 1, "complete": true, "source": {"name": file, "bytes": 1}, "kind": "lossless",
+                                "distance": 0, "effort": 7, "width": 8, "height": 4, "channels": 1, "bits": 8,
+                                "sample_format": 1, "offset": 0, "pixel_scale": null, "tiepoint": null, "depth": 0,
+                                "tiles": [[1, 0, 0, 0]], "memory": {"budget": 1, "workers": 1}
+                            });
+                            std::fs::write(set.join("index.json"), index.to_string()).unwrap();
+                        } else {
+                            put(dir, &format!("bodies/maps/{}", file));
+                        }
+                        e[tier] = file.into();
+                    }
                 }
-                bands.insert(band.key().to_string(), e);
+                bands.insert(band.as_str().unwrap().to_string(), e);
             }
             bodies.insert(body.key(), bands.into());
         }
@@ -398,11 +430,22 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupted_extra_tile_makes_the_folder_incomplete() {
+        let dir = complete_folder("interrupted");
+        let presets = crate::setup::tiles_of_places(crate::setup::PRESETS.len());
+        let t = (-180..180).step_by(4).map(|lon0| crate::ctx::TileId { lon0, lat0: 0 }).find(|t| !presets.contains(t)).unwrap();
+        put(&dir, &format!("ctx/{}/c_0_0.jxl", t.name()));
+        let r = check(&dir, &|_| Some(PathBuf::from("tool")));
+        assert!(!r.complete && r.text.contains(&format!("ctx-fetch {}", t.name())), "{}", r.text);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_missing_map_of_a_body_finer_copy_or_sky_tile_makes_the_data_incomplete_and_is_named() {
         let tools = |_: &str| Some(PathBuf::from("/usr/bin/tool"));
         let dir = complete_folder("named");
         let r = check(&dir, &tools);
-        assert!(r.complete && r.text.contains(&format!(", {} maps and 2 finer copies)", 3 * crate::bodies::Body::ALL.len())), "{}", r.text);
+        assert!(r.complete && r.text.contains(", 117 maps and 114 finer copies)"), "{}", r.text);
         let n = crate::skymaps::kept_tiles().len();
         let marked = crate::skymaps::SURVEYS.iter().filter(|s| s.first <= s.kept.min(s.last)).count();
         assert!(r.text.contains(&format!("sky survey tiles: {} of the {} that come with the data on this computer ({} pictures, {} marked as having no data", n, n, n - marked, marked)), "{}", r.text);
@@ -412,7 +455,7 @@ mod tests {
         for (file, named) in [
             ("bodies/maps/moon_uv.png", "the uv map of moon (moon_uv.png) is missing".to_string()),
             ("bodies/maps/earth_fine_vis.png", "the vis finer copy of earth (earth_fine_vis.png) is missing".to_string()),
-            ("bodies/maps/earth_native_vis.png", "the vis copy at the full size of the data of earth (earth_native_vis.png) is missing".to_string()),
+            ("bodies/maps/earth_native_vis.jxlset/q.jxl", "the vis copy at the full size of the data of earth (earth_native_vis.png) is missing".to_string()),
             (sky.as_str(), format!("MISSING  sky survey tiles: {}; `marsrover sky-fetch`", sky)),
         ] {
             std::fs::remove_file(dir.join(file)).unwrap();
@@ -436,7 +479,13 @@ mod tests {
         odd["bodies"]["io"]["vis"]["file"] = "../maps/io_vis.png".into();
         let mut no_file: serde_json::Value = serde_json::from_str(&good).unwrap();
         no_file["bodies"]["io"]["nir"] = serde_json::json!({"fine": "io_nir.png"});
+        let mut missing: serde_json::Value = serde_json::from_str(&good).unwrap();
+        missing["bodies"]["earth"]["vis"].as_object_mut().unwrap().remove("native");
+        let mut missing_fine = missing.clone();
+        missing_fine["bodies"]["earth"]["vis"].as_object_mut().unwrap().remove("fine");
         for (text, named) in [
+            (missing.to_string(), "the entry of the vis map of earth names no copy at the full size of the data file"),
+            (missing_fine.to_string(), "the entry of the vis map of earth names no finer copy file"),
             (r#"{"version":1,"gamma":2.2,"bodies":{"sun":{}}}"#.to_string(), "no vis map of sun"),
             (r#"{"bodies":[]}"#.to_string(), "bodies.json lists no bodies"),
             ("{".to_string(), "bodies.json cannot be read"),

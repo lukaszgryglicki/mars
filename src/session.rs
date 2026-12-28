@@ -7,6 +7,7 @@ use crate::chaos::Chaos;
 use crate::ctx::{self, GameTiles, TileId, TileSet};
 use crate::geo::Geo;
 use crate::ground::{Ground, PlanetGround};
+use crate::mid::Mid;
 use crate::objects::Catalog;
 use crate::overview::{Origin, Overview};
 use crate::region::Region;
@@ -25,6 +26,13 @@ enum OverviewState {
     Failed(String),
 }
 
+enum MidState {
+    Missing,
+    Building(Arc<AtomicU32>),
+    Ready(Arc<Mid>, Origin),
+    Failed(String),
+}
+
 /// What a missing data folder says (a fresh clone has none).
 const GET_THE_DATA: &str = "the game data is downloaded with `make data` (python3 tools/fetch_data.py, --data DIR for another folder), see README.md";
 
@@ -38,6 +46,9 @@ pub struct Assets {
     /// The maps of the Sun, the planets and their moons (none: the bodies of the sky stay plain discs and points of light).
     pub bodies: Arc<Library>,
     overview: Mutex<OverviewState>,
+    mid: Mutex<MidState>,
+    /// The grid of the pyramid (the game's; a test makes a small one).
+    mid_layout: crate::mid::Layout,
 }
 
 impl Assets {
@@ -54,7 +65,7 @@ impl Assets {
                 None
             }
         };
-        Ok(Assets { data: data.to_path_buf(), geo: Arc::new(geo), astro: Arc::new(astro), sky, catalog: Arc::new(Catalog::load(data)), bodies: Arc::new(Library::open(data)), overview: Mutex::new(OverviewState::Missing) })
+        Ok(Assets { data: data.to_path_buf(), geo: Arc::new(geo), astro: Arc::new(astro), sky, catalog: Arc::new(Catalog::load(data)), bodies: Arc::new(Library::open(data)), overview: Mutex::new(OverviewState::Missing), mid: Mutex::new(MidState::Missing), mid_layout: crate::mid::Layout::STANDARD })
     }
 
     /// The whole-planet picture if it is ready.
@@ -106,10 +117,67 @@ impl Assets {
         let me = self.clone();
         std::thread::spawn(move || {
             let result = crate::overview::prepare(&me.geo, &crate::overview::path(&me.data), rebuild, &counter);
+            // the pyramid follows the global map: it is under way by the time the global map says it is ready
+            if result.is_ok() && (!cfg!(test) || me.mid_layout != crate::mid::Layout::STANDARD || crate::mid::path(&me.data).is_file()) {
+                me.start_mid_with(rebuild);
+            }
             if let Ok(mut st) = me.overview.lock() {
                 *st = match result {
                     Ok((o, origin)) => OverviewState::Ready(Arc::new(o), origin),
                     Err(e) => OverviewState::Failed(e.to_string()),
+                };
+            }
+        });
+    }
+
+    /// The pyramid of the whole planet between the global map and the rasters (`mid`) if it is ready.
+    pub fn mid(&self) -> Option<Arc<Mid>> {
+        match &*self.mid.lock().ok()? {
+            MidState::Ready(m, _) => Some(m.clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether the pyramid came from its file or was made just now, once it is ready.
+    pub fn mid_origin(&self) -> Option<Origin> {
+        match &*self.mid.lock().ok()? {
+            MidState::Ready(_, origin) => Some(origin.clone()),
+            _ => None,
+        }
+    }
+
+    /// Text for a status line while the pyramid is not ready.
+    pub fn mid_status(&self) -> Option<String> {
+        match &*self.mid.lock().ok()? {
+            MidState::Missing => Some("global map pyramid not started".to_string()),
+            MidState::Building(n) => Some(format!("building the global map pyramid {}%", n.load(Ordering::Relaxed) * 100 / crate::mid::PROGRESS_DONE)),
+            MidState::Ready(..) => None,
+            MidState::Failed(e) => Some(format!("global map pyramid unavailable: {}", e)),
+        }
+    }
+
+    /// Loads or builds the pyramid in the background (once): its file while it was made from the rasters that are here,
+    /// else a new one. `start_overview` does it when the global map is ready.
+    pub fn start_mid(self: &Arc<Self>) {
+        self.start_mid_with(false);
+    }
+
+    fn start_mid_with(self: &Arc<Self>, rebuild: bool) {
+        let counter = Arc::new(AtomicU32::new(0));
+        {
+            let Ok(mut st) = self.mid.lock() else { return };
+            if !matches!(&*st, MidState::Missing) {
+                return;
+            }
+            *st = MidState::Building(counter.clone());
+        }
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let result = crate::mid::prepare_as(&me.mid_layout, &me.geo, &crate::mid::path(&me.data), rebuild, &counter);
+            if let Ok(mut st) = me.mid.lock() {
+                *st = match result {
+                    Ok((m, origin)) => MidState::Ready(Arc::new(m), origin),
+                    Err(e) => MidState::Failed(e.to_string()),
                 };
             }
         });
@@ -429,6 +497,69 @@ mod tests {
         let msg = panic_of(|| test_assets(&data));
         assert!(msg.contains("is there but does not open") && msg.contains("planetary ephemeris"), "{}", msg);
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn the_pyramid_follows_the_global_map_and_is_made_once() {
+        let spice = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data").join("spice");
+        if !spice.join("de440s.bsp").exists() || !spice.join("mar099s.bsp").exists() {
+            eprintln!("SKIP: SPICE kernels not downloaded");
+            return;
+        }
+        // a data folder with the real kernels and an elevation model of 144 x 72 pixels (10 m higher at every pixel
+        // eastwards), and a pyramid of 480 cells round the planet for it
+        let small = crate::mid::Layout { nx: 480, tile: 64 };
+        let assets_of = |name: &str| {
+            let data = bare(name);
+            std::fs::remove_dir(data.join("spice")).unwrap();
+            std::os::unix::fs::symlink(&spice, data.join("spice")).unwrap();
+            let heights: Vec<u8> = (0..144 * 72).flat_map(|i| ((i % 144) as i16 * 10).to_le_bytes()).collect();
+            crate::geo::tests::write_global_raster(&data.join(crate::geo::DEM_FILE), (144, 72), 16, 1, &heights);
+            data
+        };
+        let open = |data: &Path| {
+            let mut assets = Assets::open(data).unwrap_or_else(|e| panic!("{}", e));
+            assets.mid_layout = small;
+            Arc::new(assets)
+        };
+        let wait = |ready: &dyn Fn() -> bool| {
+            let t0 = std::time::Instant::now();
+            while !ready() && t0.elapsed().as_secs() < 120 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        let data = assets_of("pyramid");
+        let assets = open(&data);
+        assert!(assets.mid().is_none() && assets.mid_origin().is_none());
+        assert_eq!(assets.mid_status().as_deref(), Some("global map pyramid not started"));
+        assets.start_overview();
+        wait(&|| assets.overview().is_some());
+        assert!(assets.overview().is_some(), "{:?}", assets.overview_status());
+        // nobody asked for the pyramid: it is under way by the time the global map is ready
+        assert_ne!(assets.mid_status().as_deref(), Some("global map pyramid not started"));
+        wait(&|| assets.mid().is_some());
+        let m = assets.mid().unwrap_or_else(|| panic!("{:?}", assets.mid_status()));
+        assert_eq!((assets.mid_status(), assets.mid_origin()), (None, Some(Origin::Built("no cache yet".to_string()))));
+        assert!(crate::mid::path(&data).is_file());
+        assert!((m.elevation(0, 0.0, 0.0) - 715.0).abs() < 15.0, "{}", m.elevation(0, 0.0, 0.0));
+        // asked for again it is the one that is there
+        assets.start_mid();
+        assert!(Arc::ptr_eq(&assets.mid().unwrap(), &m));
+        // the next start of the game finds the file
+        let again = open(&data);
+        again.start_mid();
+        assert!(again.mid_status().is_some_and(|s| s.starts_with("building the global map pyramid ")) || again.mid().is_some());
+        wait(&|| again.mid().is_some());
+        assert_eq!(again.mid_origin(), Some(Origin::Cached), "{:?}", again.mid_status());
+        // a pyramid that cannot be made says why, and the game goes on without it (a folder is where its file belongs)
+        let blocked = assets_of("pyramid_blocked");
+        std::fs::create_dir_all(crate::mid::path(&blocked).join("in the way")).unwrap();
+        let without = open(&blocked);
+        without.start_mid();
+        wait(&|| without.mid_status().is_some_and(|s| s.contains("unavailable")));
+        assert!(without.mid().is_none() && without.mid_status().is_some_and(|s| s.starts_with("global map pyramid unavailable: ")), "{:?}", without.mid_status());
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&blocked);
     }
 
     #[test]

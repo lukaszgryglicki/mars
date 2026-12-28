@@ -25,37 +25,24 @@ const THERMAL_LS_DEG: f64 = 1.0;
 const THERMAL_TAU: f32 = 0.05;
 /// The windows of the global rasters around where an orbiter looks closely are read when a pixel there is smaller than this (m).
 const PATCH_FP_M: f64 = 2500.0;
+/// With the maps of the whole planet at pixels of some 400 m and more (`mid::Mid`) only pixels finer than this need them.
+const PATCH_FP_MID_M: f64 = 600.0;
 /// The orbiter's picture is cut into this many parts along each side: the places on the ground under their corners tell
 /// which tiles of the 5 m imagery its fine pixels need (`orbview::ground_grid`).
 const CLOSE_GRID: usize = 8;
 /// A window that could not be read is asked for again after this long (real seconds).
 const PATCH_RETRY_S: f64 = 30.0;
+/// The ground around the middle of a map is not read again while a ground model is centred this near to it (m).
+const MAP_MODEL_SLACK_M: f64 = 30_000.0;
 /// The auto camera of an orbiter looks at the ground with pixels no finer than this (m): about what the global maps give
-/// (`orbview::GEN_FP_M`), so that its own looks do not download the 5 m imagery of every place they pass.
-const AUTO_ORBIT_FP_M: f64 = 1.3 * orbview::GEN_FP_M;
+/// (`orbview::GEN_FP_M`), so that its own looks do not download the 5 m imagery of every place they pass. Only its look
+/// at the finest of a place goes closer (`Game::orbit_show`).
+pub(super) const AUTO_ORBIT_FP_M: f64 = 1.3 * orbview::GEN_FP_M;
 /// The data of an orbiter come in live while the newest sample on Earth is at most this much older than its moment (s).
 pub const LIVE_GAP_S: f64 = 2.0 * SAMPLE_PERIOD + 1.0;
-/// A ground model read around a place far from the rover shares the frame of the rover's ground (`World`, which the
-/// made-up detail is keyed on) within this distance of that frame's origin, where the frame is true to a few per cent.
-const PATCH_FRAME_M: f64 = 1_500_000.0;
 
-/// The frame of the made-up detail of a ground model read around (`lon`, `lat`) in a game whose ground has the frame
-/// `rover`: that frame within `PATCH_FRAME_M` of its origin, so that every ground model of the game makes up the same
-/// detail at a place, wherever its windows are centred and however often they are read again; farther away the frame of
-/// the nearest point of a fixed lattice over the planet (30 degrees apart, 60 in the high latitudes, and the poles).
 pub(super) fn patch_world(rover: &World, lon: f64, lat: f64) -> World {
-    if dist_bearing(rover.lon0, rover.lat0, lon, lat).0 <= PATCH_FRAME_M {
-        return *rover;
-    }
-    let node_lat = (lat / 30.0).round() * 30.0;
-    let step = if node_lat.abs() > 75.0 {
-        360.0
-    } else if node_lat.abs() > 45.0 {
-        60.0
-    } else {
-        30.0
-    };
-    World::new((lon / step).round() * step, node_lat)
+    crate::terrain::patch_frame(Some(rover), lon, lat)
 }
 
 /// The windows of the global rasters read in the background around a place an orbiter looks at closely.
@@ -105,7 +92,7 @@ pub(super) struct MapModel {
     retry_at: f64,
 }
 
-fn index(n: Node) -> usize {
+pub(super) fn index(n: Node) -> usize {
     Node::ALL.iter().position(|x| *x == n).unwrap_or(0)
 }
 
@@ -394,7 +381,7 @@ impl Game {
         let (Some(weather), Some(thermal)) = (self.orbit.weather.clone(), self.orbit.thermal.clone()) else { return false };
         let Some(os) = self.orbit.sky.as_ref().filter(|s| s.node == self.vehicle) else { return false };
         let (w, h) = self.resolution(prefs);
-        let overview = self.assets.overview();
+        let (overview, mid) = (self.assets.overview(), self.assets.mid());
         let patch = self.orbit.patch.clone();
         let mut regions: Vec<&Region> = patch.as_deref().map(|g| &g.region).into_iter().collect();
         regions.push(&self.terrain.gen.region);
@@ -410,7 +397,7 @@ impl Game {
             milky: sky.and_then(|s| s.milkyway.as_ref()),
             bodies: Some(&*self.assets.bodies),
             crafts: os.crafts.clone(),
-            ground: orbview::Ground { overview: overview.as_deref(), regions, terrain: Some(&self.terrain), gens },
+            ground: orbview::Ground { overview: overview.as_deref(), mid: mid.as_deref(), regions, terrain: Some(&self.terrain), gens },
             weather: &weather,
             thermal: &thermal,
             seed: self.orbit_seed(),
@@ -458,7 +445,7 @@ impl Game {
     /// The 5 m imagery (CTX) of the ground that the rover's picture shows with pixels finer than the global maps give
     /// (`orbview::GEN_FP_M`) is downloaded in the background where it is not here, as for an orbiter's close look: the
     /// tile under the cross first (ahead of the tiles that wait, unless the rover's own tile is missing), then the others
-    /// that the points of a grid over the picture fall on, however far from the rover that ground is (a distant mountain
+    /// that its pixels fall on, however far from the rover that ground is (a distant mountain
     /// seen from the top of the mast). The game takes such a tile in when it is here (`view_tiles`,
     /// `ctx::GameTiles::take_in_also`), so the picture shows it without the rover driving closer; the ones the rover's
     /// drive asked for already are not asked for again (`ask_tile`).
@@ -470,22 +457,38 @@ impl Game {
             return;
         }
         let proj = crate::sky::Projector::new(shot.az * DEG, shot.el * DEG, shot.fov * DEG, w, h).rolled(shot.roll * DEG);
-        let px = shot.fov * DEG / w as f64;
         let world = self.terrain.gen.world;
         let (ex, ey) = world.to_xy(lon, lat);
-        let ground = |i: usize, j: usize| {
-            let d = img.depth[j * w + i] as f64;
-            let dir = proj.dir(i as f64 + 0.5, j as f64 + 0.5);
-            d.is_finite().then(|| (world.to_lonlat(ex + dir.x * d, ey + dir.y * d), d * px))
+        let own = TileId::containing(lon, lat);
+        let inside = own.map_or(0.0, |t| {
+            let (clon, clat) = t.center();
+            let meridian = ((2.0 - wrap180(lon - clon).abs()) * DEG).sin() * (lat * DEG).cos();
+            R_MARS * meridian.min((2.0 - (lat - clat).abs()) * DEG)
+        });
+        let tile = |k: usize| {
+            let d = img.depth[k] as f64;
+            if !d.is_finite() {
+                return None;
+            }
+            let (x, y) = ((k % w) as f64 + 0.5, (k / w) as f64 + 0.5);
+            if d > orbview::GEN_FP_M * proj.f && d * proj.footprint(x, y) > orbview::GEN_FP_M {
+                return None;
+            }
+            if d < inside {
+                return own;
+            }
+            let dir = proj.dir(x, y);
+            let (plon, plat) = world.to_lonlat(ex + dir.x * d, ey + dir.y * d);
+            TileId::containing(plon, plat)
         };
-        let n = CLOSE_GRID;
-        let points = std::iter::once((w / 2, h / 2)).chain((0..(n + 1) * (n + 1)).map(|k| ((w - 1) * (k % (n + 1)) / n, (h - 1) * (k / (n + 1)) / n)));
-        let mut tiles: Vec<(TileId, bool)> = Vec::new();
-        for (k, (i, j)) in points.enumerate() {
-            let Some(((plon, plat), fp)) = ground(i, j) else { continue };
-            match TileId::containing(plon, plat) {
-                Some(t) if fp <= orbview::GEN_FP_M && !tiles.iter().any(|v| v.0 == t) => tiles.push((t, k == 0)),
-                _ => {}
+        // A sliver of a distant ridge can fall between every pair of grid probes.
+        let middle = w * (h / 2) + w / 2;
+        let mut tiles = Vec::new();
+        for k in std::iter::once(middle).chain(0..img.depth.len()) {
+            if let Some(t) = tile(k) {
+                if !tiles.iter().any(|&(id, _)| id == t) {
+                    tiles.push((t, k == middle));
+                }
             }
         }
         let have = self.tiles.view();
@@ -509,7 +512,7 @@ impl Game {
     fn want_patch(&mut self, aim: Option<(f64, f64, f64)>) {
         self.poll_patch();
         let Some((lon, lat, fp)) = aim else { return };
-        if fp > PATCH_FP_M || self.orbit.job.is_some() || self.real_t < self.orbit.patch_retry_at {
+        if fp > self.patch_fp_m() || self.orbit.job.is_some() || self.real_t < self.orbit.patch_retry_at {
             return;
         }
         // a close look needs the place in the 200 m part of a ground model (`orbview::within_near`)
@@ -533,6 +536,15 @@ impl Game {
         self.orbit.job = Some(job);
     }
 
+    /// The largest pixels (m) for which the windows of the global rasters are read around a place that is looked at.
+    fn patch_fp_m(&self) -> f64 {
+        if self.assets.mid().is_some() {
+            PATCH_FP_MID_M
+        } else {
+            PATCH_FP_M
+        }
+    }
+
     /// The ground models of places far from the rover's ground, for the map: the one read for the map itself, then the one of
     /// the place an orbiter looks at closely.
     pub fn map_models(&self) -> Vec<Arc<Generator>> {
@@ -552,17 +564,25 @@ impl Game {
             return;
         }
         let fp = view.m_per_px();
-        if fp > PATCH_FP_M {
+        if fp > self.patch_fp_m().min(crate::mapview::WINDOWS_FP_M) {
             return;
         }
         let (lon, lat) = (view.lon_c, view.lat_c);
-        let holds = |g: &Generator| match fp {
+        let holds = |g: &Generator, lon: f64, lat: f64| match fp {
             f if f <= orbview::GEN_FP_M => orbview::within_near(g, lon, lat),
             f if f <= 600.0 => g.region.dem_near.contains(lon, lat),
             _ => g.region.dem_far.contains(lon, lat),
         };
-        let held = holds(&self.terrain.gen) || self.map_models().iter().any(|g| holds(g));
-        if !held && self.map_model.job.is_none() && self.real_t >= self.map_model.retry_at {
+        // the middle of the map and its corners: where a model holds none of one of them the ground around the middle is
+        // read, unless a model is around the middle already (a map wider than the windows of a model)
+        let models = self.map_models();
+        let all = || std::iter::once(&self.terrain.gen).chain(models.iter());
+        let held = [(0.5, 0.5), (0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].iter().map(|&(u, v)| (u * view.w as f64, v * view.h as f64)).filter(|p| view.on_planet(p.0, p.1)).all(|p| {
+            let (plon, plat) = view.to_lonlat(p.0, p.1);
+            all().any(|g| holds(g, plon, plat))
+        });
+        let around = all().any(|g| dist_bearing(g.region.lon, g.region.lat, lon, lat).0 < MAP_MODEL_SLACK_M);
+        if !held && !around && self.map_model.job.is_none() && self.real_t >= self.map_model.retry_at {
             let job = Arc::new(PatchJob { result: Mutex::new(None), done: AtomicBool::new(false) });
             let (j, geo) = (job.clone(), self.assets.geo.clone());
             std::thread::spawn(move || {
@@ -603,6 +623,14 @@ impl Game {
         }
     }
 
+    /// Forgets the ground models read for the map and for an orbiter's close look: they are read again when they are
+    /// needed, with the randomness that the game has then.
+    pub(super) fn forget_models(&mut self) {
+        self.map_model.model = None;
+        self.orbit.patch = None;
+        self.map.forget();
+    }
+
     /// Whether windows of the global rasters are being read for the map.
     pub fn reading_map_model(&self) -> bool {
         self.map_model.job.is_some()
@@ -622,6 +650,7 @@ impl Game {
                 let tiles = ctx.view();
                 let world = patch_world(&self.terrain.gen.world, r.lon, r.lat);
                 self.map_model.model = Some(Arc::new(Generator::with_tiles(world, r, ctx, tiles, self.sim.chaos)));
+                self.map.forget();
             }
             _ => self.map_model.retry_at = self.real_t + PATCH_RETRY_S,
         }
@@ -644,6 +673,7 @@ impl Game {
                 let tiles = ctx.view();
                 let world = patch_world(&self.terrain.gen.world, r.lon, r.lat);
                 self.orbit.patch = Some(Arc::new(Generator::with_tiles(world, r, ctx, tiles, self.sim.chaos)));
+                self.map.forget();
                 self.dirty = true;
             }
             _ => self.orbit.patch_retry_at = self.real_t + PATCH_RETRY_S,
@@ -668,66 +698,21 @@ impl Game {
         orbview::project_ground(&s.fix, &s.enu, &cam, w, h, lon, lat, h_m)
     }
 
-    /// What there is around the orbiter on show for the auto camera to look at: the limb of Mars all round as its skyline, the
-    /// bodies of the sky that Mars does not hide, the ground straight below, the limb ahead on its ground track, and the rover
-    /// and the landers of the catalogue on the side of Mars that it sees. Its own looks at the ground keep a pixel no finer
-    /// than the global maps give (`AUTO_ORBIT_FP_M`): the 5 m imagery of a place is downloaded when the operator zooms in
-    /// on it, not at every look of the auto camera. `None` until the orbiter has drawn its first picture.
-    pub(super) fn orbit_surroundings(&self) -> Option<Surroundings> {
-        let os = self.orbit.sky.as_ref().filter(|s| s.node == self.vehicle)?;
-        let fix = &os.fix;
-        let r_km = crate::astro::MARS_A / 1000.0;
-        let dip = (r_km / fix.pos.norm()).clamp(-1.0, 1.0).acos() / DEG;
-        let limb = -dip;
-        let floor_fov = (2.0 * (AUTO_ORBIT_FP_M * crate::gfx::W as f64 / 2.0 / fix.alt_m.max(1.0)).atan() / DEG).max(1.0);
-        let disc_fov = (2.4 * (90.0 - dip)).clamp(2.0 * floor_fov, 70.0);
-        let mut interests = self.sky_interests();
-        let toward = |lon: f64, lat: f64, h_m: f64| {
-            let q = enu(lon, lat).u * ((crate::astro::surface_radius(lat) + h_m) / 1000.0);
-            // the place sees the orbiter above its horizon
-            ((fix.pos - q).dot(q.unit()) > 0.0).then(|| {
-                let (az, el) = crate::astro::az_el(os.enu.local((q - fix.pos).unit()));
-                (wrap360(az / DEG), el / DEG)
-            })
-        };
-        let tv = self.view_time();
-        if self.sim.game_over().is_none() {
-            let p = self.sim.pose_at(tv);
-            if let Some((az, el)) = toward(p.lon, p.lat, p.alt as f64) {
-                interests.push(Interest { name: "the rover".to_string(), az, el, fov: (1.5 * floor_fov).max(5.0), weight: 3.5, sky: false });
-            }
-        }
-        // the landers within the arc of Mars that it sees, the nearest first
-        let reach = r_km * 1000.0 * dip * DEG;
-        let mut near: Vec<(f64, Interest)> = Vec::new();
-        for p in self.sim.catalog.near(tv, fix.lon, fix.lat, reach) {
-            let name = self.sim.catalog.items[p.idx].name.clone();
-            if near.iter().any(|(_, i)| i.name == name) {
-                continue;
-            }
-            let h = self.assets.overview().map_or(0.0, |o| o.elevation(p.lon, p.lat) as f64);
-            if let Some((az, el)) = toward(p.lon, p.lat, h) {
-                near.push((dist_bearing(fix.lon, fix.lat, p.lon, p.lat).0, Interest { name, az, el, fov: (1.5 * floor_fov).max(8.0), weight: 2.0, sky: false }));
-            }
-        }
-        near.sort_by(|a, b| a.0.total_cmp(&b.0));
-        interests.extend(near.into_iter().take(6).map(|(_, i)| i));
-        interests.push(Interest { name: "the ground below".to_string(), az: wrap360(fix.heading_deg), el: -90.0, fov: disc_fov, weight: 2.5, sky: false });
-        interests.push(Interest { name: "the limb ahead".to_string(), az: wrap360(fix.heading_deg), el: limb + 4.0, fov: 50.0, weight: 2.0, sky: false });
-        let horizon = crate::ground::HorizonMask { x: 0.0, y: 0.0, mast: 0.0, el_deg: [limb as f32; crate::ground::MASK_N] };
-        Some(Surroundings { horizon, sun_up: fix.sunlit, interests, floor: -90.0, ground: (-90.0, (limb - 2.0).max(-89.0)), ground_fov: (floor_fov, disc_fov) })
+    /// The weather of the planet as the orbiter on show draws it, once it is worked out.
+    pub(super) fn orbit_weather(&self) -> Option<Arc<Weather>> {
+        self.orbit.weather.clone()
     }
 
     /// The height of the ground (m) at a place as the orbiter on show draws it from `dist_m` away: from the finest data that
     /// its picture has for pixels of that size there (`orbview::ground_height`).
     pub(super) fn orbit_ground_height(&self, lon: f64, lat: f64, dist_m: f64) -> f64 {
-        let overview = self.assets.overview();
+        let (overview, mid) = (self.assets.overview(), self.assets.mid());
         let patch = self.orbit.patch.clone();
         let mut regions: Vec<&Region> = patch.as_deref().map(|g| &g.region).into_iter().collect();
         regions.push(&self.terrain.gen.region);
         let mut gens: Vec<&Generator> = patch.as_deref().into_iter().collect();
         gens.push(&self.terrain.gen);
-        let ground = orbview::Ground { overview: overview.as_deref(), regions, terrain: Some(&self.terrain), gens };
+        let ground = orbview::Ground { overview: overview.as_deref(), mid: mid.as_deref(), regions, terrain: Some(&self.terrain), gens };
         let w = self.picture.as_ref().map_or(640, |p| p.w).max(1);
         orbview::ground_height(&ground, lon, lat, dist_m * self.cam.fov * DEG / w as f64)
     }

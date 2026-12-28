@@ -614,6 +614,7 @@ fn a_close_look_at_the_night_sky_shows_the_detail_of_the_maps_of_the_milky_way_f
 #[test]
 fn while_the_tiles_of_a_close_look_at_the_sky_download_the_badge_says_so() {
     if std::process::Command::new("curl").arg("--version").output().is_err() {
+        eprintln!("skipped: curl missing");
         return;
     }
     let Some(mut g) = game_viewing(giants_at_night()) else { return };
@@ -919,4 +920,110 @@ fn the_polar_orbiter_finds_the_rover_with_k_follows_it_and_c_locks_its_black_sph
     assert!(g.render_camera(&prefs));
     let (dark, _) = black_middle(g.picture.as_ref().unwrap(), 0.0);
     assert!(dark < 0.05, "10 s later the rover is still in the middle: {:.3}", dark);
+}
+
+/// The auto camera turns to Jupiter, frames its disc, shows it in its kinds of picture, goes down to the finest of its map
+/// and stays on it all the while, as the sky turns 0.004 degrees a second: more than a picture of that zoom each second.
+#[test]
+fn the_auto_camera_frames_a_planet_goes_down_to_the_finest_of_its_map_and_stays_on_it_while_the_sky_turns() {
+    use crate::autocam::Stage;
+    let Some(mut g) = gale_game(giants_at_night()) else { return };
+    if !maps_of(&g, Body::Jupiter, &[Band::Vis]) {
+        return;
+    }
+    let p = Prefs { quality: 1, ..Prefs::default() };
+    assert!(g.render_camera(&p));
+    g.settle_programme();
+    g.auto.set_on(true);
+    let jupiter = g.show_these(&["Jupiter"]).expect("Jupiter is up").remove(0);
+    let (fit, deep, r) = (jupiter.fov, jupiter.deep, jupiter.radius);
+    assert!(deep > 0.0 && deep < 0.6 * fit && r > 0.0, "{:?}", jupiter);
+    let dt = 0.05;
+    let (mut framed, mut finest, mut closest, mut worst, mut crossed, mut kinds) = (0.0, 0.0, f64::MAX, 0.0f64, 0, Vec::new());
+    for step in 0..10_000 {
+        g.update(dt);
+        if g.auto.looking_at().is_none() {
+            if finest > 0.0 {
+                break;
+            }
+            continue;
+        }
+        let (az, el) = truth(&g, "Jupiter").expect("Jupiter is still up");
+        let off = angle_between(g.cam.az, g.cam.el, az, el);
+        if !kinds.contains(&g.cam.mode) {
+            kinds.push(g.cam.mode);
+        }
+        match g.auto.stage() {
+            Stage::Fit | Stage::Kinds if (g.cam.fov / fit).ln().abs() < 0.4 => {
+                framed += dt;
+                worst = worst.max(off / g.cam.fov);
+                assert!(off < 0.15 * g.cam.fov, "in its frame Jupiter is {:.5} degrees off the middle of a view of {:.5}", off, g.cam.fov);
+            }
+            Stage::Deep if g.cam.fov < 1.65 * deep => {
+                finest += dt;
+                closest = closest.min(g.cam.fov);
+                assert!(off < 0.6 * r + 0.2 * g.cam.fov, "at its finest the view is {:.5} degrees off the middle of a disc of {:.5}", off, r);
+                // and the picture shows it: the cross is on the disc
+                if step % 40 == 0 {
+                    assert!(g.render_camera(&p));
+                    assert_eq!(g.under_cross(), Ok(Target::Body("Jupiter")), "view {:.6}, {:.6} off", g.cam.fov, off);
+                    crossed += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    eprintln!("Jupiter (a disc of {:.1}\" in radius): {:.0} s in its frame of {:.1}\" (at most {:.3} of the view off its middle), {:.0} s at its finest, down to {:.1}\" for a map texel of {:.1}\", in {:?}", r * 3600.0, framed, fit * 3600.0, worst, finest, closest * 3600.0, deep * 3600.0, kinds);
+    assert!(framed >= 4.0 && finest >= 11.0 && crossed >= 3, "{:.1} s in its frame, {:.1} s at its finest, {} pictures", framed, finest, crossed);
+    assert!(closest >= 0.97 * deep && closest < 1.45 * deep, "the closest view was {} for a finest of {}", closest, deep);
+    assert!(kinds.len() >= 2 && kinds[0] == CamMode::Visible, "its kinds of picture: {:?}", kinds);
+}
+
+/// While the camera is on one thing of the sky, the programme asks for the finer tiles of the sky behind the next one:
+/// they are fetched by what the views fetch them with, though no picture needs them yet. Offline nothing is asked for.
+#[test]
+fn the_auto_camera_asks_ahead_for_the_finer_tiles_of_the_sky_behind_the_next_thing_it_is_going_to_show() {
+    if std::process::Command::new("curl").arg("--version").output().is_err() {
+        eprintln!("skipped: curl missing");
+        return;
+    }
+    let Some(mut g) = gale_game(giants_at_night()) else { return };
+    let Some(maps) = g.assets.sky.as_ref().and_then(|s| s.milkyway.as_ref()).and_then(|m| m.maps.clone()) else {
+        eprintln!("SKIP: the maps of the sky are not on this computer");
+        return;
+    };
+    // a server that holds every tile back, and answers that it has stopped when the test ends (nothing is written)
+    let server = crate::skymaps::tests::Server::start();
+    server.open.store(false, std::sync::atomic::Ordering::Relaxed);
+    maps.serve_from(&server.base);
+    assert!(g.render_camera(&prefs()));
+    g.settle_programme();
+    // two small galaxies or nebulae that are well up: the camera turns to the first, the second is the next
+    let (sur, _) = g.rover_show().expect("the sky is known");
+    let small: Vec<String> = sur.interests.iter().filter(|i| i.sky && i.radius > 0.0 && i.fov < 0.6 && i.left_s > 900.0 && i.note.contains(", a ")).map(|i| i.name.clone()).take(2).collect();
+    let [first, next] = small.as_slice() else { panic!("two small things of the deep sky are up: {:?}", small) };
+    g.auto.set_on(true);
+    assert!(g.show_these(&[first, next]).is_some());
+    // A blackout can delay the first turn. Start measuring the wide view when the camera actually moves.
+    for _ in 0..6000 {
+        g.update(0.05);
+        if g.auto.looking_at().is_some() {
+            break;
+        }
+    }
+    let turn = |g: &mut Game| (0..100).for_each(|_| g.update(0.05));
+    assert_eq!((g.auto.looking_at().map(|l| l.name.clone()), g.auto.next_up()), (Some(first.clone()), Some(next.as_str())), "{}", g.auto.status());
+    assert!(g.cam.fov > 30.0, "the camera is still on its way, in a wide view: {}", g.cam.fov);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(server.hits().is_empty(), "offline nothing is asked for: {:?}", server.hits());
+    // online: no picture was drawn since, and the tiles of the sky behind the next thing are asked for
+    maps.set_offline(false);
+    turn(&mut g);
+    let t0 = std::time::Instant::now();
+    while server.hits().is_empty() && t0.elapsed().as_secs() < 20 {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    eprintln!("on the way to {} the tiles of the sky behind {} were asked for: {} requests", first, next, server.hits().len());
+    assert!(!server.hits().is_empty(), "the finer tiles of the sky behind {} are asked for ahead", next);
+    maps.set_offline(true);
 }

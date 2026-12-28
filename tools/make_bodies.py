@@ -12,9 +12,9 @@ DIR/bodies/maps/bodies.json, which src/bodies.rs reads. Every map is 8 bit, the 
 brightness temperature by day and by night (tday, tnight). A reflectance map holds `rmax * (v / 255) ** 2.2` where v is the pixel
 (gamma 2.2 keeps the dark part fine); the Sun's maps are a pattern with a mean of 1.
 
-The Earth, Mercury and the Moon also get finer copies of their maps (<body>_fine_<band>.png, named as "fine" in bodies.json, in
+Some bodies also get finer copies of their maps (<body>_fine_<band>.png, named as "fine" in bodies.json, in
 the scale of the map; FINE says how fine), which the game reads only when a disc is larger than its map (--no-fine: none).
-The Earth's visible and near infrared maps also get a copy at the full size of their data (<body>_native_<band>.png, "native"
+Maps with still finer data get a copy at the original resolution (<body>_native_<band>.png, "native"
 in bodies.json; NATIVE), which the game reads a tile at a time for a disc larger than the finer copy (--no-native: none).
 bodies.json stamps each body whose maps are all made ("built": the recipe they were made by); --repair (what `make data` runs)
 makes only the bodies whose maps are missing, incomplete or out of date, from the pictures in DIR/bodies.
@@ -114,9 +114,9 @@ def set_small(path, w, h, bands):
     nodata = idx.get("nodata")
     out, mask = [], None
     for b in bands:
-        band = a[..., b - 1].astype(np.float32)
+        band = a[..., b - 1]
         ok = np.isfinite(band) if nodata is None else (np.isfinite(band) & (band != nodata))
-        num = cv2.resize(np.where(ok, band, 0).astype(np.float32), (w, h), interpolation=cv2.INTER_AREA)
+        num = cv2.resize(np.where(ok, band, 0).astype(np.float32, copy=False), (w, h), interpolation=cv2.INTER_AREA)
         den = cv2.resize(ok.astype(np.float32), (w, h), interpolation=cv2.INTER_AREA)
         got = den > 0
         out.append(np.where(got, num / np.where(got, den, 1), nodata or 0).astype(np.float32))
@@ -250,7 +250,7 @@ class Writer:
         v = np.clip(refl / rmax, 0, 1) ** (1.0 / GAMMA)
         v8 = (v * 255.0 + 0.5).astype(np.uint8)
         name = "%s_%s.png" % (body, band)
-        Image.fromarray(v8, "RGB" if refl.ndim == 3 else "L").save(os.path.join(self.out, name), optimize=True)
+        Image.fromarray(v8, "RGB" if refl.ndim == 3 else "L").save(os.path.join(self.out, name), compress_level=1)
         mean = [float(x) for x in (refl.reshape(-1, 3).mean(axis=0) if refl.ndim == 3 else [refl.mean()])]
         entry = {"file": name, "rmax": rmax, "mean": mean if refl.ndim == 3 else mean[0], "real": real, "note": note}
         if k is not None:
@@ -262,7 +262,7 @@ class Writer:
         self.made[(body, band)] = (k, note, True, None)
         v = np.clip((k - kmin) / (kmax - kmin), 0, 1)
         name = "%s_%s.png" % (body, band)
-        Image.fromarray((v * 255.0 + 0.5).astype(np.uint8), "L").save(os.path.join(self.out, name), optimize=True)
+        Image.fromarray((v * 255.0 + 0.5).astype(np.uint8), "L").save(os.path.join(self.out, name), compress_level=1)
         self.meta.setdefault(body, {})[band] = {"file": name, "kmin": kmin, "kmax": kmax, "mean": float(k.mean()), "real": True, "note": note}
         print("  %-8s %-3s %5dx%-5d %g..%g K, mean %.1f K" % (body, band, k.shape[1], k.shape[0], kmin, kmax, k.mean()))
 
@@ -273,7 +273,7 @@ class Writer:
         rmax = pattern_scale(pat) if rmax is None else rmax
         v = np.clip(pat / rmax, 0, 1) ** (1.0 / GAMMA)
         name = "%s_%s.png" % (body, band)
-        Image.fromarray((v * 255.0 + 0.5).astype(np.uint8), "L").save(os.path.join(self.out, name), optimize=True)
+        Image.fromarray((v * 255.0 + 0.5).astype(np.uint8), "L").save(os.path.join(self.out, name), compress_level=1)
         self.meta.setdefault(body, {})[band] = {"file": name, "rmax": rmax, "mean": 1.0, "real": real, "note": note}
         print("  %-8s %-3s %5dx%-5d rmax %-6.3g (pattern, mean 1) %s" % (body, band, pat.shape[1], pat.shape[0], rmax, "real" if real else "derived"))
 
@@ -377,7 +377,7 @@ class FineWriter:
 
     def save(self, body, band, v8, shape):
         name = "%s_fine_%s.png" % (body, band)
-        Image.fromarray(v8, "RGB" if v8.ndim == 3 else "L").save(os.path.join(self.out, name), optimize=True)
+        Image.fromarray(v8, "RGB" if v8.ndim == 3 else "L").save(os.path.join(self.out, name), compress_level=1)
         self.entry(body, band)["fine"] = name
         print("  %-8s %-5s %5dx%-5d fine copy" % (body, band, shape[1], shape[0]))
 
@@ -394,7 +394,7 @@ class NativeWriter(FineWriter):
         refl = np.maximum(np.asarray(refl, np.float32), 0.0)
         v = np.clip(refl / e["rmax"], 0, 1) ** (1.0 / GAMMA)
         name = "%s_native_%s.png" % (body, band)
-        Image.fromarray((v * 255.0 + 0.5).astype(np.uint8), "RGB" if refl.ndim == 3 else "L").save(os.path.join(self.out, name), optimize=True)
+        Image.fromarray((v * 255.0 + 0.5).astype(np.uint8), "RGB" if refl.ndim == 3 else "L").save(os.path.join(self.out, name), compress_level=1)
         e["native"], e["native_note"] = name, note
         if measured is not None and measured < refl.shape[1]:
             e["native_measured"] = int(measured)
@@ -1186,15 +1186,15 @@ def make_small(name, size=None, relief=None):
     return make
 
 
-def make_phoebe(D, w):
+def make_phoebe(D, w, size=(512, 256)):
     # a plot with a frame: the map is inside the blue frame (-180..180 east left to right, 90 to -90)
-    small_body(D, w, "phoebe", usgs(D, "phoebe", "cassini_pia07775.jpg"), (512, 256), 0.081, (1.0, 0.97, 0.94), 1.05, 0.75,
+    small_body(D, w, "phoebe", usgs(D, "phoebe", "cassini_pia07775.jpg"), size, 0.081, (1.0, 0.97, 0.94), 1.05, 0.75,
                "Cassini ISS map (PIA07775)", crop=(164, 1644, 169, 3089))
 
 
-def make_triton(D, w):
+def make_triton(D, w, size=(1024, 512)):
     # the map of the JPL Solar System Simulator has the south (the polar cap Voyager 2 saw in the sunlight) up
-    small_body(D, w, "triton", usgs(D, "triton", "voyager_jpl_1440.jpg"), (1024, 512), 0.720, None, 1.0, 0.60,
+    small_body(D, w, "triton", usgs(D, "triton", "voyager_jpl_1440.jpg"), size, 0.720, None, 1.0, 0.60,
                "Voyager 2 colour map (JPL Solar System Simulator); the north was in the dark", flip=True)
 
 
@@ -1229,13 +1229,150 @@ FINE = {
 }
 
 
-# The copies of the maps at the full size of their data (NativeWriter), for the discs that outgrow the finer copies and whose
-# data are finer still: only the Earth (300,000 pixels round at one arc second), whose Blue Marble fills the gaps of VIIRS at
-# 21600 pixels round. The other bodies whose data are finer than their finer copies (Titan's SAR 46080, Vesta 26704, Europa
-# 19631, Ceres' relief 21600, Vesta's 17280) never have a disc that needs more than the finer copy (6,200 to 9,400 pixels).
-NATIVE = {
-    "earth": lambda D, w: make_earth(D, w, W=21600, fine=True, native=True),
-}
+with open(os.path.join(ROOT, "tools", "body_maps.json")) as inventory:
+    OUTPUTS = json.load(inventory)
+
+
+def native_raster(path):
+    if not os.path.isfile(path):
+        return jxlset.read_array(path)
+    info = json.loads(subprocess.check_output(["gdalinfo", "-json", path]))
+    with tempfile.TemporaryDirectory(dir=WORK) as tmp:
+        target = os.path.join(tmp, "source.tif")
+        subprocess.run(["gdal_translate", "-q", "-of", "GTiff", path, target], check=True)
+        a = np.asarray(Image.open(target))
+    return (a[..., None] if a.ndim == 2 else a), {"nodata": info["bands"][0].get("noDataValue")}
+
+
+def native_copy(w, body, band, source, nodata, signed=True, zonal=False):
+    """Keep the original grid. Work in strips so even Titan needs no global float images or distance transform."""
+    e = w.entry(body, band)
+    base = w.base.made[body, band][0]
+    h, width = source.shape[:2]
+    elev = band == "elev"
+    shape = (h, width) + base.shape[2:]
+    out = np.empty(shape, np.uint16 if elev else np.uint8)
+    bx = ((np.arange(width) + 0.5) * base.shape[1] / width).astype(int)
+
+    def strips():
+        for start in range(0, h, 128):
+            a = source[start:start+128]
+            if not signed:
+                a = roll_to_signed(a)
+            ok = np.isfinite(a).all(axis=2)
+            if nodata is not None:
+                ok &= (a != nodata).any(axis=2)
+            if elev:
+                v = a[..., 0].astype(np.float32)
+                ok &= np.abs(v) < 1e20
+                if zonal:
+                    v -= (np.where(ok, v, 0).sum(axis=1) / ok.sum(axis=1).clip(min=1))[:, None]
+            else:
+                ok &= a.max(axis=2) > 0
+                v = lin(a)
+                if a.shape[2] == 1:
+                    v = v[..., 0]
+                elif band != "vis":
+                    v = v[..., 2] if band == "uv" else lum(v)
+                if band == "uv":
+                    v = v ** 1.2
+            yield start, v, ok
+
+    if elev:
+        lo, hi = e["kmin"], e["kmax"]
+        for _, v, ok in strips():
+            if ok.any():
+                lo = min(lo, float(v[ok].min()))
+                hi = max(hi, float(v[ok].max()))
+        e["native_min"], e["native_max"] = lo, hi
+    else:
+        total, count = 0.0, 0
+        for _, v, ok in strips():
+            total += v[ok].sum(axis=0, dtype=np.float64)
+            count += ok.sum()
+        if not count:
+            raise ValueError("no measured pixels in %s %s" % (body, band))
+        scale = np.asarray(e["mean"], np.float32) / np.maximum(total / count, 1e-9)
+    for start, v, ok in strips():
+        rows = np.arange(start, start + len(v))
+        by = ((rows + 0.5) * base.shape[0] / h).astype(int)
+        if not elev:
+            if v.ndim < base.ndim:
+                v = v[..., None]
+            v = v * scale
+        if not ok.all():
+            y, x = np.where(~ok)
+            v[y, x] = base[by[y], bx[x]]
+        if elev:
+            encoded = 65535 * np.clip((v - lo) / (hi - lo), 0, 1)
+        else:
+            encoded = 255 * np.clip(v / e["rmax"], 0, 1) ** (1 / GAMMA)
+        out[start:start+len(v)] = encoded + 0.5
+    name = "%s_native_%s.png" % (body, band)
+    if not cv2.imwrite(os.path.join(w.out, name), out if out.ndim == 2 else out[..., ::-1]):
+        raise IOError("cannot write " + name)
+    e["native"] = name
+
+
+def native_maker(body):
+    def make(D, w):
+        if body == "earth":
+            return make_earth(D, w, W=21600, fine=True, native=True)
+        if body == "phoebe":
+            return make_phoebe(D, w, (2920, 1480))
+        if body == "triton":
+            return make_triton(D, w, (1440, 720))
+        if body in SMALL and not SMALL[body][0].endswith(".tif"):
+            return make_small(body, (5760, 2880) if body == "mimas" else (1440, 720))(D, w)
+        os.makedirs(WORK, exist_ok=True)
+        bands = OUTPUTS[body]["native"]
+        if "vis" in bands or "radar" in bands:
+            if body in SMALL:
+                filename, signed = SMALL[body][0], SMALL[body][-1]
+            else:
+                filename, signed = {
+                    "io": ("galileo_voyager_clrmerge_1km.tif", True),
+                    "europa": ("voyager_galileo_500m.tif", False),
+                    "callisto": ("voyager_galileo_1km.tif", False),
+                    "titan": ("cassini_sar_hisar_128ppd.tif", False),
+                }[body]
+            path = usgs(D, body, filename)
+            if have(path):
+                a, idx = native_raster(path)
+                for band in bands:
+                    if band != "elev":
+                        native_copy(w, body, band, a, idx.get("nodata"), signed)
+                del a
+        if "elev" in bands:
+            filename, _, kw = RELIEF[body]
+            path = usgs(D, body, filename)
+            if have(path):
+                a, idx = native_raster(path)
+                native_copy(w, body, "elev", a, idx.get("nodata"), zonal=kw.get("zonal", False))
+    return make
+
+
+NATIVE = {n: native_maker(n) for n, outputs in OUTPUTS.items() if outputs["native"]}
+
+
+def inputs(out_dir, name):
+    root = os.path.join(os.path.dirname(out_dir), name)
+    revisions = {}
+    for folder, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if not d.endswith((".partial", ".tmp"))]
+        for f in files:
+            if f.endswith((".part", ".partial", ".tmp", ".lock", ".aux.xml")):
+                continue
+            path = os.path.join(folder, f)
+            stat = os.stat(path)
+            revisions[os.path.relpath(path, root)] = [stat.st_size, stat.st_mtime_ns]
+    return revisions
+
+
+def complete(name, entry, fine, native):
+    tiers = ["file"] + (["fine"] if fine else []) + (["native"] if native else [])
+    return all(isinstance(entry.get(band), dict) and entry[band].get(tier)
+               for tier in tiers for band in OUTPUTS.get(name, {}).get(tier, []))
 
 
 RAW = (".tif", ".tiff", ".nc", ".img")
@@ -1285,7 +1422,9 @@ def recipe(name, fine, native=False):
     h = hashlib.sha256(str(BUILD).encode())
     for f in [MAKERS[name]] + ([FINE[name]] if fine and name in FINE else []) + ([NATIVE[name]] if native and name in NATIVE else []):
         h.update(inspect.getsource(f).encode())
-    h.update(repr((SMALL.get(name), RELIEF.get(name))).encode())
+    if native:
+        h.update(inspect.getsource(native_copy).encode())
+    h.update(repr((SMALL.get(name), RELIEF.get(name), OUTPUTS.get(name))).encode())
     return h.hexdigest()[:16]
 
 
@@ -1298,7 +1437,7 @@ def stamp(name, fine, native=False):
 def expected(fine=True, native=True):
     """The bodies whose maps the converter makes, and whether each gets finer copies (FINE; none with --no-fine) and copies at
     the full size of the data (NATIVE, made with the finer copies; none with --no-fine or --no-native)."""
-    return {n: (fine and n in FINE, fine and native and n in NATIVE) for n in BODIES}
+    return {n: (fine and n in FINE, bool(fine and native and n in NATIVE)) for n in BODIES}
 
 
 def stale(out_dir, fine=True, native=True):
@@ -1316,6 +1455,8 @@ def stale(out_dir, fine=True, native=True):
         ok = ok and made.get("native", False) in (True, False)
         ok = ok and made.get("recipe") == recipe(name, made["fine"], made.get("native", False))
         ok = ok and (made["fine"] or not want_fine) and (made.get("native", False) or not want_native)
+        ok = ok and complete(name, entry, made["fine"], made.get("native", False))
+        ok = ok and made.get("inputs") == inputs(out_dir, name)
         maps = entry.values() if ok else []
         ok = ok and all(isinstance(m, dict) and isinstance(m.get("file"), str) for m in maps)
         files = [m[k] for m in maps if ok for k in ("file", "fine", "native") if k in m]
@@ -1349,14 +1490,17 @@ def main():
     w = Writer(os.path.join(args.data, "bodies", "maps"))
     for n in names:
         print(n)
+        w.made.clear()
+        revision = inputs(w.out, n)
         MAKERS[n](args.data, w)
         fine = n in FINE and not args.no_fine
         if fine:
             FINE[n](args.data, FineWriter(w))
-        native = fine and n in NATIVE and not args.no_native
+        native = not args.no_fine and n in NATIVE and not args.no_native
         if native:
             NATIVE[n](args.data, NativeWriter(w))
-        w.save_meta({n: stamp(n, fine, native)})
+        built = dict(stamp(n, fine, native), inputs=revision) if complete(n, w.meta[n], fine, native) else None
+        w.save_meta({n: built})
     # the maps are pictures like any other raster: stored as JPEG XL (lossy; the temperature maps lossless), the PNG deleted
     stored = jxlset.convert_data(os.path.abspath(args.data), "bodies/maps/")
     if stored is None:

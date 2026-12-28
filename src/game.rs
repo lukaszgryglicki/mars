@@ -55,8 +55,8 @@ const BUILD_SECS_GUESS: f64 = 5.0;
 const GUARD_TRIES_AT_ONCE: u32 = 3;
 const GUARD_WAIT_S: f64 = 2.0;
 const GUARD_WAIT_MAX_S: f64 = 20.0;
-/// The auto camera looks at the landers and rovers of the catalogue this near (m), and is told what there is around the
-/// rover this often (real seconds).
+/// A machine of the catalogue weighs less for the auto camera the farther it is, down to a fifth this far away (m); the
+/// auto camera is told what there is around the rover this often (real seconds).
 const AUTO_LOOK_RANGE_M: f64 = 5_000.0;
 const AUTO_SURROUNDINGS_S: f64 = 1.5;
 /// The same for an orbiter, which flies some 3 km a second.
@@ -370,6 +370,8 @@ pub struct Game {
     /// The camera that looks around by itself (key A).
     pub auto: AutoCam,
     auto_sur: Option<(f64, Surroundings)>,
+    /// What the auto camera has found to show from the vehicle on show (`programme`).
+    prog: programme::Programme,
     /// What the cameras follow (keys C, F and K: see `target`) and whether they follow it now.
     target: Option<Target>,
     follow: bool,
@@ -468,6 +470,7 @@ impl Game {
             cam: CameraView::new(heading),
             auto: AutoCam::new(seed),
             auto_sur: None,
+            prog: programme::Programme::default(),
             target: None,
             follow: false,
             aimed: None,
@@ -623,17 +626,20 @@ impl Game {
     }
 
     /// Lets the auto camera move the camera of the vehicle on show, when it is on and there is something to see (not in a
-    /// blackout, not after the loss of the rover, not while the camera follows a target).
+    /// blackout, not after the loss of the rover, not while the camera follows a target). What there is to show is listed
+    /// anew every second or so (`programme`); where the thing looked at is, is worked out in every frame.
     fn drive_auto_camera(&mut self, dt: f64) {
         if !self.auto.on || self.following().is_some() || self.sim.blackout().is_some() || self.sim.game_over().is_some() {
             return;
         }
+        self.programme_step();
         // an orbiter flies some 3 km a second: what it sees is worked out more often
         let every = if self.on_orbiter() { ORBIT_SURROUNDINGS_S } else { AUTO_SURROUNDINGS_S };
         if self.auto_sur.as_ref().is_none_or(|(at, _)| self.real_t - at >= every) {
-            let sur = if self.on_orbiter() { self.orbit_surroundings() } else { self.surroundings() };
-            self.auto_sur = sur.map(|s| (self.real_t, s));
+            let show = if self.on_orbiter() { self.orbit_show() } else { self.rover_show() };
+            self.take_show(show);
         }
+        self.follow_look();
         let Some((_, sur)) = self.auto_sur.as_ref() else { return };
         if self.auto.tick(dt, &mut self.cam, sur) {
             // a picture that a hand turned about its line of sight (an orbiter's) comes upright again as the camera moves
@@ -645,73 +651,13 @@ impl Game {
             }
             self.dirty = true;
         }
+        self.say_look();
     }
 
-    /// The bodies of the sky that the auto camera looks at now and then: the Sun now and then, the moons of Mars often, the
-    /// bright planets, the Earth and the stars as much as their light says.
-    fn sky_interests(&self) -> Vec<Interest> {
-        self.sky_bodies()
-            .iter()
-            .map(|b| {
-                let (az, el) = az_el(b.dir);
-                let weight = match b.name {
-                    "Sun" => 1.2,
-                    "Phobos" | "Deimos" => 2.5,
-                    _ => (1.8 - 0.35 * b.mag as f64).clamp(0.4, 2.2),
-                };
-                Interest { name: b.name.to_string(), az: az / DEG, el: el / DEG, fov: 8.0, weight, sky: true }
-            })
-            .collect()
-    }
-
-    /// What there is around the rover for the auto camera to look at: the bodies in the sky, the landers and rovers
-    /// of the catalogue near it, the highest ridge of the skyline and the way the rover is going. `None` until the sky has
-    /// been drawn once.
+    /// What there is around the rover for the auto camera to show (`programme::rover_show`).
+    #[cfg(test)]
     fn surroundings(&self) -> Option<Surroundings> {
-        let cc = self.cond.as_ref()?;
-        let pose = self.sim.view_pose();
-        let world = self.terrain.gen.world;
-        let (cx, cy) = world.to_xy(pose.lon, pose.lat);
-        let eye = self.terrain.height(cx, cy) as f64 + self.eye_m();
-        let horizon = self.sim.mask.clone();
-        let mut interests = self.sky_interests();
-        let mut machines: Vec<(f64, Interest)> = self
-            .sim
-            .catalog
-            .near(self.sim.view_time(), pose.lon, pose.lat, AUTO_LOOK_RANGE_M)
-            .iter()
-            .filter_map(|p| {
-                let (px, py) = world.to_xy(p.lon, p.lat);
-                let (dx, dy) = (px - cx, py - cy);
-                let d = dx.hypot(dy);
-                // one right under the camera is not worth turning to
-                if d < 20.0 {
-                    return None;
-                }
-                let up = self.terrain.height(px, py) as f64 + 1.0 - eye - sag(d);
-                // a thing some 8 m across fills about a third of the picture
-                let fov = (6.0 * (4.0 / d).atan() / DEG).clamp(10.0, 45.0);
-                let weight = 3.0 * (1.0 - d / AUTO_LOOK_RANGE_M).max(0.2) * if p.active { 1.5 } else { 1.0 };
-                let name = self.sim.catalog.items[p.idx].name.clone();
-                Some((d, Interest { name, az: wrap360(dx.atan2(dy) / DEG), el: (up / d).atan() / DEG, fov, weight, sky: false }))
-            })
-            .collect();
-        machines.sort_by(|a, b| a.0.total_cmp(&b.0));
-        // the auto camera finds a thing again by its name: the nearest of the same name is the one
-        let mut near: Vec<Interest> = Vec::new();
-        for (_, i) in machines {
-            if near.len() < 6 && !near.iter().any(|x| x.name == i.name) {
-                near.push(i);
-            }
-        }
-        interests.extend(near);
-        let (ridge_az, ridge_el) = horizon.el_deg.iter().enumerate().fold((0.0, 0.0), |best, (i, e)| if *e as f64 > best.1 { (i as f64 * crate::ground::MASK_STEP_DEG, *e as f64) } else { best });
-        if ridge_el > 3.0 {
-            interests.push(Interest { name: "the highest ridge".to_string(), az: ridge_az, el: ridge_el, fov: 45.0, weight: 1.5 + (ridge_el / 10.0).min(1.5), sky: false });
-        }
-        let heading = pose.heading as f64;
-        interests.push(Interest { name: "the way ahead".to_string(), az: wrap360(heading), el: horizon.at(heading), fov: 70.0, weight: if pose.speed > 0.1 { 2.5 } else { 0.8 }, sky: false });
-        Some(Surroundings::rover(horizon, cc.cond.model.sun_el > 0.0, interests))
+        self.rover_show().map(|show| show.0)
     }
 
     fn manage_rebase(&mut self) {
@@ -1044,6 +990,7 @@ impl Game {
         self.cond = None;
         self.reading = None;
         self.refresh_terrain = true;
+        self.forget_models();
         self.dirty = true;
     }
 
@@ -1158,7 +1105,7 @@ impl Game {
         let (w, h) = self.resolution(prefs);
         let world = self.terrain.gen.world;
         let cat = self.sim.catalog.clone();
-        let placed = cat.near(tv, pose.lon, pose.lat, 30_000.0);
+        let placed = cat.near(tv, pose.lon, pose.lat, CAMERA_RANGE_M);
         let insts: Vec<ObjInst> = placed
             .iter()
             .map(|p| {
@@ -1437,6 +1384,7 @@ pub fn build_world(assets: &Assets, tiles: Arc<TileSet>, chaos: Chaos, anchor: (
 
 #[cfg(test)]
 mod ctx_flow;
+mod programme;
 mod target;
 mod vehicles;
 pub use target::{Eye, Target, PICK_PX};
@@ -1974,5 +1922,154 @@ mod tests {
         let off = g.cam;
         steps(&mut g, 200);
         assert_eq!((g.cam.az, g.cam.el, g.cam.fov, g.cam.mode), (off.az, off.el, off.fov, off.mode));
+    }
+
+    /// The search of the ground on a made-up land: a plain with a peak 600 m high 12 km to the north-east, a cliff 150 m
+    /// high 3 km to the west and a long ridge 80 m high 2 km to the south.
+    #[test]
+    fn the_search_of_the_ground_finds_a_peak_a_cliff_the_farthest_ground_and_the_land_below_and_tells_what_is_in_sight() {
+        use super::programme::{features, in_sight, scan_ray, Anchor, Item};
+        use crate::ground::{MASK_N, MASK_STEP_DEG};
+        let land = |x: f64, y: f64| -> f32 {
+            let peak = 600.0 * (-((x - 8500.0).powi(2) + (y - 8500.0).powi(2)) / (2.0 * 1500.0f64.powi(2))).exp();
+            let cliff = 150.0 * ((-3000.0 - x) / 150.0).clamp(0.0, 1.0);
+            // (the ridge ends before the cliff: where it climbed the land over the cliff it would be a peak of its own)
+            let ridge = if x > -2500.0 { 80.0 * (1.0 - ((y + 2000.0) / 150.0).abs()).max(0.0) } else { 0.0 };
+            (peak + cliff + ridge) as f32
+        };
+        let terrain = Terrain::from_fn(137.4, -4.6, land);
+        let world = terrain.gen.world;
+        let round = |eye: (f64, f64, f64)| -> Vec<_> { (0..MASK_N).map(|k| scan_ray(&terrain, eye, k as f64 * MASK_STEP_DEG, CAMERA_RANGE_M)).collect() };
+        let place = |i: &Item| match i.at {
+            Anchor::Ground { lon, lat, h_m } => {
+                let (x, y) = world.to_xy(lon, lat);
+                (x, y, h_m)
+            }
+            _ => panic!("{} is not a place on the ground", i.what.name),
+        };
+        let eye = (0.0, 0.0, EYE_M);
+        let t0 = std::time::Instant::now();
+        let rays = round(eye);
+        eprintln!("a round of {} bearings out to {:.0} km: {:.2} ms", MASK_N, CAMERA_RANGE_M / 1000.0, t0.elapsed().as_secs_f64() * 1000.0);
+        let found = features(&rays, &world, None);
+        let names: Vec<&str> = found.iter().map(|i| i.what.name.as_str()).collect();
+        let named = |start: &str| found.iter().find(|i| i.what.name.starts_with(start));
+        // the peak, and it alone: the long ridge and the cliff are no peaks
+        let peak = named("the peak").unwrap_or_else(|| panic!("the peak is found: {:?}", names));
+        let (px, py, ph) = place(peak);
+        assert!(peak.what.name.ends_with("to the north-east") && (px - 8500.0).hypot(py - 8500.0) < 1500.0 && ph > 450.0, "{} at {:.0} {:.0}, {:.0} m high", peak.what.name, px, py, ph);
+        assert_eq!(names.iter().filter(|n| n.starts_with("the peak")).count(), 1, "{:?}", names);
+        // framed by an eighth of how far it is: some 1.4 km of it in a view of 7 degrees
+        assert!((5.0..9.0).contains(&peak.what.fov), "{}", peak.what.fov);
+        let cliff = named("the steepest slope").unwrap_or_else(|| panic!("the cliff is found: {:?}", names));
+        assert!((-3200.0..=-2950.0).contains(&place(cliff).0) && cliff.what.note.contains("to the west"), "{:?} at {:?}", cliff.what.note, place(cliff));
+        // the upper slopes of the peak stand over the horizon of the plain, which is 3.7 km away
+        let far = named("the farthest ground").unwrap_or_else(|| panic!("the farthest ground is found: {:?}", names));
+        assert!(place(far).0.hypot(place(far).1) > 9000.0, "{:?}", place(far));
+        assert!(named("the ground far below").is_none(), "nothing lies below a camera on the plain: {:?}", names);
+        // from a mast on the peak the plain lies 750 m below
+        let from_peak = features(&round((8500.0, 8500.0, 600.0 + EYE_M + 150.0)), &world, None);
+        let below = from_peak.iter().find(|i| i.what.name == "the ground far below").expect("the plain below the peak");
+        assert!(place(below).2 < 200.0 && below.what.note.contains("down"), "{:?} {:?}", place(below), below.what.note);
+        // the peak that is the highest ridge of the skyline is not named a second time
+        assert!(features(&rays, &world, Some(44.0)).iter().all(|i| !i.what.name.starts_with("the peak")));
+
+        // the line of sight: over the plain, not through the ridge, the peak or the cliff
+        let sees = |from: (f64, f64, f64), x: f64, y: f64, up: f64| in_sight(&terrain, from, (x, y, terrain.height(x, y) as f64 + up));
+        assert!(sees(eye, 0.0, -1000.0, 2.0), "a place this side of the ridge");
+        assert!(!sees(eye, 0.0, -5000.0, 2.0), "a place behind the ridge");
+        assert!(sees((0.0, 0.0, EYE_M + 150.0), 0.0, -5000.0, 2.0), "the top of the mast looks over the ridge");
+        assert!(sees(eye, 8100.0, 8100.0, 1.0), "a lander on the near slope of the peak");
+        assert!(!sees(eye, 15_000.0, 15_000.0, 1.0), "a lander behind the peak");
+        assert!(!sees(eye, -4000.0, 0.0, 1.0) && sees(eye, -3140.0, 0.0, 1.0), "the land over the cliff is out of sight from below, its edge is not");
+    }
+
+    /// What the rover's auto camera has to show on a night at Gale, on the real data: the whole sky that K goes through,
+    /// each body at its frame and its finest, the land and the machines in sight, and what all of it costs.
+    #[test]
+    fn the_programme_of_the_rover_lists_the_whole_sky_and_the_land_in_sight_each_thing_at_its_frame_and_its_finest() {
+        use super::programme::{in_sight, Anchor};
+        use crate::autocam::{fit_fov, texel_fov};
+        use crate::bodies::{Band, Body};
+        // Jupiter and Saturn are 37 and 44 degrees up in the west, the Sun is 34 degrees below the horizon
+        let Some(mut g) = gale_game(crate::clock::unix_from_ymdhms(2020, 10, 15, 13, 0, 0.0)) else { return };
+        assert!(g.render_camera(&Prefs::default()));
+        let t0 = std::time::Instant::now();
+        g.settle_programme();
+        let settle = t0.elapsed().as_secs_f64() * 1000.0;
+        let t0 = std::time::Instant::now();
+        let (sur, anchors) = g.rover_show().expect("the sky is known");
+        let first = t0.elapsed().as_secs_f64() * 1000.0;
+        let (mut step, mut list) = (0.0f64, 0.0f64);
+        for _ in 0..400 {
+            let t0 = std::time::Instant::now();
+            g.programme_step();
+            g.follow_look();
+            step = step.max(t0.elapsed().as_secs_f64() * 1000.0);
+            let t0 = std::time::Instant::now();
+            let _ = g.rover_show();
+            list = list.max(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        let ground: Vec<&str> = sur.interests.iter().filter(|i| !i.sky).map(|i| i.name.as_str()).collect();
+        eprintln!("the rover at Gale by night: {} things to show ({} of the sky); the first list {:.2} ms (with the search of the ground and the sizes of the maps {:.0} ms), later a list {:.2} ms at the most and a frame {:.3} ms; not of the sky: {:?}", sur.interests.len(), sur.interests.len() - ground.len(), first, settle, list, step, ground);
+        assert_eq!(anchors.len(), sur.interests.len());
+        let of = |name: &str| sur.interests.iter().find(|i| i.name == name);
+        // the sky: every body that K goes through, once
+        let k = g.sky_bodies();
+        assert!(k.len() > 100, "{} bodies in the sky", k.len());
+        assert_eq!(sur.interests.iter().filter(|i| i.sky).count(), k.len());
+        assert!(k.iter().all(|b| of(b.name).is_some_and(|i| i.sky)));
+        // a planet: its disc fills three quarters of the height of the picture, and its map holds more than that shows
+        let model = g.sky_model().unwrap();
+        let jupiter = of("Jupiter").expect("Jupiter is up");
+        let r = model.globes.iter().find(|x| x.name == "Jupiter").unwrap().angular_radius() / DEG;
+        assert!((jupiter.fov / fit_fov(r) - 1.0).abs() < 1e-9 && jupiter.fov < 0.1 && (jupiter.radius / r - 1.0).abs() < 1e-9, "{:?}", jupiter);
+        assert!(jupiter.left_s > 600.0 && jupiter.note.contains("\u{b0} up"), "{:?}", jupiter);
+        if g.assets.bodies.has(Body::Jupiter) {
+            let widths = super::programme::map_widths(&g.assets.data);
+            let w = *widths.get(&(Body::Jupiter, Band::Vis)).expect("the size of the map of Jupiter") as f64;
+            assert!(jupiter.modes.contains(&CamMode::Visible) && jupiter.deep > 0.0 && jupiter.deep < jupiter.fov, "{:?}", jupiter);
+            assert!((jupiter.deep / texel_fov(TAU * r / w)).ln().abs() < 0.7, "a texel of a map {} round to a pixel: {} against {}", w, jupiter.deep, texel_fov(TAU * r / w));
+            assert!(jupiter.note.starts_with(" with ") || jupiter.wide == 40.0, "its moons beside it are in its wide view: {:?}", jupiter);
+        } else {
+            eprintln!("SKIP: the maps of the bodies are not on this computer (the finest of Jupiter is not checked)");
+        }
+        // the stars and the deep sky show at night: a point with its surroundings, a galaxy by its size
+        let stars: Vec<&Interest> = sur.interests.iter().filter(|i| i.sky && i.modes == [CamMode::LowLight] && i.radius == 0.0).collect();
+        assert!(stars.len() > 30 && stars.iter().all(|i| i.fov == 1.5) && stars.iter().any(|i| i.left_s > 60.0), "{} stars", stars.len());
+        let deep: Vec<&Interest> = sur.interests.iter().filter(|i| i.sky && i.note.contains("a galaxy")).collect();
+        assert!(!deep.is_empty() && deep.iter().all(|i| (i.fov / (6.4 * i.radius) - 1.0).abs() < 1e-6 || i.fov == 0.05 || i.fov == 40.0), "{:?}", deep.first());
+        // the land: what is the rover's own, and what the search of the ground found
+        assert!(of("the ground at the wheels").is_some() && of("the way ahead").is_some());
+        assert!(ground.iter().any(|n| n.starts_with("the peak") || *n == "the farthest ground in sight"), "{:?}", ground);
+        // a place or a machine is listed when the camera draws it and nothing stands in the way
+        let pose = g.sim.view_pose();
+        let world = g.terrain.gen.world;
+        let (cx, cy) = world.to_xy(pose.lon, pose.lat);
+        let eye = (cx, cy, g.terrain.height(cx, cy) as f64 + g.eye_m());
+        let mut places = 0;
+        for (i, at) in sur.interests.iter().zip(&anchors) {
+            let Anchor::Ground { lon, lat, h_m } = *at else { continue };
+            let (x, y) = world.to_xy(lon, lat);
+            assert!((x - cx).hypot(y - cy) <= CAMERA_RANGE_M, "{} is beyond what the camera draws", i.name);
+            // (a place is some hundred metres of land: it counts with what is 100 m over it)
+            let place = crate::setup::PRESETS.iter().any(|p| p.name == i.name);
+            if place || g.sim.catalog.items.iter().any(|o| o.name == i.name) {
+                places += 1;
+                assert!(in_sight(&g.terrain, eye, (x, y, h_m + if place { 100.0 } else { 0.0 })), "{} is listed and not in sight", i.name);
+            }
+        }
+        eprintln!("{} places and machines in sight of the rover", places);
+        // by day the stars have no turn, the Sun has
+        let Some(mut day) = gale_game(crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0)) else { return };
+        assert!(day.render_camera(&Prefs::default()));
+        day.settle_programme();
+        let (sur, _) = day.rover_show().unwrap();
+        assert!(sur.interests.iter().filter(|i| i.sky && i.modes == [CamMode::LowLight]).all(|i| i.left_s == 0.0), "a star by day");
+        let sun = sur.interests.iter().find(|i| i.name == "Sun").expect("the Sun is up");
+        assert!(sun.left_s > 600.0 && sun.fov < 1.5 && sun.modes.contains(&CamMode::Visible), "{:?}", sun);
+        if day.assets.bodies.has(Body::Sun) {
+            assert!(sun.deep > 0.0 && sun.deep < 0.5 * sun.fov, "the picture of the Sun holds more than its frame shows: {:?}", sun);
+        }
     }
 }

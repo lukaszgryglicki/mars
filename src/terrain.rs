@@ -46,6 +46,29 @@ pub const MAT_SAND: u8 = 1;
 pub const MAT_ROCK: u8 = 2;
 pub const MAT_ICE: u8 = 3;
 
+/// A ground model read around a place far from the rover shares the frame of the rover's ground (`World`, which the
+/// made-up detail is keyed on) within this distance of that frame's origin, where the frame is true to a few per cent.
+const PATCH_FRAME_M: f64 = 1_500_000.0;
+
+/// The frame of the made-up detail of a ground model read around (`lon`, `lat`) in a game whose ground has the frame
+/// `rover`: that frame within `PATCH_FRAME_M` of its origin, so that every ground model of the game makes up the same
+/// detail at a place, wherever its windows are centred and however often they are read again; farther away the frame of
+/// the nearest point of a fixed lattice over the planet (30 degrees apart, 60 in the high latitudes, and the poles).
+pub(crate) fn patch_frame(rover: Option<&World>, lon: f64, lat: f64) -> World {
+    if let Some(rover) = rover.filter(|r| dist_bearing(r.lon0, r.lat0, lon, lat).0 <= PATCH_FRAME_M) {
+        return *rover;
+    }
+    let node_lat = (lat / 30.0).round() * 30.0;
+    let step = if node_lat.abs() > 75.0 {
+        360.0
+    } else if node_lat.abs() > 45.0 {
+        60.0
+    } else {
+        30.0
+    };
+    World::new((lon / step).round() * step, node_lat)
+}
+
 /// Azimuthal equidistant map around the world origin: x east, y north, metres.
 #[derive(Clone, Copy, Debug)]
 pub struct World {
@@ -494,6 +517,10 @@ impl Generator {
     /// rover drives on, its classes and its temperature); only the tiles of this ground count, as they count in it, so that
     /// imagery that arrived while the game ran is seen as the cells take it in (`TileSet`).
     pub fn detail(&self, x: f64, y: f64, cell_m: f64, px_m: f64, slope: f64, sm: &mut Sampler) -> SubCell {
+        self.detail_in(&self.world, (x, y), cell_m, px_m, slope, sm)
+    }
+
+    pub(crate) fn detail_in(&self, frame: &World, (x, y): (f64, f64), cell_m: f64, px_m: f64, slope: f64, sm: &mut Sampler) -> SubCell {
         let mut out = SubCell { shade: 1.0, gx: 0.0, gy: 0.0 };
         if px_m.is_nan() || cell_m.is_nan() {
             return out;
@@ -502,9 +529,10 @@ impl Generator {
         if !finer && px_m >= FINE_ALBEDO[0].0 {
             return out;
         }
-        let (lon, lat) = self.world.to_lonlat(x, y);
+        let (lon, lat) = frame.to_lonlat(x, y);
         let (mut seen, mut native) = (0.0f32, BASE_IMAGE_M);
-        if let Some(t) = TileId::containing(lon, lat).filter(|t| self.tiles.contains(*t)) {
+        // (the imagery that `sm` reads: a model drawn from every tile that is here has the tiles that came after it was made)
+        if let Some(t) = TileId::containing(lon, lat) {
             if let Some(m) = sm.pixel_m(lon, lat) {
                 seen = self.tiles.weight(t, lon, lat);
                 native = m;
@@ -540,7 +568,11 @@ impl Generator {
 
     /// Everything about the ground at one place; `cell_m` is the size of the cell being filled.
     pub fn cell(&self, x: f64, y: f64, cell_m: f64, sm: &mut Sampler) -> Cell {
-        let (lon, lat) = self.world.to_lonlat(x, y);
+        self.cell_in(&self.world, x, y, cell_m, sm)
+    }
+
+    pub(crate) fn cell_in(&self, frame: &World, x: f64, y: f64, cell_m: f64, sm: &mut Sampler) -> Cell {
+        let (lon, lat) = frame.to_lonlat(x, y);
         let reg = &self.region;
         // the fine windows serve the surroundings, the coarse ones the rest (the elevation model and the colour at their own
         // pixels there too, where their wide windows are); they are cross-faded where they meet (measured from the centre of
@@ -1447,6 +1479,38 @@ mod tests {
             let fy = (vnoise(x, y + e, 0x77) - vnoise(x, y - e, 0x77)) / (2.0 * e as f32);
             assert!((dx - fx).abs() < 0.02 && (dy - fy).abs() < 0.02, "{} {}: {} {} against {} {}", x, y, dx, dy, fx, fy);
         }
+    }
+
+    #[test]
+    fn what_a_pixel_shows_below_the_cells_follows_the_imagery_that_it_is_drawn_from() {
+        use crate::ctx::fixtures::{checker, install, scratch};
+        if !crate::jxl::tools_available() {
+            eprintln!("SKIP: cjxl/djxl missing");
+            return;
+        }
+        let dir = scratch("detail_seen");
+        let ctx = Arc::new(CtxStore::new(&dir));
+        let t = TileId { lon0: 136, lat0: -8 };
+        // a ground model made before the tile was here (as the one read for a map of a far place) and one made after
+        let before = ctx.view();
+        install(&ctx, &dir, t, 256, 256, &checker(70, 190, 3));
+        let after = ctx.view();
+        let (lon0, lat0) = (138.0, -6.0);
+        let world = World::new(lon0, lat0);
+        let make = |set: &Arc<TileSet>| Generator::with_tiles(world, Region::flat(lon0, lat0, 0.0), ctx.clone(), set.clone(), Chaos::new(1.0, 12345));
+        let (old, new) = (make(&before), make(&after));
+        assert!(!old.tiles.contains(t) && new.tiles.contains(t));
+        let mut own = 0;
+        for k in 0..200 {
+            let (x, y) = (370.0 * k as f64 - 37_000.0, 53_000.0 - 530.0 * k as f64);
+            // drawn from every tile that is here (a map, an orbiter): both models show the same
+            let (a, b) = (old.detail(x, y, 4096.0, 5.0, 0.1, &mut ctx.sampler()).shade, new.detail(x, y, 4096.0, 5.0, 0.1, &mut ctx.sampler()).shade);
+            assert_eq!(a, b, "at {} {}", x, y);
+            // drawn from the tiles of its own ground, the older model has no imagery there
+            own += (old.detail(x, y, 4096.0, 5.0, 0.1, &mut old.sampler()).shade != b) as usize;
+        }
+        assert!(own > 50, "{}", own);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

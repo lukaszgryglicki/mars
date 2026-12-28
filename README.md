@@ -32,21 +32,43 @@ software window is the fallback).
   the picture the readout gives the direction and field of view (in degrees, minutes and seconds, `0°00'36.0"`, the default, or in decimal degrees: the
   Field of view row of the settings page, F8, switches, and a typed aim or `--fov` takes either), the rover's heading, pitch, roll, speed and altitude, and the light in lux and as LV (the
   photographer's light value at ISO 100: 15 is full sun on Earth, a Martian noon is about 13 to 14).
-  **The auto camera (key A, or the A AUTO CAM button)** looks around by itself, slowly and at random, so that you can watch the
-  planet like a feed: most of the time it turns along the skyline (the horizon stays in the picture) at changing fields of view
-  (mostly the usual 55 to 90 degrees, now and then a close one or a wide one up to the 180 degree fish-eye, with a slow sweep all the way
-  round), now and then it looks up at the sky (the stars at night) or down at the ground, and now and then it turns to something worth
-  a look and stays with it for a while: the Sun, Phobos, Deimos, Earth and the planets, a lander or a rover of the catalogue
-  within 5 km, the highest ridge, the way the rover is going. It changes the kind of picture rarely (never more often than every 15
-  seconds, the night camera more often after dark). Every movement is smooth: the speed and the acceleration are limited on the screen, so a
-  close view moves as slowly as a wide one. A key, a drag, the wheel or a typed aim holds the auto camera for 20 seconds and it goes
-  on from where you left the camera; A switches it off. It moves the camera only: the clocks, the commands and the delays do not
-  know about it, it stands still in a pause and in a blackout, and it is not saved with the game. **It works on the relay orbiters
-  too** (O): there the limb of Mars is its skyline, its looks at the ground go straight down to the nadir, and it turns to the
-  ground below, the limb ahead on the ground track, the rover and the landers on the side of Mars it sees, and the bodies of the sky
-  that Mars does not hide. Its own looks at the ground keep pixels of at least 130 m (what the global maps give): the 5 m imagery of
-  a place is downloaded when you zoom in on it yourself, not at every look of the auto camera. While the camera follows a target
-  (C or K, below) the auto camera waits.
+  **The auto camera (key A, or the A AUTO CAM button)** looks around by itself, slowly, so that you can watch the planet like a
+  feed that a director runs for you. Between its looks it turns along the skyline (the horizon stays in the picture) at changing
+  fields of view (mostly the usual 55 to 90 degrees, now and then a close one or a wide one up to the 180 degree fish-eye, with a
+  slow sweep all the way round) and looks up at the sky (the stars at night) or down at the ground; and it goes through **a
+  programme of everything there is to show from where the vehicle is**: each thing once before any comes again (a whole round takes
+  many hours), what is gone soonest first (a body about to set, an orbiter passing over, the Sun on the skyline, a moon of Mars
+  about to go into the shadow of Mars or across the Sun). The rover's programme holds every body that K goes through (the Sun, the
+  moons, the planets and their moons, the dwarf planets and asteroids, the relay orbiters, the named stars, the galaxies, nebulae
+  and clusters; the stars and the faint points at night), the Milky Way over the land, the sunrise, the sunset and the twilight,
+  the clouds, the fog, the dust and the frost when the weather has them, the machines of the catalogue and the places of the New
+  game list that are in line of sight however far (as far as the camera draws the ground), what the elevation data show around the
+  rover (the peaks and rims that stand over the skyline, the farthest ground, the steepest slope, the land far below), the ground at
+  the wheels, the track behind the rover, the highest ridge and the way ahead. What carries the radio link at the moment (the Earth,
+  or the relay orbiter) is said so, with the time the data take, and weighs more in the order.
+  **A look is a little sequence.** The camera turns to the thing, holds a wide view that shows where it is (a planet with its moons
+  beside it), frames it (a disc fills three quarters of the height of the picture, down to the narrowest view of one arc second; a
+  machine by its size, a place by 400 m, a galaxy by its size in the catalogue, a star in 1.5 degrees with its surroundings), shows
+  it in each kind of picture that has data of it (20 seconds each at the least: Venus in visible light, in the ultraviolet, by its
+  temperatures and by radar), then goes down to **the finest that its data hold** - one texel of the finest map of the body, or one
+  pixel of the 5 m imagery, to a pixel of the picture - on a spot of it, stays there, and widens again. Where the thing is, is worked
+  out in every frame, so a planet, a moon or an orbiter that crosses the sky stays in the middle of a view of one arc second. The
+  line in the picture says what is shown, why, and what comes next (`AUTO CAMERA: LOOKING AT JUPITER WITH IO AND EUROPA, 37° UP,
+  SETS IN 2 H 10 MIN - NEXT: PHOBOS`), and the console says it once for each look. Between the looks the kind of picture changes
+  by chance and rarely (never more often than every 15 seconds, the night camera more often after dark). Every movement is smooth:
+  the speed and the acceleration are limited on the screen, so a close view moves as slowly as a wide one. A key, a drag, the wheel or
+  a typed aim holds the auto camera for 20 seconds and it goes on from where you left the camera; A switches it off. It moves the
+  camera only: the clocks, the commands and the delays do not know about it, it stands still in a pause and in a blackout, and it is
+  not saved with the game. **It works on the relay orbiters too** (O), each with a programme of its own: there the limb of Mars is
+  its skyline, its looks at the ground go straight down to the nadir, and its programme holds the bodies of the sky that Mars does
+  not hide (the rover and the other orbiter among them, at the view that shows their 2 m), the places of the New game list and the
+  machines of the catalogue on the side of Mars it sees, the highest and the lowest ground, a dust storm and the clouds in view, the
+  polar caps, the edge of the night and the night side, the Milky Way, the ground below and the limb ahead. A place is framed with the pixels that
+  the global maps give (130 m) and looked at down to the 5 m imagery where its tile is on this computer. **The programme uses its
+  slow pace to have the finest data ready**: it asks ahead for the 5 m tiles of the places it is going to show (three tiles on their
+  way at a time, nothing offline) and for the finer tiles of the sky behind the next star or galaxy, shows other things meanwhile,
+  and shows a place as soon as its tile has come. Its other looks at the ground keep pixels of at least 130 m. While the camera
+  follows a target (C or K, below) the auto camera waits.
 * **A target that the cameras follow (C and F).** C (or the C TARGET button) locks whatever is under the cross in the middle of the
   picture: a place on Mars (where the line of sight meets the ground that the picture shows, worked out from the picture itself, to a
   few centimetres from the rover and to a fraction of a pixel from orbit), a body of the sky (on its disc, or within 12 screen pixels
@@ -124,7 +146,9 @@ software window is the fallback).
   Tethys, Dione, Rhea and Iapetus 2048, and the Sun a picture of 4096 across (all of the SDO frames); Venus' radar has its full 18775
   (Magellan) and Phobos 14400. Each is as fine as the largest disc of its body needs at one arc second over the widest picture (2048
   pixels: Io 9,200 pixels round, Vesta 6,000, Titan 6,200, Rhea 1,800), or as its data are: no map is made smaller than its data
-  for the memory. The Earth's colour and near-infrared maps also have a **copy at the full size of their data**, 21600 pixels round
+  for the memory. Where the source is finer still, the game reads **native tiles** at close zoom. Run `make bodies ARGS="--repair"`
+  after upgrading to build missing tiers from the retained data. These include Titan radar (46080), Vesta colour (26704), the relief
+  of Ceres, Vesta, Pluto and Charon, and the original mosaics of the smaller moons. Earth colour and near infrared reach 21600 pixels round
   (the Blue Marble at every one of its pixels in the gaps of VIIRS, VIIRS resampled from its 16384 and counted as no finer), read a
   tile at a time in the background for the part of the disc in view (at most 384 MB of tiles, the finer copy standing in until
   they are read). Finer than that the data on this computer do not go (the Earth fills the picture far beyond them at one arc second: up to 300,000 pixels round at its closest; Jupiter's HST
@@ -1199,14 +1223,55 @@ places of the New game list that are not here yet (`marsrover ctx-fetch all-plac
 `make data` fails otherwise). Then every place of the list starts at once. A map of a body that the running game could not read
 is read again once its file changes. With words (`ARGS="dem sky"`), `--list` or `--no-convert` it only does the files.
 
-To be sure the data is sound, `make data-validation` (`marsrover check-data --all --verify`) fails when anything at all is
-missing and decodes every chunk of every 5 m tile on the computer: a damaged tile is named, with the command that fetches it again
-(remove its folder from `data/ctx` first). `--verify` decodes the 5 m tiles only. The other JPEG XL sets (the rasters of the table
-below and the maps of the bodies) are checked against their index (every tile there, at the size it was made with) by `check-data`
-and whenever they are opened, and were read back and compared with the original before it was deleted; the sky survey tiles are
-checked to be there, not decoded. To start
-again from nothing, `make clean-data CONFIRM=yes` deletes the whole data folder (`$MARS_DATA` or `./data`) and `make data` fetches
-and makes it all again (it only reports the size of the folder without `CONFIRM=yes`).
+### Checking and repairing an older data folder
+
+Stop the game and any previous fetcher before moving files. Run these commands from the repository. Set
+`MARS_DATA` to the same folder for every step if you keep data elsewhere. Back up the folder first, including
+`ctx/` and `MANIFEST.tsv`. An installation can contain tiles from play and tests that the preset list cannot recover by itself.
+
+```sh
+make release
+game=./target/release/marsrover
+d=${MARS_DATA:-./data}
+python3 tools/fetch_data.py --list
+python3 tools/fetch_data.py --audit
+"$game" check-data --all --verify
+"$game" sky-fetch --verify --jobs 4
+```
+
+* `--list` shows the expected sources and URLs. The offline audit compares unconverted files with their local SHA-256
+  records. For a converted source it checks the index hash when recorded and each tile's size. Older installations can
+  lack a digest for the retained representation. The audit reports that separately. A lossy image cannot reproduce
+  the deleted original's checksum. These checks cannot detect a new upstream revision at the same URL.
+* `make data-validation` runs the last check above. It checks all required body bands and tiers, the basic sky surveys
+  and the preset places. It decodes every native chunk, overview and available 20 m chunk of **every installed CTX
+  tile**, including those outside the presets. It can take a long time. Other sets are checked structurally and sky
+  survey files for presence. A successful check alone cannot establish that every retained pixel is correct.
+* `sky-fetch --verify` decodes the installed survey tiles, including the finer orders visited during play, and reports
+  interrupted transfers. A `.none` marker records a location with no coverage. Run `"$game" sky-fetch --repair --jobs 4`
+  to download missing or damaged survey tiles. Repeat the offline check afterward.
+* For a normal upgrade run `make data`, then repeat the checks. This fills missing downloads, updates sky quarter
+  copies, prepares the global maps, repairs body maps and adds missing CTX quarter copies. Complete retained JPEG XL
+  sets work without the original images. To rebuild just the derived body maps use `make bodies ARGS="--repair"`.
+  For a forced rebuild of one body use e.g. `make bodies ARGS="titan"`.
+* To repair **only a CTX quarter level**, move that tile's `m4.json` into a backup directory outside the data folder.
+  Run `"$game" ctx-fetch all-places`. It regenerates absent quarter levels from native chunks across the entire
+  installation. If the **native chunks or overview** fail verification, move the affected tile directory to a safe
+  location and fetch its exact name, even for a non-preset tile. Keep the backup until verification passes.
+
+```sh
+# Example for one damaged CTX tile. Substitute the name printed by verification.
+tile=E136_N-08
+backup=$(mktemp -d "$d/../mars-backup.XXXXXX") &&
+    mv "$d/ctx/$tile" "$backup/" &&
+    "$game" ctx-fetch "$tile" &&
+    "$game" check-data --all --verify
+```
+
+* For a corrupt source or an intentional refresh, move the affected original and its corresponding `.jxlset`, if
+  present, outside the data folder. Fetch just the source using its path from `--list`, for example
+  `python3 tools/fetch_data.py imagery/Mars_Viking`. Run `make data` to update dependent products, then repeat validation.
+  To force a global cache rebuild use `"$game" prepare-overview --rebuild`. Keep backups until the game reads the new files.
 
 `make data` runs `tools/fetch_data.py`. It knows where every file comes from (the table below), puts it into the right
 subfolder of the data folder (`spice/`, `sky/`, `dem/`, `imagery/`, `objects/`, `bodies/`), fetches the big files in several parallel
@@ -1225,7 +1290,7 @@ kept only when the transfer ended where the answer itself marks its end, and onc
 | `make data ARGS="--conns 4"` | connections per big file (default 12) |
 | `make data ARGS="--no-convert"` | downloads only; the images stay as they came, until `make convert` |
 | `make convert` | `marsrover convert-data` on the data folder: stores every raster image as JPEG XL, proves it, deletes the original; `make convert ARGS="--list"` only says what it would do |
-| `make bodies` | makes the maps of the Sun, the planets and the larger moons (`data/bodies/maps`, 169 sets, 1.21 GB: 117 maps, the finer copies of 50 of them and the Earth's visible and near infrared maps at the full size of their data, for the Sun, the Earth, Mercury, the Moon, the four large moons of Jupiter, Titan's radar, Ceres, Vesta, Tethys, Dione, Rhea and Iapetus) from the pictures that `make data` fetched into `data/bodies`; `make bodies ARGS="earth jupiter"` only those, `ARGS="--no-fine"` without the finer copies (making the copies of the Earth takes about 25 GB of memory), `ARGS="--no-native"` without the Earth's copies at the full size of the Blue Marble. It needs Python 3 with numpy, OpenCV, Pillow and SciPy, and for the pictures still in their downloaded form (GeoTIFF; Akatsuki's NetCDF files of Venus always) the GDAL command-line tools `gdal_translate` and `gdalinfo` with NetCDF support (`gdal-bin` on Debian/Ubuntu, `gdal` on FreeBSD, Fedora and Homebrew; it says so before it makes anything); it is optional: without the maps the bodies stay discs without a face |
+| `make bodies` | makes the maps of the Sun, the planets and the larger moons (`data/bodies/maps`, 117 maps, 50 finer copies and 64 native copies, listed by band in `tools/body_maps.json`) from the pictures that `make data` fetched into `data/bodies`; `make bodies ARGS="earth jupiter"` only those, `ARGS="--no-fine"` without the finer copies (making the copies of the Earth takes about 25 GB of memory), `ARGS="--no-native"` without the native copies. It needs Python 3 with numpy, OpenCV, Pillow and SciPy, and for the pictures still in their downloaded form (GeoTIFF; Akatsuki's NetCDF files of Venus always) the GDAL command-line tools `gdal_translate` and `gdalinfo` with NetCDF support (`gdal-bin` on Debian/Ubuntu, `gdal` on FreeBSD, Fedora and Homebrew; it says so before it makes anything); it is optional: without the maps the bodies stay discs without a face |
 
 The game makes the rest of `data/` itself: `ctx/` (the 5 m tiles as lossy JPEG XL: those of the places of the New game list by
 `make data`, the others on demand, see below),
@@ -1409,6 +1474,11 @@ pixel's own size: the 5 m imagery wherever a tile is here, and below the finest 
 stronger with the randomness level (from level 1 growing to twice just below 2, four times at 2). It only changes what the ground looks like:
 the ground the rover drives on stays as its cells have it, also when a tile arrives.
 
+Between the global overview and the local windows, the map and orbiter views use four additional resolutions
+(about 412, 823, 1646 and 3292 metres per cell at the equator). The game builds `overview/mid_v1.bin` from the retained
+elevation, colour and infrared rasters. It reads compressed tiles on demand and uses the coarser overview while this
+cache is being prepared. Allow about 5 GiB for these levels and extra space for a rebuild. `make data` and `prepare-overview` also prepare these levels.
+
 The first start builds a global map cache (`data/overview/overview_v1.bin`, 29 MB, about 95 s) in the background. The cache
 records the size and modification time of the four rasters it was made from (elevation, colour, infrared day and night):
 when one of them is installed later (the colour and infrared mosaics after a first run with the elevation model only),
@@ -1518,7 +1588,7 @@ current already), `marsrover prepare-overview --rebuild` makes it again even the
     (23040 of 45,000: all of its 665 m mosaic), Venus' clouds (2880), the giant planets (the HST maps,
     3600 for Jupiter), Ganymede (11520 of 13,300) and Ceres (7680 of 8,900), the latter two all their data, and Phobos and Deimos seen
     from an orbiter (all of their Viking maps). A finer copy, once read, stays in memory.
-  * `make bodies` needs Python 3 with numpy, OpenCV, Pillow and SciPy, and the GDAL command-line tools (`gdal_translate`, `gdalinfo`, with NetCDF) for the pictures not yet stored as JPEG XL; with all the maps loaded the game holds about 2.1 GB more, and up to 6.6 GB more with every finer copy (a copy is read only for a body whose disc its map is too coarse for, and stays: a close look at one body in one camera adds 0.01 to 0.80 GB, the most Mercury in colour; its relief, 0.53 GB, is read by the radar, the lidar and the 3D views); the Earth's copies at the full size of their data are read a tile at a time and hold at most 384 MB of tiles).
+  * `make bodies` needs Python 3 with numpy, OpenCV, Pillow and SciPy, and the GDAL command-line tools (`gdal_translate`, `gdalinfo`, with NetCDF) for the pictures not yet stored as JPEG XL; with all the maps loaded the game holds about 2.1 GB more, and up to 6.6 GB more with every finer copy (a copy is read only for a body whose disc its map is too coarse for, and stays: a close look at one body in one camera adds 0.01 to 0.80 GB, the most Mercury in colour; its relief, 0.53 GB, is read by the radar, the lidar and the 3D views); native copies are read a tile at a time and hold at most 384 MB of tiles per map).
 
 ## Source layout
 

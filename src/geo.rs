@@ -30,6 +30,8 @@ impl Source {
 }
 
 pub struct GeoRaster {
+    // Concurrent polar windows at different latitudes otherwise evict each other's entire tile row on every line.
+    wide_read: std::sync::Mutex<()>,
     src: Source,
     width: usize,
     height: usize,
@@ -124,6 +126,7 @@ impl GeoRaster {
         let lon_step = if wraps { 360.0 / w } else { step };
         let lon_left = if wraps { lon_left + 0.5 * w * (step - lon_step) } else { lon_left };
         Ok(GeoRaster {
+            wide_read: std::sync::Mutex::new(()),
             nodata: nodata.map(|v| v as f32),
             planes,
             x0,
@@ -290,6 +293,8 @@ impl GeoRaster {
     /// `resample` for a grid given in raster pixels: its left edge is at column `pxl`, its top edge at row `py_top`,
     /// and a cell is `rx` by `ry` pixels (a window that is cut on whole pixels thus reads exactly those pixels).
     pub fn resample_px(&self, pxl: f64, rx: f64, py_top: f64, ry: f64, nx: usize, ny: usize) -> io::Result<Vec<Vec<f32>>> {
+        let _wide = (matches!(self.src, Source::Mosaic(_)) && nx as f64 * rx > self.width as f64 * 0.5)
+            .then(|| self.wide_read.lock().unwrap_or_else(|e| e.into_inner()));
         let h = self.height() as i64;
         let np = self.planes;
         let mut planes = vec![vec![f32::NAN; nx * ny]; np];

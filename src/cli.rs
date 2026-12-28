@@ -29,15 +29,17 @@ USAGE
                                    the first 14 places of the New game list, all-places: those of every place of it
   marsrover ctx-import ZIP...      import tile zips that were downloaded by hand
   marsrover prepare-overview [--rebuild]
-                                   build the global map cache now; it is also built when needed (missing, or made from
-                                   other rasters than are here now); --rebuild makes it again even when it looks current
+                                   build the global map cache and its pyramid (the whole planet at 412 m to 3.3 km a
+                                   pixel, some minutes) now; they are also built when needed (missing, or made from other
+                                   rasters than are here now); --rebuild makes them again even when they look current
   marsrover prepare-sky            build the star cache
   marsrover convert-data [--list] [--keep-source] [--budget-gb N] [--jobs N] [PATTERN...]
                                    store the raster images of the data folder as JPEG XL (pictures lossy, measurements
                                    lossless, big ones in 2x2 tiles within the memory cap, default 32 GB; --budget-gb is
                                    the --memory-cap of this command), prove each set good, and only then delete the
                                    original; --list says what would be done
-  marsrover sky-fetch [--list] [--jobs N]
+  marsrover sky-fetch [--list] [--jobs N] [--verify | --repair]
+                                   --verify decodes installed survey tiles including finer orders, --repair fetches missing or damaged tiles
                                    download the coarse maps of the infrared, ultraviolet, thermal and radio sky (2MASS,
                                    GALEX, WISE W3, Haslam 408 MHz, NVSS, SUMSS; about 20,600 tiles) now; their detailed
                                    maps and those of the visible sky (DSS2, Pan-STARRS) come when a view needs them

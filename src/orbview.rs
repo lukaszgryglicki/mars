@@ -19,13 +19,14 @@ use crate::env::{cloud_state, declination, dust_tau, thermal_day, Site, SkyState
 use crate::globe;
 use crate::mapview::{local_elevation_colour, slope_colour};
 use crate::orbiter::Fix;
+use crate::mid::Mid;
 use crate::overview::Overview;
 use crate::region::Region;
 use crate::render::{active_of, analysis_sky, band_of, draw_crafts, hillshade, ironbow, lidar_body, lum, rainbow, tone, CamMode, Image, Settings, NIGHT_SKY_RADIANCE};
 use crate::sky::{mix3, tint, Craft, Projector, Rgb, SkyBody, SkyModel, CRAFT_RADIUS_M};
 use crate::stars::{MilkyWay, StarCatalog};
 use crate::ctx::Sampler;
-use crate::terrain::{dec_albedo, Generator, Terrain, FAR_LEVEL};
+use crate::terrain::{dec_albedo, Generator, Terrain};
 use crate::util::*;
 use rayon::prelude::*;
 
@@ -175,6 +176,8 @@ impl ThermalTable {
 /// What the ground of Mars is made from: the finest source that has data for the size of a pixel there.
 pub struct Ground<'a> {
     pub overview: Option<&'a Overview>,
+    /// The maps of the whole planet at pixels between those of the windows and those of `overview` (`mid::Mid`).
+    pub mid: Option<&'a Mid>,
     /// Windows of the global rasters: around the place the camera looks at closely, and around the rover.
     pub regions: Vec<&'a Region>,
     /// The 3D ground around the rover, for the closest looks.
@@ -200,10 +203,17 @@ struct Close {
 enum Src<'a> {
     Terrain(&'a Terrain),
     Near(&'a Region),
+    /// The elevation model and the colour mosaic at their own pixels over the far window (`Region::dem_beyond`).
+    Wide(&'a Region),
     Far(&'a Region),
+    /// A level of the maps of the whole planet.
+    Mid(&'a Mid, usize),
     Overview(&'a Overview),
     Flat,
 }
+
+/// The pixels of the whole-planet picture (`Overview`, m): a picture of finer pixels takes a finer source.
+const OVERVIEW_M: f64 = 7400.0;
 
 /// Linear albedo from the 8-bit colour of the Viking mosaic, as the map shows it.
 fn viking_albedo(c: [f32; 3]) -> [f32; 3] {
@@ -217,9 +227,10 @@ impl<'a> Ground<'a> {
     fn pick(&self, lon: f64, lat: f64, fp_m: f64) -> Src<'a> {
         if fp_m <= 25.0 {
             if let Some(t) = self.terrain {
-                // where its cells are no coarser than the pixels of the elevation model
+                // where its cells are as fine as the pixels: elsewhere the ground model made for the size of the pixel
+                // (`close`) has more than the coarser cells
                 let (x, y) = t.gen.world.to_xy(lon, lat);
-                if t.levels[FAR_LEVEL].covers(x, y) {
+                if t.levels.iter().find(|l| l.covers(x, y)).is_some_and(|l| l.cell <= fp_m.max(crate::terrain::CELL0) * (1.0 + 1e-9)) {
                     return Src::Terrain(t);
                 }
             }
@@ -228,6 +239,15 @@ impl<'a> Ground<'a> {
             if let Some(r) = self.regions.iter().find(|r| r.dem_near.contains(lon, lat)) {
                 return Src::Near(r);
             }
+        }
+        // A 200 m window resolves more than the finest 412 m global level.
+        if fp_m < crate::region::FAR_RES_M {
+            if let Some(r) = self.regions.iter().find(|r| r.dem_wide.as_ref().is_some_and(|l| l.contains(lon, lat))) {
+                return Src::Wide(r);
+            }
+        }
+        if let Some(m) = self.mid.filter(|_| fp_m < OVERVIEW_M) {
+            return Src::Mid(m, Mid::level_for(fp_m));
         }
         if fp_m <= 2500.0 {
             if let Some(r) = self.regions.iter().find(|r| r.dem_far.contains(lon, lat)) {
@@ -240,9 +260,10 @@ impl<'a> Ground<'a> {
     fn native_m(src: Src) -> f64 {
         match src {
             Src::Terrain(_) => 0.5,
-            Src::Near(_) => 200.0,
+            Src::Near(_) | Src::Wide(_) => 200.0,
             Src::Far(_) => 800.0,
-            Src::Overview(_) => 7400.0,
+            Src::Mid(_, level) => Mid::pixel_m(level),
+            Src::Overview(_) => OVERVIEW_M,
             Src::Flat => 10_000.0,
         }
     }
@@ -254,7 +275,9 @@ impl<'a> Ground<'a> {
                 t.height(x, y)
             }
             Src::Near(r) => r.dem_near.sample(0, lon, lat),
+            Src::Wide(r) => r.dem_beyond(lon, lat).sample(0, lon, lat),
             Src::Far(r) => r.dem_far.sample(0, lon, lat),
+            Src::Mid(m, level) => m.elevation(level, lon, lat),
             Src::Overview(o) => o.elevation(lon, lat),
             Src::Flat => 0.0,
         };
@@ -277,7 +300,9 @@ impl<'a> Ground<'a> {
                 Some(t.sample(x, y).albedo)
             }
             Src::Near(r) => from_layer(r.rgb_near.as_ref()),
+            Src::Wide(r) => from_layer(r.rgb_beyond(lon, lat)),
             Src::Far(r) => from_layer(r.rgb_far.as_ref()),
+            Src::Mid(m, level) => m.colour(level, lon, lat).map(viking_albedo),
             _ => None,
         };
         found.or_else(|| self.overview.and_then(|o| o.colour(lon, lat)).map(viking_albedo)).unwrap_or(DEFAULT_ALBEDO)
@@ -300,6 +325,7 @@ impl<'a> Ground<'a> {
         let v = (fp_m <= 600.0)
             .then(|| regions().find_map(|r| pick(r, true)))
             .flatten()
+            .or_else(|| self.mid.filter(|_| fp_m < OVERVIEW_M).and_then(|m| m.infrared(Mid::level_for(fp_m), night, lon, lat)))
             .or_else(|| (fp_m <= 2500.0).then(|| regions().find_map(|r| pick(r, false))).flatten())
             .or_else(|| self.overview.and_then(|o| o.infrared(night, lon, lat)));
         v.map_or(0.0, |v| ((v - 30.0) / 205.0).clamp(0.0, 1.0).powf(0.9))
@@ -339,15 +365,17 @@ impl<'a> Ground<'a> {
         // the rover's own ground model first, so that every camera shows its ground alike
         let gen = self.terrain.map(|t| &*t.gen).into_iter().chain(self.gens.iter().copied()).find(|g| within_near(g, lon, lat))?;
         let sm = sm.get_or_insert_with(|| gen.ctx.sampler());
-        let (x, y) = gen.world.to_xy(lon, lat);
+        // A replacement window can straddle two lattice nodes. Keep the whole normal stencil in the hit's frame.
+        let frame = crate::terrain::patch_frame(self.terrain.map(|t| &t.gen.world), lon, lat);
+        let (x, y) = frame.to_xy(lon, lat);
         let cell = fp_m.max(0.05);
-        let c = gen.cell(x, y, cell, sm);
-        let shade = gen.detail(x, y, cell, cell, 0.0, sm).shade;
+        let c = gen.cell_in(&frame, x, y, cell, sm);
+        let shade = gen.detail_in(&frame, (x, y), cell, cell, 0.0, sm).shade;
         // the slope over the size of the pixel, turned from the grid of the model to east and north
         let d = cell.max(0.1);
-        let hx = (gen.cell(x + d, y, cell, sm).h - gen.cell(x - d, y, cell, sm).h) as f64 / (2.0 * d);
-        let hy = (gen.cell(x, y + d, cell, sm).h - gen.cell(x, y - d, cell, sm).h) as f64 / (2.0 * d);
-        let (s, k) = gen.world.convergence(x, y).sin_cos();
+        let hx = (gen.cell_in(&frame, x + d, y, cell, sm).h - gen.cell_in(&frame, x - d, y, cell, sm).h) as f64 / (2.0 * d);
+        let hy = (gen.cell_in(&frame, x, y + d, cell, sm).h - gen.cell_in(&frame, x, y - d, cell, sm).h) as f64 / (2.0 * d);
+        let (s, k) = frame.convergence(x, y).sin_cos();
         let (ge, gn) = (-hx * k - hy * s, hx * s - hy * k);
         Some(Close { alb: c.rgb.map(|v| dec_albedo(v) * shade), ti: c.ti as f32 * 4.0, n: V3::new(ge, gn, 1.0).unit() })
     }
@@ -887,7 +915,7 @@ pub fn aim(fix: &Fix, e: &Enu, cam: &OrbitCam, w: usize, overview: Option<&Overv
     let proj = Projector::new(cam.yaw, cam.pitch, cam.fov, w.max(1), 1).rolled(cam.roll);
     let dl = proj.dir(w.max(1) as f64 / 2.0, 0.5);
     let d = (e.e * dl.x + e.n * dl.y + e.u * dl.z).unit();
-    let ground = Ground { overview, regions: Vec::new(), terrain: None, gens: Vec::new() };
+    let ground = Ground { overview, mid: None, regions: Vec::new(), terrain: None, gens: Vec::new() };
     cast(&ground, fix.pos, d, (cam.fov / w.max(1) as f64).max(1e-9)).hit.map(|g| (g.lon, g.lat, g.fp_m))
 }
 
@@ -901,7 +929,7 @@ pub const FOOTPRINT_PER_SIDE: usize = 8;
 pub fn footprint(fix: &Fix, e: &Enu, cam: &OrbitCam, w: usize, h: usize, per_side: usize, overview: Option<&Overview>) -> Vec<(f64, f64, bool)> {
     let (w, h, n) = (w.max(1), h.max(1), per_side.max(1));
     let proj = Projector::new(cam.yaw, cam.pitch, cam.fov, w, h).rolled(cam.roll);
-    let ground = Ground { overview, regions: Vec::new(), terrain: None, gens: Vec::new() };
+    let ground = Ground { overview, mid: None, regions: Vec::new(), terrain: None, gens: Vec::new() };
     let px_ang = (cam.fov / w as f64).max(1e-9);
     let (wf, hf) = (w as f64, h as f64);
     let border = (0..n)
@@ -931,7 +959,7 @@ pub fn footprint(fix: &Fix, e: &Enu, cam: &OrbitCam, w: usize, h: usize, per_sid
 pub fn ground_grid(fix: &Fix, e: &Enu, cam: &OrbitCam, w: usize, h: usize, per_side: usize, overview: Option<&Overview>) -> Vec<(f64, f64, f64)> {
     let (w, h, n) = (w.max(1), h.max(1), per_side.max(1));
     let proj = Projector::new(cam.yaw, cam.pitch, cam.fov, w, h).rolled(cam.roll);
-    let ground = Ground { overview, regions: Vec::new(), terrain: None, gens: Vec::new() };
+    let ground = Ground { overview, mid: None, regions: Vec::new(), terrain: None, gens: Vec::new() };
     let px_ang = (cam.fov / w as f64).max(1e-9);
     (0..(n + 1) * (n + 1))
         .filter_map(|k| {
@@ -1293,7 +1321,26 @@ mod tests {
         Fix { pos: up * (surface_radius(lat) / 1000.0 + alt_km), speed_kms: 3.4, lon, lat, alt_m: alt_km * 1000.0, heading_deg: 0.0, sunlit: true, sun: up }
     }
 
-    const FLAT: Ground = Ground { overview: None, regions: Vec::new(), terrain: None, gens: Vec::new() };
+    const FLAT: Ground = Ground { overview: None, mid: None, regions: Vec::new(), terrain: None, gens: Vec::new() };
+
+    #[test]
+    fn replacing_an_orbital_window_across_a_frame_boundary_keeps_the_surface() {
+        let ctx = std::sync::Arc::new(crate::ctx::CtxStore::new(&std::env::temp_dir()));
+        for (lon, lat, level) in [(10.01, 5.0, 1.0), (15.001, 5.0, 2.0)] {
+            let at = |centre, north| {
+                let frame = crate::terrain::World::new(centre, north);
+                let model = Generator::new(frame, Region::flat(centre, north, 0.0), ctx.clone(), Chaos::new(level, 777));
+                let ground = Ground { regions: vec![&model.region], gens: vec![&model], ..FLAT };
+                let c = ground.close(lon, lat, 0.2, &mut None).unwrap();
+                let image = downward_picture(ground, lon, lat, 400.0, 0.2, 160, true);
+                assert!(image.depth.iter().all(|d| d.is_finite()));
+                (c.alb, c.ti, c.n.x, c.n.y, c.n.z, image.rgb)
+            };
+            let a = at(lon - 0.01, lat);
+            let b = at(lon + 0.02, lat - 0.02);
+            assert!(a == b, "the orbital surface at {lon}, {lat} moved");
+        }
+    }
 
     #[test]
     fn the_infrared_mosaics_of_a_place_stay_in_a_close_look_wherever_the_relief_comes_from() {
@@ -1312,7 +1359,7 @@ mod tests {
         rover.gen = std::sync::Arc::new(Generator::new(crate::terrain::World::new(1.0, 1.0), themis(1.0, 1.0), rover.gen.ctx.clone(), Chaos::deterministic()));
         let patch = themis(30.0, -5.0);
         for overview in [Some(&overview), None] {
-            let ground = Ground { overview, regions: vec![&patch], terrain: Some(&rover), gens: vec![&rover.gen] };
+            let ground = Ground { overview, mid: None, regions: vec![&patch], terrain: Some(&rover), gens: vec![&rover.gen] };
             for (lon, lat) in [(1.0, 1.0), (30.0, -5.0)] {
                 // across the size of pixel at which the relief turns to the rover's 3D ground and back
                 for fp in [26.0, 24.0, 26.0, 2.0, 400.0] {
@@ -1329,16 +1376,22 @@ mod tests {
             }
         }
         // pixels too coarse for the regional mosaics take the planet's map
-        let ground = Ground { overview: Some(&overview), regions: vec![&patch], terrain: Some(&rover), gens: vec![&rover.gen] };
+        let ground = Ground { overview: Some(&overview), mid: None, regions: vec![&patch], terrain: Some(&rover), gens: vec![&rover.gen] };
         assert!((ground.infrared(3000.0, false, 30.0, -5.0) - day_far).abs() < 1e-4);
     }
 
     /// A picture straight down from `alt_km` over the place 20 km north of the rover of `terrain`, `fp` m a pixel `w` wide.
     fn look_down(terrain: &Terrain, alt_km: f64, fp: f64, w: usize) -> Image {
         let (lon, lat) = terrain.gen.world.to_lonlat(0.0, 20_000.0);
+        let ground = Ground { overview: None, mid: None, regions: vec![&terrain.gen.region], terrain: Some(terrain), gens: vec![&terrain.gen] };
+        downward_picture(ground, lon, lat, alt_km, fp, w, false)
+    }
+
+    fn downward_picture(ground: Ground, lon: f64, lat: f64, alt_km: f64, fp: f64, w: usize, clear: bool) -> Image {
         let fix = fix_at(lon, lat, alt_km);
         let e = enu(lon, lat);
         let sky = crate::sky::tests::model(60.0, 0.0);
+        let sky = if clear { sky.without_air() } else { sky };
         let sun = (e.u * 0.8 + e.e * 0.6).unit();
         let weather = Weather { unix: 0.0, sun_bf: sun, ls_deg: 90.0, sun_au: 1.52, cells: vec![[0.0; 4]; WNX * WNY], mean_tau: 0.0 };
         let thermal = ThermalTable::new(90.0, 1.52, 0.0);
@@ -1350,7 +1403,7 @@ mod tests {
             milky: None,
             bodies: None,
             crafts: Vec::new(),
-            ground: Ground { overview: None, regions: vec![&terrain.gen.region], terrain: Some(terrain), gens: vec![&terrain.gen] },
+            ground,
             weather: &weather,
             thermal: &thermal,
             seed: 7,
@@ -1422,20 +1475,34 @@ mod tests {
     }
 
     #[test]
-    fn the_rover_s_3d_ground_serves_a_close_look_from_orbit_only_where_its_cells_are_as_fine_as_the_elevation_model() {
+    fn a_look_from_orbit_takes_the_rover_s_3d_ground_only_where_its_cells_are_as_fine_as_the_pixels_and_the_rasters_at_their_own_pixels_beyond_the_fine_windows() {
         let t = Terrain::from_fn(0.0, 0.0, |_, _| 0.0);
-        let g = Ground { overview: None, regions: vec![&t.gen.region], terrain: Some(&t), gens: vec![&*t.gen] };
-        let from = |east_m: f64, fp: f64| {
+        let g = Ground { overview: None, mid: None, regions: vec![&t.gen.region], terrain: Some(&t), gens: vec![&*t.gen] };
+        let from = |g: &Ground<'_>, east_m: f64, fp: f64| {
             let (lon, lat) = t.gen.world.to_lonlat(east_m, 0.0);
-            g.pick(lon, lat, fp)
+            matches!(g.pick(lon, lat, fp), Src::Terrain(_))
         };
-        // 50 km from the rover its ground has cells of 128 m, finer than the 200 m pixels of the elevation model
-        assert!(matches!(from(50_000.0, 10.0), Src::Terrain(_)));
-        // 200 km from it the cells are 256 m: the windows of the elevation model (none here) serve, not the coarser cells
-        assert!(t.levels[crate::terrain::LEVELS - 1].covers(200_000.0, 0.0));
-        assert!(!matches!(from(200_000.0, 10.0), Src::Terrain(_)));
-        // and pixels coarser than 25 m are the windows' anyway
-        assert!(!matches!(from(50_000.0, 40.0), Src::Terrain(_)));
+        // 100 m from the rover the cells are 0.5 m, 3 km from it 16 m, 50 km from it 128 m: pixels of 10 m are the 3D
+        // ground's in the first place only; the ground model made for the pixel (`close`) has more elsewhere
+        assert!(t.levels.iter().find(|l| l.covers(3_000.0, 0.0)).is_some_and(|l| l.cell == 16.0));
+        assert!(from(&g, 100.0, 10.0) && !from(&g, 3_000.0, 10.0) && !from(&g, 50_000.0, 10.0));
+        assert!(from(&g, 3_000.0, 16.0) && from(&g, 3_000.0, 20.0) && !from(&g, 3_000.0, 40.0), "pixels coarser than 25 m are the windows' anyway");
+        // beyond the fine windows: the elevation model at its own pixels (waves 2 km long, which pixels of 800 m do not
+        // hold) for pixels finer than the coarse window's, the coarse window for coarser ones
+        let waves = |lon: f64, _: f64| (300.0 * (lon * M_PER_DEG / 2000.0 * std::f64::consts::TAU).sin()) as f32;
+        let wide = Region::flat_with_wide(30.0, 0.0, 60_000.0, waves);
+        let g = Ground { overview: None, mid: None, regions: vec![&wide], terrain: None, gens: Vec::new() };
+        let mut seen = 0.0f64;
+        for k in 0..100 {
+            let lon = 30.0 + (100_000.0 + 97.0 * k as f64) / M_PER_DEG;
+            let src = g.pick(lon, 0.0, 300.0);
+            assert!(matches!(src, Src::Wide(_)) && Ground::native_m(src) == 200.0);
+            let h = Ground::height(src, lon, 0.0);
+            assert!((h - waves(lon, 0.0) as f64).abs() < 40.0, "{} m where the model has {} m", h, waves(lon, 0.0));
+            seen = seen.max(h.abs());
+            assert!(matches!(g.pick(lon, 0.0, 900.0), Src::Far(_)) && Ground::height(g.pick(lon, 0.0, 900.0), lon, 0.0) == 0.0);
+        }
+        assert!(seen > 250.0, "{}", seen);
     }
 
     #[test]
@@ -1467,7 +1534,7 @@ mod tests {
         let sky = SkyModel::space(&Site { lon: f.lon, lat: f.lat, alt_m: f.alt_m }, &snap, &e, f.sunlit, 7);
         let w = Weather::new(&a.astro, &Chaos::deterministic(), unix, Some(&r.overview)).unwrap();
         let th = ThermalTable::new(w.ls_deg, w.sun_au, w.mean_tau);
-        let scene = OrbitScene { fix: &f, enu: e, sky: &sky, stars: None, milky: None, bodies: None, crafts: Vec::new(), ground: Ground { overview: Some(&r.overview), regions: Vec::new(), terrain: None, gens: Vec::new() }, weather: &w, thermal: &th, seed: 7 };
+        let scene = OrbitScene { fix: &f, enu: e, sky: &sky, stars: None, milky: None, bodies: None, crafts: Vec::new(), ground: Ground { overview: Some(&r.overview), mid: None, regions: Vec::new(), terrain: None, gens: Vec::new() }, weather: &w, thermal: &th, seed: 7 };
         // the ground on the equator east of the Sun, from mid-afternoon into the night, flat or tilted 30 degrees to the west
         // (towards the Sun) or to the east; the same albedo and thermal inertia everywhere
         let sun_lon = w.sun_bf.y.atan2(w.sun_bf.x) / DEG;
@@ -1598,7 +1665,7 @@ mod tests {
             milky: a.sky.as_ref().and_then(|s| s.milkyway.as_ref()),
             bodies: Some(&a.bodies),
             crafts: Vec::new(),
-            ground: Ground { overview: Some(&r.overview), regions: Vec::new(), terrain: None, gens: Vec::new() },
+            ground: Ground { overview: Some(&r.overview), mid: None, regions: Vec::new(), terrain: None, gens: Vec::new() },
             weather: &w,
             thermal: &th,
             seed: 7,
@@ -1795,7 +1862,7 @@ mod tests {
         let cam = OrbitCam { yaw: g.dir.x.atan2(g.dir.y), pitch: g.dir.z.asin(), fov: fov_deg * DEG, roll: 0.0 };
         let set = Settings { w: 320, h: 168, mode, gain: 1.0, frame: 1, speckle: 1.0, max_range: 0.0, two_exposures: false };
         let shot = |bodies| {
-            let scene = OrbitScene { fix: &f, enu: e, sky: &sky, stars: None, milky: None, bodies, crafts: Vec::new(), ground: Ground { overview: Some(&r.overview), regions: Vec::new(), terrain: None, gens: Vec::new() }, weather: &w, thermal: &th, seed: 7 };
+            let scene = OrbitScene { fix: &f, enu: e, sky: &sky, stars: None, milky: None, bodies, crafts: Vec::new(), ground: Ground { overview: Some(&r.overview), mid: None, regions: Vec::new(), terrain: None, gens: Vec::new() }, weather: &w, thermal: &th, seed: 7 };
             render(&scene, &cam, &set)
         };
         let proj = Projector::new(cam.yaw, cam.pitch, cam.fov, set.w, set.h);
@@ -1899,7 +1966,7 @@ mod tests {
         for mode in [CamMode::Visible, CamMode::Thermal, CamMode::Radar, CamMode::Lidar, CamMode::Elevation3d] {
             let set = Settings { w: 320, h: 168, mode, gain: 1.0, frame: 1, speckle: 1.0, max_range: 0.0, two_exposures: false };
             let shot = |crafts: Vec<Craft>| {
-                let scene = OrbitScene { fix: &f, enu: e, sky: &sky, stars: None, milky: None, bodies: Some(&a.bodies), crafts, ground: Ground { overview: Some(&r.overview), regions: Vec::new(), terrain: None, gens: Vec::new() }, weather: &w, thermal: &th, seed: 7 };
+                let scene = OrbitScene { fix: &f, enu: e, sky: &sky, stars: None, milky: None, bodies: Some(&a.bodies), crafts, ground: Ground { overview: Some(&r.overview), mid: None, regions: Vec::new(), terrain: None, gens: Vec::new() }, weather: &w, thermal: &th, seed: 7 };
                 render(&scene, &cam, &set)
             };
             let (none, behind, front) = (shot(Vec::new()), shot(vec![rover]), shot(vec![near]));

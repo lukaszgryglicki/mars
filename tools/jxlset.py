@@ -161,11 +161,13 @@ def read_array(path, rect=None):
                 px = px.astype(np.int16 if signed else np.uint16)
             else:
                 px = px.copy()
-                if a.shape[2] > channels:
-                    px[a[..., channels] == 0] = int(nodata or 0)
+                valid = a[..., channels] != 0 if a.shape[2] > channels else None
+                # the decoded tile is let go before the masks are made: a tile can be a thousand million pixels
+                a = None
+                if valid is not None:
+                    np.copyto(px, np.uint8(int(nodata or 0)), where=~valid[..., None])
                 if missing is not None:
-                    valid = a[..., channels] != 0 if a.shape[2] > channels else np.ones(px.shape[:2], bool)
-                    clash = valid & (px == missing).all(axis=2)
+                    clash = (px == missing).all(axis=2) if valid is None else valid & (px == missing).all(axis=2)
                     px[clash, 0] = 254 if missing == 255 else missing + 1
             out[cy0 - y0:cy1 - y0, cx0 - x0:cx1 - x0] = px[cy0 - by[j]:cy1 - by[j], cx0 - bx[i]:cx1 - bx[i]]
     return out, idx

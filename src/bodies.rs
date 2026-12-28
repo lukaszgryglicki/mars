@@ -451,7 +451,9 @@ impl Library {
                     }
                     if let Some(f) = e.get("native").and_then(|f| f.as_str()) {
                         let measured = e.get("native_measured").and_then(|m| m.as_u64()).map(|m| m as usize);
-                        native.insert((body, band), Arc::new(Native::new(dir.join(f), measured)));
+                        let mut copy = Native::new(dir.join(f), measured);
+                        copy.span = e.get("native_min").and_then(number).zip(e.get("native_max").and_then(number));
+                        native.insert((body, band), Arc::new(copy));
                     }
                     meta.insert(
                         (body, band),
@@ -667,11 +669,32 @@ impl Grid {
     }
 }
 
+#[derive(PartialEq)]
+struct NativeRevision {
+    files: Vec<(PathBuf, u64, Option<std::time::SystemTime>)>,
+}
+
+impl NativeRevision {
+    fn read(original: &Path) -> Self {
+        let set = mosaic::set_path(original);
+        let mut files = Vec::new();
+        let paths = std::fs::read_dir(&set).into_iter().flatten().flatten().map(|e| e.path());
+        for path in paths.chain(std::iter::once(original.to_owned())) {
+            if let Ok(m) = path.metadata() {
+                files.push((path, m.len(), m.modified().ok()));
+            }
+        }
+        files.sort_unstable();
+        Self { files }
+    }
+}
+
 #[derive(Default)]
 struct NativeState {
     reader: Option<Arc<mosaic::Mosaic>>,
     grid: Option<Arc<Grid>>,
-    failed: bool,
+    revision: Option<NativeRevision>,
+    failed_at: Option<std::time::Instant>,
     /// The decoded tiles (each a map of its own, with its halved copies) and when each was last used.
     tiles: HashMap<usize, (Arc<Map>, u64)>,
     bytes: usize,
@@ -688,13 +711,14 @@ struct Native {
     /// The width of the finest detail measured everywhere on it, when it is less than its size (a copy of the Earth whose
     /// gaps are filled at a finer size than the rest has).
     measured: Option<usize>,
+    span: Option<(f32, f32)>,
     budget: usize,
     state: Mutex<NativeState>,
 }
 
 impl Native {
     fn new(original: PathBuf, measured: Option<usize>) -> Native {
-        Native { original, measured, budget: crate::memcap::scaled(NATIVE_CACHE), state: Mutex::new(NativeState::default()) }
+        Native { original, measured, span: None, budget: crate::memcap::scaled(NATIVE_CACHE), state: Mutex::new(NativeState::default()) }
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, NativeState> {
@@ -704,9 +728,6 @@ impl Native {
     /// The tiles read so far, for a disc `need` pixels round; the first ask opens the set in the background.
     fn view(self: &Arc<Self>, meta: &Meta, band: Band, need: f64) -> Option<NativeView> {
         let st = self.state();
-        if st.failed {
-            return None;
-        }
         let Some(grid) = st.grid.clone() else {
             drop(st);
             self.ask(&[], &[], meta, band);
@@ -723,7 +744,7 @@ impl Native {
     /// not running).
     fn ask(self: &Arc<Self>, wanted: &[usize], used: &[usize], meta: &Meta, band: Band) {
         let mut st = self.state();
-        if st.failed {
+        if st.failed_at.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1)) {
             return;
         }
         for k in used {
@@ -734,6 +755,9 @@ impl Native {
             }
         }
         for &k in wanted {
+            if st.grid.as_ref().is_none_or(|g| k >= g.n * g.n) {
+                continue;
+            }
             if !st.tiles.contains_key(&k) {
                 st.queue.retain(|&q| q != k);
                 st.queue.push(k);
@@ -746,7 +770,10 @@ impl Native {
         }
         st.worker = true;
         drop(st);
-        let (me, meta) = (self.clone(), meta.clone());
+        let (me, mut meta) = (self.clone(), meta.clone());
+        if let Some((lo, hi)) = self.span {
+            (meta.kmin, meta.kmax) = (lo, hi);
+        }
         let spawned = std::thread::Builder::new().name("map-native".into()).spawn(move || me.work(&meta, band));
         if spawned.is_err() {
             self.state().worker = false;
@@ -755,25 +782,34 @@ impl Native {
 
     /// The reader: opens the set, then decodes the queued tiles one by one until none is left.
     fn work(&self, meta: &Meta, band: Band) {
-        let fail = |e: String| {
+        let fail = |e: String, revision: Option<NativeRevision>| {
             eprintln!("note: the copy at the full size of the data {} cannot be read ({}): the finer copy stands in", self.original.display(), e);
             let mut st = self.state();
-            st.failed = true;
-            st.worker = false;
-            st.queue.clear();
+            *st = NativeState { revision: revision.or_else(|| st.revision.take()), failed_at: Some(std::time::Instant::now()), ..NativeState::default() };
         };
         if self.state().reader.is_none() {
+            let revision = NativeRevision::read(&self.original);
+            {
+                let mut st = self.state();
+                if st.failed_at.is_some() && st.revision.as_ref() == Some(&revision) {
+                    st.failed_at = Some(std::time::Instant::now());
+                    st.worker = false;
+                    return;
+                }
+                st.failed_at = None;
+            }
             // a copy that is not a set of tiles would have to be decoded whole: it is not used
-            let Some((set, _)) = mosaic::whole_set(&self.original) else { return fail("it is not a whole JPEG XL set".into()) };
+            let Some((set, _)) = mosaic::whole_set(&self.original) else { return fail("it is not a whole JPEG XL set".into(), Some(revision)) };
             match mosaic::Mosaic::open(&set) {
                 Ok(m) => {
                     let (bx, by) = m.grid();
                     let grid = Grid { w: m.layout().width, h: m.layout().height, n: bx.len() - 1, bx: bx.to_vec(), by: by.to_vec() };
                     let mut st = self.state();
+                    st.revision = Some(revision);
                     st.grid = Some(Arc::new(grid));
                     st.reader = Some(Arc::new(m));
                 }
-                Err(e) => return fail(e.to_string()),
+                Err(e) => return fail(e.to_string(), Some(revision)),
             }
         }
         loop {
@@ -790,7 +826,7 @@ impl Native {
             };
             let map = match reader.read_tile(k).and_then(|data| tile_map(&grid, reader.layout(), k, data, meta, band)) {
                 Ok(m) => Arc::new(m),
-                Err(e) => return fail(e.to_string()),
+                Err(e) => return fail(e.to_string(), None),
             };
             let mut st = self.state();
             st.tick += 1;
@@ -1267,6 +1303,66 @@ mod tests {
     }
 
     #[test]
+    fn native_elevation_preserves_extrema_beyond_the_coarse_range() {
+        if !crate::jxl::tools_available() {
+            eprintln!("skipped: cjxl/djxl missing");
+            return;
+        }
+        let dir = native_relief("native_span", false);
+        let path = dir.join("bodies/maps/bodies.json");
+        let mut meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let entry = &mut meta["bodies"]["moon"]["elev"];
+        entry["native_min"] = (-500).into();
+        entry["native_max"] = 65035.into();
+        std::fs::write(path, meta.to_string()).unwrap();
+        let lib = Library::open(&dir);
+        let _ = ready(|| lib.map_for(Body::Moon, Band::Elev, 8.0));
+        let (lon, lat) = centre(5.0, 3.0, 64.0, 32.0);
+        assert_eq!(lib.surface(Body::Moon, Band::Elev, 8.0).unwrap().lookup(lon, lat)[0], 1000.0);
+        until(|| (lib.surface(Body::Moon, Band::Elev, 64.0).unwrap().lookup(lon, lat)[0] + 303.0).abs() < 0.01);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn native_tiles_can_arrive_or_be_repaired_while_the_library_is_open() {
+        if !crate::jxl::tools_available() {
+            eprintln!("skipped: cjxl/djxl missing");
+            return;
+        }
+        let dir = native_relief("native_retry", false);
+        let set = dir.join("bodies/maps/moon_native_elev.jxlset");
+        let tile = set.join(mosaic::tile_name(mosaic::Index::read(&set).unwrap().depth, 0, 0));
+        let bytes = std::fs::read(&tile).unwrap();
+        let (lon, lat) = centre(5.0, 3.0, 64.0, 32.0);
+        for damage in 0..3 {
+            let hidden = dir.join("unfinished");
+            match damage {
+                0 => std::fs::rename(&set, &hidden).unwrap(),
+                1 => std::fs::remove_file(&tile).unwrap(),
+                _ => std::fs::write(&tile, vec![0; bytes.len()]).unwrap(),
+            }
+            let lib = Library::open(&dir);
+            let native = &lib.native[&(Body::Moon, Band::Elev)];
+            let _ = ready(|| lib.map_for(Body::Moon, Band::Elev, 64.0));
+            let sample = || lib.surface(Body::Moon, Band::Elev, 64.0).unwrap().sample(lon, lat);
+            until(|| {
+                assert_eq!(sample().0[0], 1000.0);
+                native.state().failed_at.is_some()
+            });
+            if damage == 0 {
+                std::fs::rename(&hidden, &set).unwrap();
+            } else {
+                std::fs::write(&tile, &bytes).unwrap();
+            }
+            until(|| {
+                let (v, texel) = sample();
+                (v[0] - 197.0).abs() < 0.01 && (texel - TAU / 64.0).abs() < 1e-12
+            });
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_copy_at_the_full_size_of_the_data_that_is_not_a_set_of_tiles_is_never_decoded_whole_and_the_map_stays() {
         let dir = native_relief("native_png", true);
         let lib = Library::open(&dir);
@@ -1274,7 +1370,7 @@ mod tests {
         let _ = ready(|| lib.map_for(Body::Moon, Band::Elev, 64.0));
         until(|| {
             let _ = lib.surface(Body::Moon, Band::Elev, 64.0);
-            native.state().failed
+            native.state().failed_at.is_some()
         });
         let s = lib.surface(Body::Moon, Band::Elev, 64.0).unwrap();
         assert!(!s.native() && s.lookup(0.1, 0.1)[0] == 1000.0 && native.state().tiles.is_empty());

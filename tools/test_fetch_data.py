@@ -59,16 +59,29 @@ class WholeRun(unittest.TestCase):
     def steps(self):
         return ["make_bodies" if c[1].endswith("make_bodies.py") else " ".join(c[1:2] + c[-1:]) for c in self.calls]
 
+    def test_audit_checks_the_bytes_offline(self):
+        os.mkdir(os.path.join(self.dir.name, "spice"))
+        path = os.path.join(self.dir.name, "spice", "de440s.bsp")
+        with open(path, "wb") as f:
+            f.write(b"abc")
+        with open(os.path.join(self.dir.name, "MANIFEST.tsv"), "w") as f:
+            f.write("date\tspice/de440s.bsp\t3\t%s\turl\n" % fetch_data.sha256(path))
+        self.assertEqual(self.main("--audit", "de440s"), 0)
+        with open(path, "wb") as f:
+            f.write(b"abd")
+        self.assertEqual(self.main("--audit", "de440s"), 1)
+        self.assertEqual(self.calls, [])
+
     def test_a_whole_run_repairs_the_maps_of_the_bodies_fetches_the_places_and_checks_everything(self):
         self.assertEqual(self.main(), 0)
-        self.assertEqual(self.steps(), ["make_bodies", "ctx-fetch all-places", "check-data " + self.dir.name])
-        self.assertEqual(self.calls[0][-3:], ["--data", self.dir.name, "--repair"])
+        self.assertEqual(self.steps(), ["prepare-overview " + self.dir.name, "make_bodies", "ctx-fetch all-places", "check-data " + self.dir.name])
+        self.assertEqual(self.calls[1][-3:], ["--data", self.dir.name, "--repair"])
         self.assertEqual(self.calls[-1][1:3], ["check-data", "--all"])
         # a bodies.json (of an older or an interrupted conversion) does not stand for the maps: the converter says what is missing
         os.makedirs(os.path.join(self.dir.name, "bodies", "maps"))
         open(os.path.join(self.dir.name, "bodies", "maps", "bodies.json"), "w").close()
         self.assertEqual(self.main(), 0)
-        self.assertEqual(self.steps(), ["make_bodies", "ctx-fetch all-places", "check-data " + self.dir.name])
+        self.assertEqual(self.steps(), ["prepare-overview " + self.dir.name, "make_bodies", "ctx-fetch all-places", "check-data " + self.dir.name])
 
     def test_data_that_the_check_finds_incomplete_fails_the_run(self):
         self.code["check-data"] = 1
@@ -104,13 +117,13 @@ class WholeRun(unittest.TestCase):
         with open(os.path.join(quarter, "quarter_of.json"), "w") as f:
             f.write('{"bytes":3206374253,"mtime_ns":1798020243429424000,"of":"milkyway_2020_64k_gal.exr"}')
         self.assertEqual(self.main(), 0)
-        self.assertEqual(self.steps(), ["make_bodies", "ctx-fetch all-places", "check-data " + self.dir.name])
+        self.assertEqual(self.steps(), ["prepare-overview " + self.dir.name, "make_bodies", "ctx-fetch all-places", "check-data " + self.dir.name])
 
     def test_a_quarter_size_copy_whose_file_names_only_its_picture_is_made_again(self):
         quarter = os.path.join(self.dir.name, "sky", "milkyway_2020_64k_gal_quarter.jxlset")
         os.makedirs(quarter)
         mark = os.path.join(quarter, "quarter_of.json")
-        idle = ["make_bodies", "ctx-fetch all-places", "check-data " + self.dir.name]
+        idle = ["prepare-overview " + self.dir.name, "make_bodies", "ctx-fetch all-places", "check-data " + self.dir.name]
         # the file of an earlier version, and files that name no revision either (the game reads the size as an unsigned 64 bit number)
         for text in ('{"of":"milkyway_2020_64k_gal.exr"}', "", "not json", "[200557]", '{"of":"milkyway_2020_64k_gal.exr","bytes":"200557"}',
                      '{"bytes":200557.0}', '{"bytes":true}', '{"bytes":-1}', '{"bytes":18446744073709551616}', '{"mtime_ns":1798100281341196811}'):
@@ -123,19 +136,18 @@ class WholeRun(unittest.TestCase):
             f.write('{"bytes":200557,"mtime_ns":1798100281341196811,"of":"milkyway_2020_64k_gal.exr"}')
         self.assertEqual(self.main(), 0)
         self.assertEqual(self.steps(), idle)
-        # a copy that names another revision than the set beside it (an update of the picture stopped half way) is not made
-        # again by convert-data: converting the picture itself replaces it
+        repair = ["convert-data sky/milkyway_2020_64k_gal_quarter.jxlset"] + idle
         parent = os.path.join(self.dir.name, "sky", "milkyway_2020_64k_gal.jxlset")
         os.makedirs(parent)
         with open(os.path.join(parent, "index.json"), "w") as f:
             f.write('{"source":{"bytes":200556,"mtime_ns":1798100281341196811,"name":"milkyway_2020_64k_gal.exr"}}')
         self.assertEqual(self.main(), 0)
-        self.assertEqual(self.steps(), idle)
+        self.assertEqual(self.steps(), repair)
         for text in ('{"bytes":0}', '{"bytes":18446744073709551615,"of":"milkyway_2020_64k_gal.exr"}'):
             with open(mark, "w") as f:
                 f.write(text)
             self.assertEqual(self.main(), 0)
-            self.assertEqual(self.steps(), idle, text)
+            self.assertEqual(self.steps(), repair, text)
 
     def test_without_the_game_or_the_libjxl_tools_the_places_come_when_played(self):
         fetch_data.jxlset.tools_available = lambda: False

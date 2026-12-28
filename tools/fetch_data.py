@@ -9,7 +9,8 @@ the kernels jup365, sat441, ura184 (part 3), nep097, plu060 and codes_300ast for
 galaxies, for the sky bodies at the highest zoom of the cameras and the telescopes (see below); without them the game works as
 before and the bodies are plain discs.
 
-usage: tools/fetch_data.py [--data DIR] [--conns N] [--memory-cap GB] [--list] [--no-convert] [name-substring ...]
+usage: tools/fetch_data.py [--data DIR] [--conns N] [--memory-cap GB] [--list] [--audit] [--no-convert] [name-substring ...]
+  --audit          offline check of downloads and retained sets against MANIFEST.tsv
   --data DIR       where the data goes (default: $MARS_DATA, else ./data in this repository)
   --conns N        connections per big file (default 12)
   --memory-cap GB  the most memory the conversions to JPEG XL may use (default: $MARS_MEMORY_CAP, else 32; at least 1):
@@ -591,10 +592,19 @@ def names_revision(quarter):
     src/convert.rs). The file of an earlier version names only the picture, or is not there."""
     try:
         with open(os.path.join(quarter, "quarter_of.json")) as f:
-            size = json.load(f)["bytes"]
+            marker = json.load(f)
+            size = marker["bytes"]
     except (OSError, ValueError, KeyError, TypeError):
         return False
-    return type(size) is int and 0 <= size < 1 << 64
+    if type(size) is not int or not 0 <= size < 1 << 64:
+        return False
+    parent = quarter.removesuffix("_quarter.jxlset") + ".jxlset"
+    try:
+        with open(os.path.join(parent, "index.json")) as f:
+            source = json.load(f)["source"]
+        return (marker.get("of"), size, marker.get("mtime_ns")) == (source["name"], source["bytes"], source.get("mtime_ns"))
+    except (OSError, ValueError, KeyError, TypeError):
+        return True
 
 
 def repair_sets():
@@ -652,12 +662,58 @@ def check_data():
     return subprocess.run([exe, "check-data", "--all", "--data", DATA]).returncode == 0
 
 
+def audit(todo):
+    """Read only. The manifest hashes the index of a set and the bytes of an unconverted download."""
+    records = {}
+    try:
+        with open(os.path.join(DATA, "MANIFEST.tsv")) as f:
+            for line in f:
+                fields = line.rstrip().split("\t")
+                if len(fields) >= 4:
+                    records[fields[1]] = fields[2:4]
+    except OSError as e:
+        print(e)
+        return 1
+    bad = unrecorded = 0
+    for _, rel in todo:
+        path = os.path.join(DATA, rel)
+        try:
+            if os.path.isfile(path):
+                size, digest = os.path.getsize(path), sha256(path)
+                if not size:
+                    raise ValueError("empty file")
+                if rel.endswith(".json"):
+                    with open(path) as f:
+                        json.load(f)
+            elif (stored := jxlset.whole(path)):
+                size, digest, _ = jxlset.manifest_fields(path)
+                original = stored[1].get("source", {})
+                if rel in records and str(original.get("bytes")) != records[rel][0]:
+                    raise ValueError("original size differs from manifest")
+                rel = os.path.relpath(jxlset.set_dir(path), DATA)
+            else:
+                raise ValueError("missing or incomplete")
+            if rel not in records:
+                print("%s: present, no historical digest for this representation" % rel)
+                unrecorded += 1
+                continue
+            if records[rel] != [str(size), digest]:
+                raise ValueError("size or SHA-256 differs from manifest")
+        except (ValueError, OSError) as e:
+            print("%s: %s" % (rel, e))
+            bad += 1
+    print("%d of %d downloads match the local manifest, %d without a historical digest, %d missing or damaged" %
+          (len(todo) - bad - unrecorded, len(todo), unrecorded, bad))
+    return int(bool(bad))
+
+
 def main():
     global DATA
     args = sys.argv[1:]
     if "-h" in args or "--help" in args:
         print(__doc__.strip())
         return 0
+    auditing = False
     conns, listing, words, converting = 12, False, [], True
     i = 0
     while i < len(args):
@@ -685,6 +741,9 @@ def main():
                 print("--conns needs a positive number", file=sys.stderr)
                 return 2
             i += 2
+        elif a == "--audit":
+            auditing = True
+            i += 1
         elif a == "--list":
             listing = True
             i += 1
@@ -704,6 +763,8 @@ def main():
         for _, rel in FILES + SMALL:
             print("  " + rel, file=sys.stderr)
         return 2
+    if auditing:
+        return audit(todo)
     if listing:
         print("data folder: " + DATA)
         for url, rel in todo:
@@ -742,6 +803,9 @@ def main():
             whole = True
             if not words and converting:
                 whole = repair_sets() is not False
+                exe = jxlset.marsrover()
+                if exe and jxlset.tools_available():
+                    whole = subprocess.run([exe, "prepare-overview", "--data", DATA]).returncode == 0 and whole
                 whole = make_body_maps() and whole
                 whole = fetch_places() is not False and whole
                 whole = check_data() is not False and whole

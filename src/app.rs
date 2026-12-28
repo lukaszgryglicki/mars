@@ -655,6 +655,10 @@ impl App {
         if self.game.as_ref().is_none_or(|g| g.sim.game_over().is_some()) {
             return Ok(());
         }
+        // The previous game may still be publishing its first slot.
+        if let Some(Err(e)) = self.finish_autosave() {
+            eprintln!("autosave failed: {}", e);
+        }
         let name = self.game_name.clone();
         self.save_now(save::auto_slot(&self.root, &name), &name)
     }
@@ -1779,6 +1783,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         use std::time::{Duration, Instant};
         if std::process::Command::new("curl").arg("--version").output().is_err() {
+            eprintln!("skipped: curl missing");
             return;
         }
         // the sky of the program asks a server that holds every answer back: nothing is ever written into the data

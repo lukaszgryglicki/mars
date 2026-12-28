@@ -854,16 +854,62 @@ fn fetch_kept(data: &Path, base: Option<&str>, tiles: &[(usize, u32, u64)], jobs
     (got.into_inner(), missing.into_inner(), failed.into_inner())
 }
 
+/// Include the finer orders visited during play and interrupted requests. Only use canonical survey paths.
+fn installed_sky(data: &Path) -> io::Result<Vec<(usize, u32, u64)>> {
+    let mut found = HashSet::new();
+    for (k, survey) in SURVEYS.iter().enumerate() {
+        for order in survey.first..=survey.last {
+            let root = data.join(HIPS_DIR).join(survey.key).join(format!("Norder{}", order));
+            if !root.try_exists()? {
+                continue;
+            }
+            for dir in fs::read_dir(root)? {
+                let dir = dir?;
+                if !dir.file_type()?.is_dir() || !dir.file_name().to_string_lossy().starts_with("Dir") {
+                    continue;
+                }
+                for file in fs::read_dir(dir.path())? {
+                    let file = file?;
+                    let name = file.file_name();
+                    let Some((id, suffix)) = name.to_str().and_then(|n| n.strip_prefix("Npix")).and_then(|n| n.split_once('.')) else { continue };
+                    let Ok(npix) = id.parse::<u64>() else { continue };
+                    if npix >= (12u64 << (2 * order)) || !(suffix == "jxl" || suffix.ends_with(".part")) {
+                        continue;
+                    }
+                    if file.path() == kept_path(data, k, order, npix).with_extension(suffix) {
+                        found.insert((k, order, npix));
+                    }
+                }
+            }
+        }
+    }
+    let mut tiles: Vec<_> = found.into_iter().collect();
+    tiles.sort_unstable();
+    Ok(tiles)
+}
+
+fn survey_ok(data: &Path, &(k, order, npix): &(usize, u32, u64)) -> bool {
+    let path = kept_path(data, k, order, npix);
+    if path.exists() {
+        decode_hips(&path, &SURVEYS[k]).is_ok()
+    } else {
+        path.with_extension("none").is_file()
+    }
+}
+
 /// `marsrover sky-fetch [--list] [--jobs N]`: downloads the coarse orders of the surveys of the infrared, ultraviolet,
 /// thermal and radio sky that the game keeps (`kept_tiles`), so that wide views in those bands never wait for them; the
 /// finer orders and the visible surveys come when a view needs them. Exit status 0 when every tile is here or known
 /// to be missing.
 pub fn command(args: &[String], data: &Path) -> i32 {
     let (mut list, mut jobs) = (false, 8usize);
+    let (mut verify, mut repair) = (false, false);
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--list" => list = true,
+            "--verify" => verify = true,
+            "--repair" => repair = true,
             "--jobs" => match args.get(i + 1).and_then(|v| v.parse::<usize>().ok()).filter(|&n| (1..=64).contains(&n)) {
                 Some(n) => {
                     jobs = n;
@@ -881,12 +927,42 @@ pub fn command(args: &[String], data: &Path) -> i32 {
         }
         i += 1;
     }
-    let tiles = kept_tiles();
+    let mut tiles = kept_tiles();
+    if verify || repair {
+        if jxl::find_tool("djxl").is_none() {
+            eprintln!("sky-fetch needs djxl to verify the surveys");
+            return 1;
+        }
+        let installed = match installed_sky(data) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("sky-fetch: cannot list the installed surveys: {}", e);
+                return 1;
+            }
+        };
+        tiles.extend(installed);
+        tiles.sort_unstable();
+        tiles.dedup();
+    }
     let here = |&(k, o, n): &(usize, u32, u64)| {
         let p = kept_path(data, k, o, n);
         p.exists() || p.with_extension("none").exists()
     };
-    let todo: Vec<(usize, u32, u64)> = tiles.iter().copied().filter(|t| !here(t)).collect();
+    let todo: Vec<_> = if verify || repair {
+        use rayon::prelude::*;
+        let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(jobs).build() else { return 1 };
+        let bad: Vec<_> = pool.install(|| tiles.par_iter().copied().filter(|t| !survey_ok(data, t)).collect());
+        for &(k, order, n) in &bad {
+            println!("missing or damaged: {}", kept_path(data, k, order, n).display());
+        }
+        println!("sky-fetch: checked {} survey locations, {} missing or damaged", tiles.len(), bad.len());
+        if !repair || list {
+            return i32::from(!bad.is_empty());
+        }
+        bad
+    } else {
+        tiles.iter().copied().filter(|t| !here(t)).collect()
+    };
     if list {
         for (k, s) in SURVEYS.iter().enumerate() {
             let all: Vec<&(usize, u32, u64)> = tiles.iter().filter(|t| t.0 == k).collect();
@@ -913,7 +989,7 @@ pub fn command(args: &[String], data: &Path) -> i32 {
         failed = fetch_kept(data, None, &again, jobs, &say).2;
     }
     println!("sky-fetch: {} tiles downloaded, {} the surveys do not have, {} failed", got, missing, failed);
-    i32::from(failed > 0)
+    i32::from(failed > 0 || (repair && todo.iter().any(|t| !survey_ok(data, t))))
 }
 
 /// The path of a tile below the folder of its survey (`<key>/Norder<k>/Dir<d>/Npix<n>.<ext>`), as on the server.

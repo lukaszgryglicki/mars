@@ -272,8 +272,30 @@ class FineCopies(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     bad()
 
-    def test_the_earth_has_its_copies_at_the_full_size_of_the_blue_marble_and_no_other_body_needs_one(self):
-        self.assertEqual(sorted(make_bodies.NATIVE), ["earth"])
+    def test_native_radar_colour_and_heights_retain_individual_source_pixels(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = make_bodies.Writer(d)
+            native = make_bodies.NativeWriter(w)
+            w.reflectance("titan", "radar", np.array([[0.01, 0.9]], np.float32), "radar", True)
+            w.reflectance("pluto", "vis", np.array([[[0.01]*3, [0.9]*3]], np.float32), "vis", True)
+            w.relief("pluto", np.array([[-10, 10]]), "heights")
+            a = np.tile([60, 200, 200, 60, 200, 60], (257, 1)).astype(np.uint8)[..., None]
+            for body, band in [("titan", "radar"), ("pluto", "vis")]:
+                make_bodies.native_copy(native, body, band, a, None, signed=False)
+                copy = self.read(d, w.meta[body][band]["native"])
+                self.assertEqual(copy.shape[:2], a.shape[:2])
+                pattern = np.roll(a, -3, axis=1) > 128
+                expected = np.broadcast_to(pattern, copy.shape) if band == "vis" else pattern[..., 0]
+                np.testing.assert_array_equal(copy > 128, expected)
+            h = np.where(a > 128, 19, -14)
+            make_bodies.native_copy(native, "pluto", "elev", h, None)
+            height = self.read(d, w.meta["pluto"]["elev"]["native"])
+            e = w.meta["pluto"]["elev"]
+            self.assertEqual((e["native_min"], e["native_max"]), (-14, 19))
+            np.testing.assert_allclose(height.astype(float) * 33 / 65535 - 14, h[..., 0], atol=0.001)
+
+    def test_the_earth_has_its_copies_at_the_full_size_of_the_blue_marble_and_other_native_sources_are_registered(self):
+        self.assertEqual(set(make_bodies.NATIVE), {n for n, tiers in make_bodies.OUTPUTS.items() if tiers["native"]})
         made = []
         old = make_bodies.make_earth
         make_bodies.make_earth = lambda D, w, **kw: made.append(kw)
@@ -418,6 +440,26 @@ class Repair(unittest.TestCase):
     def meta(self):
         with open(os.path.join(self.out, "bodies.json")) as f:
             return json.load(f)
+
+    def test_repair_tracks_inputs_and_requires_every_tier_even_when_the_file_remains(self):
+        make_bodies.NATIVE = {"rock": make_rock_native}
+        self.addCleanup(make_bodies.OUTPUTS.pop, "rock")
+        make_bodies.OUTPUTS["rock"] = {"file": ["vis", "nir"], "fine": ["vis"], "native": ["vis"]}
+        self.run_main()
+        for tier in ["fine", "native"]:
+            meta = self.meta()
+            del meta["bodies"]["rock"]["vis"][tier]
+            with open(os.path.join(self.out, "bodies.json"), "w") as f:
+                json.dump(meta, f)
+            self.assertEqual(self.run_main("--repair"), ["make_rock"])
+        folder = os.path.join(self.dir.name, "bodies", "rock")
+        os.makedirs(folder)
+        for data in [b"new", b"changed"]:
+            with open(os.path.join(folder, "dem.png"), "wb") as f:
+                f.write(data)
+            self.assertEqual(make_bodies.stale(self.out), ["rock"])
+            self.assertEqual(self.run_main("--repair"), ["make_rock"])
+            self.assertEqual(self.run_main("--repair"), [])
 
     def test_a_body_that_fails_leaves_the_bodies_before_it_and_the_repair_makes_only_the_rest(self):
         open(os.path.join(self.dir.name, "no-ice"), "w").close()

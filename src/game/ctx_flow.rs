@@ -1670,6 +1670,7 @@ fn a_quit_while_a_tile_of_the_imagery_and_a_tile_of_the_sky_are_on_their_way_fin
     use crate::app::{interrupted_tiles, App, Quitting};
     use crate::ui::{Act, Ev, Key, Mods};
     if std::process::Command::new("curl").arg("--version").output().is_err() {
+        eprintln!("skipped: curl missing");
         return;
     }
     let stars = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data").join(crate::stars::STARS_FILE);
@@ -1920,6 +1921,13 @@ fn a_rover_view_asks_for_the_tiles_its_pixels_need_however_far_they_are_and_for_
     look(&mut g, -25.0, 70_000.0, 1024);
     assert!(g.prefetch.contains_key(&north), "{:?}", g.prefetch.keys().collect::<Vec<_>>());
     assert_eq!(g.view_tiles, vec![east, north], "the game takes them in when they are here");
+    g.prefetch.clear();
+    g.view_tiles.clear();
+    look(&mut g, 90.0, f32::INFINITY, 160);
+    let image = g.picture.as_mut().unwrap();
+    image.depth[image.w + 1] = 18_000.0;
+    g.want_view_imagery();
+    assert_eq!(g.view_tiles, vec![east], "one fine pixel at the corner sees the tile");
 }
 
 #[test]
@@ -1944,7 +1952,8 @@ fn a_rover_that_zooms_onto_a_mountain_45_km_away_downloads_its_5_m_imagery_and_i
     let h_m = g.terrain.height(tx, ty) as f64;
     g.aim_at(g.target_dir(Target::Ground { lon: tlon, lat: tlat, h_m }).unwrap().0);
     g.cam.fov = CameraView::FOV_MIN;
-    let prefs = Prefs { quality: 1, radio: 0.0, ..Prefs::default() };
+    g.cam.two_exposures = true;
+    let prefs = Prefs { quality: 1, radio: 0.0, params_edit: true, no_atmosphere: true, ..Prefs::default() };
     assert!(g.render_camera(&prefs));
     let Ok(Target::Ground { lon: hlon, lat: hlat, .. }) = g.under_cross() else { panic!("the cross is on the ground") };
     assert_eq!(TileId::containing(hlon, hlat), Some(wanted), "the mountain is in view, not behind a ridge");
@@ -1985,6 +1994,92 @@ fn a_rover_that_zooms_onto_a_mountain_45_km_away_downloads_its_5_m_imagery_and_i
     // and a game saved now and loaded has it too
     let again = saved_and_loaded(&fx, &g, 3);
     assert!(again.terrain.gen.tiles.contains(wanted));
+}
+
+/// The programme of the auto camera asks ahead for the 5 m imagery of the places it is going to show, a few tiles at a
+/// time; a place whose tile is on its way waits while other things are shown, and has its turn - down to the 5 m imagery -
+/// when the tile has come. Offline nothing waits and no look goes closer than the global maps give.
+#[test]
+fn the_auto_camera_asks_ahead_for_a_few_tiles_of_the_places_it_is_going_to_show_and_a_place_waits_for_its_own() {
+    use super::programme::{Anchor, AHEAD_TILES};
+    let Some(fx) = Fx::at("flow_auto_ahead", LON, -6.0) else { return };
+    fx.have(A, &checker(70, 190, 3));
+    let mut g = fx.game(LON, -6.0, 0.0);
+    // the picture at the 800 pixels of the screen: a pixel of it is a pixel of the 5 m imagery at the finest of a place
+    let prefs = Prefs { quality: 4, ..Prefs::default() };
+    g.look_through(Node::Mpo);
+    assert!(g.render_camera(&prefs));
+    g.settle_programme();
+    // the places of the New game list under the high orbiter, each with its tile
+    let places = |g: &Game| -> Vec<(Interest, TileId)> {
+        let (sur, anchors) = g.orbit_show().expect("the orbiter has drawn its picture");
+        let named = |i: &Interest| crate::setup::PRESETS.iter().any(|p| p.name == i.name);
+        sur.interests.into_iter().zip(anchors).filter(|(i, _)| named(i)).filter_map(|(i, at)| match at {
+            Anchor::Ground { lon, lat, .. } => TileId::containing(lon, lat).map(|t| (i, t)),
+            _ => None,
+        }).collect()
+    };
+    let mut tiles: Vec<TileId> = places(&g).iter().map(|p| p.1).filter(|t| *t != A).collect();
+    tiles.sort();
+    tiles.dedup();
+    assert!(tiles.len() > AHEAD_TILES, "MPO sees only {} places with a tile of their own", tiles.len());
+    // offline: no place waits, and none is gone closer to than the global maps give
+    fx.ctx().set_offline(true);
+    assert!(places(&g).iter().filter(|p| p.1 != A).all(|(i, _)| i.deep == 0.0 && !i.coming), "{:?}", places(&g).first());
+    fx.ctx().set_offline(false);
+    let waiting = places(&g);
+    assert!(waiting.iter().filter(|p| p.1 != A).all(|(i, _)| i.coming && i.deep > 0.0 && i.deep < i.fov), "{:?}", waiting.first());
+    // the server has every tile and lets none through for now
+    for t in &tiles {
+        let n = fx.serve(*t, &checker(60, 200, 4));
+        fx.server.set(*t, Mode::Gate { after: n / 2 });
+    }
+    let on_their_way = |fx: &Fx| tiles.iter().filter(|t| !fx.ctx().is_ready(**t) && fx.ctx().job(**t).is_some()).count();
+    assert_eq!(on_their_way(&fx), 0);
+    g.auto.set_on(true);
+    let mut looked: Vec<String> = Vec::new();
+    for k in 0..360 {
+        g.update(0.5);
+        if k % 6 == 0 {
+            assert!(g.render_camera(&prefs));
+        }
+        assert!(on_their_way(&fx) <= AHEAD_TILES && g.asked_ahead().len() <= AHEAD_TILES, "{} tiles are on their way", on_their_way(&fx));
+        if let Some(l) = g.auto.looking_at() {
+            assert!(!l.coming, "{} waits for its tile and is looked at while there is more to show", l.name);
+            if looked.last() != Some(&l.name) {
+                looked.push(l.name.clone());
+            }
+        }
+    }
+    eprintln!("MPO: {} tiles of places in view, {} asked for ahead; shown meanwhile: {:?}", tiles.len(), on_their_way(&fx), looked);
+    assert_eq!((on_their_way(&fx), g.asked_ahead().len()), (AHEAD_TILES, AHEAD_TILES), "a few tiles are asked for ahead, no more");
+    assert!(!looked.is_empty(), "other things are shown meanwhile");
+    assert!(g.downloads().iter().filter(|d| tiles.contains(&d.0)).count() == AHEAD_TILES, "the system page lists them: {:?}", g.downloads());
+    // one of them comes: a place of it has its turn before the others, down to the 5 m imagery, and the next tile is asked for
+    let first = g.asked_ahead()[0];
+    fx.server.open(first);
+    wait_for("the tile is made", 180, &|| fx.ctx().is_ready(first));
+    let of_first = |name: &str| waiting.iter().any(|p| p.1 == first && p.0.name == name);
+    let (mut finest, mut turns) = (f64::INFINITY, Vec::new());
+    let shown = play_until(&mut g, 0.5, 300, |g| {
+        let Some(l) = g.auto.looking_at().cloned() else { return false };
+        if turns.last() != Some(&l.name) {
+            turns.push(l.name.clone());
+        }
+        if of_first(&l.name) && g.auto.stage() == crate::autocam::Stage::Deep {
+            assert!(!l.coming && g.render_camera(&prefs));
+            if let Some((lon, lat, fp)) = g.orbit_aim() {
+                assert_eq!(TileId::containing(lon, lat), Some(first), "the look is at the place");
+                finest = finest.min(fp);
+            }
+        }
+        finest < 8.0
+    });
+    eprintln!("the tile {} came: looked at {:?}, down to pixels of {:.1} m", first.name(), turns, finest);
+    assert!(shown, "the place of the tile that came was not looked at down to its 5 m imagery: {:?}", turns);
+    let k = turns.iter().position(|n| of_first(n)).unwrap();
+    assert!(k <= 1, "it had its turn as soon as its tile was here: {:?}", turns);
+    assert!(on_their_way(&fx) <= AHEAD_TILES && g.asked_ahead().iter().all(|t| *t != first), "{:?}", g.asked_ahead());
 }
 
 #[test]
@@ -2028,4 +2123,66 @@ fn a_close_map_of_ground_in_another_tile_downloads_its_5_m_imagery_and_the_game_
     );
     assert!(g.view_tiles.is_empty());
     assert_eq!(fx.server.gets(wanted), 1);
+}
+
+#[test]
+fn save_and_quit_keeps_the_previous_games_pending_first_autosave() {
+    use crate::app::{App, Screen};
+    use crate::ui::{Ev, Key, Mods};
+    let Some(fx) = Fx::at("pending_autosave", 77.0, 0.0) else { return };
+    fx.ctx().set_offline(true);
+    let root = fx.dir.join("pending-autosaves");
+    let mut app = App::with_assets(fx.assets.clone(), root.clone());
+    let start = |a: &mut App, date: f64| {
+        a.open_new_game_screen();
+        let s = a.setup_form();
+        s.lon.set("77");
+        s.lat.set("0");
+        s.date.set(&crate::clock::format_utc(date));
+        s.level.set("0");
+        s.radio.set("0");
+        s.slope.set("45");
+        s.autosave.set("0");
+        a.start_new_game();
+        let at = Instant::now();
+        while a.screen == Screen::Loading {
+            assert!(at.elapsed() < Duration::from_secs(90));
+            a.update(0.0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(a.screen, Screen::Game, "{:?}", a.loading_error());
+    };
+    start(&mut app, fx.start);
+    let slot = crate::save::slot_dir(&root, crate::save::AUTO_FIRST);
+    std::fs::create_dir_all(&slot).unwrap();
+    let blocker = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(slot.join("save.lock"))
+        .unwrap();
+    blocker.lock().unwrap();
+    let first = app.game().unwrap().sim.earth_time();
+    app.set_autosave_minutes(10);
+    app.game_mut().unwrap().play_t = 601.0;
+    app.update(0.0);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(crate::save::list_slots(&root).is_empty(), "first autosave is held before publishing state.bin");
+    start(&mut app, fx.start + 60.0);
+    assert!(crate::save::list_slots(&root).is_empty(), "old save remains in flight while next game starts");
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(700));
+        blocker.unlock().unwrap();
+    });
+    app.show_pause_menu();
+    app.handle(Ev::Key(Key::Char('q'), Mods::NONE));
+    release.join().unwrap();
+    assert!(app.quit, "save and quit finished");
+    let listed = crate::save::list_slots(&root);
+    assert_eq!(listed.len(), 2);
+    assert_ne!(listed[0].game, listed[1].game);
+    for (i, time) in [first, app.game().unwrap().sim.earth_time()].into_iter().enumerate() {
+        assert_eq!(crate::save::load_slot(&root, crate::save::AUTO_FIRST + i as u32).unwrap().earth, time);
+    }
 }

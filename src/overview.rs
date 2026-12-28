@@ -25,7 +25,7 @@ const LAYERS: [&str; 4] = ["elevation", "colour", "infrared day", "infrared nigh
 pub struct Sources([Option<(u64, i64, u32)>; 4]);
 
 impl Sources {
-    const BYTES: usize = 4 * 21;
+    pub(crate) const BYTES: usize = 4 * 21;
 
     /// The rasters that `geo` has open, as they are on disk now.
     pub fn of(geo: &Geo) -> Sources {
@@ -38,11 +38,11 @@ impl Sources {
     }
 
     /// The layers whose raster is not the one `was` records (one that came, went or was replaced).
-    fn changed_from(&self, was: &Sources) -> Vec<&'static str> {
+    pub(crate) fn changed_from(&self, was: &Sources) -> Vec<&'static str> {
         (0..4).filter(|&k| self.0[k] != was.0[k]).map(|k| LAYERS[k]).collect()
     }
 
-    fn write(&self, out: &mut Vec<u8>) {
+    pub(crate) fn write(&self, out: &mut Vec<u8>) {
         for s in &self.0 {
             let (len, secs, nanos) = s.unwrap_or_default();
             out.push(s.is_some() as u8);
@@ -52,7 +52,7 @@ impl Sources {
         }
     }
 
-    fn read(b: &[u8]) -> Option<Sources> {
+    pub(crate) fn read(b: &[u8]) -> Option<Sources> {
         let mut s = [None; 4];
         for (k, c) in b.chunks_exact(21).take(4).enumerate() {
             s[k] = match c[0] {

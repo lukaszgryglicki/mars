@@ -66,7 +66,7 @@ impl Views {
         let pixels = (p.w, p.h);
         let inertial = Field { centre: sky.to_icrf.mulv(p.fwd), right: sky.to_icrf.mulv(p.right), width, pixels };
         let stars = self.sky.look(now, inertial, time);
-        let closest = sky.globes.iter().filter(|g| g.lit && g.in_picture(&p))
+        let closest = sky.globes.iter().filter(|g| g.in_picture(&p))
             .max_by(|a, b| a.dir.dot(p.fwd).total_cmp(&b.dir.dot(p.fwd)));
         let body = if let Some(g) = closest {
             let offset = V3::new(g.dir.dot(p.right), g.dir.dot(p.up), g.dir.dot(p.fwd));

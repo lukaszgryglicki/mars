@@ -1428,7 +1428,6 @@ struct Frame<'a> {
     sky_range: Option<(f32, f32)>,
     vis: &'a [Visible],
     beta: f64,
-    stars_on: bool,
     /// The detailed maps of the sky behind the stars in the band of the picture (`skymaps`), when it needs them.
     deep: Option<&'a crate::skymaps::View<'a>>,
     /// The elevations that the colours of the 3D elevation view are spread over.
@@ -1684,14 +1683,6 @@ impl Frame<'_> {
     fn sky_pixel(&self, dir: V3, idx: usize) -> Rgb {
         let sky = self.scene.sky;
         let mut l = self.sky_atm(dir);
-        if self.stars_on && dir.z > -0.1 {
-            if let Some(mw) = self.scene.milky {
-                let m = sky.milky_way_in(mw, self.deep, dir);
-                for c in 0..3 {
-                    l[c] += m[c];
-                }
-            }
-        }
         let b = self.bodies[idx];
         for c in 0..3 {
             l[c] += b[c];
@@ -2133,12 +2124,12 @@ pub(crate) fn render_live(scene: &Scene, cam: &Camera, set: &Settings, detail: c
     let ground_k = if set.two_exposures && set.mode.is_light() { ground_gain / set.gain.max(1e-30) } else { 1.0 };
 
     // stars, planets, moons and the Sun
-    let mut bodies = vec![[0.0f32; 3]; if sky_seen && set.mode.is_light() { w * h } else { 0 }];
+    let mut stars = vec![[0.0f32; 3]; if sky_seen && set.mode.is_light() { w * h } else { 0 }];
     // (a sky without air is as dark as the night: `SkyModel::without_air`)
     let night = sky.sun_el < (-3.0f32).to_radians() || sky.clear;
     if sky_seen && set.mode.is_light() {
         let cap = if set.mode == CamMode::LowLight { 9.0 } else { 7.8 };
-        sky.draw_bodies_with(&mut bodies, &proj, if night || sky.lux_total < 400.0 { scene.stars } else { None }, set.gain, cap, &resolved);
+        sky.draw_sources(&mut stars, &proj, if night || sky.lux_total < 400.0 { scene.stars } else { None }, set.gain, cap, &resolved);
     }
     // the multispectrum picture is three pictures of one scene in one: the near infrared is its red, the visible light its
     // green and the ultraviolet its blue
@@ -2150,13 +2141,20 @@ pub(crate) fn render_live(scene: &Scene, cam: &Camera, set: &Settings, detail: c
     let sky_bands: Vec<crate::skymaps::SkyBand> = sets.iter().filter(|s| (night && scene.stars.is_some() && s.mode.is_light()) || s.mode == CamMode::Radar || (sky.clear && thermal)).filter_map(|s| crate::skymaps::band_of_mode(s.mode)).collect();
     let bands = if sky_seen { &sky_bands[..] } else { &[] };
     let views = sky.sky_views_where(scene.milky, scene.stars, &proj, bands, &pass.sky_grid, |x, y| g[y * w + x].cover < 0.995);
+    let view_of = |mode| crate::skymaps::band_of_mode(mode).and_then(|b| views.iter().find(|(v, _)| *v == b)).map(|(_, v)| v);
     // the discs, painted in the maps of each band that the picture is made in
-    let mut by_band: Vec<(Band, Vec<Rgb>)> = Vec::new();
-    if let (Some(l), true) = (lib, set.mode.is_light() && !resolved.is_empty()) {
-        for band in if set.mode == CamMode::Multispectrum { vec![Band::Nir, Band::Vis, Band::Uv] } else { vec![band_of(set.mode)] } {
-            let mut buf = bodies.clone();
-            sky.paint_globes(&mut buf, &proj, &resolved, l, band);
-            by_band.push((band, buf));
+    let mut by_band = vec![stars; sets.len()];
+    if sky_seen && set.mode.is_light() {
+        for (s, buf) in sets.iter().zip(&mut by_band) {
+            if let Some(mw) = scene.milky.filter(|_| night && scene.stars.is_some()) {
+                sky.add_survey(buf, mw, view_of(s.mode), |k| {
+                    (g[k].cover < 0.995).then(|| march.rays.dir(&proj, k % w, k / w)).filter(|d| d.z > -0.1)
+                });
+            }
+            sky.draw_discs(buf, &proj, &resolved);
+            if let Some(l) = lib {
+                sky.paint_globes(buf, &proj, &resolved, l, band_of(s.mode));
+            }
         }
     }
     // and for the thermal camera: temperatures, shown over the range of the body that it is pointed at
@@ -2203,19 +2201,19 @@ pub(crate) fn render_live(scene: &Scene, cam: &Camera, set: &Settings, detail: c
 
     let frames: Vec<Frame> = sets
         .iter()
-        .map(|s| Frame {
+        .zip(&by_band)
+        .map(|(s, bodies)| Frame {
             scene,
             cam,
             set: s,
-            bodies: by_band.iter().find(|(b, _)| *b == band_of(s.mode)).map_or(&bodies[..], |(_, v)| &v[..]),
+            bodies,
             tbodies: &tbodies,
             abodies: &abodies,
             t_range,
             sky_range,
             vis: &vis,
             beta: if sky.clear { 0.0 } else { haze_beta(scene.env, s.mode) },
-            stars_on: night && scene.stars.is_some() && s.mode.is_light(),
-            deep: crate::skymaps::band_of_mode(s.mode).and_then(|b| views.iter().find(|(v, _)| *v == b)).map(|(_, v)| v),
+            deep: view_of(s.mode),
             elev,
             ground_k,
         })
@@ -2355,15 +2353,7 @@ pub fn draw_crafts(rgb: &mut [u8], depth: &[f32], proj: &Projector, crafts: &[Cr
     for c in crafts {
         let u = c.dir.unit();
         let rho = c.angular_radius();
-        if outside_view(proj, u, rho.sin()) {
-            continue;
-        }
-        let Some((x0, x1, y0, y1)) = cone_box(proj, u, rho.sin()) else { continue };
-        let (i0, i1) = ((x0 - 2.0).floor().max(0.0) as usize, ((x1 + 2.0).ceil().max(0.0) as usize).min(w));
-        let (j0, j1) = ((y0 - 2.0).floor().max(0.0) as usize, ((y1 + 2.0).ceil().max(0.0) as usize).min(h));
-        if i0 >= i1 || j0 >= j1 {
-            continue;
-        }
+        let Some((i0, i1, j0, j1)) = disc_box(proj, u, rho.sin()) else { continue };
         let range_m = c.range_km * 1000.0;
         // how far the ray `d` meets the sphere (m), None when it misses it
         let meets = |d: V3| {
@@ -2427,6 +2417,16 @@ pub fn draw_crafts(rgb: &mut [u8], depth: &[f32], proj: &Projector, crafts: &[Cr
 /// cone, the cone of the corner angle of the picture, so that it cannot show in it.
 fn outside_view(proj: &Projector, u: V3, sin_a: f64) -> bool {
     u.dot(proj.fwd).clamp(-1.0, 1.0).acos() > proj.corner_angle() + sin_a.min(1.0).asin() + 0.02
+}
+
+pub(crate) fn disc_box(proj: &Projector, dir: V3, sin_a: f64) -> Option<(usize, usize, usize, usize)> {
+    if outside_view(proj, dir, sin_a) {
+        return None;
+    }
+    let (x0, x1, y0, y1) = cone_box(proj, dir, sin_a)?;
+    let (i0, i1) = ((x0 - 2.0).floor().max(0.0) as usize, ((x1 + 2.0).ceil().max(0.0) as usize).min(proj.w));
+    let (j0, j1) = ((y0 - 2.0).floor().max(0.0) as usize, ((y1 + 2.0).ceil().max(0.0) as usize).min(proj.h));
+    (i0 < i1 && j0 < j1).then_some((i0, i1, j0, j1))
 }
 
 /// The pixel box in which the bounding sphere of an object (radius `r`, its centre at the distance `dist` in the direction
@@ -2965,6 +2965,41 @@ pub(crate) mod tests {
 
     fn mean_level(img: &Image) -> f64 {
         img.rgb.iter().map(|&v| v as f64).sum::<f64>() / img.rgb.len() as f64
+    }
+
+    #[test]
+    fn a_small_sun_is_painted_to_the_edge_of_a_wide_picture() {
+        let mut world = Lookout::new(|_, _| 0.0);
+        world.sky = world.sky.without_air();
+        world.sky.globes.retain(|g| g.body == crate::bodies::Body::Sun);
+        let lib = uniform_sun();
+        let set = Settings { w: 2048, h: 1075, mode: CamMode::Visible, gain: 1.0, frame: 1, speckle: 0.0, max_range: 80_000.0, two_exposures: false };
+        for (fov, off) in [(110.0, 0.0), (110.0, 53.0), (120.0, 58.0), (180.0, 88.0), (110.0, 55.125)] {
+            let cam = Camera { x: 0.0, y: 0.0, z: 2.0, yaw: 0.0, pitch: 30.0 * DEG, fov: fov * DEG };
+            let p = Projector::new(cam.yaw, cam.pitch, cam.fov, set.w, set.h);
+            let d = p.fwd * (off * DEG).cos() + p.right * (off * DEG).sin();
+            let sun = &mut world.sky.globes[0];
+            sun.dir = d;
+            sun.pole = p.up;
+            sun.dist_km = 227_388_000.0;
+            let radius = sun.angular_radius();
+            assert!(sun.in_picture(&p), "FOV {fov} offset {off}");
+            world.sky.sun = d;
+            world.sky.sun_radius = radius as f32;
+            let scene = Scene { terrain: &world.terrain, sky: &world.sky, stars: None, milky: None, objects: &[], env: &world.env, thermal: &world.thermal, cloud_shift: (0.0, 0.0), crafts: vec![], bodies: Some(&lib) };
+            let img = render(&scene, &cam, &set);
+            let (cx, cy) = p.project(d).unwrap();
+            let mut inside = 0;
+            for j in cy as usize - 16..cy as usize + 16 {
+                for i in cx as usize - 16..(cx as usize + 16).min(set.w) {
+                    if p.dir(i as f64 + 0.5, j as f64 + 0.5).dot(d) > (0.85 * radius).cos() {
+                        assert!(img.rgb[3 * (j * set.w + i)] > 20, "FOV {fov} offset {off} at ({i}, {j})");
+                        inside += 1;
+                    }
+                }
+            }
+            assert!(inside > 0);
+        }
     }
 
     #[test]

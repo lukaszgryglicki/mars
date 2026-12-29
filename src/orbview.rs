@@ -1255,21 +1255,27 @@ fn render_bands<const N: usize>(scene: &OrbitScene, cam: &OrbitCam, set: &Settin
     // what the planet's light is multiplied by to be shown at the exposure of the sky (1 with one exposure)
     let planet_k = ground_gain / gain;
 
+    // the sky behind the stars in the most detailed maps of the bands of the picture that its pixels need
+    // (in space the thermal camera sees the warm dust of the Milky Way and the radar hears the radio sky)
+    let sky_bands: Vec<crate::skymaps::SkyBand> = modes.iter().filter(|m| m.is_light() || matches!(m, CamMode::Thermal | CamMode::ThermalTriple | CamMode::Radar)).filter_map(|&m| crate::skymaps::band_of_mode(m)).collect();
+    let bands = if all_ground { &[][..] } else { &sky_bands };
+    let views = sky.sky_views_where(scene.milky, scene.stars, &proj, bands, &crate::sky::SkyGrid::default(), |i, j| !main[j * w + i].ground);
+    let view_of = |m: CamMode| crate::skymaps::band_of_mode(m).and_then(|b| views.iter().find(|(v, _)| *v == b)).map(|(_, v)| v);
+
     // stars, planets, moons and the Sun, and the discs in the maps of each band
-    let mut bodies = Vec::new();
-    let mut by_band: Vec<(crate::bodies::Band, Vec<Rgb>)> = Vec::new();
+    let mut by_band = Vec::new();
     if light && !all_ground {
-        bodies.resize(w * h, [0.0f32; 3]);
+        let mut stars = vec![[0.0f32; 3]; w * h];
         let cap = if set.mode == CamMode::LowLight { 9.0 } else { 7.8 };
-        sky.draw_bodies_with(&mut bodies, &proj, scene.stars, gain, cap, &resolved);
-        if let (Some(l), false) = (lib, resolved.is_empty()) {
-            for &m in &modes {
-                let band = band_of(m);
-                if by_band.iter().all(|(b, _)| *b != band) {
-                    let mut buf = bodies.clone();
-                    sky.paint_globes(&mut buf, &proj, &resolved, l, band);
-                    by_band.push((band, buf));
-                }
+        sky.draw_sources(&mut stars, &proj, scene.stars, gain, cap, &resolved);
+        by_band = vec![stars; N];
+        for (&m, buf) in modes.iter().zip(&mut by_band) {
+            if let Some(mw) = scene.milky {
+                sky.add_survey(buf, mw, view_of(m), |k| (!main[k].ground).then(|| rays.dir(&proj, k % w, k / w)));
+            }
+            sky.draw_discs(buf, &proj, &resolved);
+            if let Some(l) = lib {
+                sky.paint_globes(buf, &proj, &resolved, l, band_of(m));
             }
         }
     }
@@ -1287,12 +1293,6 @@ fn render_bands<const N: usize>(scene: &OrbitScene, cam: &OrbitCam, set: &Settin
         }
     }
     let active_body = |k: usize| abodies.get(k).copied().filter(|b| b[0].is_finite());
-    // the sky behind the stars in the most detailed maps of the bands of the picture that its pixels need
-    // (in space the thermal camera sees the warm dust of the Milky Way and the radar hears the radio sky)
-    let sky_bands: Vec<crate::skymaps::SkyBand> = modes.iter().filter(|m| m.is_light() || matches!(m, CamMode::Thermal | CamMode::ThermalTriple | CamMode::Radar)).filter_map(|&m| crate::skymaps::band_of_mode(m)).collect();
-    let bands = if all_ground { &[][..] } else { &sky_bands };
-    let views = sky.sky_views_where(scene.milky, scene.stars, &proj, bands, &crate::sky::SkyGrid::default(), |i, j| !main[j * w + i].ground);
-    let view_of = |m: CamMode| crate::skymaps::band_of_mode(m).and_then(|b| views.iter().find(|(v, _)| *v == b)).map(|(_, v)| v);
 
     // the ranges that the false-colour displays are spread over: those of the ground in the picture
     let ground_vals = |f: &dyn Fn(&Px<N>) -> f32| -> Vec<f32> { main.iter().filter(|p| p.ground).map(f).collect() };
@@ -1342,10 +1342,9 @@ fn render_bands<const N: usize>(scene: &OrbitScene, cam: &OrbitCam, set: &Settin
     };
     let sky_kelvin = |t: f32| if set.two_exposures { t_range.0 + (t - sky_range.0) / (sky_range.1 - sky_range.0) * (t_range.1 - t_range.0) } else { t };
 
-    let compose = |band: usize, k: usize, dir: Option<V3>| -> [f32; 3] {
+    let compose = |band: usize, k: usize| -> [f32; 3] {
         let p = &main[k];
         let (m, value, trans) = (modes[band], p.v[band], p.trans[band]);
-        let dl = || dir.unwrap_or_else(|| rays.dir(&proj, k % w, k / w));
         match m {
             CamMode::Thermal => {
                 if p.ground {
@@ -1379,7 +1378,7 @@ fn render_bands<const N: usize>(scene: &OrbitScene, cam: &OrbitCam, set: &Settin
                     value
                 } else {
                     // no echo from open space: the noise of the radio sky
-                    active_body(k).unwrap_or_else(|| [0.0, sky.radio_kelvin(view_of(CamMode::Radar), dl()).unwrap_or(0.0), -1.0])
+                    active_body(k).unwrap_or_else(|| [0.0, sky.radio_kelvin(view_of(CamMode::Radar), rays.dir(&proj, k % w, k / w)).unwrap_or(0.0), -1.0])
                 }
             }
             CamMode::Lidar => {
@@ -1389,25 +1388,14 @@ fn render_bands<const N: usize>(scene: &OrbitScene, cam: &OrbitCam, set: &Settin
                     active_body(k).unwrap_or(value)
                 }
             }
-            _ if set.two_exposures => {
-                // the planet's light at its own exposure, what is beyond it at that of the sky
-                if p.ground {
-                    value.map(|v| v * planet_k)
-                } else {
-                    let buf = by_band.iter().find(|(b, _)| *b == band_of(m)).map_or(&bodies, |(_, v)| v);
-                    let b = buf[k];
-                    let mw = scene.milky.map_or([0.0; 3], |mw| sky.milky_way_in(mw, view_of(m), dl()));
-                    [0, 1, 2].map(|c| value[c] * planet_k + (b[c] + mw[c]) * trans)
-                }
-            }
             _ => {
+                // the planet's light at its own exposure, what is beyond it at that of the sky
+                let planet = if set.two_exposures { value.map(|v| v * planet_k) } else { value };
                 if p.ground {
-                    value
+                    planet
                 } else {
-                    let buf = by_band.iter().find(|(b, _)| *b == band_of(m)).map_or(&bodies, |(_, v)| v);
-                    let b = buf[k];
-                    let mw = scene.milky.map_or([0.0; 3], |mw| sky.milky_way_in(mw, view_of(m), dl()));
-                    [0, 1, 2].map(|c| value[c] + (b[c] + mw[c]) * trans)
+                    let b = by_band[band][k];
+                    [0, 1, 2].map(|c| planet[c] + b[c] * trans)
                 }
             }
         }
@@ -1424,12 +1412,11 @@ fn render_bands<const N: usize>(scene: &OrbitScene, cam: &OrbitCam, set: &Settin
             let n = hash2f(i as i64, j as i64, 0xD17) - 0.5;
             let c = match set.mode {
                 CamMode::Multispectrum => {
-                    let dir = (!main[k].ground && scene.milky.is_some()).then(|| rays.dir(&proj, i, j));
-                    let (r, v, b) = (compose(0, k, dir), compose(1, k, dir), compose(2, k, dir));
+                    let (r, v, b) = (compose(0, k), compose(1, k), compose(2, k));
                     tone.rgb([lum(r), lum(v), lum(b)], gain, n)
                 }
-                CamMode::Visible => tone.rgb(compose(0, k, None), gain, n),
-                m => finish(m, compose(0, k, None), gain, t_range, r_range, (set.frame, set.speckle), i, j).map(|c| (c * 255.0 + n + 0.5) as u8),
+                CamMode::Visible => tone.rgb(compose(0, k), gain, n),
+                m => finish(m, compose(0, k), gain, t_range, r_range, (set.frame, set.speckle), i, j).map(|c| (c * 255.0 + n + 0.5) as u8),
             };
             drow[i] = main[k].depth;
             row[i * 3..i * 3 + 3].copy_from_slice(&c);

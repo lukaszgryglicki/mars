@@ -363,6 +363,10 @@ fn a_moon_that_goes_dark_in_the_shadow_of_mars_is_followed_through_it_and_is_los
         };
         assert_eq!(name, "Phobos");
         if g.sky_bodies().iter().all(|b| b.name != "Phobos") {
+            if dark.is_none() {
+                assert!(g.render_camera(&prefs()));
+                assert_eq!(g.under_cross(), Ok(Target::Body("Phobos")));
+            }
             let t = g.sim.view_time();
             dark = Some(dark.map_or((t, t), |(from, _)| (from, t)));
             said |= g.toast_text().is_some_and(|t| t.contains("shadow of Mars"));
@@ -379,6 +383,39 @@ fn a_moon_that_goes_dark_in_the_shadow_of_mars_is_followed_through_it_and_is_los
     assert!(to - from > 2900.0, "the camera followed Phobos through {:.0} s of the dark: 52 minutes of the eclipse are above the horizon", to - from);
     assert!(said, "the eclipse is said");
     assert!(truth(&g, "Phobos").is_none() && g.toast_text().is_some_and(|t| t.contains("has set")), "it ended when Phobos set: {:?}", g.toast_text());
+}
+
+#[test]
+fn an_orbiter_follows_phobos_below_horizontal_until_mars_blocks_it() {
+    let utc = |min, sec| crate::clock::unix_from_ymdhms(2026, 11, 12, 21, min, sec);
+    let Some(mut g) = gale_game(utc(31, 30.0)) else { return };
+    g.look_through(Node::Mpo);
+    g.cam.fov = 0.1;
+    assert!(point_at(&mut g, "Phobos"));
+    let moon = Target::Body("Phobos");
+    let (d, dark) = g.target_dir(moon).unwrap();
+    assert!(d.z < 0.0 && !dark);
+    for _ in 0..22 {
+        g.update(1.0);
+    }
+    assert_eq!(g.tracking(), Some("Phobos"), "{:?}", g.toast_text());
+    let (d, dark) = g.target_dir(moon).unwrap();
+    assert!(d.z < 0.0 && dark);
+    g.cam.mode = CamMode::Radar;
+    g.cam.fov = CameraView::FOV_MIN;
+    assert!(g.render_camera(&prefs()));
+    g.stop_tracking();
+    g.update(1.0);
+    assert_eq!(g.lock_target(), Ok(moon));
+    assert_eq!(g.picture_target(), Some(d));
+    assert_eq!(g.tracking(), Some("Phobos"));
+    g.refresh_orbit(utc(52, 0.0), 0.0);
+    assert!(g.target_dir(moon).is_err());
+    assert_eq!(g.under_cross(), Ok(moon), "the last picture still shows Phobos");
+    g.look_through(Node::Lmo);
+    g.refresh_orbit(utc(52, 0.0), 0.0);
+    let (d, dark) = g.target_dir(moon).unwrap();
+    assert!(d.z < 0.0 && dark);
 }
 
 /// What a picture at the highest magnification shows of the body in its middle (a disc of `radius` pixels): the share of the

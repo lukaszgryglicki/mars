@@ -30,8 +30,12 @@ impl Frame {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Marks {
-    time: f64,
+pub(crate) struct Marks {
+    pub time: f64,
+    pub earth: f64,
+    pub no_air: bool,
+    pub fix: Option<crate::orbiter::Fix>,
+    pub weather: Option<(crate::env::SkyState, f32, crate::env::CloudKind)>,
     target: Option<(Target, V3)>,
 }
 
@@ -45,7 +49,6 @@ struct Ticket {
     vehicle: Node,
     generation: u64,
     epoch: u64,
-    no_air: bool,
     noise: f32,
     double: bool,
 }
@@ -221,8 +224,9 @@ impl Game {
         let (Some(shot), Some(img)) = (&self.sky_shot, &self.picture) else { return };
         let dir = match t {
             Target::Body(name) => shot.bodies.iter().find(|b| b.name == name).map(|b| b.dir).or_else(|| {
-                if self.on_orbiter() { return None; }
                 let model = self.camera.exposed_sky.as_ref()?;
+                if let Some(g) = shot.eye.dark_moons(model).find(|g| g.name == name) { return Some(g.dir); }
+                if self.on_orbiter() { return None; }
                 model.named_bodies(&self.assets.sky.as_ref()?.catalog).into_iter().find(|b| b.name == name).map(|b| b.dir)
             }),
             _ => Some(super::target::centre_ray(&shot.projector(img.w, img.h), img, self.camera.centre.depth).0),
@@ -232,6 +236,10 @@ impl Game {
 
     pub(crate) fn picture_time(&self) -> f64 {
         self.camera.marks.time
+    }
+
+    pub(crate) fn picture_marks(&self) -> Option<&Marks> {
+        self.picture.as_ref().map(|_| &self.camera.marks)
     }
 
     fn set_camera_width(&mut self, prefs: &Prefs) -> (usize, usize) {
@@ -255,7 +263,7 @@ impl Game {
         if let Some(ticket) = self.camera.worker.as_ref().and_then(|w| w.busy.as_ref()) {
             // A short drag can interrupt a still exposure without invalidating nearby tiles.
             let turn = !ticket.moving && target.is_none() && self.views.controls.seconds.is_finite();
-            if turn || ticket.target != target || ticket.size != size || ticket.double != self.cam.two_exposures || ticket.no_air != prefs.no_air() || ticket.noise != crate::radio::noise(prefs.radio) {
+            if turn || ticket.target != target || ticket.size != size || ticket.double != self.cam.two_exposures || ticket.marks.no_air != prefs.no_air() || ticket.noise != crate::radio::noise(prefs.radio) {
                 ticket.cancel.stop();
             }
         }
@@ -294,18 +302,22 @@ impl Game {
         let draw = if self.on_orbiter() { self.prepare_orbit(prefs, epoch, cancel.clone())? } else { self.prepare_rover(prefs, epoch, cancel.clone())? };
         let marks = Marks {
             time: self.view_time(),
+            earth: self.sim.earth_time(),
+            no_air: prefs.no_air(),
+            fix: self.orbiter_fix().copied(),
+            weather: self.reading().map(|r| (r.sky, r.env.tau, r.env.clouds.kind)),
             target: self.target.and_then(|t| self.target_dir(t).ok().map(|(d, _)| (t, d))),
         };
         let ticket = Ticket {
             marks, cancel, moving, target: self.camera_target(), size,
             started, vehicle: self.vehicle, epoch: self.camera.epoch, generation: self.camera.generation,
-            no_air: prefs.no_air(), noise: crate::radio::noise(prefs.radio), double: self.cam.two_exposures,
+            noise: crate::radio::noise(prefs.radio), double: self.cam.two_exposures,
         };
         Some((ticket, draw))
     }
 
     fn present(&mut self, prefs: &Prefs, ticket: Ticket, frame: Frame) -> bool {
-        if ticket.cancel.stopped() || ticket.target != self.camera_target() || ticket.generation != self.camera.generation || ticket.vehicle != self.vehicle || frame.image.mode != self.cam.mode || ticket.no_air != prefs.no_air()
+        if ticket.cancel.stopped() || ticket.target != self.camera_target() || ticket.generation != self.camera.generation || ticket.vehicle != self.vehicle || frame.image.mode != self.cam.mode || ticket.marks.no_air != prefs.no_air()
             || ticket.double != self.cam.two_exposures || ticket.noise != crate::radio::noise(prefs.radio)
             || (frame.image.w, frame.image.h) != self.resolution(prefs) {
             self.dirty = true;
@@ -471,6 +483,74 @@ impl Game {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn a_pending_exposure_keeps_the_previous_pictures_labels_until_it_is_presented() {
+        use crate::pages::{camera, camera_key, utc, Draw, CONTENT_Y};
+        use crate::ui::{Key, Mods, Ui};
+        use crate::units::fmt_duration;
+        let Some(mut g) = super::super::tests::gale_game(crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0)) else { return };
+        let mut prefs = Prefs { quality: 1, radio: 0.0, params_edit: true, ..Default::default() };
+        let labels = |g: &mut Game, prefs: &Prefs| {
+            let mut c = Canvas::new(800, 600);
+            c.marks = Some(Vec::new());
+            camera(&mut Draw { c: &mut c, ui: &mut Ui::default(), prefs, frame: 1, t: 0.0 }, g);
+            let marks = c.marks.unwrap();
+            let tape: Vec<_> = marks.iter().filter(|m| m.r[1] < CONTENT_Y + 18 && m.text.is_some()).cloned().collect();
+            let text: Vec<_> = marks.into_iter().filter_map(|m| m.text).collect();
+            (tape, text)
+        };
+        g.interactive_camera();
+        for node in [Node::Rover, Node::Lmo, Node::Mpo] {
+            g.look_through(node);
+            prefs.no_atmosphere = false;
+            (g.cam.az, g.cam.el, g.cam.fov, g.cam.mode) = (0.0, 40.0, 20.0, CamMode::Visible);
+            assert!(g.render_camera(&prefs));
+            let time = g.picture_time();
+            let rgb = g.picture.as_ref().unwrap().rgb.clone();
+            g.paused = true;
+            let (tape, before) = labels(&mut g, &prefs);
+            g.paused = false;
+            if node == Node::Rover {
+                let age = before.iter().find(|t| t.starts_with("LIVE - SHOWS")).unwrap();
+                g.update(0.1);
+                g.paused = true;
+                let (_, tick) = labels(&mut g, &prefs);
+                assert!(tick.contains(age), "the age flickered after a single simulation tick");
+                g.paused = false;
+            }
+            for key in ['4', 'b', '+'] {
+                camera_key(&mut g, Key::Char(key), Mods::NONE);
+            }
+            prefs.no_atmosphere = true;
+            g.update(3.0);
+            let (ticket, draw) = g.prepare(&prefs).unwrap();
+            let new_time = ticket.marks.time;
+            g.camera.worker.as_mut().unwrap().busy = Some(ticket);
+            let (pending, texts) = labels(&mut g, &prefs);
+            assert!(g.picture.as_ref().unwrap().rgb == rgb);
+            assert!(texts.contains(&format!("VISIBLE  {}", utc(time))), "{node:?} {texts:?}");
+            assert_eq!(pending, tape);
+            let age = fmt_duration(g.sim.earth_time() - time);
+            assert!(texts.iter().any(|t| t.contains(&format!("SHOWS {age} AGO")) || t.contains(&format!("LAST FRAME {age} OLD"))));
+            let az = format!("AZ {:05.1}", g.cam.az);
+            assert_ne!(g.cam.az, 0.0);
+            assert!(texts.iter().any(|s| s.starts_with(&az) && s.contains(&prefs.units.fov(g.cam.fov))), "{node:?} {texts:?}");
+            assert!(!texts.iter().any(|s| s.starts_with("NO ATMOSPHERE")));
+            for s in before.iter().filter(|s| s.starts_with("BELOW ") || s.contains(" KM/S  TRACK ")) {
+                assert!(texts.contains(s), "{node:?} {s}");
+            }
+            let ticket = g.camera.worker.as_mut().unwrap().busy.take().unwrap();
+            assert!(g.present(&prefs, ticket, draw().unwrap()));
+            g.paused = true;
+            let (new_tape, after) = labels(&mut g, &prefs);
+            assert!(after.contains(&format!("THERMAL IR  {}", utc(new_time))));
+            assert!(after.iter().any(|s| s.starts_with("NO ATMOSPHERE")));
+            assert_ne!(new_tape, tape);
+            assert!(g.picture.as_ref().unwrap().rgb != rgb);
+            g.paused = false;
+        }
+    }
 
     #[test]
     fn one_exposure_at_a_time_keeps_the_game_running_and_late_frames_cannot_replace_the_new_mode() {

@@ -51,6 +51,19 @@ pub enum Eye {
     Orbit { pos: V3, enu: Enu },
 }
 
+impl Eye {
+    pub(super) fn dark_moons(self, sky: &SkyModel) -> impl Iterator<Item = &crate::globe::Globe> {
+        use crate::bodies::Body;
+        sky.globes.iter().filter(move |g| !g.lit && matches!(g.body, Body::Phobos | Body::Deimos) && match self {
+            Eye::Rover { .. } => g.dir.z > 0.0,
+            Eye::Orbit { pos, enu: e } => {
+                let d = g.dir;
+                !hidden_from(pos, (e.e * d.x + e.n * d.y + e.u * d.z).unit(), g.dist_km)
+            }
+        })
+    }
+}
+
 impl SkyShot {
     pub(crate) fn projector(&self, w: usize, h: usize) -> Projector {
         Projector::new(self.az * DEG, self.el * DEG, self.fov * DEG, w, h).rolled(self.roll * DEG)
@@ -198,6 +211,10 @@ impl Game {
             .filter(|_| !orbit && !ground)
             .map(|(m, sky)| m.named_bodies(&sky.catalog))
             .unwrap_or_default();
+        let dark = model.into_iter().flat_map(|m| shot.eye.dark_moons(m))
+            .filter(|g| g.dist_km * 1000.0 < depth)
+            .map(|g| (angle(dir, g.dir) - g.angular_radius(), g.name))
+            .filter(|&(edge, _)| edge <= 0.0);
         let body = shot.bodies.iter().chain(&stars)
             .filter_map(|b| {
                 let off = angle(dir, b.dir.unit());
@@ -211,6 +228,7 @@ impl Game {
                 let seen = if ground { orbit && off <= r && dist_m.is_some_and(in_front) } else { off <= r + pick };
                 seen.then_some((off - r, b.name))
             })
+            .chain(dark)
             .min_by(|a, b| a.0.total_cmp(&b.0));
         if let Some((_, name)) = body {
             return Ok(Target::Body(name));

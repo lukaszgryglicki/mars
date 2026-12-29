@@ -2469,6 +2469,51 @@ fn a_close_map_of_ground_in_another_tile_downloads_its_5_m_imagery_and_the_game_
     assert_eq!(fx.server.gets(wanted), 1);
 }
 
+fn lock_first_autosave(root: &std::path::Path) -> std::fs::File {
+    let slot = crate::save::slot_dir(root, crate::save::AUTO_FIRST);
+    std::fs::create_dir_all(&slot).unwrap();
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(slot.join("save.lock")).unwrap();
+    file.lock().unwrap();
+    file
+}
+
+#[test]
+fn save_and_quit_freezes_admission_before_waiting_for_the_slot() {
+    use crate::app::{App, Quitting};
+    use crate::ui::{Ev, Key, Mods};
+    let Some(fx) = Fx::at("quit_saving", 77.0, 0.0) else { return };
+    let ctx = fx.ctx();
+    ctx.set_offline(true);
+    let mut app = App::with_assets(fx.assets.clone(), fx.dir.join("saves"));
+    let spec = StartSpec { lon: 77.0, lat: 0.0, unix: fx.start, heading_deg: 0.0, max_slope_deg: 45.0, mast_m: 0.0 };
+    app.install_game(session::load_blocking(fx.assets.clone(), Request::New { spec, chaos: Chaos::deterministic() }).unwrap());
+    ctx.set_offline(false);
+    let a = half_sent(&fx, A);
+    fx.serve(B, &flat(181));
+    let b = ctx.ensure(B);
+    wait_for("second tile waiting", 30, &|| b.message().contains("waiting for another download"));
+    let lock = lock_first_autosave(&app.root);
+    app.show_pause_menu();
+    std::thread::scope(|s| {
+        let server = &fx.server;
+        s.spawn(move || {
+            wait_for("queue frozen while the slot is locked", 5, &|| ctx.transfers.frozen());
+            server.open(A);
+            wait_for("first transfer finished during save", 10, &|| a.is_finished() && ctx.transfers.current().is_none());
+            assert!(ctx.is_ready(A));
+            lock.unlock().unwrap();
+        });
+        app.handle(Ev::Key(Key::Char('q'), Mods::NONE));
+    });
+    assert_eq!(crate::save::list_slots(&app.root).len(), 1);
+    assert_eq!((app.quitting(), app.quit), (Some(Quitting::Ask), false));
+    assert_eq!(fx.server.gets(B), 0);
+    app.handle(Ev::Key(Key::Escape, Mods::NONE));
+    wait_for("Back unfreezes the queue", 30, &|| b.is_finished());
+    assert!(fx.ctx().is_ready(B));
+    assert_eq!(fx.server.gets(B), 1);
+}
+
 #[test]
 fn save_and_quit_keeps_the_previous_games_pending_first_autosave() {
     use crate::app::{App, Screen};
@@ -2499,16 +2544,7 @@ fn save_and_quit_keeps_the_previous_games_pending_first_autosave() {
     start(&mut app, fx.start);
     let spec = StartSpec { lon: 77.0, lat: 0.0, unix: fx.start + 60.0, heading_deg: 0.0, max_slope_deg: 45.0, mast_m: 0.0 };
     let second = session::load_blocking(fx.assets.clone(), Request::New { spec, chaos: Chaos::deterministic() }).unwrap();
-    let slot = crate::save::slot_dir(&root, crate::save::AUTO_FIRST);
-    std::fs::create_dir_all(&slot).unwrap();
-    let blocker = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(slot.join("save.lock"))
-        .unwrap();
-    blocker.lock().unwrap();
+    let blocker = lock_first_autosave(&root);
     let first = app.game().unwrap().sim.earth_time();
     app.set_autosave_minutes(10);
     app.game_mut().unwrap().play_t = 601.0;

@@ -609,6 +609,17 @@ impl SkyModel {
         if weight < 1.0 { mix3(coarse(), fine, weight) } else { fine }
     }
 
+    pub(crate) fn add_survey(&self, buf: &mut [Rgb], mw: &MilkyWay, view: Option<&crate::skymaps::View>, ray: impl Fn(usize) -> Option<V3> + Sync) {
+        use rayon::prelude::*;
+        buf.par_iter_mut().enumerate().for_each(|(i, pixel)| {
+            let Some(d) = ray(i) else { return };
+            let m = self.milky_way_in(mw, view, d);
+            for c in 0..3 {
+                pixel[c] += m[c];
+            }
+        });
+    }
+
     /// The brightness temperature (K) of the sky at 12 micrometres towards a local direction, from the WISE W3 maps of
     /// `view` (`skymaps`); None where they are not here.
     pub fn infrared_kelvin(&self, view: Option<&crate::skymaps::View>, d: V3) -> Option<f32> {
@@ -660,6 +671,11 @@ impl SkyModel {
     /// As `draw_bodies`, but the bodies in `resolved` (see `resolved`) are left out: they are painted as the discs they are
     /// by `paint_globes`.
     pub fn draw_bodies_with(&self, buf: &mut [Rgb], proj: &Projector, cat: Option<&StarCatalog>, gain: f32, mag_cap: f32, resolved: &[&Globe]) {
+        self.draw_sources(buf, proj, cat, gain, mag_cap, resolved);
+        self.draw_discs(buf, proj, resolved);
+    }
+
+    pub(crate) fn draw_sources(&self, buf: &mut [Rgb], proj: &Projector, cat: Option<&StarCatalog>, gain: f32, mag_cap: f32, resolved: &[&Globe]) {
         let lim = self.star_limit(gain, proj.f).min(mag_cap);
         if let Some(cat) = cat {
             // dust dims every star by at least 1.086 tau magnitudes (at the zenith)
@@ -688,6 +704,9 @@ impl SkyModel {
                 splat(buf, proj, x, y, LUX_MAG0 * 10f64.powf(-0.4 * p.mag as f64) * self.extinction(p.dir.z), p.rgb);
             }
         }
+    }
+
+    pub(crate) fn draw_discs(&self, buf: &mut [Rgb], proj: &Projector, resolved: &[&Globe]) {
         for dsc in self.discs.iter().filter(|d| !resolved.iter().any(|g| g.name == d.name)) {
             self.draw_disc(buf, proj, dsc);
         }
@@ -754,10 +773,10 @@ impl SkyModel {
     }
 
     /// The bodies that a picture shows as discs with a face: those with maps whose disc is at least `globe::MIN_PX` pixels in
-    /// radius (the others stay the points and plain discs of the model), lit, in the picture; the farthest first, so that a
+    /// radius (the others stay the points and plain discs of the model), in the picture, farthest first, so that a
     /// nearer one covers one behind it.
     pub fn resolved(&self, proj: &Projector, lib: &Library) -> Vec<&Globe> {
-        let mut v: Vec<&Globe> = self.globes.iter().filter(|g| g.lit && lib.has(g.body) && g.px_radius(proj) >= globe::MIN_PX && g.in_picture(proj)).collect();
+        let mut v: Vec<&Globe> = self.globes.iter().filter(|g| lib.has(g.body) && g.px_radius(proj) >= globe::MIN_PX && g.in_picture(proj)).collect();
         v.sort_by(|a, b| b.dist_km.total_cmp(&a.dist_km));
         v
     }
@@ -834,12 +853,9 @@ impl SkyModel {
 
     fn draw_disc(&self, buf: &mut [Rgb], proj: &Projector, dsc: &Disc) {
         let Some((cx, cy)) = proj.project(dsc.dir) else { return };
-        if !dsc.lit {
-            return;
-        }
         let r_px = dsc.radius * proj.f;
         let s = self.sun;
-        let l_full = dsc.albedo as f64 / PI * self.e_top as f64 * self.extinction(dsc.dir.z);
+        let l_full = if dsc.lit { dsc.albedo as f64 / PI * self.e_top as f64 * self.extinction(dsc.dir.z) } else { 0.0 };
         if r_px < 0.9 {
             // a speck: the flux of a Lambertian sphere at this phase
             let alpha = (-s.dot(dsc.dir)).clamp(-1.0, 1.0).acos();
@@ -848,8 +864,7 @@ impl SkyModel {
             splat(buf, proj, cx, cy, flux, tint(1.0, 0.95, 0.88));
             return;
         }
-        let ext = (r_px + 2.0).ceil() as i64;
-        for_square(proj, cx, cy, ext, |i, j| {
+        for_disc(proj, dsc.dir, dsc.radius, |i, j| {
             let p = proj.dir(i as f64 + 0.5, j as f64 + 0.5);
             let q = p - dsc.dir * p.dot(dsc.dir);
             let rho = q.norm() / dsc.radius;
@@ -882,8 +897,7 @@ impl SkyModel {
         }
         let omega = PI * (self.sun_radius as f64).powi(2);
         let l0 = self.e_dir_n as f64 / omega * 1.25;
-        let ext = (r_px + 2.0).ceil() as i64;
-        for_square(proj, cx, cy, ext, |i, j| {
+        for_disc(proj, self.sun, self.sun_radius as f64, |i, j| {
             let p = proj.dir(i as f64 + 0.5, j as f64 + 0.5);
             let th = p.dot(self.sun).clamp(-1.0, 1.0).acos();
             let rho = th / self.sun_radius as f64;
@@ -982,8 +996,17 @@ thread_local! {
 
 /// Calls `f` for the pixels of the picture that lie in the square of half-width `ext` around (cx, cy), row by row. Under a
 /// strong magnification the square of the Sun has millions of pixels more than the picture: the work never does.
-fn for_square(proj: &Projector, cx: f64, cy: f64, ext: i64, mut f: impl FnMut(usize, usize)) {
-    let (rows, cols) = (clipped(cy, ext, proj.h), clipped(cx, ext, proj.w));
+fn for_square(proj: &Projector, cx: f64, cy: f64, ext: i64, f: impl FnMut(usize, usize)) {
+    for_pixels(clipped(cx, ext, proj.w), clipped(cy, ext, proj.h), f);
+}
+
+fn for_disc(proj: &Projector, dir: V3, sin_a: f64, f: impl FnMut(usize, usize)) {
+    if let Some((x0, x1, y0, y1)) = crate::render::disc_box(proj, dir, sin_a) {
+        for_pixels(x0 as i64..x1 as i64, y0 as i64..y1 as i64, f);
+    }
+}
+
+fn for_pixels(cols: std::ops::Range<i64>, rows: std::ops::Range<i64>, mut f: impl FnMut(usize, usize)) {
     #[cfg(test)]
     VISITED.with(|v| v.set(v.get() + (rows.end - rows.start).max(0) as u64 * (cols.end - cols.start).max(0) as u64));
     for j in rows {
@@ -1556,6 +1579,17 @@ pub(crate) mod tests {
         buf
     }
 
+    #[test]
+    fn a_moon_in_shadow_hides_the_stars_even_without_a_surface_map() {
+        let p = Projector::new(0.0, 0.5, DEG, 63, 31);
+        let mut m = lone_body(false, p.fwd);
+        m.discs[0].lit = false;
+        let mut buf = vec![[1.0; 3]; p.w * p.h];
+        m.draw_bodies(&mut buf, &p, None, 1.0, 6.0);
+        assert_eq!(buf[buf.len() / 2], [0.0; 3]);
+        assert_eq!(buf[0], [1.0; 3]);
+    }
+
     /// The pixels that the draw routines have been asked to visit since the last call.
     fn visited() -> u64 {
         VISITED.with(|v| v.replace(0))
@@ -1715,7 +1749,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_body_is_drawn_as_a_disc_only_when_it_is_lit_has_a_map_and_the_picture_magnifies_it_enough() {
+    fn the_earth_is_drawn_as_a_disc_only_when_it_is_lit_has_a_map_and_the_picture_magnifies_it_enough() {
         let mut m = model(30.0, 0.5);
         let earth = m.globes.iter().find(|g| g.body == Body::Earth).expect("the Earth is in the fixture").clone();
         let (az, el) = crate::astro::az_el(earth.dir);
@@ -1737,6 +1771,6 @@ pub(crate) mod tests {
         // the Sun, Phobos and Deimos have no map in this library: they stay what they were
         assert!(names(&m, &Projector::new(PI / 2.0, 30.0 * DEG, 0.6 * DEG, 640, 336), &with_map).is_empty());
         m.globes.iter_mut().for_each(|g| g.lit = false);
-        assert!(names(&m, &view(0.01, 0.0), &with_map).is_empty(), "a body in the shadow of Mars is not painted");
+        assert!(names(&m, &view(0.01, 0.0), &with_map).is_empty(), "the unlit Earth in the fixture is not painted");
     }
 }

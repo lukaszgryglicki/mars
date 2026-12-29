@@ -374,7 +374,7 @@ pub fn camera(d: &mut Draw, g: &mut Game) {
     d.ui.add(pic, Act::Area(AREA_CAMERA));
     // in a rescue mode the weak signal is said on the picture
     let signal = (d.prefs.radio > 1.0 && rq < 0.4).then_some((rq, held));
-    camera_overlay(d, g, &reading, pic, signal);
+    camera_overlay(d, g, pic, signal);
     camera_controls(d, g, &reading);
 }
 
@@ -434,15 +434,17 @@ fn tape_label(bearing: f64, fov: f64) -> (String, bool) {
     (format!("{:.*}", decimals, b), false)
 }
 
-fn camera_overlay(d: &mut Draw, g: &mut Game, reading: &Option<Reading>, pic: Rect, signal: Option<(f32, bool)>) {
+fn camera_overlay(d: &mut Draw, g: &Game, pic: Rect, signal: Option<(f32, bool)>) {
     let c = &mut *d.c;
+    let (az, fov) = g.sky_shot.as_ref().map_or((g.cam.az, g.cam.fov), |s| (s.az, s.fov));
+    let mode = g.picture.as_ref().map_or(g.cam.mode, |img| img.mode);
     // compass tape
     c.fill_rect_alpha(pic.x, pic.y, pic.w, 18, pal::BLACK, 0.55);
-    for t in tape_ticks(g.cam.az, g.cam.fov, pic.w as usize) {
+    for t in tape_ticks(az, fov, pic.w as usize) {
         let x = pic.x + t.x;
         c.vline(x, pic.y + if t.major { 11 } else { 14 }, if t.major { 7 } else { 4 }, pal::TEXT);
         if t.major {
-            let (label, compass) = tape_label(t.bearing, g.cam.fov);
+            let (label, compass) = tape_label(t.bearing, fov);
             // a label centred on a tick at the edge would run off the picture: the tick alone says where it is
             let w = SMALL.width_of(&label, 1) as i32;
             if x - w / 2 >= pic.x && x - w / 2 + w <= pic.x + pic.w {
@@ -463,31 +465,41 @@ fn camera_overlay(d: &mut Draw, g: &mut Game, reading: &Option<Reading>, pic: Re
     c.vline(cx, cy - 9, 6, pal::WHITE);
     c.vline(cx, cy + 4, 6, pal::WHITE);
     // timestamps like a camera feed
-    let (view, live) = g.view();
+    let Some(marks) = g.picture_marks() else { return };
+    let live = g.view().1;
+    let mut readings = Vec::new();
+    let mut left = |c: &mut Canvas, y: i32, text: &str, col: Color| {
+        c.text_shadow(pic.x + 22, y, text, col, &SMALL);
+        if g.on_orbiter() {
+            readings.push(Rect::new(pic.x + 22, y, SMALL.width_of(text, 1) as i32, SMALL.h as i32));
+        }
+    };
     let rec = (d.t * 1.5) as i64 % 2 == 0;
     if live && rec && !g.paused {
         c.disc(pic.x + 12, pic.y + 30, 4, pal::RED);
     }
-    c.text_shadow(pic.x + 22, pic.y + 24, &format!("{}  {}", g.cam.mode.label(), utc(view)), pal::WHITE, &SMALL);
-    let delay = g.owlt();
+    left(c, pic.y + 24, &format!("{}  {}", mode.label(), utc(marks.time)), pal::WHITE);
+    let now = g.sim.earth_time();
+    // A subsecond tick can otherwise flip the rounded light time twice per exposure.
+    let clock = if live && now - marks.earth < 0.5 { marks.earth } else { now };
+    let age = fmt_duration((clock - marks.time).max(0.0));
     if live {
-        c.text_shadow(pic.x + 22, pic.y + 37, &format!("LIVE - SHOWS {} AGO", fmt_duration(delay)), pal::AMBER, &SMALL);
+        left(c, pic.y + 37, &format!("LIVE - SHOWS {} AGO", age), pal::AMBER);
     } else {
-        let held = g.sim.earth_time() - view;
-        c.text_shadow(pic.x + 22, pic.y + 37, &format!("NO WAY TO EARTH: DATA KEPT ON BOARD - LAST FRAME {} OLD", fmt_duration(held.max(0.0))), pal::RED, &SMALL);
+        left(c, pic.y + 37, &format!("NO WAY TO EARTH: DATA KEPT ON BOARD - LAST FRAME {} OLD", age), pal::RED);
     }
     if let Some((q, held)) = signal {
         let text = format!("WEAK SIGNAL {:.0}%{}", q * 100.0, if held { "  FRAME HELD" } else { "" });
-        c.text_shadow(pic.x + 22, pic.y + 50, &text, if q < 0.2 { pal::RED } else { pal::AMBER }, &SMALL);
+        left(c, pic.y + 50, &text, if q < 0.2 { pal::RED } else { pal::AMBER });
     }
     let mut line = pic.y + 63;
-    if d.prefs.no_air() {
-        c.text_shadow(pic.x + 22, line, "NO ATMOSPHERE: THE VIEW LEAVES OUT THE AIR (SETTINGS)", pal::AMBER, &SMALL);
+    if marks.no_air {
+        left(c, line, "NO ATMOSPHERE: THE VIEW LEAVES OUT THE AIR (SETTINGS)", pal::AMBER);
         line += 13;
     }
     if g.auto.on {
         let status = if g.following().is_some() { "WAITS WHILE THE CAMERA FOLLOWS ITS TARGET".to_string() } else { g.auto.status() };
-        c.text_shadow(pic.x + 22, line, &format!("AUTO CAMERA: {}", status), pal::CYAN, &SMALL);
+        left(c, line, &format!("AUTO CAMERA: {}", status), pal::CYAN);
         line += 13;
     }
     if let Some(f) = g.cam.forward {
@@ -495,7 +507,7 @@ fn camera_overlay(d: &mut Draw, g: &mut Game, reading: &Option<Reading>, pic: Re
         if f.offset_el.abs() >= 0.05 {
             side += &format!(", {:.1}\u{b0} {}", f.offset_el.abs(), if f.offset_el > 0.0 { "UP" } else { "DOWN" });
         }
-        c.text_shadow(pic.x + 22, line, &format!("FORWARD: LOOKS THE WAY {} GOES{}  (G STOPS)", if g.on_orbiter() { g.vehicle.short() } else { "THE ROVER" }, side), pal::CYAN, &SMALL);
+        left(c, line, &format!("FORWARD: LOOKS THE WAY {} GOES{}  (G STOPS)", if g.on_orbiter() { g.vehicle.short() } else { "THE ROVER" }, side), pal::CYAN);
         line += 13;
     }
     if let Some(t) = g.target() {
@@ -503,22 +515,20 @@ fn camera_overlay(d: &mut Draw, g: &mut Game, reading: &Option<Reading>, pic: Re
             Some(_) => (format!("FOLLOWING {}  (F STOPS)", g.target_label(t)), pal::CYAN),
             None => (format!("TARGET {}  (F FOLLOWS IT)", g.target_label(t)), pal::TEXT),
         };
-        c.text_shadow(pic.x + 22, line, &text, col, &SMALL);
+        left(c, line, &text, col);
     }
     target_mark(c, g, pic);
     if g.on_orbiter() {
-        orbit_overlay(c, g, reading, pic, &d.prefs.units);
+        orbit_overlay(c, g, pic, &d.prefs.units, readings);
         picture_key(c, g, pic);
-        if g.cam.labels && g.cam.mode.is_light() {
+        if g.cam.labels && mode.is_light() {
             sky_labels(c, g, pic, &d.prefs.units);
         }
         return;
     }
-    if let Some(r) = reading {
-        let sun = r.sky.sun_el.to_degrees();
-        c.text_aligned(pic.right() - 8, pic.y + 24, &format!("SUN {:+.0}\u{b0}  LTST {}", sun, hms(r.sky.ltst_h)), pal::WHITE, &SMALL, 1, Align::Right);
-        let cloud = r.env.clouds.kind.label();
-        c.text_aligned(pic.right() - 8, pic.y + 37, &format!("DUST {}  CLOUDS {}", dust_class(r.env.tau), cloud), pal::AMBER, &SMALL, 1, Align::Right);
+    if let Some((sky, tau, clouds)) = marks.weather {
+        c.text_aligned(pic.right() - 8, pic.y + 24, &format!("SUN {:+.0}\u{b0}  LTST {}", sky.sun_el.to_degrees(), hms(sky.ltst_h)), pal::WHITE, &SMALL, 1, Align::Right);
+        c.text_aligned(pic.right() - 8, pic.y + 37, &format!("DUST {}  CLOUDS {}", dust_class(tau), clouds.label()), pal::AMBER, &SMALL, 1, Align::Right);
     }
     picture_key(c, g, pic);
     // waypoints and other machines in view
@@ -541,7 +551,7 @@ fn camera_overlay(d: &mut Draw, g: &mut Game, reading: &Option<Reading>, pic: Re
             c.text_aligned(inside(x, &label, pic), y - 38, &label, pal::CYAN, &SMALL, 1, Align::Center);
         }
     }
-    if g.cam.labels && g.cam.mode.is_light() {
+    if g.cam.labels && mode.is_light() {
         sky_labels(c, g, pic, &d.prefs.units);
     }
 }
@@ -563,13 +573,19 @@ fn target_mark(c: &mut Canvas, g: &Game, pic: Rect) {
 
 /// What an orbiter's picture says besides the rover's: where it is and what lies below, where the camera looks, and the
 /// rover, the plan and the landers of the catalogue where they are in the picture.
-fn orbit_overlay(c: &mut Canvas, g: &Game, reading: &Option<Reading>, pic: Rect, u: &Units) {
+fn orbit_overlay(c: &mut Canvas, g: &Game, pic: Rect, u: &Units, mut readings: Vec<Rect>) {
     // over bright ground the lines need their shadow
-    let right = |c: &mut Canvas, row: i32, text: &str, col: Color| c.text_shadow(pic.right() - 8 - SMALL.width_of(text, 1) as i32, pic.y + 24 + 13 * row, text, col, &SMALL);
-    if let Some(f) = g.orbiter_fix() {
+    let mut right = |c: &mut Canvas, row: i32, text: &str, col: Color| {
+        let w = SMALL.width_of(text, 1) as i32;
+        let r = Rect::new(pic.right() - 8 - w, pic.y + 24 + 13 * row, w, SMALL.h as i32);
+        c.text_shadow(r.x, r.y, text, col, &SMALL);
+        readings.push(r);
+    };
+    let Some(marks) = g.picture_marks() else { return };
+    if let Some(f) = marks.fix {
         right(c, 0, &format!("{} ALT {}  {:.2} KM/S  TRACK {:03.0}\u{b0}", g.vehicle.short(), u.fmt(Q::Length, f.alt_m), f.speed_kms, f.heading_deg), pal::WHITE);
         let below = format!("BELOW {} {}", u.coord(f.lat, true), u.coord(f.lon, false));
-        let sun = reading.as_ref().map_or(String::new(), |r| format!("  SUN THERE {:+.0}\u{b0}  LTST {}", r.sky.sun_el.to_degrees(), hms(r.sky.ltst_h)));
+        let sun = marks.weather.map_or(String::new(), |(sky, ..)| format!("  SUN THERE {:+.0}\u{b0}  LTST {}", sky.sun_el.to_degrees(), hms(sky.ltst_h)));
         right(c, 1, &format!("{}{}", below, sun), pal::AMBER);
         if !f.sunlit {
             right(c, 2, "IN THE SHADOW OF MARS", pal::CYAN);
@@ -592,11 +608,19 @@ fn orbit_overlay(c: &mut Canvas, g: &Game, reading: &Option<Reading>, pic: Rect,
     let tv = g.picture_time();
     // a name is written where no other is: the rover's first, then the landers nearest the middle of the picture
     let mut taken: Vec<Rect> = Vec::new();
-    let mut label = |c: &mut Canvas, x: i32, y: i32, text: &str, col: Color| {
-        let r = Rect::new(x - 1, y - 1, SMALL.width_of(text, 1) as i32 + 2, SMALL.h as i32 + 2);
-        if taken.iter().all(|t| r.x >= t.right() || t.x >= r.right() || r.y >= t.bottom() || t.y >= r.bottom()) {
-            c.text_shadow(x, y, text, col, &SMALL);
-            taken.push(r);
+    let mut label = |c: &mut Canvas, x: i32, y: i32, gap: i32, text: &str, col: Color| {
+        let w = SMALL.width_of(text, 1) as i32;
+        for left in [x + gap, x - gap - w] {
+            let r = Rect::new(left - 1, y - 1, w + 2, SMALL.h as i32 + 2);
+            let clear = |t: &Rect| r.x >= t.right() || t.x >= r.right() || r.y >= t.bottom() || t.y >= r.bottom();
+            if r.x < pic.x || r.right() > pic.right() || !readings.iter().all(clear) {
+                continue;
+            }
+            if taken.iter().all(clear) {
+                c.text_shadow(left, y, text, col, &SMALL);
+                taken.push(r);
+            }
+            break;
         }
     };
     if let Some(rover) = shot.bodies.iter().find(|b| b.name == ROVER_NAME) {
@@ -604,7 +628,7 @@ fn orbit_overlay(c: &mut Canvas, g: &Game, reading: &Option<Reading>, pic: Rect,
             if px >= 0.0 && py >= 40.0 && px < w as f64 && py < h as f64 {
                 let (x, y) = (pic.x + px as i32, pic.y + py as i32);
                 c.ring(x, y, 8, pal::GREEN);
-                label(c, x + 11, y - 6, &format!("ROVER {}", u.fmt(Q::Length, d * 1000.0)), pal::GREEN);
+                label(c, x, y - 6, 11, &format!("ROVER {}", u.fmt(Q::Length, d * 1000.0)), pal::GREEN);
             }
         }
     }
@@ -615,7 +639,7 @@ fn orbit_overlay(c: &mut Canvas, g: &Game, reading: &Option<Reading>, pic: Rect,
         seen.sort_by_key(|(x, y, _)| (x - cx).pow(2) + (y - cy).pow(2));
         for (x, y, idx) in seen {
             c.frame(x - 5, y - 5, 10, 10, pal::CYAN);
-            label(c, x + 8, y - 6, &g.sim.catalog.items[idx].name, pal::CYAN);
+            label(c, x, y - 6, 8, &g.sim.catalog.items[idx].name, pal::CYAN);
         }
     }
 }

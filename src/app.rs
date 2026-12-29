@@ -322,7 +322,12 @@ impl App {
         if self.quitting.is_some() {
             return self.stop_downloads_and_quit(true);
         }
-        self.quit_item = self.assets.geo.ctx.transfers.freeze();
+        let item = self.assets.geo.ctx.transfers.freeze();
+        self.quit_or_ask(item);
+    }
+
+    fn quit_or_ask(&mut self, item: Option<Item>) {
+        self.quit_item = item;
         if let Some(m) = self.sky_maps() {
             m.retain_bands(&[]);
         }
@@ -782,6 +787,7 @@ impl App {
     /// Saves the running game into its autosave (unless the player quit without saving) and the preferences; called when
     /// the program ends.
     pub fn shutdown(&mut self) {
+        self.assets.geo.ctx.transfers.freeze();
         // an autosave being written is finished first, whatever comes next
         if self.save_job.is_some() {
             eprintln!("finishing the save...");
@@ -1501,12 +1507,14 @@ impl App {
 
     /// "Save and quit": the program ends only once the game is on disk; when it cannot be saved the menu says why.
     fn save_and_quit(&mut self) {
+        let item = self.assets.geo.ctx.transfers.freeze();
         if let Err(e) = self.autosave_game() {
+            self.assets.geo.ctx.transfers.unfreeze();
             self.pause_msg = format!("NOT SAVED, SO NOT QUITTING: {}", e);
             return;
         }
         self.skip_exit_save = true;
-        self.request_quit();
+        self.quit_or_ask(item);
     }
 
     /// "Quit without saving": the first X asks, the second quits, and the program's end writes no autosave (the saves
@@ -2524,6 +2532,7 @@ mod tests {
         press(&mut a, Escape);
         press(&mut a, Char('q'));
         assert!(!a.quit, "the game was not saved");
+        assert!(a.quitting().is_none() && !a.assets.geo.ctx.transfers.frozen());
         assert!(a.pause_msg.contains("NOT SAVED"), "{}", a.pause_msg);
         a.draw();
         std::fs::remove_file(&blocker).unwrap();

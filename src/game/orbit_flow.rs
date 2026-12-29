@@ -248,6 +248,29 @@ fn release_lmo(g: &mut Game, way: LinkState) {
     o.flush(earth - way.owlt_s);
 }
 
+fn camera_marks(g: &mut Game, prefs: &Prefs) -> Vec<crate::gfx::Mark> {
+    let mut c = crate::gfx::Canvas::new(crate::gfx::W, crate::gfx::H);
+    c.marks = Some(Vec::new());
+    crate::pages::camera(&mut crate::pages::Draw { c: &mut c, ui: &mut crate::ui::Ui::default(), prefs, frame: 0, t: 0.0 }, g);
+    c.marks.unwrap()
+}
+
+#[test]
+fn the_phoenix_label_leaves_the_orbital_aim_readable() {
+    let Some(mut g) = gale_game(crate::clock::unix_from_ymdhms(2026, 8, 31, 17, 50, 19.0)) else { return };
+    if !overview_ready(&g) {
+        return;
+    }
+    g.look_through(Node::Mpo);
+    let prefs = prefs();
+    assert!(g.render_camera(&prefs));
+    g.paused = true;
+    let marks = camera_marks(&mut g, &prefs);
+    let find = |name: &str| marks.iter().find(|m| m.text.as_ref().is_some_and(|s| s.starts_with(name))).unwrap_or_else(|| panic!("missing {name}")).r;
+    let (a, b) = (find("AIM "), find("Phoenix"));
+    assert!(a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1], "aim {a:?}, Phoenix {b:?}");
+}
+
 #[test]
 fn an_orbiter_with_no_way_to_earth_keeps_its_data_on_board_and_the_console_holds_its_last_moment() {
     let Some(mut g) = gale_game(morning()) else { return };
@@ -263,9 +286,20 @@ fn an_orbiter_with_no_way_to_earth_keeps_its_data_on_board_and_the_console_holds
     assert!(g.render_camera(&prefs));
     assert_eq!(g.orbit.sky.as_ref().unwrap().t, newest, "the picture is of that moment");
     assert!((g.reading().unwrap().t - newest).abs() < 1.0, "and so are the readings");
+    let check_picture = |g: &mut Game, status: &str| {
+        let labels: Vec<_> = camera_marks(g, &prefs).into_iter().filter_map(|m| m.text).collect();
+        let age = crate::units::fmt_duration(g.sim.earth_time() - newest);
+        assert!(labels.iter().any(|t| t.ends_with(&crate::pages::utc(newest))));
+        assert!(labels.iter().any(|t| t.contains(&format!("{status} {age}"))));
+    };
+    g.paused = true;
+    check_picture(&mut g, "LAST FRAME");
     // the way comes back: what was kept on board goes down, and reaches Earth one light time later
     release_lmo(&mut g, way);
     assert!(g.view().1, "live again: {:?} at {}", g.view(), g.sim.view_time_of(Node::Lmo));
+    assert!(g.view_time() > newest);
+    check_picture(&mut g, "LIVE - SHOWS");
+    g.paused = false;
     assert!(!lost(&mut g));
 }
 

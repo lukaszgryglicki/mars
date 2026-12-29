@@ -76,12 +76,12 @@ impl Globe {
 
     /// Whether any of the disc of the body (its rings too) can be in the picture.
     pub fn in_picture(&self, proj: &Projector) -> bool {
-        let Some((cx, cy)) = proj.project(self.dir) else { return false };
-        clip(proj, cx, cy, self.reach(proj)).is_some()
+        (self.lit || matches!(self.body, Body::Phobos | Body::Deimos)) && self.bounds(proj, true).is_some()
     }
 
-    fn reach(&self, proj: &Projector) -> f64 {
-        self.px_radius(proj) * if self.body == Body::Saturn { RING_OUTER / self.body.axes_km()[0] } else { 1.0 } + 2.0
+    fn bounds(&self, proj: &Projector, rings: bool) -> Option<(usize, usize, usize, usize)> {
+        let radius = if rings && self.body == Body::Saturn { RING_OUTER } else { self.body.axes_km()[0] };
+        crate::render::disc_box(proj, self.dir, radius / self.dist_km)
     }
 }
 
@@ -90,12 +90,6 @@ pub struct Look<'a> {
     pub lib: &'a Library,
     pub band: Band,
     pub extinction: f64,
-}
-
-fn clip(proj: &Projector, cx: f64, cy: f64, reach: f64) -> Option<(usize, usize, usize, usize)> {
-    let (x0, x1) = ((cx - reach).floor().max(0.0), (cx + reach).ceil().min(proj.w as f64));
-    let (y0, y1) = ((cy - reach).floor().max(0.0), (cy + reach).ceil().min(proj.h as f64));
-    (x0 < x1 && y0 < y1).then_some((x0 as usize, x1 as usize, y0 as usize, y1 as usize))
 }
 
 /// How the light of the Sun comes back: Lommel-Seeliger's law for bare rock and ice (the full Moon is flat to its edge),
@@ -189,11 +183,7 @@ fn ring_over(behind: Rgb, r: &RingHit, sb: V3, vb: V3, axes: [f64; 3], sun_light
 
 /// Paints a body of the sky into a radiance buffer (the pixels of the disc replace what was there).
 pub fn paint(g: &Globe, buf: &mut [Rgb], proj: &Projector, look: &Look) {
-    if !g.lit {
-        return;
-    }
-    let Some((cx, cy)) = proj.project(g.dir) else { return };
-    let Some((x0, x1, y0, y1)) = clip(proj, cx, cy, g.reach(proj)) else { return };
+    let Some((x0, x1, y0, y1)) = g.bounds(proj, true) else { return };
     let r_px = g.px_radius(proj) / proj.detail.body.scale;
     let axes = g.body.axes_km();
     let rings = g.body == Body::Saturn;
@@ -205,7 +195,7 @@ pub fn paint(g: &Globe, buf: &mut [Rgb], proj: &Projector, look: &Look) {
     let scaled = |v: V3| V3::new(v.x / axes[0], v.y / axes[1], v.z / axes[2]);
     let vs = scaled(vb);
     let aa = vs.dot(vs);
-    let map = look.lib.surface(g.body, look.band, TAU * r_px);
+    let map = if g.lit { look.lib.surface(g.body, look.band, TAU * r_px) } else { None };
     let mean = look.lib.mean(g.body, look.band);
     let k = look.lib.meta(g.body, look.band).and_then(|m| m.k).unwrap_or(MINNAERT_K);
     let airless = g.body.airless();
@@ -233,7 +223,7 @@ pub fn paint(g: &Globe, buf: &mut [Rgb], proj: &Projector, look: &Look) {
                 let n = mt.mulv(n_body);
                 let (mu0, mu) = (n.dot(g.sun), n.dot(-g.dir));
                 let mut rgb = [0.0f32; 3];
-                if mu0 > 0.0 {
+                if g.lit && mu0 > 0.0 {
                     let rho = match &map {
                         Some(map) => {
                             let (rho, texel) = map.sample(n_body.y.atan2(n_body.x), n_body.z.atan2(n_body.x.hypot(n_body.y)));
@@ -273,8 +263,7 @@ pub fn paint(g: &Globe, buf: &mut [Rgb], proj: &Projector, look: &Look) {
 /// active views draw it (more than half of the pixel in `paint`; its rings are left out), with its distance (m), where
 /// nothing nearer is marked.
 pub fn mark_disc(g: &Globe, near: &mut [f32], proj: &Projector) {
-    let Some((cx, cy)) = proj.project(g.dir) else { return };
-    let Some((x0, x1, y0, y1)) = clip(proj, cx, cy, g.px_radius(proj) + 2.0) else { return };
+    let Some((x0, x1, y0, y1)) = g.bounds(proj, false) else { return };
     let axes = g.body.axes_km();
     let m = g.to_body;
     let scaled = |v: V3| V3::new(v.x / axes[0], v.y / axes[1], v.z / axes[2]);
@@ -318,9 +307,8 @@ pub fn elevation_scales(globes: &[&Globe], proj: &Projector, lib: &Library, dept
 /// of the sky model), turned so that the solar north is up as it is in the picture. `l0` is the mean radiance of the
 /// disc, `colour` the colour of its light.
 pub fn paint_sun(g: &Globe, buf: &mut [Rgb], proj: &Projector, look: &Look, l0: f64, colour: Rgb) {
-    let Some((cx, cy)) = proj.project(g.dir) else { return };
     let r_px = g.px_radius(proj) / proj.detail.body.scale;
-    let Some((x0, x1, y0, y1)) = clip(proj, cx, cy, g.px_radius(proj) + 2.0) else { return };
+    let Some((x0, x1, y0, y1)) = g.bounds(proj, false) else { return };
     let ang = g.angular_radius();
     // the picture has the solar north up and the west to the right, as the sky looks
     let up = (g.pole - g.dir * g.pole.dot(g.dir)).unit();
@@ -402,8 +390,7 @@ pub fn thermal_range(g: &Globe) -> (f32, f32) {
 /// side would show), all in K; a pixel that is no part of a body has 0. The Earth is the measured infrared of the VIIRS
 /// instrument (its maps of the day and of the night); the others are estimates.
 pub fn paint_thermal(g: &Globe, buf: &mut [[f32; 3]], proj: &Projector, lib: &Library) {
-    let Some((cx, cy)) = proj.project(g.dir) else { return };
-    let Some((x0, x1, y0, y1)) = clip(proj, cx, cy, g.px_radius(proj) + 2.0) else { return };
+    let Some((x0, x1, y0, y1)) = g.bounds(proj, false) else { return };
     let r_px = g.px_radius(proj) / proj.detail.body.scale;
     let axes = g.body.axes_km();
     let m = g.to_body;
@@ -443,7 +430,7 @@ pub fn paint_thermal(g: &Globe, buf: &mut [[f32; 3]], proj: &Projector, lib: &Li
             let n_body = V3::new(x.x / axes[0], x.y / axes[1], x.z / axes[2]).unit();
             let mu0 = mt.mulv(n_body).dot(g.sun);
             // the sunlit side is the warm one, the night side the cold one; they blend across the terminator
-            let lit = smoothstep(-0.08, 0.08, mu0 as f32);
+            let lit = if g.lit { smoothstep(-0.08, 0.08, mu0 as f32) } else { 0.0 };
             let (mut day, mut night) = (cold + (warm - cold) * (mu0.max(0.0) as f32).powf(0.25), cold);
             let thick = matches!(g.body, Body::Venus | Body::Jupiter | Body::Saturn | Body::Uranus | Body::Neptune | Body::Titan);
             if thick {
@@ -541,9 +528,8 @@ const PILLOW: f64 = 0.45;
 /// The Sun to a thermal camera: the brightness temperature of its photosphere, from the brightness of its picture (the
 /// spots are a thousand and more kelvin cooler, the limb a little darker), T = T_eff (I / I_mean)^(1/4).
 fn paint_sun_thermal(g: &Globe, buf: &mut [[f32; 3]], proj: &Projector, lib: &Library, t_eff: f32) {
-    let Some((cx, cy)) = proj.project(g.dir) else { return };
     let r_px = g.px_radius(proj) / proj.detail.body.scale;
-    let Some((x0, x1, y0, y1)) = clip(proj, cx, cy, g.px_radius(proj) + 2.0) else { return };
+    let Some((x0, x1, y0, y1)) = g.bounds(proj, false) else { return };
     let (right, up, ang) = sun_frame(g);
     let map = lib.map_for(Body::Sun, Band::Vis, 2.0 * SUN_PICTURE_REACH * r_px);
     let lod = map.as_ref().map_or(0.0, |m| Map::lod_for(m.size().0 as f64 / (2.0 * SUN_PICTURE_REACH * r_px).max(1.0)));
@@ -630,8 +616,7 @@ fn body_shade(n: V3, light: V3, facing: V3) -> f32 {
 /// Paints what `kind` makes of a body into a buffer whose pixels that are no body hold NaN: the radar's backscatter `[sigma,
 /// 0, 0]`, the lidar's `[depth in radii, shading, LIDAR_BODY]`, or the colour of a 3D view.
 pub fn paint_active(g: &Globe, buf: &mut [[f32; 3]], proj: &Projector, lib: &Library, kind: Active) {
-    let Some((cx, cy)) = proj.project(g.dir) else { return };
-    let Some((x0, x1, y0, y1)) = clip(proj, cx, cy, g.reach(proj)) else { return };
+    let Some((x0, x1, y0, y1)) = g.bounds(proj, true) else { return };
     let r_px = g.px_radius(proj) / proj.detail.body.scale;
     if g.body == Body::Sun {
         // the Sun has no surface: the radar hears its radio glow, brighter over the active regions (the ultraviolet picture
@@ -964,6 +949,9 @@ fn crater(q: V3, seed: u32) -> (f32, V3) {
 /// The mean radiance (cd/m^2) of the disc of a body in a band, as an exposure meter that reads the disc would take it. `sun_l0`
 /// is the mean radiance of the Sun's disc.
 pub fn mean_radiance(g: &Globe, look: &Look, sun_l0: f64) -> f32 {
+    if !g.lit {
+        return 0.0;
+    }
     if g.body == Body::Sun {
         return sun_l0 as f32;
     }
@@ -973,7 +961,7 @@ pub fn mean_radiance(g: &Globe, look: &Look, sun_l0: f64) -> f32 {
     rho * (g.lux / PI * look.extinction) as f32 * 0.5 * if look.band == Band::Uv { UV_SUN } else { 1.0 }
 }
 
-/// The body that the camera is pointed at, and how much it counts, 0 to 1. Of the lit bodies with a map and a disc of a few
+/// The body that the camera is pointed at, and how much it counts, 0 to 1. Of the bodies with a map and a disc of a few
 /// pixels, it is the one that shows the most of itself in the middle half of the picture (the metering area). What a disc shows
 /// there is sampled over the part of it that lies in that area: a sample counts when the picture sees the sky in its direction
 /// (`sees(dir, x, y)`: no ground and no object in front of it) and no nearer body covers it. The weight is that of the size (0
@@ -988,7 +976,7 @@ pub fn subject<'a>(globes: &[&'a Globe], proj: &Projector, lib: &Library, sees: 
     let mut best: Option<(&Globe, f64, f32)> = None;
     for g in globes.iter().copied() {
         let r = g.px_radius(proj);
-        if r < 2.0 || !g.lit || !lib.has(g.body) {
+        if r < 2.0 || !lib.has(g.body) {
             continue;
         }
         let Some((x, y)) = proj.project(g.dir) else { continue };
@@ -1063,6 +1051,28 @@ mod tests {
     fn view(fov_deg: f64) -> Projector {
         // looking south over the horizon at 30 degrees up, a 200 x 100 picture
         Projector::new(std::f64::consts::PI, 30f64.to_radians(), fov_deg.to_radians(), 200, 100)
+    }
+
+    #[test]
+    fn both_moons_are_opaque_and_cold_in_shadow() {
+        let proj = view(1.0);
+        for body in [Body::Sun, Body::Phobos, Body::Deimos] {
+            let mut g = globe(body, &proj, 30.0, -proj.fwd);
+            g.lit = false;
+            assert_eq!(g.in_picture(&proj), body != Body::Sun);
+            if body == Body::Sun { continue; }
+            let lib = Library::from_maps(vec![(body, Band::Vis, meta(1.0, 0.1), halves(false))]);
+            let look = Look { lib: &lib, band: Band::Vis, extinction: 1.0 };
+            let centre = proj.h / 2 * proj.w + proj.w / 2;
+            let mut buf = vec![[1.0; 3]; proj.w * proj.h];
+            paint(&g, &mut buf, &proj, &look);
+            assert_eq!(buf[centre], [0.0; 3]);
+            assert_eq!(buf[0], [1.0; 3]);
+            assert_eq!(mean_radiance(&g, &look, 1.0), 0.0);
+            paint_thermal(&g, &mut buf, &proj, &lib);
+            let [actual, day, night] = buf[centre];
+            assert!(day > night && night > 0.0 && actual == night);
+        }
     }
 
     #[test]
@@ -1428,6 +1438,84 @@ mod tests {
     fn step_relief(lo: f32, hi: f32) -> (Meta, Map) {
         let data = (0..64 * 64).map(|i| if i % 64 >= 32 { 65535 } else { 0 }).collect();
         (Meta { kmin: lo, kmax: hi, ..meta(1.0, 0.5) }, Map::new_wide(64, 64, data, hi - lo, lo))
+    }
+
+    #[test]
+    fn an_eclipsed_phobos_still_returns_echoes_and_heat_from_gale_and_both_orbiters() {
+        use crate::astro::{enu, Astro};
+        use crate::comms::Node;
+        use crate::env::{Env, Site};
+        use crate::orbview::{self, Ground, OrbitCam, OrbitScene, ThermalTable, Weather};
+        use crate::render::{self, CamMode, Camera, Scene, Settings, ThermalLut};
+        use crate::sky::SkyModel;
+
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data/spice");
+        if !dir.join("de440s.bsp").exists() || !dir.join("mar099s.bsp").exists() {
+            eprintln!("SKIP: SPICE kernels not downloaded");
+            return;
+        }
+        let astro = Astro::open(&dir).unwrap();
+        let (rm, relief) = step_relief(-500.0, 800.0);
+        let lib = Library::from_maps(vec![
+            (Body::Phobos, Band::Vis, meta(1.0, 0.08), Map::new(2, 1, 1, vec![128; 2], true, 0.08, 0.0)),
+            (Body::Phobos, Band::Elev, rm, relief),
+        ]);
+        let no_maps = Library::from_maps(vec![]);
+        let gale = Site { lon: 137.4417, lat: -4.5895, alt_m: 2.0 };
+        let terrain = crate::terrain::Terrain::from_fn(gale.lon, gale.lat, |_, _| 0.0);
+        let ground_t = ThermalLut::new(gale.lat, 0.0, 1.52, 0.0, 600.0, 0.0, 230.0, None);
+        let stars = crate::stars::StarCatalog { stars: vec![], named: vec![] };
+        let milky = crate::stars::MilkyWay::from_rgb(1, 1, vec![255; 3]);
+        for node in Node::ALL {
+            let unix = crate::clock::unix_from_ymdhms(2026, 11, 12, 21, if node == Node::Rover { 30 } else { 21 }, 0.0);
+            let snap = astro.snapshot(crate::clock::et_from_unix(unix)).unwrap();
+            let fix = (node != Node::Rover).then(|| crate::orbiter::fix(&astro, unix, node).unwrap());
+            let site = fix.map_or(gale, |f| Site { lon: f.lon, lat: f.lat, alt_m: f.alt_m });
+            let enu = enu(site.lon, site.lat);
+            let mut sky = SkyModel::space(&site, &snap, &enu, fix.is_some_and(|f| f.sunlit), 7).without_air();
+            sky.globes.retain(|g| g.body == Body::Phobos);
+            let moon = &sky.globes[0];
+            assert!(!moon.lit);
+            let d = moon.dir;
+            if let Some(f) = fix {
+                assert!(!orbview::hidden_from(f.pos, enu.e * d.x + enu.n * d.y + enu.u * d.z, moon.dist_km));
+            } else {
+                assert!(d.z > 0.0);
+            }
+            let mut lit = sky.clone();
+            lit.globes[0].lit = true;
+            let mut empty = sky.clone();
+            empty.globes.clear();
+            empty.discs.clear();
+            let (yaw, pitch, fov) = (d.x.atan2(d.y), d.z.asin(), 0.2 * DEG);
+            let weather = Weather::new(&astro, &Chaos::deterministic(), unix, None).unwrap();
+            let thermal = ThermalTable::new(weather.ls_deg, weather.sun_au, weather.mean_tau);
+            for mode in CamMode::ALL {
+                let set = Settings { w: 160, h: 84, mode, gain: 1.0, frame: 1, speckle: 0.0, max_range: 80_000.0, two_exposures: false };
+                let shot = |sky: &SkyModel, maps: &Library| if let Some(ref fix) = fix {
+                    let ground = Ground { overview: None, mid: None, regions: vec![], terrain: None, gens: vec![] };
+                    let scene = OrbitScene { fix, enu, sky, stars: Some(&stars), milky: Some(&milky), bodies: Some(maps), crafts: vec![], ground, weather: &weather, thermal: &thermal, seed: 7 };
+                    orbview::render(&scene, &OrbitCam { yaw, pitch, fov, roll: 0.0 }, &set)
+                } else {
+                    let scene = Scene { terrain: &terrain, sky, stars: Some(&stars), milky: Some(&milky), objects: &[], env: &Env::default(), thermal: &ground_t, cloud_shift: (0.0, 0.0), crafts: vec![], bodies: Some(maps) };
+                    render::render(&scene, &Camera { x: 0.0, y: 0.0, z: 2.0, yaw, pitch, fov }, &set)
+                };
+                let (dark, day, absent) = (shot(&sky, &lib), shot(&lit, &lib), shot(&empty, &lib));
+                let changed = dark.rgb.chunks_exact(3).zip(absent.rgb.chunks_exact(3)).filter(|(a, b)| a != b).count();
+                assert!(changed > 100, "{node:?} {mode:?} changes {changed} pixels");
+                if mode.is_light() {
+                    let i = (set.h / 2 * set.w + set.w / 2) * 3;
+                    assert_eq!(&dark.rgb[i..i + 3], &[0; 3], "{node:?} {mode:?}");
+                    assert_eq!(&shot(&sky, &no_maps).rgb[i..i + 3], &[0; 3], "{node:?} {mode:?} without maps");
+                    assert!(day.rgb[i] > 0 && absent.rgb[i] > 0, "{node:?} {mode:?}");
+                } else {
+                    assert_eq!(dark.rgb == day.rgb, render::active_of(mode).is_some(), "{node:?} {mode:?}");
+                }
+                if mode == CamMode::Elevation3d {
+                    assert_eq!(dark.body_ranges, [("Phobos", (-500.0, 800.0))]);
+                }
+            }
+        }
     }
 
     /// The radar, the lidar and the 3D views see a body too (`paint_active`): its radar mosaic (the east to the right, as the

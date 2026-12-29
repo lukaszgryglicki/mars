@@ -1264,7 +1264,9 @@ impl Game {
     /// Where a moon of Mars is while it is dark in the shadow of Mars, in the sky of the vehicle on show.
     fn dark_moon(&self, name: &str) -> Option<V3> {
         if self.on_orbiter() {
-            return self.orbit.sky.as_ref().filter(|s| s.node == self.vehicle).and_then(|s| s.model.moon_in_shadow(name));
+            let s = self.orbit.sky.as_ref().filter(|s| s.node == self.vehicle)?;
+            let eye = Eye::Orbit { pos: s.fix.pos, enu: s.enu };
+            return eye.dark_moons(&s.model).find(|g| g.name == name).map(|g| g.dir);
         }
         self.cond.as_ref().and_then(|c| c.cond.model.moon_in_shadow(name))
     }

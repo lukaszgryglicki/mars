@@ -643,7 +643,7 @@ impl SkyMaps {
         let Some(top) = top.filter(|_| self.enabled.load(Ordering::Relaxed)) else {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             if epoch.is_none_or(|e| e == q.epoch) { q.wanted.remove(&band); }
-            return View { maps: self, levels: Vec::new(), tiles: HashMap::new(), spots: Spots::default() };
+            return View { maps: self, levels: Vec::new(), tiles: HashMap::new(), spots: Spots::default(), wide: None };
         };
         let finest = levels[top].pixel;
         // a stand-in finer than the map the picture needs would be no stand-in but more detail than the band has
@@ -663,7 +663,7 @@ impl SkyMaps {
         let mut seen: HashMap<TileKey, usize> = HashMap::new();
         self.plan(&levels, dirs, &tops, &mut wants, &mut seen);
         let tiles = self.snapshot(&seen);
-        let mut view = View { maps: self, levels, tiles, spots: Spots::default() };
+        let mut view = View { maps: self, levels, tiles, spots: Spots::default(), wide: None };
         if matches!(band, SkyBand::Visible | SkyBand::Nir | SkyBand::Uv) {
             let (spots, rims) = view.spots_of(stars, footprint, dirs);
             if !spots.is_empty() {
@@ -1317,12 +1317,26 @@ pub struct View<'a> {
     levels: Vec<Level>,
     tiles: HashMap<TileKey, Arc<Tile>>,
     spots: Spots,
+    pub(crate) wide: Option<(V3, f32, f32)>,
 }
 
 impl View<'_> {
     /// Whether the view has anything finer than the game's 4k picture to give.
     pub fn is_empty(&self) -> bool {
         self.tiles.is_empty()
+    }
+
+    pub(crate) fn transition_pixel(&self) -> Option<f64> {
+        match self.levels.as_slice() {
+            [_] => Some(MW4K_PIXEL),
+            [low, high] if matches!(high.srcs.as_slice(), [Src::Set(SET_64K)]) => Some(low.pixel),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn coarser(&self, d: V3) -> Option<[f32; 3]> {
+        if self.levels.len() < 2 { return None; }
+        self.sample_below(d, self.levels.len() - 1).or_else(|| self.sample(d)).map(|(c, _)| c)
     }
 
     /// The map the view would like to show (its most detailed level), for the tests and the readouts.
@@ -1334,12 +1348,16 @@ impl View<'_> {
     /// detailed map that is here towards the ICRF direction `d`, and the size of its pixel. A map of sources (`adds`)
     /// gives them on top of the most detailed map of the diffuse sky below it. None where no map is.
     pub fn sample(&self, d: V3) -> Option<([f32; 3], f64)> {
-        if self.tiles.is_empty() {
+        self.sample_below(d, self.levels.len())
+    }
+
+    fn sample_below(&self, d: V3, below: usize) -> Option<([f32; 3], f64)> {
+        if below == 0 || self.tiles.is_empty() {
             return None;
         }
         if let Some(sp) = self.spots.at(d) {
             let r = d.dot(sp.dir).clamp(-1.0, 1.0).acos();
-            let maps = self.walk(d, self.levels.len(), false, Some((sp, r)), 0).map(|(c, n)| (c, self.levels[n].pixel));
+            let maps = self.walk(d, below, false, Some((sp, r)), 0).map(|(c, n)| (c, self.levels[n].pixel));
             if r >= sp.core || sp.rim.is_empty() {
                 return maps;
             }
@@ -1361,9 +1379,10 @@ impl View<'_> {
                 None => (fill, self.levels[0].pixel),
             });
         }
-        self.raw(d)
+        self.walk(d, below, false, None, 0).map(|(c, n)| (c, self.levels[n].pixel))
     }
 
+    #[cfg(test)]
     /// `sample` with the stars that the game draws itself left on the maps.
     fn raw(&self, d: V3) -> Option<([f32; 3], f64)> {
         self.walk(d, self.levels.len(), false, None, 0).map(|(c, n)| (c, self.levels[n].pixel))

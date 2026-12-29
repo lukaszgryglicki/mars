@@ -126,8 +126,10 @@ impl Projector {
     /// into a pixel.
     pub fn footprint(&self, px: f64, py: f64) -> f64 {
         let (x, y) = (px - self.cx, py - self.cy);
-        if self.s == 1.0 {
-            return self.f / (self.f * self.f + x * x + y * y);
+        if self.s >= 0.5 {
+            // Along / across = sinc(2*s*theta) / sinc(theta) <= 1 over the supported lenses.
+            let (dx, dy) = (self.s * x, self.s * y);
+            return self.f / (self.f * self.f + dx * dx + dy * dy);
         }
         let r = (x * x + y * y).sqrt();
         let st = (r * self.s / self.f).atan();
@@ -135,6 +137,17 @@ impl Projector {
         let along = st.cos().powi(2) / self.f;
         let across = if r < 1e-9 { 1.0 / self.f } else { theta.sin() / r };
         along.min(across)
+    }
+
+    fn sky_transition(&self, axis: V3, pixel: f64) -> Option<(V3, f32, f32)> {
+        let limit = pixel * self.f / self.detail.sky.scale;
+        if limit * 0.875 >= 1.0 { return None; }
+        // A pixel spans cos²(s * theta) / f. Extend the fade past the axis as the centre zooms in.
+        let cosine = |x: f64| {
+            let c = x.sqrt();
+            if c > 1.0 { (c.acosh() / self.s).cosh() } else { (c.acos() / self.s).cos() }
+        };
+        Some((axis, cosine(limit) as f32, cosine(limit * 0.875) as f32))
     }
 
     /// The angle from the axis to the corners of the picture, the widest the picture reaches.
@@ -583,13 +596,17 @@ impl SkyModel {
     pub fn milky_way_in(&self, mw: &MilkyWay, view: Option<&crate::skymaps::View>, d: V3) -> Rgb {
         let icrf = self.to_icrf.mulv(d);
         let k = MW_PEAK * self.extinction(d.z) as f32;
-        match view.and_then(|v| v.sample(icrf)) {
-            Some((c, _)) => [c[0] * k, c[1] * k, c[2] * k],
-            None => {
-                let c = mw.sample(icrf);
-                [c[0] * k, c[1] * k * 0.95, c[2] * k * 0.9]
-            }
-        }
+        let base = || {
+            let c = mw.sample(icrf);
+            [c[0] * k, c[1] * k * 0.95, c[2] * k * 0.9]
+        };
+        let Some(view) = view else { return base() };
+        let weight = view.wide.map_or(1.0, |(axis, start, end)| smoothstep(start, end, axis.dot(icrf) as f32));
+        let coarse = || view.coarser(icrf).map_or_else(base, |c| c.map(|v| v * k));
+        if weight == 0.0 { return coarse(); }
+        let Some((c, _)) = view.sample(icrf) else { return base() };
+        let fine = c.map(|v| v * k);
+        if weight < 1.0 { mix3(coarse(), fine, weight) } else { fine }
     }
 
     /// The brightness temperature (K) of the sky at 12 micrometres towards a local direction, from the WISE W3 maps of
@@ -625,7 +642,11 @@ impl SkyModel {
         let mut out: Vec<(crate::skymaps::SkyBand, crate::skymaps::View<'m>)> = Vec::new();
         for &b in bands {
             if out.iter().all(|(o, _)| *o != b) {
-                out.push((b, maps.view_moving(b, &footprints, &dirs, stars.map_or(&[][..], |c| &c.stars), proj.detail.sky.fetch, proj.detail.sky_epoch)));
+                let mut view = maps.view_moving(b, &footprints, &dirs, stars.map_or(&[][..], |c| &c.stars), proj.detail.sky.fetch, proj.detail.sky_epoch);
+                if b == crate::skymaps::SkyBand::Visible {
+                    view.wide = view.transition_pixel().and_then(|pixel| proj.sky_transition(self.to_icrf.mulv(proj.fwd), pixel));
+                }
+                out.push((b, view));
             }
         }
         out

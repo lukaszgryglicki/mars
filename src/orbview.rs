@@ -431,6 +431,27 @@ fn sphere(p: V3, d: V3, r: f64) -> Option<(f64, f64)> {
     (t1 > 0.0).then_some((t0.max(0.0), t1))
 }
 
+const SKY_BLOCK: usize = 32;
+
+fn open_sky(fix: &Fix, e: &Enu, proj: &Projector) -> Vec<bool> {
+    let r = fix.pos.norm();
+    let top = MARS_A / 1000.0 + AIR_TOP_KM;
+    if r <= top { return Vec::new(); }
+    let nadir = e.local(-fix.pos).unit();
+    let limb = (top / r).asin();
+    let angle = proj.fwd.dot(nadir).clamp(-1.0, 1.0).acos();
+    // The lens spans at most 1/f radians per pixel. Include the block's half diagonal in the limb.
+    let margin = SKY_BLOCK as f64 * std::f64::consts::FRAC_1_SQRT_2 / proj.f;
+    if angle + proj.corner_angle() <= limb + margin { return Vec::new(); }
+    let limit = (limb + margin).min(std::f64::consts::PI).cos() - 1e-12;
+    let cols = proj.w.div_ceil(SKY_BLOCK);
+    (0..cols * proj.h.div_ceil(SKY_BLOCK)).map(|k| {
+        let x = k % cols * SKY_BLOCK + SKY_BLOCK / 2;
+        let y = k / cols * SKY_BLOCK + SKY_BLOCK / 2;
+        nadir.dot(proj.dir(x as f64, y as f64)) < limit
+    }).collect()
+}
+
 /// What a ray of a pixel meets.
 #[derive(Clone, Copy)]
 struct Cast {
@@ -527,6 +548,7 @@ fn cast(ground: &Ground, p: V3, d: V3, px_ang: f64) -> Cast {
             return None;
         }
         let c = p + d * tc;
+        if c.dot(c) > (MARS_A / 1000.0 + AIR_TOP_KM + 1e-8).powi(2) { return None; }
         let (lon, lat, r) = lonlat(c);
         let z = r - surface_radius(lat) / 1000.0;
         (z < AIR_TOP_KM).then_some((z, lon, lat, c * (1.0 / r)))
@@ -946,6 +968,7 @@ impl<'a> OrbitScene<'a> {
         (0..proj.w * proj.h).into_par_iter().map_init(|| None, |sm, k| {
             if cancel.stopped() { return Px::OPEN; }
             let (idx, blend) = grid.corners(k);
+            if let Some(corner) = blend.knot() { return samples[idx[corner]]; }
             let px = idx.map(|i| samples[i]);
             let base = px[0];
             if px.iter().any(|a| a.ground != base.ground || a.lit != base.lit || (a.ground && (a.depth - base.depth).abs() > 0.02 * base.depth)) {
@@ -1157,8 +1180,12 @@ fn render_bands<const N: usize>(scene: &OrbitScene, cam: &OrbitCam, set: &Settin
     } else {
         let pass = scene.rays(cam, &proj, cancel);
         cancel.check()?;
+        let cols = w.div_ceil(SKY_BLOCK);
+        let open = if pass.is_none() && !set.mode.is_analysis() { open_sky(scene.fix, &scene.enu, &proj) } else { Vec::new() };
+        let empty = scene.pixel(&proj, 0, Some(Ray::Sky(None)), &looks, &mut None);
         (0..w * h).into_par_iter().map_init(|| None, |sm, k| {
             if cancel.stopped() { return Px::OPEN; }
+            if !open.is_empty() && open[(k / w / SKY_BLOCK) * cols + k % w / SKY_BLOCK] { return empty; }
             scene.pixel(&proj, k, pass.as_ref().map(|p| p.pixels[k]), &looks, sm)
         }).collect()
     };
@@ -1305,10 +1332,10 @@ fn render_bands<const N: usize>(scene: &OrbitScene, cam: &OrbitCam, set: &Settin
     };
     let sky_kelvin = |t: f32| if set.two_exposures { t_range.0 + (t - sky_range.0) / (sky_range.1 - sky_range.0) * (t_range.1 - t_range.0) } else { t };
 
-    let compose = |band: usize, k: usize| -> [f32; 3] {
+    let compose = |band: usize, k: usize, dir: Option<V3>| -> [f32; 3] {
         let p = &main[k];
         let (m, value, trans) = (modes[band], p.v[band], p.trans[band]);
-        let dl = || proj.dir((k % w) as f64 + 0.5, (k / w) as f64 + 0.5);
+        let dl = || dir.unwrap_or_else(|| proj.dir((k % w) as f64 + 0.5, (k / w) as f64 + 0.5));
         match m {
             CamMode::Thermal => {
                 if p.ground {
@@ -1387,11 +1414,12 @@ fn render_bands<const N: usize>(scene: &OrbitScene, cam: &OrbitCam, set: &Settin
             let n = hash2f(i as i64, j as i64, 0xD17) - 0.5;
             let c = match set.mode {
                 CamMode::Multispectrum => {
-                    let (r, v, b) = (compose(0, k), compose(1, k), compose(2, k));
+                    let dir = (!main[k].ground && scene.milky.is_some()).then(|| proj.dir(i as f64 + 0.5, j as f64 + 0.5));
+                    let (r, v, b) = (compose(0, k, dir), compose(1, k, dir), compose(2, k, dir));
                     tone.rgb([lum(r), lum(v), lum(b)], gain, n)
                 }
-                CamMode::Visible => tone.rgb(compose(0, k), gain, n),
-                m => finish(m, compose(0, k), gain, t_range, r_range, (set.frame, set.speckle), i, j).map(|c| (c * 255.0 + n + 0.5) as u8),
+                CamMode::Visible => tone.rgb(compose(0, k, None), gain, n),
+                m => finish(m, compose(0, k, None), gain, t_range, r_range, (set.frame, set.speckle), i, j).map(|c| (c * 255.0 + n + 0.5) as u8),
             };
             drow[i] = main[k].depth;
             row[i * 3..i * 3 + 3].copy_from_slice(&c);
@@ -1463,6 +1491,39 @@ mod tests {
     }
 
     const FLAT: Ground = Ground { overview: None, mid: None, regions: Vec::new(), terrain: None, gens: Vec::new() };
+
+    #[test]
+    fn open_sky_blocks_never_cover_a_ray_through_the_ground_or_atmosphere() {
+        for (lat, alt) in [(0.0, 400.0), (89.88, 350.0), (-34.0, 23_600.0)] {
+            let fix = fix_at(151.0, lat, alt);
+            let e = enu(fix.lon, fix.lat);
+            let mut skipped = 0;
+            let mut limbs = 0;
+            let dip = (MARS_A / 1000.0 / fix.pos.norm()).acos();
+            for (w, pitch, fov, roll) in [
+                (320, -dip, 45.0, 0.1), (471, -dip, 110.0, 1.35), (350, -dip, 150.0, -0.3),
+                (511, -dip, 180.0, 2.67), (304, -1.55, 180.0, -1.6), (97, 0.8, 0.01, 0.0),
+            ] {
+                let p = Projector::new(1.7, pitch, fov * DEG, w, w * 21 / 40).rolled(roll);
+                let blocks = open_sky(&fix, &e, &p);
+                for y in 0..p.h {
+                    for x in 0..p.w {
+                        let (u, v) = (x as f64 + 0.5, y as f64 + 0.5);
+                        let d = p.dir(u, v);
+                        let d = (e.e * d.x + e.n * d.y + e.u * d.z).unit();
+                        let ray = cast(&FLAT, fix.pos, d, p.footprint(u, v));
+                        if ray.limb.is_some() { limbs += 1; }
+                        if !blocks.is_empty() && blocks[y / SKY_BLOCK * w.div_ceil(SKY_BLOCK) + x / SKY_BLOCK] {
+                            skipped += 1;
+                            assert!(sphere(fix.pos, d, MARS_A / 1000.0 + AIR_TOP_KM).is_none());
+                            assert!(ray.hit.is_none() && ray.limb.is_none(), "{alt} km {fov}° ({x}, {y})");
+                        }
+                    }
+                }
+            }
+            assert!(skipped > 50_000 && limbs > 100, "{alt} km {skipped} empty and {limbs} limb rays");
+        }
+    }
 
     #[test]
     fn double_exposure_meters_a_sliver_of_sunlit_or_twilight_ground_independently_of_the_limb() {

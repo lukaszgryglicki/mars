@@ -919,6 +919,86 @@ fn a_wide_picture_asks_towards_its_corners_for_the_finer_maps_that_its_pixels_th
     let _ = fs::remove_dir_all(&dir);
 }
 
+fn check_sky_blend(p: &crate::sky::Projector, light: &[f32], pixel: f64) {
+    let edge = light[1023];
+    assert!(edge > 0.0);
+    assert_eq!(light[0], 0.0);
+    for (x, pair) in light.windows(2).enumerate() {
+        let step = (pair[1] - pair[0]) / edge;
+        assert!((-1e-5..0.02).contains(&step), "{x} pixels from centre, step {step}");
+        let f = p.footprint(p.cx + x as f64 + 0.5, p.cy) * p.detail.sky.scale;
+        if f >= pixel { assert_eq!(pair[0], 0.0); }
+        if f <= 0.875 * pixel { assert!((pair[0] / edge - 1.0).abs() < 1e-5); }
+    }
+}
+
+#[test]
+fn a_fine_sky_tile_crossing_the_wide_centre_only_lights_the_pixels_that_need_it() {
+    let dir = scratch("wide_light");
+    let Some(maps) = SkyMaps::open(&dir) else {
+        eprintln!("SKIP: cjxl/djxl missing");
+        return;
+    };
+    let model = crate::sky::tests::model(30.0, 0.0);
+    let mut mw = crate::stars::MilkyWay::from_rgb(1, 1, vec![0; 3]);
+    mw.maps = Some(maps.clone());
+    let tile = Arc::new(Tile { w: 1, h: 1, channels: 3, px: vec![255; 3] });
+    for (fov, scale) in [(180.0, 1.0), (150.0, 1.0), (121.0, 1.0), (90.0, 2.0)] {
+        let mut p = crate::sky::Projector::new(0.3, 0.5, f64::to_radians(fov), 2048, 1075).rolled(0.6);
+        p.detail.sky.scale = scale;
+        let mut views = model.sky_views(Some(&mw), None, &p, &[SkyBand::Visible]);
+        let v = &mut views[0].1;
+        let src = v.levels.last().unwrap().srcs[0];
+        let mut light = Vec::new();
+        for x in 0..1024 {
+            let d = p.dir(p.cx + x as f64 + 0.5, p.cy);
+            let key = maps.locate(src, model.to_icrf.mulv(d)).unwrap().0;
+            v.tiles.insert(key, tile.clone());
+            light.push(model.milky_way_in(&mw, Some(v), d)[0]);
+        }
+        check_sky_blend(&p, &light, MW4K_PIXEL);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_64k_tiles_blend_with_their_quarter_size_map_by_angle_across_tile_boundaries() {
+    if !jxl::tools_available() {
+        eprintln!("SKIP: cjxl/djxl missing");
+        return;
+    }
+    let Some(dir) = with_milky_way("wide_64k") else { return };
+    let maps = SkyMaps::open(&dir).unwrap();
+    let model = crate::sky::tests::model(30.0, 0.0);
+    let mut mw = crate::stars::MilkyWay::from_rgb(1, 1, vec![255; 3]);
+    mw.maps = Some(maps.clone());
+    let p = crate::sky::Projector::new(0.3, 0.5, 46.0f64.to_radians(), 2048, 1075);
+    let mut views = model.sky_views_where(Some(&mw), None, &p, &[SkyBand::Visible], &Default::default(), |x, y| (x == 1024 || x == 2047) && y == 537);
+    let v = &mut views[0].1;
+    let quarter = maps.sets[SET_QUARTER as usize].as_ref().unwrap().pixel();
+    assert_eq!(v.target_pixel(), Some(quarter * 0.25));
+    let black = Arc::new(Tile { w: 1, h: 1, channels: 3, px: vec![0; 3] });
+    let white = Arc::new(Tile { w: 1, h: 1, channels: 3, px: vec![255; 3] });
+    let mut light = Vec::new();
+    for x in 0..1024 {
+        let d = p.dir(p.cx + x as f64 + 0.5, p.cy);
+        for (set, tile) in [(SET_QUARTER, &black), (SET_64K, &white)] {
+            let key = maps.locate(Src::Set(set), model.to_icrf.mulv(d)).unwrap().0;
+            v.tiles.insert(key, tile.clone());
+        }
+        light.push(model.milky_way_in(&mw, Some(v), d)[0]);
+    }
+    check_sky_blend(&p, &light, quarter);
+    let centre = p.dir(p.cx + 0.5, p.cy);
+    let key = maps.locate(Src::Set(SET_QUARTER), model.to_icrf.mulv(centre)).unwrap().0;
+    v.tiles.remove(&key);
+    let only_full = model.milky_way_in(&mw, Some(v), centre);
+    v.wide = None;
+    assert_eq!(only_full, model.milky_way_in(&mw, Some(v), centre));
+    assert!(only_full[0] > light[1023]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn rapid_pans_do_not_fetch_the_passing_sky_and_stopping_restores_the_final_pixels() {
     use crate::detail::{Detail, Field, Motion};

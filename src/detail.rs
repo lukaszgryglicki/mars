@@ -188,6 +188,15 @@ impl Grid {
 pub(crate) struct Blend(f32, f32);
 
 impl Blend {
+    #[inline]
+    pub fn knot(self) -> Option<usize> {
+        if (self.0 == 0.0 || self.0 == 1.0) && (self.1 == 0.0 || self.1 == 1.0) {
+            Some(usize::from(self.0 == 1.0) + usize::from(self.1 == 1.0) * 2)
+        } else {
+            None
+        }
+    }
+
     pub fn weights(self) -> [f32; 4] {
         let (x, y) = (self.0, self.1);
         [(1.0 - x) * (1.0 - y), x * (1.0 - y), (1.0 - x) * y, x * y]
@@ -309,6 +318,15 @@ mod tests {
             for k in [0, w - 1, (h / 2) * w + w / 2, w * (h - 1), w * h - 1] {
                 assert!(samples.contains(&k));
             }
+            let mut knots = 0;
+            for k in 0..w * h {
+                let (idx, blend) = g.corners(k);
+                if let Some(corner) = blend.knot() {
+                    assert_eq!(samples[idx[corner]], k);
+                    knots += 1;
+                }
+            }
+            assert_eq!(knots, g.len());
             for k in (0..w * h).step_by(13) {
                 let (idx, blend) = g.corners(k);
                 let x = blend.mix(idx.map(|i| (samples[i] % w) as f32));

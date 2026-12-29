@@ -762,8 +762,11 @@ impl March<'_> {
         self.light_samples(proj, &mut hits, |k| grid.index(k), cancel);
         (0..proj.w * proj.h).into_par_iter().map(|k| {
             if cancel.stopped() { return (Surface::SKY, GPix::default()); }
-            if let Some(hit) = overlap.and_then(|old| old.sample(proj, k)) { return hit; }
             let (idx, blend) = grid.corners(k);
+            if let Some(corner) = blend.knot() {
+                return (points[idx[corner]], hits[idx[corner]]);
+            }
+            if let Some(hit) = overlap.and_then(|old| old.sample(proj, k)) { return hit; }
             let points = idx.map(|i| points[i]);
             let weights = blend.weights();
             let covered: [f32; 4] = std::array::from_fn(|i| weights[i] * points[i].cover);

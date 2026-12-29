@@ -513,6 +513,9 @@ per second. The camera occupies part of that view, up to 2048x1075. A fixed came
 window changes. If its image would exceed the available pixels, the camera renders at the smaller size.
 A smaller camera image can be enlarged. The controls and simulation continue while a new exposure is in progress.
 
+On Xfce with X11, `./power-save-display.sh off` keeps the display awake for long tests. It stops Xfce Power Manager,
+including its battery and lid handling. Run `./power-save-display.sh on` to restart it and enable Xorg blanking and DPMS.
+
 With `--allow-params-edit`, F8 offers **Useful view time for detail** (0 to 60 seconds, default 2). Adjust it
 in 0.05 s steps (Ctrl for 0.01 s, Shift for 1 s). Higher values filter more detail during fast motion and defer
 more short-lived downloads. Stopping or tracking a target with C brings back fine detail. Zero disables motion

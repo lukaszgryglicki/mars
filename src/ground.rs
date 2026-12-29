@@ -67,7 +67,7 @@ impl Ground for PlanetGround {
     }
     fn height_at(&self, x: f64, y: f64, cell_m: f64) -> f32 {
         let mut sm = self.sampler.lock().unwrap_or_else(|e| e.into_inner());
-        self.gen.cell(x, y, cell_m, &mut sm).h
+        self.gen.height_in(&self.gen.world, x, y, cell_m, &mut sm)
     }
     fn material(&self, x: f64, y: f64) -> u8 {
         let mut sm = self.sampler.lock().unwrap_or_else(|e| e.into_inner());
@@ -204,7 +204,7 @@ impl HorizonSamples {
             heights.par_chunks_mut(steps.len()).enumerate().for_each_init(|| gen.sampler(), |sm, (i, row)| {
                 let (u, v) = ray(i);
                 for (h, &d) in row.iter_mut().zip(&steps) {
-                    *h = gen.cell(x + u * d, y + v * d, horizon_cell(d), sm).h;
+                    *h = gen.height_in(&gen.world, x + u * d, y + v * d, horizon_cell(d), sm);
                 }
             });
         } else {

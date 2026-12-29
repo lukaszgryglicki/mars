@@ -297,9 +297,25 @@ impl GeoRaster {
             .then(|| self.wide_read.lock().unwrap_or_else(|e| e.into_inner()));
         let h = self.height() as i64;
         let np = self.planes;
+        let cubic = rx < 1.5 && ry < 1.5;
         let mut planes = vec![vec![f32::NAN; nx * ny]; np];
         let bpp = self.bytes_per_pixel();
-        if rx < 1.5 && ry < 1.5 {
+        if rx == 1.0 && ry == 1.0 && pxl.fract() == 0.0 && py_top.fract() == 0.0 {
+            // At native pixel centres the cubic weights are [0, 1, 0, 0] on both axes.
+            let mut row = vec![0u8; nx * bpp];
+            for j in 0..ny {
+                let y = py_top as i64 + (ny - 1 - j) as i64;
+                if !(0..h).contains(&y) { continue; }
+                self.read_wrapped(y as usize, pxl as i64, nx, &mut row)?;
+                for (p, plane) in planes.iter_mut().enumerate() {
+                    for (i, dst) in plane[j * nx..(j + 1) * nx].iter_mut().enumerate() {
+                        *dst = self.value(&row, i, p);
+                    }
+                }
+            }
+            return Ok(planes);
+        }
+        if cubic {
             // smooth upsampling: Catmull-Rom over a native window
             let wx0 = (pxl - 0.5).floor() as i64 - 1;
             let wx1 = (pxl + nx as f64 * rx).ceil() as i64 + 2;
@@ -310,6 +326,7 @@ impl GeoRaster {
             }
             let ww = (wx1 - wx0) as usize;
             let wh = (wy1 - wy0) as usize;
+            let _window = crate::memcap::reserve(crate::memcap::Work::Data, ww * wh * bpp);
             let mut win = vec![0u8; ww * wh * bpp];
             for r in 0..wh {
                 self.read_wrapped((wy0 as usize) + r, wx0, ww, &mut win[r * ww * bpp..(r + 1) * ww * bpp])?;
@@ -351,57 +368,86 @@ impl GeoRaster {
             return Ok(planes);
         }
         // box averaging: every native pixel goes to the output cell that contains its centre
-        let mut sum = vec![vec![0.0f32; nx * ny]; np];
-        let mut cnt = vec![0u16; nx * ny];
         let x_first = pxl.floor() as i64;
         let x_last = (pxl + nx as f64 * rx).ceil() as i64;
         let n_cols = (x_last - x_first).max(1) as usize;
-        let col_cell: Vec<i32> = (0..n_cols)
-            .map(|c| {
-                let centre = (x_first + c as i64) as f64 + 0.5;
-                let cell = ((centre - pxl) / rx).floor();
-                if cell < 0.0 || cell >= nx as f64 {
-                    -1
-                } else {
-                    cell as i32
+        let bounds = |start: f64, step: f64, cells: usize, first: i64, last: i64| {
+            let mut spans = vec![0..0; cells];
+            for v in first..last {
+                let c = ((v as f64 + 0.5 - start) / step).floor();
+                if c >= 0.0 && c < cells as f64 {
+                    let span = &mut spans[c as usize];
+                    let k = (v - first) as usize;
+                    if span.start == span.end { span.start = k; }
+                    span.end = k + 1;
                 }
-            })
-            .collect();
+            }
+            spans
+        };
+        let _scratch = crate::memcap::reserve(crate::memcap::Work::Data, n_cols * bpp + 16 * (nx + ny) + nx * (np + 1) * 8);
         let y_first = (py_top.floor() as i64).max(0);
         let y_last = ((py_top + ny as f64 * ry).ceil() as i64).min(h);
+        let cols = bounds(pxl, rx, nx, x_first, x_last);
+        let rows = bounds(py_top, ry, ny, y_first, y_last);
         let mut row = vec![0u8; n_cols * bpp];
-        for y in y_first..y_last {
-            let centre = y as f64 + 0.5;
-            let jj = ((centre - py_top) / ry).floor();
-            if jj < 0.0 || jj >= ny as f64 {
-                continue;
+        let mut sums = vec![vec![0.0f64; nx]; np];
+        let mut count = vec![0u64; nx];
+        for (j, ys) in rows.into_iter().rev().enumerate() {
+            if ys.is_empty() { continue; }
+            for y in ys {
+                self.read_wrapped(y_first as usize + y, x_first, n_cols, &mut row)?;
+                for (i, xs) in cols.iter().enumerate() {
+                    let mut n = 0u64;
+                    match (self.bits, np, self.sample_format, self.nodata) {
+                        (8, 1, _, Some(0.0)) => {
+                            let mut s = 0u64;
+                            for &v in &row[xs.clone()] {
+                                n += u64::from(v != 0);
+                                s += v as u64;
+                            }
+                            sums[0][i] += s as f64;
+                        }
+                        (8, 3, _, Some(0.0)) => {
+                            let mut s = [0u64; 3];
+                            for px in row[3 * xs.start..3 * xs.end].chunks_exact(3) {
+                                n += u64::from(px[0] | px[1] | px[2] != 0);
+                                for k in 0..3 { s[k] += px[k] as u64; }
+                            }
+                            for k in 0..3 { sums[k][i] += s[k] as f64; }
+                        }
+                        (16, 1, 2, Some(-32768.0)) if self.little => {
+                            let mut s = 0i64;
+                            for px in row[2 * xs.start..2 * xs.end].chunks_exact(2) {
+                                let v = i16::from_le_bytes([px[0], px[1]]);
+                                if v != i16::MIN {
+                                    n += 1;
+                                    s += v as i64;
+                                }
+                            }
+                            sums[0][i] += s as f64;
+                        }
+                        _ => {
+                            for col in xs.clone() {
+                                let first = self.value(&row, col, 0);
+                                if first.is_nan() { continue; }
+                                sums[0][i] += first as f64;
+                                for (p, s) in sums.iter_mut().enumerate().skip(1) {
+                                    s[i] += self.value(&row, col, p) as f64;
+                                }
+                                n += 1;
+                            }
+                        }
+                    }
+                    count[i] += n;
+                }
             }
-            let j = ny - 1 - jj as usize;
-            self.read_wrapped(y as usize, x_first, n_cols, &mut row)?;
-            let base = j * nx;
-            for (c, &cell) in col_cell.iter().enumerate() {
-                if cell < 0 {
-                    continue;
-                }
-                let k = base + cell as usize;
-                let first = self.value(&row, c, 0);
-                if first.is_nan() {
-                    continue;
-                }
-                sum[0][k] += first;
-                for (p, s) in sum.iter_mut().enumerate().skip(1) {
-                    s[k] += self.value(&row, c, p);
-                }
-                cnt[k] += 1;
-            }
-        }
-        for k in 0..nx * ny {
-            if cnt[k] > 0 {
-                let inv = 1.0 / cnt[k] as f32;
-                for p in 0..np {
-                    planes[p][k] = sum[p][k] * inv;
+            for (p, plane) in planes.iter_mut().enumerate() {
+                for (i, (&n, s)) in count.iter().zip(&mut sums[p]).enumerate() {
+                    if n > 0 { plane[j * nx + i] = *s as f32 * (1.0 / n as f32); }
+                    *s = 0.0;
                 }
             }
+            count.fill(0);
         }
         Ok(planes)
     }
@@ -655,6 +701,44 @@ pub(crate) mod tests {
         let none = r.resample_px(50.0, 1.0, 10.0, 1.0, 1, 1).unwrap();
         assert!(none.iter().all(|p| p[0].is_nan()), "{:?}", none);
         std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn native_infrared_rows_wrap_and_wide_cells_count_every_valid_sample() {
+        let (w, h) = (512, 256);
+        let path = std::env::temp_dir().join(format!("marsrover_geo_{}_ir.tif", std::process::id()));
+        let mut data = vec![40; w * h];
+        data[..w * h / 4].fill(0);
+        data[w * h / 4..w * h / 2].fill(100);
+        data[w * h - 2] = 50;
+        data[w * h - 1] = 30;
+        write_global_raster(&path, (w, h), 8, 1, &data);
+        let mut r = GeoRaster::open(&path, 0.0).unwrap();
+        r.nodata = Some(0.0);
+        let window = r.resample_px(-2.0, 1.0, 254.0, 1.0, 4, 3).unwrap();
+        assert!(window[0][..4].iter().all(|v| v.is_nan()));
+        assert_eq!(&window[0][4..], &[50.0, 30.0, 40.0, 40.0, 40.0, 40.0, 40.0, 40.0]);
+        let all = r.resample_px(-2.0, w as f64, 0.0, h as f64, 1, 1).unwrap();
+        assert_eq!(all[0][0], 60.0);
+        let empty = r.resample_px(0.0, 4.0, 0.0, 4.0, 1, 1).unwrap();
+        assert!(empty[0][0].is_nan());
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn large_elevation_cells_average_signed_heights_without_rounding_away_metres() {
+        let (w, h) = (512, 256);
+        for little in [true, false] {
+            let bytes = |v: i16| if little { v.to_le_bytes() } else { v.to_be_bytes() };
+            let mut data = bytes(-4739).repeat(w * h);
+            data[..2].copy_from_slice(&bytes(i16::MIN));
+            let (r, path) = open_geotiff(geotiff(little, (w, h), (16, 2), &data));
+            let mut r = r.unwrap();
+            r.nodata = Some(i16::MIN as f32);
+            let area = r.resample_px(0.0, w as f64, 0.0, h as f64, 1, 1).unwrap();
+            assert!((area[0][0] + 4739.0).abs() < 0.001, "{}", area[0][0]);
+            std::fs::remove_file(path).ok();
+        }
     }
 
     #[test]

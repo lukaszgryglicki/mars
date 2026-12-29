@@ -374,7 +374,7 @@ impl<'a> Ground<'a> {
         let frame = crate::terrain::patch_frame(self.terrain.map(|t| &t.gen.world), lon, lat);
         let (x, y, north) = frame.projected_basis(lon, lat);
         let cell = fp_m.max(0.05);
-        let (c, shade) = gen.shaded_cell(&frame, x, y, cell, sm);
+        let (c, shade) = gen.point(&frame, x, y).shaded_cell(cell, sm);
         Some(Point { gen, frame, x, y, north, cell, height: c.h, rocky: c.mat == crate::terrain::MAT_ROCK, alb: c.rgb.map(|v| dec_albedo(v) * shade), ti: c.ti as f32 * 4.0 })
     }
 
@@ -1254,7 +1254,7 @@ fn render_bands<const N: usize>(scene: &OrbitScene, cam: &OrbitCam, set: &Settin
     // (in space the thermal camera sees the warm dust of the Milky Way and the radar hears the radio sky)
     let sky_bands: Vec<crate::skymaps::SkyBand> = modes.iter().filter(|m| m.is_light() || matches!(m, CamMode::Thermal | CamMode::ThermalTriple | CamMode::Radar)).filter_map(|&m| crate::skymaps::band_of_mode(m)).collect();
     let bands = if all_ground { &[][..] } else { &sky_bands };
-    let views = sky.sky_views_where(scene.milky, scene.stars, &proj, bands, |i, j| !main[j * w + i].ground);
+    let views = sky.sky_views_where(scene.milky, scene.stars, &proj, bands, &crate::sky::SkyGrid::default(), |i, j| !main[j * w + i].ground);
     let view_of = |m: CamMode| crate::skymaps::band_of_mode(m).and_then(|b| views.iter().find(|(v, _)| *v == b)).map(|(_, v)| v);
 
     // the ranges that the false-colour displays are spread over: those of the ground in the picture

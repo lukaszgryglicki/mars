@@ -322,6 +322,7 @@ struct Cache {
 #[derive(Default)]
 struct Queue {
     epoch: u64,
+    loaded: u64,
     /// What the latest view of every band asked for, the most wanted first.
     wanted: HashMap<SkyBand, Vec<Want>>,
     ahead: Vec<Want>,
@@ -483,6 +484,10 @@ impl SkyMaps {
 
     pub(crate) fn epoch(&self) -> u64 {
         self.queue.lock().unwrap_or_else(|e| e.into_inner()).epoch
+    }
+
+    pub(crate) fn loaded_tiles(&self) -> u64 {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).loaded
     }
 
     pub(crate) fn turn_away(&self) {
@@ -915,7 +920,10 @@ fn worker(maps: Weak<SkyMaps>) {
             q.resume = Some((w.key, if done { Resuming::Done } else { Resuming::Failed }));
         }
         match got {
-            Loaded::Tile(t) => m.keep(w.key, t),
+            Loaded::Tile(t) => {
+                m.keep(w.key, t);
+                q.loaded = q.loaded.wrapping_add(1);
+            }
             Loaded::Absent => {
                 m.absent.lock().unwrap_or_else(|e| e.into_inner()).insert(w.key);
             }
@@ -1427,7 +1435,7 @@ impl View<'_> {
             if out < SPOT_MIN_PIXELS * footprint {
                 continue;
             }
-            let d = V3::new(st.dir[0] as f64, st.dir[1] as f64, st.dir[2] as f64);
+            let d = V3::new(st.dir[0] as f64, st.dir[1] as f64, st.dir[2] as f64).unit();
             if d.dot(centre).clamp(-1.0, 1.0).acos() > reach + out {
                 continue;
             }

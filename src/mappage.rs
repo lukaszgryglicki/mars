@@ -261,7 +261,9 @@ pub fn map(d: &mut Draw, g: &mut Game) {
     if let Some(o) = &orbiter {
         let at = to_screen(o.fix.lon, o.fix.lat);
         draw_dart(c, at, view.bearing_dir(o.fix.lon, o.fix.lat, o.fix.heading_deg), pal::GREEN);
-        c.text_shadow(at.0 as i32 + 12, at.1 as i32 - 6, g.vehicle.short(), pal::GREEN, &SMALL);
+        let name = g.vehicle.short();
+        let predicted = g.orbiter_unheard().then(|| format!("{name} (predicted)"));
+        c.text_shadow(at.0 as i32 + 12, at.1 as i32 - 6, predicted.as_deref().unwrap_or(name), pal::GREEN, &SMALL);
     }
     // the mouse
     if let Some((lon, lat)) = g.map.cursor {
@@ -488,6 +490,7 @@ pub fn fill_poly(c: &mut Canvas, pts: &[(f64, f64)], col: Color, alpha: f32, cli
     }
     let (lo, hi) = pts.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.1), b.max(p.1)));
     let (y0, y1) = ((lo.floor() as i64).max(clip.y as i64), (hi.ceil() as i64).min(clip.bottom() as i64 - 1));
+    let tint = if alpha >= 1.0 { None } else { Some(Tint::new(col, alpha)) };
     let mut xs: Vec<f64> = Vec::new();
     for y in y0..=y1 {
         let yc = y as f64 + 0.5;
@@ -501,12 +504,11 @@ pub fn fill_poly(c: &mut Canvas, pts: &[(f64, f64)], col: Color, alpha: f32, cli
         xs.sort_by(f64::total_cmp);
         for span in xs.chunks_exact(2) {
             let (xa, xb) = ((span[0].round() as i64).max(clip.x as i64), (span[1].round() as i64).min(clip.right() as i64));
-            for x in xa..xb {
-                if alpha >= 1.0 {
-                    c.put(x as i32, y as i32, col);
-                } else {
-                    c.blend(x as i32, y as i32, col, alpha);
-                }
+            if xb <= xa { continue; }
+            if let Some(tint) = &tint {
+                c.tint_span(xa as i32, xb as i32, y as i32, tint);
+            } else {
+                for x in xa..xb { c.put(x as i32, y as i32, col); }
             }
         }
     }
@@ -1235,6 +1237,28 @@ mod tests {
         assert_eq!(cone_reach(&Geom::local(0.0, 0.0, 500.0, MAP.w, MAP.h)), CAMERA_RANGE_M);
         let planet = Geom::global(MAP.w, MAP.h);
         assert!((cone_reach(&planet) / planet.m_per_px() - CONE_MIN_PX).abs() < 1e-6);
+    }
+
+    #[test]
+    fn translucent_map_polygons_match_individual_pixels_at_every_scale() {
+        let clip = Rect::new(4, 3, 92, 63);
+        for w in [400, 512, 640, 800, 1024, 1600, 2048] {
+            let canvas = || {
+                let mut c = Canvas::new(105, 80);
+                c.set_scale(w as f32 / W as f32);
+                c.set_clip(8, 2, 92, 62);
+                for (i, p) in c.px.iter_mut().enumerate() { *p = rgb(i as u8, (i >> 2) as u8, (i * 43) as u8); }
+                c
+            };
+            let (mut got, mut want) = (canvas(), canvas());
+            for (colour, alpha) in [(pal::WHITE, CONE_ALPHA), (pal::CYAN, 0.63)] {
+                fill_poly(&mut got, &[(-1.0, -2.0), (111.0, -2.0), (111.0, 92.0), (-1.0, 92.0)], colour, alpha, clip);
+                for y in clip.y..clip.bottom() {
+                    for x in clip.x..clip.right() { want.blend(x, y, colour, alpha); }
+                }
+                assert!(got.px == want.px, "width {w}, alpha {alpha}");
+            }
+        }
     }
 
     #[test]

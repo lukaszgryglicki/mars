@@ -1409,6 +1409,7 @@ pub struct Snapshot {
     slot: u32,
     label: String,
     game: String,
+    report: String,
 }
 
 /// What a save wrote: the blocks of each history that the slot holds now, and the bytes that went to disk.
@@ -1435,7 +1436,13 @@ pub fn snapshot(sim: &Sim, radio: f32, have: Option<&Blocks>, root: &Path, slot:
     let skip: Vec<usize> = have.iter().map(|l| l.len() * SEG).collect();
     let mut state = sim.state_after(&skip);
     state.radio = Some(crate::radio::clamp_level(radio));
-    Snapshot { state, have, root: root.to_path_buf(), slot, label: label.to_string(), game: game.to_string() }
+    let t = sim.view_time();
+    let seen = sim.ring_at(t);
+    let report = format!(
+        "view_lon={:.6}\nview_lat={:.6}\nview_odometer_km={:.3}\nview_health={:.1}\nview_dead={}\n",
+        seen.pose.lon, seen.pose.lat, sim.odometer_at(t) / 1000.0, seen.health, sim.game_over().is_some()
+    );
+    Snapshot { state, have, root: root.to_path_buf(), slot, label: label.to_string(), game: game.to_string(), report }
 }
 
 impl Snapshot {
@@ -1443,7 +1450,7 @@ impl Snapshot {
     #[cfg(test)]
     fn of_state(state: &SimState, root: &Path, slot: u32, label: &str, game: &str) -> Snapshot {
         let n = 1 + state.orbiters.as_ref().map_or(0, |o| o.len());
-        Snapshot { state: state.clone(), have: vec![Vec::new(); n], root: root.to_path_buf(), slot, label: label.to_string(), game: game.to_string() }
+        Snapshot { state: state.clone(), have: vec![Vec::new(); n], root: root.to_path_buf(), slot, label: label.to_string(), game: game.to_string(), report: String::new() }
     }
 
     pub fn slot(&self) -> u32 {
@@ -1458,7 +1465,7 @@ impl Snapshot {
 
     pub(crate) fn write_for_game(self) -> Result<(u32, Written), String> {
         use rayon::prelude::*;
-        let Snapshot { mut state, have, root, mut slot, label, game } = self;
+        let Snapshot { mut state, have, root, mut slot, label, game, report } = self;
         if !is_manual(slot) && !is_auto(slot) {
             return Err(format!("slot {} does not exist (0..{}, {} and up)", slot, MAX_SLOT, AUTO_FIRST));
         }
@@ -1512,7 +1519,8 @@ impl Snapshot {
         }
         let bin = encode_with(&state, &blocks);
         bytes += bin.len() as u64;
-        replace_files(&dir, &[("state.bin", &bin[..]), ("meta.txt", meta_text(&state, &label, &game).as_bytes())])?;
+        let meta = meta_text(&state, &label, &game) + &report;
+        replace_files(&dir, &[("state.bin", &bin[..]), ("meta.txt", meta.as_bytes())])?;
         // the blocks of the earlier saves of the slot that this one does not hold (another game's, a branch's)
         let keep: HashSet<String> = blocks.iter().flatten().map(|b| seg_name(b.hash)).collect();
         if let Ok(list) = std::fs::read_dir(&dir) {
@@ -1812,8 +1820,17 @@ pub fn delete_slot(root: &Path, slot: u32) -> Result<(), String> {
     failed.map_or(Ok(()), Err)
 }
 
+/// Slot summaries as received on Earth. Older saves have only the actual rover state.
+pub(crate) fn operator_slots(root: &Path) -> Vec<SlotInfo> {
+    read_slots(root, true)
+}
+
 /// The saved games: the manual slots and the autosaves (0 and AUTO_FIRST and up), by slot.
 pub fn list_slots(root: &Path) -> Vec<SlotInfo> {
+    read_slots(root, false)
+}
+
+fn read_slots(root: &Path, operator: bool) -> Vec<SlotInfo> {
     let mut out = Vec::new();
     for slot in slot_numbers(root) {
         let dir = slot_dir(root, slot);
@@ -1821,20 +1838,21 @@ pub fn list_slots(root: &Path) -> Vec<SlotInfo> {
             continue;
         }
         let meta = std::fs::read_to_string(dir.join("meta.txt")).unwrap_or_default();
-        let get = |k: &str| meta.lines().find_map(|l| l.strip_prefix(&format!("{}=", k))).unwrap_or("").to_string();
+        let get = |k: &str| meta.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('=')).unwrap_or("");
+        let reported = operator && !get("view_lon").is_empty();
         let num = |k: &str| get(k).parse::<f64>().unwrap_or(0.0);
         out.push(SlotInfo {
             slot,
-            label: get("label"),
-            game: get("game"),
-            saved: get("saved"),
-            game_time: get("game_time"),
-            lon: num("lon"),
-            lat: num("lat"),
-            odometer_km: num("odometer_km"),
-            health: num("health"),
+            label: get("label").to_string(),
+            game: get("game").to_string(),
+            saved: get("saved").to_string(),
+            game_time: get("game_time").to_string(),
+            lon: num(if reported { "view_lon" } else { "lon" }),
+            lat: num(if reported { "view_lat" } else { "lat" }),
+            odometer_km: num(if reported { "view_odometer_km" } else { "odometer_km" }),
+            health: num(if reported { "view_health" } else { "health" }),
             level: num("level") as f32,
-            dead: get("dead") == "true",
+            dead: get(if reported { "view_dead" } else { "dead" }) == "true",
         });
     }
     out
@@ -1939,6 +1957,33 @@ mod tests {
     }
 
     #[test]
+    fn a_loss_is_not_visible_in_the_slot_list_ahead_of_its_radio_report() {
+        let Some(a) = astro() else { return };
+        let dir = temp_dir("save_downlink");
+        let mut sim = busy_sim(&a);
+        let t = sim.earth_time();
+        let arrives = t + sim.owlt();
+        sim.rover.health = 0.0;
+        sim.rover.dead = Some("damage".to_string());
+        sim.game_over = Some(Stamped { t, known: arrives, v: "damage".to_string() });
+        save_game(&sim, 1.0, &dir, AUTO_FIRST, "test", "test").unwrap();
+        let shown = &operator_slots(&dir)[0];
+        assert!(!shown.dead && shown.health == 100.0);
+        let actual = &list_slots(&dir)[0];
+        assert!(actual.dead && actual.health == 0.0);
+        for _ in 0..(2.0 * sim.owlt()) as usize + 8 {
+            sim.update(0.5);
+        }
+        save_game(&sim, 1.0, &dir, AUTO_FIRST, "test", "test").unwrap();
+        let shown = &operator_slots(&dir)[0];
+        assert!(shown.dead && shown.health == 0.0);
+        Snapshot::of_state(&sim.state(), &dir, 1, "old", "").write().unwrap();
+        let old = &operator_slots(&dir)[0];
+        assert_eq!((old.slot, old.lon, old.lat, old.health, old.dead), (1, actual.lon, actual.lat, actual.health, actual.dead));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_saved_game_resumes_exactly() {
         let Some(a) = astro() else { return };
         let (lon, lat) = (77.0, 0.0);
@@ -1967,6 +2012,12 @@ mod tests {
         assert_eq!(slots.len(), 1);
         assert_eq!((slots[0].slot, slots[0].label.as_str()), (3, "test game"));
         assert!(slots[0].odometer_km > 0.05 && !slots[0].dead);
+        let view = sim.reading_at_view().unwrap();
+        let shown = &operator_slots(&dir)[0];
+        assert!((shown.lon - view.pose.lon).abs() <= 0.0000005 && (shown.lat - view.pose.lat).abs() <= 0.0000005, "{shown:?} vs {:?}", view.pose);
+        assert!((shown.odometer_km * 1000.0 - view.odometer).abs() <= 0.5);
+        assert!((shown.health - view.health as f64).abs() <= 0.05 && !shown.dead);
+        assert_ne!((shown.lon, shown.lat), (slots[0].lon, slots[0].lat));
         assert_eq!(next_free_slot(&dir), Some(1));
 
         let st = load_slot(&dir, 3).unwrap();

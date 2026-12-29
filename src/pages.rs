@@ -230,24 +230,28 @@ pub fn frame(d: &mut Draw, g: &mut Game) {
     c.fill_rect(0, 0, W as i32, TOP_H, pal::PANEL2);
     c.hline(0, TOP_H - 1, W as i32, pal::BORDER);
     let earth = g.sim.earth_time();
-    let view = g.view_time();
+    let (view, live) = g.view();
     txt(c, 6, 3, &format!("EARTH {}", utc(earth)), pal::TEXT);
     // the clock of the vehicle on show is a button on every page: a click on it (or O) turns to the next vehicle
-    let clock = format!("{} {}", g.vehicle.short(), utc(view));
+    let clock = if !live && reading.is_none() { format!("{} ----/--/-- --:--:--", g.vehicle.short()) } else { format!("{} {}", g.vehicle.short(), utc(view)) };
     let r = vehicle_button(&clock);
     c.fill_rect(r.x, r.y, r.w, r.h, if d.ui.hovered(r) { pal::BORDER } else { pal::PANEL });
     c.frame(r.x, r.y, r.w, r.h, pal::BORDER);
     txt(c, ROVER_CLOCK_X, 3, &clock, if g.on_orbiter() { pal::GREEN } else { pal::AMBER });
     d.ui.add(r, Act::Key(Key::Char('o'), Mods::NONE));
-    if let Some(r) = &reading {
-        let lc = link_colour(r.link.kind);
-        let rq = g.radio_of(d.prefs, r.link.quality);
-        let kind = match r.link.kind {
-            LinkKind::None => "NO LINK".to_string(),
-            _ => r.link.route.bar_text(),
-        };
-        txt(c, 324, 3, &format!("{} {:.0}%", kind, rq * 100.0), lc);
+    if !live {
+        txt(c, 324, 3, "NO LINK", pal::RED);
+        txt(c, 414, 3, if reading.is_some() { "DATA HELD" } else { "NO DATA" }, pal::AMBER);
+    } else if let Some(r) = &reading {
+        if r.link.up() {
+            let rq = g.radio_of(d.prefs, r.link.quality);
+            txt(c, 324, 3, &format!("{} {:.0}%", r.link.route.bar_text(), rq * 100.0), link_colour(r.link.kind));
+        } else {
+            txt(c, 324, 3, "NO LINK", pal::RED);
+        }
         txt(c, 414, 3, &format!("LIGHT {}", fmt_duration(g.owlt())), pal::CYAN);
+    }
+    if let Some(r) = &reading {
         txt_r(c, W as i32 - 6, 3, &format!("RTG {:.7}%", r.rtg_frac * 100.0), pal::GREEN);
     }
     system_pad(c, d.ui, d.prefs, Some(g.paused));
@@ -345,8 +349,10 @@ pub fn camera(d: &mut Draw, g: &mut Game) {
     g.camera_tick(d.prefs, !blackout && !lost && !g.paused && !held, (!lost).then_some((signal, size)));
     match &g.picture {
         Some(_) if !lost && g.signal_picture().is_some() => d.c.blit_canvas(pic.x, pic.y, g.signal_picture().unwrap()),
-        Some(img) if !lost && !filtered => d.c.blit_camera(pic.x, pic.y, pic.w, pic.h, img.w, img.h, &img.rgb),
-        Some(img) if !lost && !g.signal_pending() => {
+        Some(img) if !lost && (!filtered || g.signal_pending()) => {
+            d.c.blit_camera(pic.x, pic.y, pic.w, pic.h, img.w, img.h, g.signal_rgb().unwrap_or(&img.rgb));
+        }
+        Some(img) if !lost => {
             let mut rgb = img.rgb.clone();
             signal.paint(&mut rgb, img.w, img.h);
             d.c.blit_rgb_scaled(pic.x, pic.y, pic.w, pic.h, img.w, img.h, &rgb);
@@ -445,6 +451,11 @@ fn camera_overlay(d: &mut Draw, g: &mut Game, reading: &Option<Reading>, pic: Re
         }
     }
     c.fill_rect(pic.x + pic.w / 2 - 1, pic.y + 14, 3, 5, pal::AMBER);
+    if g.orbiter_unheard() {
+        c.text_shadow(pic.x + 22, pic.y + 24, g.cam.mode.label(), pal::WHITE, &SMALL);
+        c.text_shadow(pic.x + 22, pic.y + 37, &format!("NOTHING FROM {} HAS COME YET", g.vehicle.short()), pal::RED, &SMALL);
+        return;
+    }
     // crosshair
     let (cx, cy) = (pic.x + pic.w / 2, pic.y + pic.h / 2);
     c.hline(cx - 9, cy, 6, pal::WHITE);
@@ -452,19 +463,17 @@ fn camera_overlay(d: &mut Draw, g: &mut Game, reading: &Option<Reading>, pic: Re
     c.vline(cx, cy - 9, 6, pal::WHITE);
     c.vline(cx, cy + 4, 6, pal::WHITE);
     // timestamps like a camera feed
+    let (view, live) = g.view();
     let rec = (d.t * 1.5) as i64 % 2 == 0;
-    if rec && !g.paused {
+    if live && rec && !g.paused {
         c.disc(pic.x + 12, pic.y + 30, 4, pal::RED);
     }
-    c.text_shadow(pic.x + 22, pic.y + 24, &format!("{}  {}", g.cam.mode.label(), utc(g.view_time())), pal::WHITE, &SMALL);
+    c.text_shadow(pic.x + 22, pic.y + 24, &format!("{}  {}", g.cam.mode.label(), utc(view)), pal::WHITE, &SMALL);
     let delay = g.owlt();
-    let (_, live) = g.view();
     if live {
         c.text_shadow(pic.x + 22, pic.y + 37, &format!("LIVE - SHOWS {} AGO", fmt_duration(delay)), pal::AMBER, &SMALL);
-    } else if g.orbiter_unheard() {
-        c.text_shadow(pic.x + 22, pic.y + 37, &format!("NO WAY TO EARTH: NOTHING FROM {} HAS COME YET", g.vehicle.short()), pal::RED, &SMALL);
     } else {
-        let held = g.sim.earth_time() - delay - g.view_time();
+        let held = g.sim.earth_time() - view;
         c.text_shadow(pic.x + 22, pic.y + 37, &format!("NO WAY TO EARTH: DATA KEPT ON BOARD - LAST FRAME {} OLD", fmt_duration(held.max(0.0))), pal::RED, &SMALL);
     }
     if let Some((q, held)) = signal {
@@ -805,22 +814,18 @@ fn pose_line(cam: &CameraView, p: &Pose, mast_m: f64, u: &Units) -> String {
 
 /// The first line under an orbiter's picture: where its camera points, where it is and how fast it moves (the picture
 /// itself shows its ground track).
-fn orbit_line(cam: &CameraView, name: &str, f: &crate::orbiter::Fix, u: &Units) -> String {
+fn orbit_direction(cam: &CameraView, u: &Units) -> String {
     let dec = cam.aim_decimals();
     format!(
-        "AZ {:0w$.d$}\u{b0} {}  EL {:+.d$}\u{b0}  ROLL {:+.0}\u{b0}  FOV {}  {} AT {} {}  ALT {}  {:.3} KM/S",
-        cam.az,
-        compass_point(cam.az),
-        cam.el,
-        cam.roll,
-        u.fov(cam.fov),
-        name,
-        u.coord(f.lat, true),
-        u.coord(f.lon, false),
-        u.fmt(Q::Length, f.alt_m),
-        f.speed_kms,
-        w = 4 + dec,
-        d = dec
+        "AZ {:0w$.d$}\u{b0} {}  EL {:+.d$}\u{b0}  ROLL {:+.0}\u{b0}  FOV {}",
+        cam.az, compass_point(cam.az), cam.el, cam.roll, u.fov(cam.fov), w = 4 + dec, d = dec
+    )
+}
+
+fn orbit_line(cam: &CameraView, name: &str, f: &crate::orbiter::Fix, u: &Units) -> String {
+    format!(
+        "{}  {} AT {} {}  ALT {}  {:.3} KM/S",
+        orbit_direction(cam, u), name, u.coord(f.lat, true), u.coord(f.lon, false), u.fmt(Q::Length, f.alt_m), f.speed_kms
     )
 }
 
@@ -872,10 +877,14 @@ fn camera_controls(d: &mut Draw, g: &mut Game, reading: &Option<Reading>) {
     d.ui.button(c, Rect::new(x, y0 + 19, 64, 16), "G FORWARD", Act::Key(Key::Char('g'), Mods::NONE), g.cam.forward.is_some());
     x += 66;
     txt(c, x + 4, y0 + 22, "Shift/Ctrl", pal::DIM);
-    let p = g.sim.view_pose();
-    let line = match g.orbiter_fix() {
-        Some(f) if g.on_orbiter() => orbit_line(&g.cam, g.vehicle.short(), f, &d.prefs.units),
-        _ => pose_line(&g.cam, &p, g.sim.view_mast(), &d.prefs.units),
+    let u = &d.prefs.units;
+    let line = if g.on_orbiter() {
+        match g.orbiter_fix() {
+            Some(f) => orbit_line(&g.cam, g.vehicle.short(), f, u),
+            None => orbit_direction(&g.cam, u),
+        }
+    } else {
+        pose_line(&g.cam, &g.sim.view_pose(), g.sim.view_mast(), u)
     };
     let line = ellipsize(&line, 132);
     // a click on the line types the aim, with the focus on the number clicked: the azimuth, the elevation or the field of view
@@ -913,6 +922,7 @@ fn camera_controls(d: &mut Draw, g: &mut Game, reading: &Option<Reading>) {
 pub fn camera_key(g: &mut Game, k: Key, m: Mods) -> bool {
     let pace = m.pace();
     let step = g.cam.turn_step(pace);
+    let direction = (g.cam.az, g.cam.el, g.cam.roll, g.cam.fov);
     match k {
         Key::Left => g.cam.steer(-step, 0.0),
         Key::Right => g.cam.steer(step, 0.0),
@@ -974,8 +984,7 @@ pub fn camera_key(g: &mut Game, k: Key, m: Mods) -> bool {
         },
         Key::Char('b') => {
             // behind: the rover's back, or where an orbiter has come from along its ground track
-            let heading = g.orbiter_fix().filter(|_| g.on_orbiter()).map_or(g.sim.view_pose().heading as f64, |f| f.heading_deg);
-            g.cam.az = wrap360(heading + 180.0);
+            g.cam.az = wrap360(g.travel_heading() + 180.0);
         }
         Key::Char('w') | Key::Char('d') if g.on_orbiter() => g.say(&g.viewer_only_text()),
         Key::Char('a') => {
@@ -1001,14 +1010,22 @@ pub fn camera_key(g: &mut Game, k: Key, m: Mods) -> bool {
         },
         _ => return false,
     }
+    if matches!(k, Key::Home | Key::Char('b' | 'g' | 'h' | 'n' | 'u')) && direction != (g.cam.az, g.cam.el, g.cam.roll, g.cam.fov) {
+        g.aim_entered();
+    }
     g.dirty = true;
     true
 }
 
 /// Dragging on the picture turns the camera; the wheel zooms.
 pub fn camera_drag(g: &mut Game, dx: i32, dy: i32) {
+    camera_motion(g, dx as f64, dy as f64);
+}
+
+pub(crate) fn camera_motion(g: &mut Game, dx: f64, dy: f64) {
+    if dx == 0.0 && dy == 0.0 { return; }
     let per_px = g.cam.fov / W as f64;
-    g.cam.steer(-dx as f64 * per_px, dy as f64 * per_px);
+    g.cam.steer(-dx * per_px, dy * per_px);
     g.dirty = true;
 }
 
@@ -1469,7 +1486,7 @@ mod tests {
         assert!(6 + width("EARTH 2021-03-10 20:42:00") < ROVER_CLOCK_X);
         assert!(ROVER_CLOCK_X + width("ROVER 2021-03-10 20:42:00") < 324);
         // the widest way to Earth: two relays, the rover's name the longest of the three
-        let widest = ["VIA LMO 100%", "VIA MPO 100%", "VIA ROVER 100%", "ROVER+MPO 100%", "ROVER+LMO 100%", "MPO+ROVER 100%", "LMO+ROVER 100%", "NO LINK 100%"].iter().map(|s| width(s)).max().unwrap();
+        let widest = ["VIA LMO 100%", "VIA MPO 100%", "VIA ROVER 100%", "ROVER+MPO 100%", "ROVER+LMO 100%", "MPO+ROVER 100%", "LMO+ROVER 100%", "NO LINK"].iter().map(|s| width(s)).max().unwrap();
         assert!(324 + widest < 414, "{}", widest);
         assert!(414 + width("LIGHT 22m 59s") < PAD_X);
         let (first, last) = (ui.hits.iter().map(|h| h.rect.x).min().unwrap(), ui.hits.iter().map(|h| h.rect.right()).max().unwrap());

@@ -57,7 +57,7 @@ impl<'a> Point<'a> {
     pub(super) fn normal(&self, sm: &mut Option<Sampler<'a>>, adj: Option<[&Sample<'a>; 4]>) -> V3 {
         let (hx, hy) = adj.and_then(|a| self.gradient(a)).unwrap_or_else(|| {
             let sm = sm.get_or_insert_with(|| self.gen.ctx.sampler());
-            let mut height = |x, y| self.gen.cell_in(&self.frame, x, y, self.cell, sm).h;
+            let mut height = |x, y| self.gen.height_in(&self.frame, x, y, self.cell, sm);
             let (x, y, d) = (self.x, self.y, self.cell.max(0.1));
             let hx = (height(x + d, y) - height(x - d, y)) as f64 / (2.0 * d);
             let hy = (height(x, y + d) - height(x, y - d)) as f64 / (2.0 * d);

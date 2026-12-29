@@ -356,11 +356,18 @@ class Ensure:
             except Damaged as exc:
                 fetch.log(str(exc))
                 self.backup_file(small.with_suffix(".jxlset"))
+        catalogue = fetch.sha256(self.root / "sky/athyg_40.csv.gz")
         stars = self.root / "sky/stars.bin"
-        if stars.is_file() and self.verified.get("stars") not in (None, fetch.sha256(stars)):
-            self.backup_file(stars)
+        names = self.root / "sky/star_names.tsv"
+        source, listed = self.verified.get("star_names", (None, None))
+        for path, digest in ((stars, self.verified.get("stars")), (names, listed)):
+            if path.is_file() and (source != catalogue or digest != fetch.sha256(path)):
+                self.backup_file(path)
         self.run("prepare-sky")
+        if not names.is_file() or not names.stat().st_size:
+            raise Damaged(f"missing named stars in {names}")
         self.verified["stars"] = fetch.sha256(stars)
+        self.verified["star_names"] = [catalogue, fetch.sha256(names)]
         if small.is_file():
             self.run("convert-data", "sky/milkyway_4k.png")
         self.check_set(small)

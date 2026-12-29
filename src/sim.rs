@@ -38,6 +38,7 @@ pub const MAX_WAYPOINTS: usize = 10;
 pub const MAX_LEG_M: f64 = 2_000_000.0;
 /// Sensor history that exists before the game starts, seconds.
 pub const PRE_HISTORY_S: f64 = 2.0 * 3600.0;
+pub const LIVE_GAP_S: f64 = 2.0 * SAMPLE_PERIOD + 1.0;
 /// How long the black screen of a blackout lasts at most, real seconds.
 pub const BLACKOUT_SHOW_S: f64 = 60.0;
 const LINK_PERIOD_S: f64 = 2.0;
@@ -661,17 +662,33 @@ impl Sim {
         n
     }
 
-    /// The moment of an orbiter that the operator sees now (one light time of its own way ago); the rover's for the rover.
-    pub fn view_time_of(&self, node: Node) -> f64 {
-        match self.orbiter(node) {
-            Some(o) => self.earth - o.link.owlt_s,
-            None => self.view_time(),
+    pub(crate) fn view_of(&self, node: Node) -> (f64, bool) {
+        let Some(o) = self.orbiter(node) else { return (self.view_time(), node == Node::Rover) };
+        let heard = o.visible(self.earth);
+        let Some(last) = heard.last() else { return (self.earth - o.link.owlt_s, false) };
+        let later = &o.history[heard.len()..];
+        let Some(next) = later.first() else {
+            let t = self.earth - o.link.owlt_s;
+            return if t - last.t > LIVE_GAP_S { (last.t, false) } else { (t, true) };
+        };
+        // Buffered samples arrive together. Never extrapolate into that gap or interpolate across it.
+        let interval = next.known - last.known;
+        if interval > LIVE_GAP_S || later.get(1).is_some_and(|s| s.known == next.known) {
+            return (last.t, false);
         }
+        let fraction = (self.earth - last.known) / interval;
+        (last.t + fraction * (next.t - last.t), true)
+    }
+
+    pub fn view_time_of(&self, node: Node) -> f64 {
+        self.view_of(node).0
     }
 
     /// The light time (with the delays of the relays) of a vehicle's data now.
     pub fn owlt_of(&self, node: Node) -> f64 {
-        self.orbiter(node).map_or(self.link.owlt_s, |o| o.link.owlt_s)
+        let Some(o) = self.orbiter(node) else { return self.link.owlt_s };
+        let (t, live) = self.view_of(node);
+        if live { self.earth - t } else { o.link.owlt_s }
     }
 
     /// The sensor history of a vehicle that has reached Earth.
@@ -763,7 +780,7 @@ impl Sim {
     }
 
     /// The odometer at rover time `t`: what it reads now less the way driven since then (along the pose ring).
-    fn odometer_at(&self, t: f64) -> f64 {
+    pub(crate) fn odometer_at(&self, t: f64) -> f64 {
         let first_later = self.ring.partition_point(|p| p.pose.t <= t);
         let mut prev = self.pose_at(t);
         let mut since = 0.0;

@@ -391,6 +391,11 @@ impl Map {
 // A missed request is re-evaluated by the next picture. Sweeping past many discs cannot build up a
 // thread per map, or starve an active reader by filling a queue with views the camera has already left.
 static READERS: AtomicUsize = AtomicUsize::new(0);
+static FINISHED: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn finished_reads() -> usize {
+    FINISHED.load(Ordering::Acquire)
+}
 
 struct Reader;
 
@@ -410,6 +415,7 @@ impl Reader {
 impl Drop for Reader {
     fn drop(&mut self) {
         READERS.fetch_sub(1, Ordering::Release);
+        FINISHED.fetch_add(1, Ordering::Release);
     }
 }
 

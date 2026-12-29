@@ -109,6 +109,7 @@ pub fn apply(rgb: &mut [u8], w: usize, h: usize, tv: &Tv) {
     let bleed = (bad * 3.2 * cell).round() as usize;
     let hum_amp = 0.02 * floor + 0.13 * bad;
     let mut row = vec![0u8; w * 3];
+    let mut level = vec![0.0f32; w * 3];
     let columns: Vec<_> = (0..w).map(|x| {
         let nx = x as f32 / w as f32 - 0.5;
         (at(x) as usize, nx * nx)
@@ -135,32 +136,28 @@ pub fn apply(rgb: &mut [u8], w: usize, h: usize, tv: &Tv) {
         let line_gain = hum * if tv.scanlines && yi % 2 == 1 { 0.84 } else { 1.0 };
         let ny = y as f32 / h as f32 - 0.5;
         let start = (-shift).rem_euclid(w as i64) as usize;
-        for (x, &(xi, nx2)) in columns.iter().enumerate() {
+        if bad > 0.15 {
+            // Smear and line gain precede the colour shifts. Repeat the last pixel at the right edge.
+            let smear = |v: u8, n: u8| (v as f32 * (1.0 - 0.45 * bad) + n as f32 * 0.45 * bad) * line_gain;
+            for ((l, &v), &n) in level.iter_mut().zip(src).zip(&src[3..]) { *l = smear(v, n); }
+            for k in src.len() - 3..src.len() { level[k] = smear(src[k], src[k]); }
+        } else {
+            for (l, &v) in level.iter_mut().zip(src) { *l = v as f32 * line_gain; }
+        }
+        for (x, (&(xi, nx2), dst)) in columns.iter().zip(row.chunks_exact_mut(3)).enumerate() {
             let xs = if x + start < w { x + start } else { x + start - w };
             let vig = 1.0 - 0.38 * (nx2 + ny * ny) * (1.0 + 0.8 * bad);
             let (noise, snow) = grain[xi];
             if let Some(value) = snow {
-                row[x * 3..x * 3 + 3].fill(value as u8);
+                dst.fill(value as u8);
                 continue;
             }
             let dark = 0.5 + 0.5 * (src[xs * 3 + 1] as f32 / 64.0).min(1.0);
             let g = noise * dark;
-            for k in 0..3 {
-                // colour bleed: red leaks to the right, blue to the left
-                let xk = match k {
-                    0 => xs.saturating_sub(bleed),
-                    2 => (xs + bleed).min(w - 1),
-                    _ => xs,
-                };
-                let mut v = src[xk * 3 + k] as f32;
-                if bad > 0.15 {
-                    // soft horizontal smear
-                    let xn = (xk + 1).min(w - 1);
-                    v = v * (1.0 - 0.45 * bad) + src[xn * 3 + k] as f32 * 0.45 * bad;
-                }
-                v = v * line_gain * vig + g * (0.8 + 0.2 * (k as f32));
-                row[x * 3 + k] = v.clamp(0.0, 255.0) as u8;
-            }
+            // Red leaks to the right, blue to the left.
+            dst[0] = (level[xs.saturating_sub(bleed) * 3] * vig + g * 0.8) as u8;
+            dst[1] = (level[xs * 3 + 1] * vig + g) as u8;
+            dst[2] = (level[(xs + bleed).min(w - 1) * 3 + 2] * vig + g * 1.2) as u8;
         }
         rgb[y * w * 3..(y + 1) * w * 3].copy_from_slice(&row);
     }
@@ -300,6 +297,21 @@ mod tests {
 
     fn mean_abs_diff(a: &[u8], b: &[u8]) -> f64 {
         a.iter().zip(b).map(|(x, y)| (*x as f64 - *y as f64).abs()).sum::<f64>() / a.len() as f64
+    }
+
+    #[test]
+    fn horizontal_smear_and_colour_bleed_stop_at_the_ends_of_each_row() {
+        let (w, h) = (35, 8);
+        let mut a = vec![0; w * h * 3];
+        a[0] = 255;
+        a[3 * w - 1] = 255;
+        let mut b = a.clone();
+        b[3 * w..].fill(255);
+        let tv = Tv { quality: 0.75, frame: 2, t: 0.0, scanlines: false, noise: 0.0 };
+        for img in [&mut a, &mut b] { apply(img, w, h, &tv); }
+        assert_eq!(&a[..3 * w], &b[..3 * w]);
+        assert!(a[0] > 150 && a[3] > 150 && a[6] < 30);
+        assert!(a[3 * w - 1] > 170 && a[3 * w - 4] > 170 && a[3 * w - 7] < 55);
     }
 
     #[test]

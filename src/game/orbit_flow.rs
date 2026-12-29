@@ -159,6 +159,7 @@ fn system_page(g: &mut Game) -> Vec<crate::gfx::Color> {
     let mut canvas = crate::gfx::Canvas::new(crate::gfx::W, crate::gfx::H);
     let mut ui = crate::ui::Ui::default();
     let mut d = crate::pages::Draw { c: &mut canvas, ui: &mut ui, prefs: &prefs, frame: 0, t: 0.0 };
+    crate::pages::frame(&mut d, g);
     crate::panels::system(&mut d, g);
     canvas.px
 }
@@ -226,35 +227,139 @@ fn an_orbiter_draws_mars_below_it_and_k_turns_only_to_what_mars_does_not_hide() 
     }
 }
 
+fn hold_lmo(g: &mut Game) -> (f64, LinkState) {
+    // the last ten minutes of samples are still on board: there was no way to Earth when they were taken, and is none now
+    let earth = g.sim.earth_time();
+    let o = g.sim.orbiters.iter_mut().find(|o| o.node == Node::Lmo).unwrap();
+    let cut = o.visible(earth).len() - 60;
+    for s in &mut o.history[cut..] {
+        s.known = NEVER;
+    }
+    o.unsent = cut;
+    let way = o.link;
+    o.link = LinkState { kind: LinkKind::None, ..way };
+    (o.history[cut - 1].t, way)
+}
+
+fn release_lmo(g: &mut Game, way: LinkState) {
+    let earth = g.sim.earth_time();
+    let o = g.sim.orbiters.iter_mut().find(|o| o.node == Node::Lmo).unwrap();
+    o.link = way;
+    o.flush(earth - way.owlt_s);
+}
+
 #[test]
 fn an_orbiter_with_no_way_to_earth_keeps_its_data_on_board_and_the_console_holds_its_last_moment() {
     let Some(mut g) = gale_game(morning()) else { return };
     let prefs = prefs();
     g.look_through(Node::Lmo);
-    // the last ten minutes of samples are still on board: there was no way to Earth when they were taken, and is none now
-    let (newest, way) = {
-        let earth = g.sim.earth_time();
-        let o = g.sim.orbiters.iter_mut().find(|o| o.node == Node::Lmo).unwrap();
-        let cut = o.visible(earth).len() - 60;
-        for s in &mut o.history[cut..] {
-            s.known = NEVER;
-        }
-        o.unsent = cut;
-        let way = o.link;
-        o.link = LinkState { kind: LinkKind::None, ..way };
-        (o.history[cut - 1].t, way)
-    };
+    let lost = |g: &mut Game| area(&system_page(g), 324, 414, 2, 14).contains(&crate::gfx::pal::RED);
+    assert!(!lost(&mut g));
+    let (newest, way) = hold_lmo(&mut g);
+    assert!(lost(&mut g), "the old relay is not a live link");
     assert_eq!(g.view(), (newest, false), "the console holds the last moment that came");
     assert!(!g.orbiter_unheard());
+    g.refresh_orbit(newest - 0.005, 0.0);
     assert!(g.render_camera(&prefs));
     assert_eq!(g.orbit.sky.as_ref().unwrap().t, newest, "the picture is of that moment");
     assert!((g.reading().unwrap().t - newest).abs() < 1.0, "and so are the readings");
     // the way comes back: what was kept on board goes down, and reaches Earth one light time later
-    let earth = g.sim.earth_time();
-    let o = g.sim.orbiters.iter_mut().find(|o| o.node == Node::Lmo).unwrap();
-    o.link = way;
-    o.flush(earth - way.owlt_s);
+    release_lmo(&mut g, way);
     assert!(g.view().1, "live again: {:?} at {}", g.view(), g.sim.view_time_of(Node::Lmo));
+    assert!(!lost(&mut g));
+}
+
+#[test]
+fn the_orbiter_clock_never_runs_past_the_last_downlink_and_jumps_back() {
+    let start = crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 56, 30.0);
+    let Some(mut g) = gale_game(start) else { return };
+    g.look_through(Node::Lmo);
+    let mut previous = g.view_time();
+    assert!(g.view().1);
+    let mut held = None;
+    for _ in 0..5400 {
+        g.update(0.25);
+        let (seen, live) = g.view();
+        assert!(seen >= previous, "orbiter went backwards by {} s at {}", previous - seen, g.sim.earth_time());
+        let reported = g.reading().unwrap().t;
+        let last = g.history().last().unwrap();
+        if live {
+            if let Some(t) = held {
+                assert!(seen > t && seen >= last.t);
+                assert!((g.sim.earth_time() - seen - g.owlt()).abs() < 1e-6);
+                return;
+            }
+        } else {
+            assert_eq!(seen, last.t);
+            assert_eq!(reported, seen, "held readings must be of the last reported position");
+            assert_eq!(*held.get_or_insert(seen), seen);
+        }
+        previous = seen;
+    }
+    panic!("expected loss and recovery at the March 2021 relay handoff");
+}
+
+#[test]
+fn the_held_orbiter_picture_and_following_map_sharpen_when_the_view_is_still() {
+    let Some(mut g) = gale_game(morning()) else { return };
+    let prefs = prefs();
+    g.look_through(Node::Lmo);
+    (g.cam.az, g.cam.el, g.cam.fov) = (0.0, -90.0, 0.2);
+    g.map.extent_km = 0.03;
+    let check = |g: &mut Game, moving: bool| {
+        assert!(g.render_camera(&prefs));
+        let mut map = crate::mappage::view_geom(g);
+        g.map_detail(&mut map, &prefs);
+        let levels = [g.views.detail.ground, g.views.map_level];
+        for level in levels {
+            assert_eq!(level.fetch, !moving, "{levels:?}");
+            assert_eq!(level.scale > 1.0, moving, "{levels:?}");
+        }
+        assert_eq!(g.map.travel_px > 0.0, moving);
+    };
+    check(&mut g, true);
+    let (_, way) = hold_lmo(&mut g);
+    check(&mut g, false);
+    g.interactive_camera();
+    g.page = Page::Camera;
+    g.sync_view(&prefs, true);
+    g.cam.el = -87.0;
+    let start = std::time::Instant::now();
+    let mut fine = None;
+    let mut coarse = false;
+    loop {
+        g.real_t += 1.0 / 60.0;
+        g.sync_view(&prefs, true);
+        let before = g.frame;
+        g.camera_tick(&prefs, true, None);
+        if g.frame != before {
+            let level = g.views.detail.ground;
+            coarse |= !level.fetch && level.scale > 1.0;
+            if level.fetch && level.scale == 1.0 {
+                fine.get_or_insert(g.real_t);
+            }
+        }
+        if fine.is_some_and(|t| g.picture_at > t) { break; }
+        assert!(start.elapsed().as_secs() < 30, "the held picture must sharpen after a turn: {:?}", g.views.detail);
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+    assert!(coarse);
+    assert_eq!(g.sky_shot.as_ref().unwrap().el, -87.0);
+    assert!(g.assets.overview().is_none());
+    if !overview_ready(&g) { return; }
+    let before = g.picture_at;
+    let start = std::time::Instant::now();
+    while g.picture_at == before {
+        g.real_t += 1.0 / 60.0;
+        g.sync_view(&prefs, true);
+        g.camera_tick(&prefs, true, None);
+        assert!(start.elapsed().as_secs() < 30, "the new map must reach the held picture");
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    }
+    g.aim_entered();
+    g.cam.el = -90.0;
+    release_lmo(&mut g, way);
+    check(&mut g, true);
 }
 
 #[test]
@@ -265,14 +370,32 @@ fn in_a_solar_conjunction_the_rover_blacks_out_and_an_orbiter_shows_that_nothing
     g.look_through(Node::Mpo);
     assert!(g.sim.blackout().is_none(), "an orbiter has no gap of the rover's to black out");
     assert!(g.orbiter_unheard() && g.history().is_empty());
+    assert!(area(&system_page(&mut g), 324, 414, 2, 14).contains(&crate::gfx::pal::RED));
     assert!(!g.view().1);
     assert!(!g.render_camera(&prefs) && g.picture.is_none(), "no picture of a moment that never came");
     assert!(g.reading().is_none(), "nor readings");
+    let mut c = crate::gfx::Canvas::new(crate::gfx::W, crate::gfx::H);
+    let mut ui = crate::ui::Ui::default();
+    let mut d = crate::pages::Draw { c: &mut c, ui: &mut ui, prefs: &prefs, frame: 0, t: 0.0 };
+    crate::pages::camera(&mut d, &mut g);
+    let y = CONTENT_Y + crate::pages::CAM_H + 42;
+    let rover = area(&c.px, 412, 791, y, y + 12).contains(&crate::gfx::pal::TEXT);
+    assert!(camera_key(&mut g, Key::Char('b'), Mods::NONE));
+    let behind = wrap180(g.cam.az - g.travel_heading() - 180.0);
+    let picked = g.point_at_body(1);
+    g.map.extent_km = 0.03;
+    let mut map = crate::mappage::view_geom(&mut g);
+    g.map_detail(&mut map, &prefs);
+    let level = g.views.map_level;
+    assert!(!rover && behind.abs() < 1e-6 && picked.is_none() && !level.fetch && level.scale > 1.0,
+        "rover data {rover}, back direction error {behind}, unseen target {picked:?}, moving map {level:?}");
+    g.auto.set_on(true);
     let t0 = g.sim.earth_time();
     play(&mut g, 3.0);
     let t1 = g.sim.earth_time();
     assert!((t1 - t0 - 3.0).abs() < 1e-3, "time goes on second for second: {} to {}, blackout {:?}", t0, t1, g.sim.blackout().is_some());
     assert!(g.orbiter_unheard(), "its samples stay on board");
+    assert!(g.auto.on && g.auto_sur.is_none() && g.prog.ahead.is_empty());
     g.look_through(Node::Rover);
     assert!(g.sim.blackout().is_some(), "back on the rover, its blackout begins again");
 }
@@ -648,6 +771,61 @@ fn a_ground_model_read_again_around_another_centre_makes_up_the_same_detail_at_a
     assert!(differing > 300, "{}", differing);
 }
 
+#[test]
+fn a_new_oblique_orbital_aim_predicts_the_motion_of_the_visible_place() {
+    let Some(mut g) = gale_game(morning()) else { return };
+    if !overview_ready(&g) { return; }
+    g.look_through(Node::Mpo);
+    let prefs = Prefs { quality: 9, detail_use_time_s: 2.0, ..Default::default() };
+    for (az, fov, useful) in [(0.0, 0.0015, true), (240.0, 0.002, false)] {
+        (g.cam.az, g.cam.el, g.cam.fov) = (az, -83.39, fov);
+        g.aim_entered();
+        assert!(g.prepare_orbit(&prefs, None, Default::default()).is_some());
+        let first = g.views.detail.ground;
+        g.update(0.1);
+        assert!(g.prepare_orbit(&prefs, None, Default::default()).is_some());
+        let measured = g.views.detail.ground;
+        assert_eq!(measured.fetch, useful, "{az} {measured:?}");
+        assert_eq!(first.fetch, useful, "{az} {first:?}, then {measured:?}");
+        assert!((first.seconds / measured.seconds - 1.0).abs() < 0.01, "{az} {first:?}, then {measured:?}");
+    }
+}
+
+#[test]
+fn the_first_orbital_exposure_uses_the_speed_of_the_ground_in_the_view() {
+    let Some(mut g) = gale_game(morning()) else { return };
+    let prefs = Prefs { quality: 9, detail_use_time_s: 5.0, ..Default::default() };
+    for node in [Node::Mpo, Node::Lmo] {
+        g.look_through(node);
+        (g.cam.az, g.cam.el, g.cam.fov) = (0.0, -90.0, 0.2);
+        g.aim_entered();
+        let exposure = |g: &mut Game| {
+            assert!(g.prepare_orbit(&prefs, None, Default::default()).is_some());
+            g.views.detail.ground
+        };
+        let first = exposure(&mut g);
+        g.update(0.5);
+        let moving = exposure(&mut g);
+        assert!((first.seconds / moving.seconds - 1.0).abs() < 0.01, "{node:?} {first:?} {moving:?}");
+        if node == Node::Mpo {
+            assert!(first.fetch && first.scale == 1.0 && first.seconds > 180.0, "{first:?}");
+        } else {
+            assert!(!first.fetch && first.scale > 1.0 && first.seconds < 0.3, "{first:?}");
+            let fix = g.orbiter_fix().unwrap();
+            g.take_target(Target::Ground { lon: fix.lon, lat: fix.lat, h_m: 0.0 });
+            for _ in 0..2 {
+                g.update(0.1);
+                let locked = exposure(&mut g);
+                assert!(locked.fetch && locked.scale == 1.0, "{locked:?}");
+                g.toggle_follow();
+                g.update(0.5);
+                assert!(!exposure(&mut g).fetch);
+                g.toggle_follow();
+            }
+        }
+    }
+}
+
 /// An orbiter that looks closely at a place far from the rover reads a ground model for it in the frame of the rover's ground.
 #[test]
 fn the_ground_model_of_a_place_an_orbiter_looks_at_closely_has_the_frame_of_the_rover_s_ground() {
@@ -659,13 +837,18 @@ fn the_ground_model_of_a_place_an_orbiter_looks_at_closely_has_the_frame_of_the_
     assert!(g.render_camera(&prefs()));
     let fix = *g.orbiter_fix().expect("where it is");
     assert!(g.orbit_patch().is_none());
-    // straight down, with pixels of some 20 m: the 200 m windows of the place are read unless the rover's hold it
     (g.cam.az, g.cam.el, g.cam.fov) = (0.0, -90.0, 2.0);
-    assert!(g.render_camera(&prefs()));
+    assert!(g.render_camera(&Prefs { detail_use_time_s: 3.0, ..prefs() }));
     if crate::orbview::within_near(&g.terrain.gen, fix.lon, fix.lat) {
         eprintln!("SKIP: LMO is over the rover's own ground at this moment");
         return;
     }
+    let seconds = g.views.detail.ground.seconds;
+    assert!((2.0..3.0).contains(&seconds), "{}", seconds);
+    assert!(!g.views.detail.ground.fetch && !g.reading_patch());
+    g.cam.fov = 1.0;
+    assert!(g.render_camera(&prefs()));
+    assert!(g.views.detail.ground.seconds < prefs().detail_use_time_s);
     assert!(!g.views.detail.ground.fetch && !g.reading_patch());
     g.take_target(Target::Ground { lon: fix.lon, lat: fix.lat, h_m: 0.0 });
     for _ in 0..10 {

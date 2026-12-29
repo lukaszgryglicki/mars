@@ -500,6 +500,9 @@ fn round_a_bright_star_that_the_game_draws_itself_a_survey_gives_way_to_the_maps
     let at = |p: V3| spotted.sample(p).unwrap().0;
     assert!(at(outside).iter().all(|&x| (x - flat).abs() < 1e-6), "beyond its reach the survey is untouched: {:?}", at(outside));
     assert_eq!(at(inner), mw(inner), "well within it the maps of the Milky Way stand in");
+    let spot = spotted.spots.at(d).unwrap();
+    let rim_angle = away(d, spot.core).dot(spot.dir).acos();
+    assert!((rim_angle - spot.core).abs() < 0.05 * ARCSEC, "catalogue core radius was {} arcseconds", rim_angle / ARCSEC);
     let (f, m) = (at(fading), mw(fading));
     for k in 0..3 {
         assert!((f[k] - m[k]) * (flat - f[k]) > 0.0 || (m[k] - flat).abs() < 1e-6, "towards its edge the survey fades back in: {:?} between {:?} and {}", f, m, flat);

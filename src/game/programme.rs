@@ -838,31 +838,34 @@ impl Game {
         let mut items = self.sky_items();
         items.extend(self.rover_events(cc, &horizon));
         items.extend(self.event_items(tv));
-        // a place on the ground from the camera: its bearing, its elevation, how far it is and its height (`up_m` over the
-        // ground), when the camera draws it and nothing stands in the way of it or of what is `slack_m` above it
-        let sight = |lon: f64, lat: f64, up_m: f64, slack_m: f64| -> Option<(f64, f64, f64, f64)> {
+        let sight = |lon: f64, lat: f64, offset: V3, slack_m: f64| -> Option<(f64, f64, f64, Anchor)> {
             if dist_bearing(pose.lon, pose.lat, lon, lat).0 > CAMERA_RANGE_M {
                 return None;
             }
-            let (px, py) = world.to_xy(lon, lat);
+            let (ox, oy) = world.to_xy(lon, lat);
+            let (px, py) = (ox + offset.x, oy + offset.y);
             let (dx, dy) = (px - cx, py - cy);
             let d = dx.hypot(dy);
-            // one right under the camera is not worth turning to
             if d < 20.0 {
                 return None;
             }
-            let h = self.terrain.height(px, py) as f64 + up_m;
-            in_sight(&self.terrain, (cx, cy, eye), (px, py, h + slack_m)).then(|| (wrap360(dx.atan2(dy) / DEG), ((h - sag(d) - eye) / d).atan() / DEG, d, h))
+            // The whole model stands at the curvature of its base, including parts off centre.
+            let z = self.terrain.height(ox, oy) as f64 + offset.z - sag((ox - cx).hypot(oy - cy));
+            let h_m = z + sag(d);
+            in_sight(&self.terrain, (cx, cy, eye), (px, py, h_m + slack_m)).then(|| {
+                let (lon, lat) = if (px, py) == (ox, oy) { (lon, lat) } else { world.to_lonlat(px, py) };
+                (wrap360(dx.atan2(dy) / DEG), ((z - eye) / d).atan() / DEG, d, Anchor::Ground { lon, lat, h_m })
+            })
         };
         // the 5 m imagery of a place is not on this computer and can be had: the place waits for it
         let ctx = &self.assets.geo.ctx;
         let awaited = |lon: f64, lat: f64| !ctx.is_offline() && TileId::containing(lon, lat).is_some_and(|t| !ctx.is_ready(t));
         for p in self.sim.catalog.all_at(tv, pose.lon, pose.lat) {
             let o = &self.sim.catalog.items[p.idx];
-            let Some((az, el, d, h)) = sight(p.lon, p.lat, 1.0, 0.0) else { continue };
+            let Some((az, el, d, at)) = sight(p.lon, p.lat, self.object_offset(&p), 0.0) else { continue };
             let fov = if d <= MACHINE_DRAWN_M { fit_fov(1.6 * (o.radius as f64 / d).atan() / DEG) } else { ground_fov(PLACE_FRAME_M, d) };
             let weight = 3.0 * (1.0 - d / AUTO_LOOK_RANGE_M).max(0.2) * if p.active { 1.5 } else { 1.0 };
-            items.push(Item::new(&o.name, Anchor::Ground { lon: p.lon, lat: p.lat, h_m: h }, (az, el), fov, weight).with(|i| {
+            items.push(Item::new(&o.name, at, (az, el), fov, weight).with(|i| {
                 i.coming = awaited(p.lon, p.lat);
                 // These are 3D models. After framing the whole machine, inspect its centre at full zoom.
                 i.deep = CameraView::FOV_MIN;
@@ -873,11 +876,11 @@ impl Game {
         }
         for p in PRESETS.iter() {
             // a place is some hundred metres of land: a summit that its own shoulder hides from below is in sight all the same
-            let Some((az, el, d, h)) = sight(p.lon, p.lat, 2.0, 0.25 * PLACE_FRAME_M) else { continue };
+            let Some((az, el, d, at)) = sight(p.lon, p.lat, V3::new(0.0, 0.0, 2.0), 0.25 * PLACE_FRAME_M) else { continue };
             if d < 2.0 * PLACE_FRAME_M {
                 continue;
             }
-            items.push(Item::new(p.name, Anchor::Ground { lon: p.lon, lat: p.lat, h_m: h }, (az, el), ground_fov(PLACE_FRAME_M, d), 1.5).with(|i| {
+            items.push(Item::new(p.name, at, (az, el), ground_fov(PLACE_FRAME_M, d), 1.5).with(|i| {
                 i.coming = awaited(p.lon, p.lat);
                 i.wide = 55.0;
                 i.modes = vec![CamMode::Thermal, CamMode::Elevation3d, CamMode::Visible];
@@ -893,8 +896,8 @@ impl Game {
         items.push(Item::new("the ground at the wheels", Anchor::Fixed, (wrap360(heading + 40.0), (self.cam.el_min + 8.0).max(-34.0)), 24.0, 1.2).with(|i| i.modes = vec![CamMode::Lidar, CamMode::Visible]));
         // the track behind the rover: the place it passed some 30 m back
         let passed = self.sim.track_visible().iter().rev().map(|s| s.v).find(|p| dist_bearing(pose.lon, pose.lat, p.lon, p.lat).0 > 30.0);
-        if let Some((p, (az, el, d, h))) = passed.and_then(|p| sight(p.lon, p.lat, 0.0, 0.0).map(|s| (p, s))).filter(|s| s.1 .2 < 400.0) {
-            items.push(Item::new("the track behind the rover", Anchor::Ground { lon: p.lon, lat: p.lat, h_m: h }, (az, el), ground_fov(40.0, d).max(20.0), if pose.speed > 0.1 { 2.0 } else { 1.0 }).with(|i| i.modes = vec![CamMode::Elevation3d, CamMode::Visible]));
+        if let Some((az, el, d, at)) = passed.and_then(|p| sight(p.lon, p.lat, V3::new(0.0, 0.0, 0.0), 0.0)).filter(|s| s.2 < 400.0) {
+            items.push(Item::new("the track behind the rover", at, (az, el), ground_fov(40.0, d).max(20.0), if pose.speed > 0.1 { 2.0 } else { 1.0 }).with(|i| i.modes = vec![CamMode::Elevation3d, CamMode::Visible]));
         }
         let (ridge_az, ridge_el) = horizon.el_deg.iter().enumerate().fold((0.0, 0.0), |best, (i, e)| if *e as f64 > best.1 { (i as f64 * MASK_STEP_DEG, *e as f64) } else { best });
         if ridge_el > 3.0 {

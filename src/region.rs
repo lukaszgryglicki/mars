@@ -242,7 +242,7 @@ impl Layer {
     }
 
     #[inline]
-    pub(crate) fn height_slope(&self, plane: usize, lon: f64, lat: f64) -> (f32, f32) {
+    fn cubic(&self, plane: usize, lon: f64, lat: f64) -> (f32, f32, f32, i64, [[f32; 4]; 4]) {
         let (gx, gy) = self.grid(lon, lat);
         let (fx, fy) = (gx.floor(), gy.floor());
         let (tx, ty) = ((gx - fx) as f32, (gy - fy) as f32);
@@ -263,18 +263,42 @@ impl Layer {
             }
             acc += height * wyj;
         }
-        let cell_h = (self.dlat * M_PER_DEG) as f32;
-        let slope = |j: usize| {
-            let lat_here = self.lat0 + ((y0 + j as i64 - 1) as f64 + 0.5) * self.dlat;
-            let cell_w = (self.dlon * M_PER_DEG * (lat_here * DEG).cos().abs().max(0.02)) as f32;
-            let node = |i: usize| {
-                let dzdx = (z[j][i + 1] - z[j][i - 1]) / (2.0 * cell_w);
-                let dzdy = (z[j + 1][i] - z[j - 1][i]) / (2.0 * cell_h);
-                dzdx.hypot(dzdy)
+        (acc, tx, ty, y0, z)
+    }
+
+    #[inline]
+    pub(crate) fn height_slope(&self, plane: usize, lon: f64, lat: f64) -> (f32, f32) {
+        let (height, tx, ty, y0, z) = self.cubic(plane, lon, lat);
+        #[derive(Clone, Copy)]
+        struct Entry {
+            around: [[f32; 4]; 4],
+            row: (i64, f64, f64, f64),
+            slope: [[f32; 2]; 2],
+        }
+        thread_local! {
+            static LAST: std::cell::Cell<Option<Entry>> = const { std::cell::Cell::new(None) };
+        }
+        let row = (y0, self.lat0, self.dlat, self.dlon);
+        let [[a, b], [c, d]] = LAST.with(|last| {
+            if let Some(old) = last.get() {
+                if old.row == row && old.around == z { return old.slope; }
+            }
+            let cell_h = (self.dlat * M_PER_DEG) as f32;
+            let slope = |j: usize| {
+                let lat_here = self.lat0 + ((y0 + j as i64 - 1) as f64 + 0.5) * self.dlat;
+                let cell_w = (self.dlon * M_PER_DEG * (lat_here * DEG).cos().abs().max(0.02)) as f32;
+                let node = |i: usize| {
+                    let dzdx = (z[j][i + 1] - z[j][i - 1]) / (2.0 * cell_w);
+                    let dzdy = (z[j + 1][i] - z[j - 1][i]) / (2.0 * cell_h);
+                    dzdx.hypot(dzdy)
+                };
+                [node(1), node(2)]
             };
-            lerp(node(1), node(2), tx)
-        };
-        (acc, lerp(slope(1), slope(2), ty))
+            let slope = [slope(1), slope(2)];
+            last.set(Some(Entry { around: z, row, slope }));
+            slope
+        });
+        (height, lerp(lerp(a, b, tx), lerp(c, d, tx), ty))
     }
 
     pub fn slope(&self, plane: usize, lon: f64, lat: f64) -> f32 {
@@ -282,7 +306,7 @@ impl Layer {
     }
 
     pub fn sample_cubic(&self, plane: usize, lon: f64, lat: f64) -> f32 {
-        self.height_slope(plane, lon, lat).0
+        self.cubic(plane, lon, lat).0
     }
 
     /// Fills holes (NaN) from their neighbours so bilinear sampling never sees them.
@@ -599,6 +623,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn slope_reuse_distinguishes_changed_heights_and_latitudes() {
+        let mut l = Region::flat(180.0, 0.0, 0.0).dem_near;
+        assert_eq!(l.slope(0, -180.0, 0.0), 0.0);
+        l.planes[0][4] = 100.0;
+        let s = l.slope(0, 180.0, 0.0);
+        assert!(s > 0.0);
+        assert_eq!(l.slope(0, -180.0, 0.0), s);
+        assert!(l.slope(0, 179.9, 0.0) > s);
+        l.lat0 += 60.0;
+        assert!(l.slope(0, 180.0, 60.0) > 1.9 * s);
+        l.planes[0][4] = 0.0;
+        assert_eq!(l.slope(0, 180.0, 60.0), 0.0);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 SHELL = /bin/sh
 CARGO ?= cargo
+RUSTFLAGS ?= -C target-cpu=native
 JOBS ?= 4
 TEST_THREADS ?= 2
 PYTHON ?= python3
@@ -12,7 +13,7 @@ all: test build
 build: release
 
 release:
-	PATH="$(BUILD_PATH)" $(CARGO) build --locked --release -j $(JOBS)
+	PATH="$(BUILD_PATH)" RUSTFLAGS="$(RUSTFLAGS)" $(CARGO) build --locked --release -j $(JOBS)
 	@echo "built $(BINARY): play with ./$(BINARY) play, all options with ./$(BINARY) help"
 
 debug:

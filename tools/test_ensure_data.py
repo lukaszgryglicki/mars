@@ -183,6 +183,48 @@ class Maintenance(unittest.TestCase):
         with self.assertRaisesRegex(ensure.Damaged, "djxl failed"):
             self.task.check_set(original, reset=True)
 
+    def test_sky_migrates_both_star_caches_and_checks_them_against_the_catalogue(self):
+        sky = self.root / "sky"
+        sky.mkdir()
+        csv, stars, names = (sky / name for name in ("athyg_40.csv.gz", "stars.bin", "star_names.tsv"))
+        csv.write_bytes(b"catalogue")
+        stars.write_bytes(b"stale")
+        names.write_bytes(b"old")
+        repairs = []
+
+        def prepare(cmd, *args):
+            if cmd == "prepare-sky":
+                for path in (stars, names):
+                    if not path.exists():
+                        repairs.append(path.name)
+                        path.write_bytes(path.name.encode() + csv.read_bytes())
+
+        def check(expected):
+            repairs.clear()
+            self.task.backup = None
+            self.task.sky()
+            self.task.save()
+            self.task.verified.clear()
+            self.task.load_receipt()
+            self.assertEqual(repairs, expected)
+            for path in (stars, names):
+                self.assertEqual(path.read_bytes(), path.name.encode() + csv.read_bytes())
+
+        self.task.offline = True
+        with patch.object(fetch, "FILES", []), patch.object(self.task, "run", side_effect=prepare), \
+                patch.object(self.task, "check_set"):
+            both = [stars.name, names.name]
+            check(both)
+            self.assertEqual((self.task.backup / "sky/star_names.tsv").read_bytes(), b"old")
+            check([])
+            names.write_bytes(b"x" * names.stat().st_size)
+            check([names.name])
+            stars.write_bytes(b"x" * stars.stat().st_size)
+            check([stars.name])
+            csv.write_bytes(b"refreshed")
+            check(both)
+            check([])
+
     def test_all_damaged_body_maps_are_preserved_before_a_single_rebuild(self):
         maps = self.root / "bodies/maps"
         files = [maps / name for name in ("ariel_nir.png", "ariel_native_vis.png", "callisto_fine_uv.png")]

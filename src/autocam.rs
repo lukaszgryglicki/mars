@@ -367,6 +367,11 @@ impl AutoCam {
         self.stage
     }
 
+    pub(crate) fn framed_sky(&self) -> bool {
+        self.looking_at().is_some_and(|l| l.sky)
+            && (self.stage == Stage::Kinds || (self.stay.is_some() && matches!(self.stage, Stage::Fit | Stage::Deep)))
+    }
+
     pub(crate) fn inspecting(&self) -> Option<&Interest> {
         self.looking_at().filter(|l| self.stage == Stage::Deep && self.stay.is_some() && self.native(l))
     }
@@ -576,7 +581,9 @@ impl AutoCam {
                         }
                     }
                     Stage::Kinds => {
-                        if self.mode_age >= KIND_S {
+                        if deep.is_some() && l.left_s < MIN_LEFT_S && l.modes.last() == Some(&cam.mode) && l.modes.iter().all(|m| self.kinds.contains(m)) {
+                            self.enter_stage(Stage::Deep);
+                        } else if self.mode_age >= KIND_S {
                             // each of its kinds in turn, and the main one at the end
                             match l.modes.iter().find(|m| !self.kinds.contains(m)).or(l.modes.last().filter(|m| **m != cam.mode)) {
                                 Some(&m) => {
@@ -1552,6 +1559,32 @@ mod tests {
             } else {
                 assert!(at_frame >= 9.9 && closest > 0.9 * fit, "the frame was on for {:.1} s and the closest view was {} of a frame of {}", at_frame, closest, fit);
             }
+        }
+    }
+
+    #[test]
+    fn the_last_orbital_sensor_can_zoom_before_the_site_passes_out_of_view() {
+        let target = Interest {
+            deep: 0.84, left_s: 39.0, modes: vec![CamMode::Elevation3d, CamMode::Thermal, CamMode::Visible],
+            ..thing("Danielson crater", 330.0, -39.0, 27.5)
+        };
+        let mut sur = Surroundings::flat();
+        sur.interests.push(target.clone());
+        for seed in 0..8 {
+            let mut a = looking(seed, &target);
+            a.enter_stage(Stage::Kinds);
+            a.kinds = target.modes[..2].to_vec();
+            a.mode_age = 0.0;
+            let mut cam = CameraView::new(target.az);
+            (cam.el, cam.fov, cam.mode) = (target.el, target.fov, CamMode::Visible);
+            let mut fine = 0;
+            for step in 0..780 {
+                sur.interests[0].left_s = target.left_s - step as f64 * 0.05;
+                a.tick(0.05, &mut cam, &sur);
+                assert_eq!(cam.mode, CamMode::Visible);
+                if a.stage == Stage::Deep && (cam.fov / (target.deep * a.deep_zoom) - 1.0).abs() < 0.01 { fine += 1; }
+            }
+            assert!(fine >= 100, "only {} seconds within 1% of the requested scale", fine as f64 * 0.05);
         }
     }
 

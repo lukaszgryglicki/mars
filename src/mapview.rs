@@ -344,12 +344,6 @@ impl<'a> Sources<'a> {
     }
 
     /// The cell of the rover's ground model the size of a pixel (`mpp` metres) at a place.
-    fn gen_cell(&self, lon: f64, lat: f64, mpp: f64, sm: &mut Option<Sampler<'a>>) -> crate::terrain::Cell {
-        let gen = self.generator();
-        let (x, y) = gen.world.to_xy(lon, lat);
-        gen.cell(x, y, mpp.max(CELL0), sm.get_or_insert_with(|| gen.sampler()))
-    }
-
     /// The height of a place in a map of `mpp` metres a pixel (`sm` reads the imagery of the rover's ground model).
     fn height(&self, from: Src, lon: f64, lat: f64, mpp: f64, sm: &mut Option<Sampler<'a>>) -> f32 {
         match (from, self.model(from)) {
@@ -357,11 +351,15 @@ impl<'a> Sources<'a> {
                 let (x, y) = self.terrain.gen.world.to_xy(lon, lat);
                 self.terrain.height(x, y)
             }
-            (Src::Gen, _) => self.gen_cell(lon, lat, mpp, sm).h,
+            (Src::Gen, _) => {
+                let gen = self.generator();
+                let (x, y) = gen.world.to_xy(lon, lat);
+                gen.height_in(&gen.world, x, y, mpp.max(CELL0), sm.get_or_insert_with(|| gen.sampler()))
+            }
             (_, Some((gen, Part::Gen))) => {
                 let frame = patch_frame(Some(&self.generator().world), lon, lat);
                 let (x, y) = frame.to_xy(lon, lat);
-                gen.cell_in(&frame, x, y, mpp.max(CELL0), &mut model_sampler(gen)).h
+                gen.height_in(&frame, x, y, mpp.max(CELL0), &mut model_sampler(gen))
             }
             (_, Some((gen, Part::Near))) => gen.region.dem_near.sample_cubic(0, lon, lat),
             // beyond the fine windows the elevation model at its own pixels, where its wide window is
@@ -398,7 +396,7 @@ impl<'a> Sources<'a> {
             let frame = patch_frame(Some(&self.generator().world), lon, lat);
             let (x, y) = frame.to_xy(lon, lat);
             let span = (mpp * 0.7).max(0.5);
-            let mut h = |dx: f64, dy: f64| gen.cell_in(&frame, x + dx, y + dy, mpp.max(CELL0), sm).h;
+            let mut h = |dx: f64, dy: f64| gen.height_in(&frame, x + dx, y + dy, mpp.max(CELL0), sm);
             let hx = (h(span, 0.0) - h(-span, 0.0)) / (2.0 * span as f32);
             let hy = (h(0.0, span) - h(0.0, -span)) / (2.0 * span as f32);
             hx.hypot(hy).atan().to_degrees()
@@ -490,8 +488,8 @@ impl<'a> Sources<'a> {
                 let Some(v) = self.infrared(from, night, lon, lat) else { return [24, 24, 30] };
                 // below the pixels of the mosaic: what the ground model says of the ground of this pixel
                 let more = match (from, self.model(from)) {
-                    (Src::Gen, Some((gen, _))) => infrared_detail(gen, &gen.world, night, (lon, lat), mpp, None, sm.get_or_insert_with(|| gen.sampler())),
-                    (Src::GenOf(_), Some((gen, _))) => infrared_detail(gen, &patch_frame(Some(&self.generator().world), lon, lat), night, (lon, lat), mpp, None, &mut model_sampler(gen)),
+                    (Src::Gen, Some((gen, _))) => infrared_detail(gen, &gen.world, night, (lon, lat), mpp, sm.get_or_insert_with(|| gen.sampler())),
+                    (Src::GenOf(_), Some((gen, _))) => infrared_detail(gen, &patch_frame(Some(&self.generator().world), lon, lat), night, (lon, lat), mpp, &mut model_sampler(gen)),
                     _ => 0.0,
                 };
                 infrared_colour(v + more)
@@ -519,7 +517,7 @@ fn model_sampler(gen: &Generator) -> Sampler<'_> {
 /// what a pixel shows below the finest imagery of the place (`Generator::detail`), as the cameras draw it.
 fn model_colour(gen: &Generator, frame: &World, lon: f64, lat: f64, cell: f64, sm: &mut Sampler) -> [u8; 3] {
     let (x, y) = frame.to_xy(lon, lat);
-    let (c, shade) = gen.shaded_cell(frame, x, y, cell, sm);
+    let (c, shade) = gen.point(frame, x, y).shaded_cell(cell, sm);
     albedo_to_srgb(c.rgb.map(|v| dec_albedo(v) * shade))
 }
 
@@ -539,41 +537,45 @@ fn infrared_colour(v: f32) -> [u8; 3] {
     [g, g, g]
 }
 
-/// What the ground model adds to the brightness of an infrared mosaic at a place in a map of `mpp` metres a pixel, finer
-/// than the pixels of the mosaic (`INFRARED_M`): the ground of the pixel against the ground of the whole pixel of the mosaic
-/// round it. By day darker ground and ground that faces the afternoon Sun are warmer (`slope`: the rise east and north over
-/// the pixel, when it is known; the elevation model's own slope there is what the mosaic has already); by night the ground
-/// that holds the heat is.
-fn infrared_detail(gen: &Generator, frame: &World, night: bool, (lon, lat): (f64, f64), mpp: f64, slope: Option<(f64, f64)>, sm: &mut Sampler) -> f32 {
-    if mpp >= INFRARED_M {
-        return 0.0;
-    }
+fn infrared_limit(more: f32) -> f32 {
+    if more.is_finite() { more.clamp(-INFRARED_DETAIL_MAX, INFRARED_DETAIL_MAX) } else { 0.0 }
+}
+
+/// Daytime relief needs both the height and the brightness of this same fine cell.
+fn infrared_day(gen: &Generator, frame: &World, x: f64, y: f64, cell: f64, sm: &mut Sampler) -> (f32, f32) {
+    let point = gen.point(frame, x, y);
+    let (fine, shade) = point.shaded_cell(cell, sm);
+    let (wide, _) = point.material(INFRARED_M, sm);
+    let lum = |rgb: [u8; 3]| 0.3 * dec_albedo(rgb[0]) + 0.55 * dec_albedo(rgb[1]) + 0.15 * dec_albedo(rgb[2]);
+    let ratio = lum(fine.rgb) * shade / lum(wide).max(0.02);
+    (fine.h, -INFRARED_DAY_ALBEDO * ratio.clamp(0.25, 4.0).log2())
+}
+
+fn infrared_sun(gen: &Generator, lon: f64, lat: f64, hx: f64, hy: f64) -> f32 {
+    // the light on the ground of the pixel against that on the ground as the elevation model has it there
+    let lit = |hx: f64, hy: f64| (-hx * INFRARED_SUN[0] - hy * INFRARED_SUN[1] + INFRARED_SUN[2]) / (hx * hx + hy * hy + 1.0).sqrt();
+    let reg = &gen.region;
+    let d = Sources::native_m(Src::Near);
+    let (dl, dp) = (d / (M_PER_DEG * (lat * DEG).cos().abs().max(0.05)), d / M_PER_DEG);
+    let h = |lon: f64, lat: f64| reg.dem_near.sample_cubic(0, lon, lat) as f64;
+    let (bx, by) = ((h(lon + dl, lat) - h(lon - dl, lat)) / (2.0 * d), (h(lon, lat + dp) - h(lon, lat - dp)) / (2.0 * d));
+    INFRARED_DAY_SUN * ((lit(hx, hy).max(0.0) - lit(bx, by).max(0.0)) / INFRARED_SUN[2]) as f32
+}
+
+/// Contrast of the ground against the local footprint of the infrared mosaic.
+fn infrared_detail(gen: &Generator, frame: &World, night: bool, (lon, lat): (f64, f64), mpp: f64, sm: &mut Sampler) -> f32 {
+    if mpp >= INFRARED_M { return 0.0; }
     let (x, y) = frame.to_xy(lon, lat);
     let cell = mpp.max(CELL0);
-    let (fine, wide) = (gen.cell_in(frame, x, y, cell, sm), gen.cell_in(frame, x, y, INFRARED_M, sm));
-    let lum = |c: &crate::terrain::Cell, shade: f32| (0.3 * dec_albedo(c.rgb[0]) + 0.55 * dec_albedo(c.rgb[1]) + 0.15 * dec_albedo(c.rgb[2])) * shade;
     let more = if night {
-        INFRARED_NIGHT_INERTIA * ((fine.ti as f32).max(1.0) / (wide.ti as f32).max(1.0)).ln()
+        let point = gen.point(frame, x, y);
+        let (_, fine) = point.material(cell, sm);
+        let (_, wide) = point.material(INFRARED_M, sm);
+        INFRARED_NIGHT_INERTIA * ((fine as f32).max(1.0) / (wide as f32).max(1.0)).ln()
     } else {
-        let (a, a0) = (lum(&fine, gen.detail_in(frame, (x, y), cell, cell, 0.0, sm).shade), lum(&wide, 1.0));
-        let albedo = -INFRARED_DAY_ALBEDO * (a / a0.max(0.02)).clamp(0.25, 4.0).log2();
-        let sun = slope.map_or(0.0, |(hx, hy)| {
-            // the light on the ground of the pixel against that on the ground as the elevation model has it there
-            let lit = |hx: f64, hy: f64| (-hx * INFRARED_SUN[0] - hy * INFRARED_SUN[1] + INFRARED_SUN[2]) / (hx * hx + hy * hy + 1.0).sqrt();
-            let reg = &gen.region;
-            let d = Sources::native_m(Src::Near);
-            let (dl, dp) = (d / (M_PER_DEG * (lat * DEG).cos().abs().max(0.05)), d / M_PER_DEG);
-            let h = |lon: f64, lat: f64| reg.dem_near.sample_cubic(0, lon, lat) as f64;
-            let (bx, by) = ((h(lon + dl, lat) - h(lon - dl, lat)) / (2.0 * d), (h(lon, lat + dp) - h(lon, lat - dp)) / (2.0 * d));
-            INFRARED_DAY_SUN * ((lit(hx, hy).max(0.0) - lit(bx, by).max(0.0)) / INFRARED_SUN[2]) as f32
-        });
-        albedo + sun
+        infrared_day(gen, frame, x, y, cell, sm).1
     };
-    if more.is_finite() {
-        more.clamp(-INFRARED_DETAIL_MAX, INFRARED_DETAIL_MAX)
-    } else {
-        0.0
-    }
+    infrared_limit(more)
 }
 
 /// The colour of a pixel of the elevation map: its height `h` on the scale (spread over `range` on a local map), shaded by
@@ -757,7 +759,7 @@ fn gen_pixels(raster: &mut Raster, gen: &Generator, rover: Option<World>, layer:
                     model_colour(gen, &frame(lon, lat), lon, lat, cell, sm)
                 } else {
                     let Some(v) = model_infrared(gen, false, true, lon, lat) else { continue };
-                    infrared_colour(v + infrared_detail(gen, &frame(lon, lat), true, (lon, lat), geom.source_mpp(), None, sm))
+                    infrared_colour(v + infrared_detail(gen, &frame(lon, lat), true, (lon, lat), geom.source_mpp(), sm))
                 };
                 pixel.copy_from_slice(&c);
             }
@@ -772,22 +774,28 @@ fn gen_pixels(raster: &mut Raster, gen: &Generator, rover: Option<World>, layer:
             px >= 0 && py >= 0 && (px as usize) < w && (py as usize) < h && mask[py as usize * w + px as usize] == code
         })
     };
-    let n = (h + 2) * gw;
+    let day = layer == Layer::IrDay && geom.source_mpp() < INFRARED_M;
+    let stride = if day { 2 } else { 1 };
+    let n = (h + 2) * gw * stride;
     let _memory = crate::memcap::reserve(crate::memcap::Work::Frame, n * std::mem::size_of::<f32>());
-    let mut heights = vec![f32::NAN; n];
-    heights.par_chunks_mut(gw).enumerate().try_for_each_init(sampler, |sm, (gy, row)| {
+    let mut grid = vec![f32::NAN; n];
+    grid.par_chunks_mut(gw * stride).enumerate().try_for_each_init(sampler, |sm, (gy, row)| {
         if cancel.load(Ordering::Relaxed) { return None; }
-        for (gx, v) in row.iter_mut().enumerate() {
+        for (gx, v) in row.chunks_exact_mut(stride).enumerate() {
             if !wanted(gx, gy) { continue; }
             let (lon, lat) = geom.to_lonlat(gx as f64 - 0.5, gy as f64 - 0.5);
             let local = frame(lon, lat);
             let (x, y) = local.to_xy(lon, lat);
-            *v = gen.cell_in(&local, x, y, cell, sm).h;
+            if day && (1..=w).contains(&gx) && (1..=h).contains(&gy) && mask[(gy - 1) * w + gx - 1] == code {
+                (v[0], v[1]) = infrared_day(gen, &local, x, y, cell, sm);
+            } else {
+                v[0] = gen.height_in(&local, x, y, cell, sm);
+            }
         }
         Some(())
     })?;
-    let height = |x: usize, y: usize, dx: i64, dy: i64| heights[(y as i64 + 1 + dy) as usize * gw + (x as i64 + 1 + dx) as usize] as f64;
-    raster.rgb.par_chunks_mut(w * 3).enumerate().try_for_each_init(sampler, |sm, (y, row)| {
+    let height = |x: usize, y: usize, dx: i64, dy: i64| grid[((y as i64 + 1 + dy) as usize * gw + (x as i64 + 1 + dx) as usize) * stride] as f64;
+    raster.rgb.par_chunks_mut(w * 3).enumerate().try_for_each(|(y, row)| {
         if cancel.load(Ordering::Relaxed) { return None; }
         for (x, pixel) in row.chunks_exact_mut(3).enumerate() {
             if mask[y * w + x] != code { continue; }
@@ -806,7 +814,11 @@ fn gen_pixels(raster: &mut Raster, gen: &Generator, rover: Option<World>, layer:
                 Layer::Elevation => relief_colour(height(x, y, 0, 0) as f32, hx, hy, range),
                 Layer::IrDay => {
                     let Some(v) = model_infrared(gen, false, false, lon, lat) else { continue };
-                    infrared_colour(v + infrared_detail(gen, &frame(lon, lat), false, (lon, lat), geom.source_mpp(), Some((hx, hy)), sm))
+                    let detail = if day {
+                        let albedo = grid[((y + 1) * gw + x + 1) * stride + 1];
+                        infrared_limit(albedo + infrared_sun(gen, lon, lat, hx, hy))
+                    } else { 0.0 };
+                    infrared_colour(v + detail)
                 }
                 _ => slope_colour(hx.hypot(hy).atan().to_degrees() as f32),
             };
@@ -1474,6 +1486,13 @@ mod tests {
         for layer in [Layer::IrDay, Layer::IrNight] {
             let night = layer == Layer::IrNight;
             let shown = render_raster(layer, geom, &src);
+            let mut strips = Raster { geom, rgb: vec![0; shown.rgb.len()], range: None };
+            let mask: Vec<u8> = (0..200 * 150).map(|k| u8::from(k % 200 < 6 || k % 200 >= 195 || k % 31 == 0)).collect();
+            gen_pixels(&mut strips, &terrain.gen, None, layer, &mask, 1, &AtomicBool::new(false)).unwrap();
+            for (k, pixel) in strips.rgb.chunks_exact(3).enumerate() {
+                let expected = if mask[k] == 1 { &shown.rgb[k * 3..k * 3 + 3] } else { &[0; 3] };
+                assert_eq!(pixel, expected, "{layer:?} strip pixel {k}");
+            }
             // the mosaic alone, as the map was drawn: its pixels magnified
             let mut plain = Raster { geom, rgb: vec![0; 200 * 150 * 3], range: None };
             for k in 0..200 * 150 {
@@ -1494,15 +1513,15 @@ mod tests {
         // the detail is the ground's own: darker ground is warmer by day, ground that holds the heat warmer by night, and
         // none where a pixel is as large as those of the mosaic
         let mut sm = terrain.gen.sampler();
-        assert_eq!(infrared_detail(&terrain.gen, &terrain.gen.world, false, place, INFRARED_M, None, &mut sm), 0.0);
+        assert_eq!(infrared_detail(&terrain.gen, &terrain.gen.world, false, place, INFRARED_M, &mut sm), 0.0);
         let (mut by_albedo, mut by_inertia) = (Vec::new(), Vec::new());
         for k in 0..400 {
             let (lo, la) = geom.to_lonlat((k % 20) as f64 * 10.0 + 0.5, (k / 20) as f64 * 7.0 + 0.5);
             let (x, y) = terrain.gen.world.to_xy(lo, la);
             let (fine, wide) = (terrain.gen.cell(x, y, 2.0, &mut sm), terrain.gen.cell(x, y, INFRARED_M, &mut sm));
             let lum = |c: &crate::terrain::Cell| c.rgb.iter().map(|&v| dec_albedo(v) as f64).sum::<f64>();
-            by_albedo.push((lum(&fine) / lum(&wide), infrared_detail(&terrain.gen, &terrain.gen.world, false, (lo, la), 2.0, None, &mut sm) as f64));
-            by_inertia.push((fine.ti as f64 / wide.ti as f64, infrared_detail(&terrain.gen, &terrain.gen.world, true, (lo, la), 2.0, None, &mut sm) as f64));
+            by_albedo.push((lum(&fine) / lum(&wide), infrared_detail(&terrain.gen, &terrain.gen.world, false, (lo, la), 2.0, &mut sm) as f64));
+            by_inertia.push((fine.ti as f64 / wide.ti as f64, infrared_detail(&terrain.gen, &terrain.gen.world, true, (lo, la), 2.0, &mut sm) as f64));
         }
         let slope = |v: &[(f64, f64)]| {
             let n = v.len() as f64;

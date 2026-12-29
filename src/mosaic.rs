@@ -14,7 +14,6 @@
 //! Lossless sets give back every sample of the original; lossy sets are pictures (see `convert`).
 
 use crate::jxl::{self, Image};
-use rayon::prelude::*;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -22,7 +21,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
 
 pub const SUFFIX: &str = "jxlset";
 pub const INDEX: &str = "index.json";
@@ -449,8 +447,6 @@ struct Cache {
     bytes: usize,
     /// The tiles that some thread is decoding at this moment.
     pending: HashSet<usize>,
-    /// The size of the tiles the latest read needed at once: a read along the rows of a wide window keeps all of them.
-    span: usize,
 }
 
 /// A converted raster, read as the original would be: rows of samples, little-endian (16 bit signed samples as
@@ -468,6 +464,11 @@ pub struct Mosaic {
     cache: Mutex<Cache>,
     arrived: Condvar,
     broken: AtomicBool,
+}
+
+struct Decoded {
+    data: Arc<Vec<u8>>,
+    saved: crate::memcap::Cached<Vec<u8>>,
 }
 
 impl Mosaic {
@@ -531,6 +532,39 @@ impl Mosaic {
         Ok(as_rows(img, l.channels, l.nodata, self.index.offset, self.index.kind == Kind::Lossy))
     }
 
+    fn decode_batch(&self, ks: &[usize], mine: &[usize]) -> Vec<io::Result<Decoded>> {
+        // A Rayon window worker must finish its pending tiles before it can steal another window that waits on them.
+        static BUSY: AtomicUsize = AtomicUsize::new(0);
+        let limit = crate::memcap::background().min(rayon::current_num_threads());
+        let share = |busy| limit.saturating_sub(busy).max(1).min(mine.len());
+        let before = BUSY.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n + share(n))).unwrap();
+        let workers = share(before);
+        let read = |batch: &[usize]| batch.iter().map(|&t| {
+            let data = Arc::new(self.decode(ks[t])?);
+            let saved = crate::memcap::Cached::new(&data, data.len());
+            Ok(Decoded { data, saved })
+        }).collect::<Vec<_>>();
+        let results = if workers == 1 {
+            read(mine)
+        } else {
+            std::thread::scope(|s| {
+                let mut batches = mine.chunks(mine.len().div_ceil(workers));
+                let first = batches.next().unwrap();
+                let jobs: Vec<_> = batches.map(|b| (b, std::thread::Builder::new().spawn_scoped(s, move || read(b)))).collect();
+                let mut decoded = read(first);
+                for (b, job) in jobs {
+                    decoded.extend(match job {
+                        Ok(worker) => worker.join().unwrap(),
+                        Err(_) => read(b),
+                    });
+                }
+                decoded
+            })
+        };
+        BUSY.fetch_sub(workers, Ordering::Relaxed);
+        results
+    }
+
     /// The decoded tiles `ks` (some are decoded now, several at a time, and the others are found in the cache).
     fn tiles(&self, ks: &[usize]) -> io::Result<Vec<Arc<Vec<u8>>>> {
         let bpp = self.bytes_per_pixel();
@@ -538,10 +572,9 @@ impl Mosaic {
         let size = |k: usize| (self.bx[k % n + 1] - self.bx[k % n]) * (self.by[k / n + 1] - self.by[k / n]) * bpp;
         let mut have: Vec<Option<Arc<Vec<u8>>>> = vec![None; ks.len()];
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache.span = ks.iter().map(|&k| size(k)).sum();
+        let span: usize = ks.iter().map(|&k| size(k)).sum();
         loop {
             let mut mine = Vec::new();
-            let mut waiting = false;
             for (t, &k) in ks.iter().enumerate() {
                 if have[t].is_some() {
                     continue;
@@ -556,39 +589,30 @@ impl Mosaic {
                     }
                     if let Some((gone, _)) = cache.tiles.remove(&k) { cache.bytes -= gone.bytes(); }
                 }
-                if cache.pending.contains(&k) {
-                    waiting = true;
-                } else {
-                    cache.pending.insert(k);
+                if cache.pending.insert(k) {
                     mine.push(t);
                 }
             }
             if !mine.is_empty() {
                 drop(cache);
-                // A window worker must finish its own pending tiles before waiting on another window.
-                let decoded: Vec<io::Result<Vec<u8>>> = if mine.len() > 1 && rayon::current_thread_index().is_none() {
-                    mine.par_iter().map(|&t| self.decode(ks[t])).collect()
-                } else {
-                    mine.iter().map(|&t| self.decode(ks[t])).collect()
-                };
+                let decoded = self.decode_batch(ks, &mine);
                 cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
                 let mut failure = None;
                 for (&t, result) in mine.iter().zip(decoded) {
                     cache.pending.remove(&ks[t]);
                     match result {
-                        Ok(data) => {
-                            let data = Arc::new(data);
+                        Ok(Decoded { data, saved }) => {
                             cache.bytes += data.len();
                             cache.tick += 1;
                             let tick = cache.tick;
-                            cache.tiles.insert(ks[t], (crate::memcap::Cached::new(&data, data.len()), tick));
+                            cache.tiles.insert(ks[t], (saved, tick));
                             have[t] = Some(data);
                         }
                         Err(e) => failure = failure.or(Some(e)),
                     }
                 }
                 self.arrived.notify_all();
-                let room = self.min_cache.max(cache.span + cache.span / 2).max(self.band + self.band / 4);
+                let room = self.min_cache.max(span + span / 2).max(self.band + self.band / 4);
                 while cache.bytes > room && cache.tiles.len() > 1 {
                     let Some(oldest) = cache.tiles.iter().filter(|(k, _)| !ks.contains(k)).min_by_key(|(_, e)| e.1).map(|(k, _)| *k) else { break };
                     if let Some((gone, _)) = cache.tiles.remove(&oldest) {
@@ -603,9 +627,8 @@ impl Mosaic {
             if have.iter().all(Option::is_some) {
                 return Ok(have.into_iter().flatten().collect());
             }
-            if waiting {
-                // other threads are decoding tiles this read needs
-                cache = self.arrived.wait_timeout(cache, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+            if mine.is_empty() {
+                cache = self.arrived.wait(cache).unwrap_or_else(|e| e.into_inner());
             }
         }
     }
@@ -670,7 +693,6 @@ impl Mosaic {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.tiles.clear();
         cache.bytes = 0;
-        cache.span = 0;
     }
 }
 
@@ -681,10 +703,10 @@ pub(crate) fn as_rows(img: Image, channels: usize, nodata: Option<f64>, offset: 
     let c = channels;
     let n = img.w * img.h;
     if img.bits == 16 {
-        let mut out = Vec::with_capacity(n * 2);
-        for s in img.data.chunks_exact(2) {
+        let mut out = img.data;
+        for s in out.chunks_exact_mut(2) {
             let v = (u16::from_be_bytes([s[0], s[1]]) as i32 - offset) as u16;
-            out.extend_from_slice(&v.to_le_bytes());
+            s.copy_from_slice(&v.to_le_bytes());
         }
         return out;
     }

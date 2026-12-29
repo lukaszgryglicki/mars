@@ -301,16 +301,25 @@ pub struct Image {
 // terrain access across the clipmap levels
 
 pub(crate) fn camera_height(terrain: &Terrain, x: f64, y: f64, distance: f64) -> Option<f64> {
-    let tv = TView { lv: &terrain.levels };
+    let tv = TView { covered: false, lv: &terrain.levels };
     let (k, _) = tv.pick(x, y, distance);
     tv.lv[k].covers(x, y).then(|| tv.precise_height(x, y, distance))
 }
 
 struct TView<'a> {
     lv: &'a [Level],
+    covered: bool,
 }
 
-impl TView<'_> {
+impl<'a> TView<'a> {
+    fn at(lv: &'a [Level], cam: &Camera) -> Self {
+        let covered = lv.iter().enumerate().all(|(k, l)| {
+            let r = Terrain::level_reach(k) + 2.0 * l.cell;
+            l.covers(cam.x - r, cam.y - r) && l.covers(cam.x + r, cam.y + r)
+        });
+        Self { lv, covered }
+    }
+
     /// Finest usable level for a point at camera distance `d`, and the weight of the next coarser level (cross-fade).
     #[inline]
     fn pick(&self, x: f64, y: f64, d: f64) -> (usize, f64) {
@@ -325,6 +334,7 @@ impl TView<'_> {
             let u = ((d - 0.8 * b) / (0.2 * b)).clamp(0.0, 1.0);
             t = u * u * (3.0 - 2.0 * u);
         }
+        if self.covered { return (k, t); }
         while k < LEVELS - 1 && !self.lv[k].covers(x, y) {
             k += 1;
             t = 0.0;
@@ -368,7 +378,7 @@ impl TView<'_> {
         let e = step.max(0.1);
         let pair = [(x + e, y), (x - e, y), (x, y + e), (x, y - e)];
         let inside = |l: &Level| l.covers(x - e, y - e) && l.covers(x + e, y + e);
-        let side = if k == k0 && inside(&self.lv[k]) && (k + 1 >= LEVELS || d <= 0.8 * Terrain::level_reach(k) || inside(&self.lv[k + 1])) {
+        let side = if self.covered || k == k0 && inside(&self.lv[k]) && (k + 1 >= LEVELS || d <= 0.8 * Terrain::level_reach(k) || inside(&self.lv[k + 1])) {
             let at = |l: &Level| pair.map(|(x, y)| l.height(x, y));
             let a = at(&self.lv[k]);
             if t > 0.0 {
@@ -469,6 +479,7 @@ struct GroundPass {
     material: Vec<GPix>,
     ground_seen: bool,
     sky_seen: bool,
+    sky_grid: crate::sky::SkyGrid,
     sun: Option<(f64, f64, f64)>,
     colours: std::sync::Mutex<Vec<crate::memcap::Cached<GroundColours>>>,
     sunlight: std::sync::Mutex<Option<Arc<Sunlight>>>,
@@ -512,7 +523,8 @@ impl GroundCache {
 
     fn keep(&self, pass: &Arc<GroundPass>) {
         let n = std::mem::size_of_val(pass.surfaces.as_slice()) + std::mem::size_of_val(pass.material.as_slice());
-        let entry = crate::memcap::Cached::new(pass, n + pass.key.size.0.div_ceil(SUN_GROUP) * pass.key.size.1);
+        let sky = if pass.sky_seen { crate::sky::SkyGrid::max_bytes(pass.key.size) } else { 0 };
+        let entry = crate::memcap::Cached::new(pass, n + sky + pass.key.size.0.div_ceil(SUN_GROUP) * pass.key.size.1);
         let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
         recent.retain(|v| v.get().is_some_and(|p| !p.preview && p.key.scale == 1.0));
         recent.insert(0, entry);
@@ -597,7 +609,7 @@ impl March<'_> {
         drop(grid_memory);
         cancel.check()?;
         let sky_seen = surfaces.par_iter().any(|s| s.cover < 0.995);
-        let mut pass = GroundPass { preview, stamp, key, surfaces, material, ground_seen, sky_seen, sun, colours: Default::default(), sunlight: Default::default(), shadows: Default::default() };
+        let mut pass = GroundPass { preview, stamp, key, surfaces, material, ground_seen, sky_seen, sky_grid: Default::default(), sun, colours: Default::default(), sunlight: Default::default(), shadows: Default::default() };
         if !preview && key.scale == 1.0 && ground_seen && self.sun_up {
             let light = self.sunlight(proj, &pass);
             let groups = w.div_ceil(SUN_GROUP);
@@ -691,7 +703,8 @@ impl March<'_> {
                 if !lv.covers(x0, y0) || !lv.covers(x1, y1) { return SUN_STEPS; }
                 let index = |v: f64| (v / lv.cell - 0.5).floor() as i64;
                 let (left, top, right, bottom) = (index(x0), index(y0), index(x1) + 1, index(y1) + 1);
-                if right - left > 4 || bottom - top > 4 || (top..=bottom).any(|j| {
+                let vertices = (right + 1 - left) * (bottom + 1 - top);
+                if vertices > 10 * SUN_GROUP as i64 || (top..=bottom).any(|j| {
                     (left..=right).any(|i| lv.cells[lv.idx(i, j)].h as f64 >= limit)
                 }) { steps = step; }
             }
@@ -1392,11 +1405,14 @@ pub(crate) fn tone(v: f32) -> f32 {
     (v / (1.0 + v)).powf(1.0 / 2.2)
 }
 
-pub(crate) struct Tone([f32; 0x3f82]);
+pub(crate) struct Tone([f32; 0x7f81]);
 
 impl Tone {
     pub(crate) fn table() -> &'static Self {
-        static TABLE: std::sync::LazyLock<Tone> = std::sync::LazyLock::new(|| Tone(std::array::from_fn(|i| f32::from_bits((i as u32) << 16).powf(1.0 / 2.2))));
+        static TABLE: std::sync::LazyLock<Tone> = std::sync::LazyLock::new(|| Tone(std::array::from_fn(|i| {
+            let v = f32::from_bits((i as u32) << 16).min(f32::MAX);
+            tone(v) * 255.0
+        })));
         &TABLE
     }
 
@@ -1407,17 +1423,15 @@ impl Tone {
     #[inline]
     fn byte(&self, v: f32, n: f32) -> u8 {
         if v.max(0.0) == 0.0 { return (n + 0.5) as u8; }
-        let x = v / (1.0 + v);
-        let bits = x.to_bits();
+        let bits = v.to_bits();
         let k = (bits >> 16) as usize;
-        if (0x80..=0x3f80).contains(&k) {
+        if (0x80..0x7f80).contains(&k) {
             let frac = (bits & 65535) as f32 * (1.0 / 65536.0);
-            let y = self.0[k] + frac * (self.0[k + 1] - self.0[k]);
-            let level = y * 255.0 + n + 0.5;
-            // Interpolation error is below 0.001 of a byte. Use powf when rounding could change.
+            let level = lerp(self.0[k], self.0[k + 1], frac) + n + 0.5;
+            // Each interval spans at most 1/128 of its input. Use the curve near a rounding boundary.
             if (level - level.floor() - 0.5).abs() < 0.499 { return level as u8; }
         }
-        (x.powf(1.0 / 2.2) * 255.0 + n + 0.5) as u8
+        (tone(v) * 255.0 + n + 0.5) as u8
     }
 }
 
@@ -1986,7 +2000,7 @@ pub(crate) fn render_live(scene: &Scene, cam: &Camera, set: &Settings, detail: c
     };
     let analysis = set.mode.is_analysis();
     let march = March {
-        tv: TView { lv: &scene.terrain.levels },
+        tv: TView::at(&scene.terrain.levels, cam),
         gen: &scene.terrain.gen,
         cam: *cam,
         // the 3D views of the map layers have a light of their own, and no shadows
@@ -2065,7 +2079,7 @@ pub(crate) fn render_live(scene: &Scene, cam: &Camera, set: &Settings, detail: c
     let thermal = matches!(set.mode, CamMode::Thermal | CamMode::ThermalTriple);
     let sky_bands: Vec<crate::skymaps::SkyBand> = sets.iter().filter(|s| (night && scene.stars.is_some() && s.mode.is_light()) || s.mode == CamMode::Radar || (sky.clear && thermal)).filter_map(|s| crate::skymaps::band_of_mode(s.mode)).collect();
     let bands = if sky_seen { &sky_bands[..] } else { &[] };
-    let views = sky.sky_views_where(scene.milky, scene.stars, &proj, bands, |x, y| g[y * w + x].cover < 0.995);
+    let views = sky.sky_views_where(scene.milky, scene.stars, &proj, bands, &pass.sky_grid, |x, y| g[y * w + x].cover < 0.995);
     // the discs, painted in the maps of each band that the picture is made in
     let mut by_band: Vec<(Band, Vec<Rgb>)> = Vec::new();
     if let (Some(l), true) = (lib, set.mode.is_light() && !resolved.is_empty()) {
@@ -2445,7 +2459,7 @@ pub(crate) mod tests {
         let distances = [300.0, 2_000.0, 20_000.0];
         let (terrain, data) = striped_ground("zoom_ctx", &distances, &stripes);
         let gen = &terrain.gen;
-        let tv = TView { lv: &terrain.levels };
+        let tv = TView { covered: false, lv: &terrain.levels };
         let mut sm = gen.sampler();
         let range = |v: &[f32]| v.iter().copied().fold(f32::NEG_INFINITY, f32::max) - v.iter().copied().fold(f32::INFINITY, f32::min);
         for d in distances {
@@ -3177,15 +3191,16 @@ pub(crate) mod tests {
     #[test]
     fn fast_display_levels_match_the_original_curve_at_quantization_boundaries() {
         let table = Tone::table();
-        for shift in 0x80..=0x3f80 {
+        for shift in 0x80..0x7f80 {
             for fraction in [0, 0x4000, 0x8000, 0xbfff, 0xffff] {
                 let x = f32::from_bits((shift << 16) | fraction);
-                let v = x / (1.0 - x).max(1e-8);
-                let value = tone(v) * 255.0;
-                let edge = 0.5 - value.fract();
-                for n in [-0.5, 0.0, edge, edge - 0.0001, edge + 0.0001, 0.5] {
-                    let n = n.clamp(-0.5, 0.5);
-                    assert_eq!(table.byte(v, n), (value + n + 0.5) as u8, "{v} {n}");
+                for v in [x, x / (1.0 - x).max(1e-8)] {
+                    let value = tone(v) * 255.0;
+                    let edge = 0.5 - value.fract();
+                    for n in [-0.5, 0.0, edge, edge - 0.0001, edge + 0.0001, 0.5] {
+                        let n = n.clamp(-0.5, 0.5);
+                        assert_eq!(table.byte(v, n), (value + n + 0.5) as u8, "{v} {n}");
+                    }
                 }
             }
         }
@@ -3220,14 +3235,14 @@ pub(crate) mod tests {
     fn shortened_shadow_paths_match_full_paths_including_nearby_light_angles() {
         let (w, h) = (113, 59);
         let mut partial = false;
-        for (base, eye, pitch, fov) in [(-4500.0, 2.0, -19.0, 110.0), (0.0, 152.0, -9.0, 0.3), (18000.0, 3.0, -75.0, 160.0)] {
-            let world = Lookout::new(|x, y| (base + (0.29 * x).sin() + 0.5 * (2.1 * y).cos() + if (8.0..12.0).contains(&x) { 5.0 } else { 0.0 }) as f32);
+        for (base, eye, pitch, fov, flat) in [(-4500.0, 2.0, -19.0, 110.0, false), (0.0, 152.0, -9.0, 0.3, false), (18000.0, 3.0, -75.0, 160.0, false), (0.0, 4.0, -45.0, 90.0, true)] {
+            let world = Lookout::new(|x, y| if flat { 0.0 } else { (base + (0.29 * x).sin() + 0.5 * (2.1 * y).cos() + if (8.0..12.0).contains(&x) { 5.0 } else { 0.0 }) as f32 });
             let (_, proj) = shot(&world, CamMode::Visible, eye, pitch, fov, (w, h));
             let pass = world.terrain.camera_cache.recent.lock().unwrap()[0].get().unwrap();
             let cam = pass.key.camera;
             let geo = GGeo::new(&proj, cam.yaw);
             let mut march = March {
-                tv: TView { lv: &world.terrain.levels }, gen: &world.terrain.gen, cam, geo: &geo,
+                tv: TView { covered: false, lv: &world.terrain.levels }, gen: &world.terrain.gen, cam, geo: &geo,
                 sun_up: true, plain: false, sun_h: (1.0, 0.0), sun_tan: 0.0,
                 ceiling: (world.terrain.h_ceiling as f64).max(cam.z), max_range: pass.key.range,
             };
@@ -3235,6 +3250,10 @@ pub(crate) mod tests {
                 march.sun_h = az.sin_cos();
                 march.sun_tan = slope;
                 let sun = march.sunlight(&proj, &pass);
+                if flat && slope > 0.5 {
+                    let group = (h / 2) * w.div_ceil(SUN_GROUP) + (w / 2) / SUN_GROUP;
+                    assert_eq!(sun.steps[group], 0, "wide strip of level ground in sunlight");
+                }
                 partial |= sun.steps.iter().any(|&v| v > 0 && v < SUN_STEPS);
                 let mut moving: Vec<_> = pass.material.iter().step_by(3).copied().collect();
                 for (i, p) in moving.iter_mut().enumerate() {
@@ -3314,10 +3333,19 @@ pub(crate) mod tests {
     #[test]
     fn slope_uses_the_same_height_at_level_changes_and_window_edges() {
         let ground = Terrain::from_fn(0.0, 0.0, |x, y| ((x * 0.9).sin() + 0.7 * (y * 0.25).cos()) as f32);
-        let tv = TView { lv: &ground.levels };
+        let tv = TView { covered: false, lv: &ground.levels };
+        let cam = Camera { x: 1.0, y: -2.0, z: 150.0, yaw: 0.0, pitch: 0.0, fov: 1.0 };
+        let centred = TView::at(tv.lv, &cam);
+        assert!(centred.covered);
+        assert!(!TView::at(tv.lv, &Camera { x: 30.0, ..cam }).covered);
         for (k, lv) in tv.lv.iter().enumerate() {
             for ratio in [0.7, 0.8, 0.9, 0.99999, 1.0, 1.00001] {
                 let d = Terrain::level_reach(k) * ratio;
+                for (dx, dy) in [(d, 0.0), (0.0, -d), (-0.8 * d, 0.6 * d)] {
+                    let (x, y) = (cam.x + dx, cam.y + dy);
+                    assert_eq!(centred.pick(x, y, d), tv.pick(x, y, d));
+                    assert_eq!(centred.stencil(x, y, d).2, tv.stencil(x, y, d).2);
+                }
                 for u in [-3.1, -3.0, -2.0, 1.0, 2.0, 2.5, 3.0, 3.1, 150.25, 255.0] {
                     let x = (lv.ix0 as f64 + u + if u < 0.0 { lv.n as f64 } else { 0.0 }) * lv.cell;
                     for (x, y) in [(x, 0.0), (0.0, x), (x, -x)] {
@@ -3362,7 +3390,7 @@ pub(crate) mod tests {
                 }
             });
             world.sky = world.sky.without_air();
-            let tv = TView { lv: &world.terrain.levels };
+            let tv = TView { covered: false, lv: &world.terrain.levels };
             for (w, h) in [(640, 336), (2048, 1075)] {
                 let eye = 12.0;
                 let (img, proj) = shot(&world, CamMode::Elevation3d, eye, -90.0, 110.0, (w, h));

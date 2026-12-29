@@ -104,6 +104,7 @@ impl Game {
 
     /// Takes `t` as the target and follows it from now on.
     pub(super) fn take_target(&mut self, t: Target) {
+        if self.following() != Some(t) { self.aim_entered(); }
         self.target = Some(t);
         self.follow = true;
         self.cam.forward = None;
@@ -130,6 +131,7 @@ impl Game {
         };
         if self.following().is_some() {
             self.stop_tracking();
+            self.aim_entered();
             self.say(&format!("the camera stays where it is (F follows {} again)", t.label()));
             return;
         }
@@ -158,13 +160,15 @@ impl Game {
         let proj = Projector::new(shot.az * DEG, shot.el * DEG, shot.fov * DEG, w, h).rolled(shot.roll * DEG);
         let (dir, depth) = centre_ray(&proj, &img.depth, w, h);
         let ground = depth.is_finite();
-        let model = self.sky_model();
+        let model = self.camera.exposed_sky.as_ref();
         let globe = |name: &str| model.and_then(|m| m.globes.iter().find(|g| g.name == name));
         let pick = PICK_PX * shot.fov / crate::gfx::W as f64 * DEG;
         let orbit = matches!(shot.eye, Eye::Orbit { .. });
-        let body = self
-            .sky_bodies()
-            .into_iter()
+        let stars = model.zip(self.assets.sky.as_ref())
+            .filter(|_| !orbit && !ground)
+            .map(|(m, sky)| m.named_bodies(&sky.catalog))
+            .unwrap_or_default();
+        let body = shot.bodies.iter().chain(&stars)
             .filter_map(|b| {
                 let off = angle(dir, b.dir.unit());
                 // a vehicle is a sphere 2 m across (`sky::Craft`)
@@ -253,6 +257,15 @@ impl Game {
         }
     }
 
+    pub(super) fn object_offset(&self, p: &crate::objects::Placed) -> V3 {
+        // Aim well inside a solid part. A thin scorch mark or parachute can cover the most ground.
+        let parts = &self.sim.catalog.items[p.idx].parts;
+        let [front, left, up] = parts.iter().max_by(|a, b| a.shape.inner_radius().total_cmp(&b.shape.inner_radius()))
+            .map_or([0.0; 3], |part| part.shape.centre()).map(f64::from);
+        let (s, c) = (p.heading * DEG).sin_cos();
+        V3::new(s * front - c * left, c * front + s * left, up)
+    }
+
     pub(crate) fn look_at_object(&mut self, p: &crate::objects::Placed) {
         let (lon, lat) = (p.lon, p.lat);
         if self.on_orbiter() {
@@ -273,6 +286,7 @@ impl Game {
             return;
         }
 
+        self.aim_entered();
         self.stop_tracking();
         self.cam.forward = None;
         self.auto.set_on(false);
@@ -287,12 +301,7 @@ impl Game {
             let (ox, oy) = world.to_xy(lon, lat);
             let (dx, dy) = (ox - x, oy - y);
             let dz = self.terrain.height(ox, oy) as f64 - self.terrain.height(x, y) as f64 - self.eye_m() - sag(dx.hypot(dy));
-            // Even at one arcsecond aim inside a solid part, which need not be at the catalogue position.
-            let parts = &self.sim.catalog.items[p.idx].parts;
-            let [front, left, up] = parts.iter().max_by(|a, b| a.shape.extent().total_cmp(&b.shape.extent()))
-                .map_or([0.0; 3], |part| part.shape.centre()).map(f64::from);
-            let (s, c) = (p.heading * DEG).sin_cos();
-            let d = V3::new(dx + s * front - c * left, dy + c * front + s * left, dz + up);
+            let d = V3::new(dx, dy, dz) + self.object_offset(p);
             if d.norm() > 0.0 {
                 self.aim_at(d);
             }
@@ -326,6 +335,7 @@ impl Game {
     /// the target sets.
     pub(super) fn follow_target(&mut self) {
         let Some(t) = self.target.filter(|_| self.follow) else { return };
+        if self.orbiter_unheard() { return; }
         if self.following().is_none() {
             self.stop_tracking();
             self.say(&format!("the camera is in your hand now (F follows {} again)", t.label()));

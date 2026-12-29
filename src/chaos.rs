@@ -152,7 +152,7 @@ impl Chaos {
         let smooth = |t: f64| t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
         let (u, v) = (smooth(x - ix), smooth(y - iy));
         let sample = |seed| {
-            let [a, b, c, d] = noise_corners(ix as i64, iy as i64, seed).map(f64::from);
+            let [a, b, c, d] = noise_corners(ix, iy, seed).map(f64::from);
             let low = a + (b - a) * u;
             low + (c + (d - c) * u - low) * v
         };

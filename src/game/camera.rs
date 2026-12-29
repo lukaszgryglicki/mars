@@ -4,6 +4,7 @@ use crate::detail::Cancel;
 use crate::fx::Signal;
 use crate::gfx::Canvas;
 use crate::memcap::{reserve, Hold, Work};
+use crate::sky::SkyModel;
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::time::Instant;
 
@@ -14,15 +15,16 @@ pub(super) type Draw = Job<Option<Frame>>;
 pub(super) struct Frame {
     image: Image,
     sky: SkyShot,
+    model: SkyModel,
     interest: Finish,
     memory: Hold,
     screen: Option<(Display, Canvas)>,
 }
 
 impl Frame {
-    pub(super) fn new(image: Image, sky: SkyShot, interest: impl FnOnce(&mut Game) + Send + 'static) -> Self {
+    pub(super) fn new(image: Image, sky: SkyShot, model: SkyModel, interest: impl FnOnce(&mut Game) + Send + 'static) -> Self {
         let memory = reserve(Work::Frame, image.rgb.capacity() + image.depth.capacity() * 4);
-        Self { image, sky, interest: Box::new(interest), memory, screen: None }
+        Self { image, sky, model, interest: Box::new(interest), memory, screen: None }
     }
 }
 
@@ -90,19 +92,29 @@ struct Display {
 }
 
 type Exposure = (Ticket, Frame);
-type Monitor = Worker<(Canvas, Option<Exposure>), Display>;
+type Transmission = (Canvas, (Vec<u8>, Hold), Option<Exposure>);
+type Monitor = Worker<Transmission, Display>;
 
-fn transmit(signal: Signal, size: (usize, usize), current: Option<&Image>, next: Option<Exposure>) -> Job<(Canvas, Option<Exposure>)> {
+fn transmit(signal: Signal, size: (usize, usize), current: Option<&Image>, next: Option<Exposure>) -> Job<Transmission> {
     let copy = |img: &Image| {
         let memory = reserve(Work::Frame, img.rgb.len());
         (img.w, img.h, img.rgb.clone(), memory)
     };
     let held = current.map(copy);
     Box::new(move || {
-        let (w, h, mut rgb, _memory) = held.unwrap_or_else(|| copy(&next.as_ref().unwrap().1.image));
+        let (w, h, mut rgb, memory) = held.unwrap_or_else(|| copy(&next.as_ref().unwrap().1.image));
         signal.paint(&mut rgb, w, h);
-        (Canvas::camera(size, w, h, &rgb), next)
+        (Canvas::camera(size, w, h, &rgb), (rgb, memory), next)
     })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct HeldSources {
+    overview: bool,
+    mid: bool,
+    patch: Option<(f64, f64)>,
+    bodies: usize,
+    sky: u64,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -118,6 +130,7 @@ struct Capture {
     useful: f64,
     sky: Option<u64>,
     imagery: u64,
+    held: Option<HeldSources>,
     display: Option<Display>,
 }
 
@@ -127,11 +140,13 @@ pub(super) struct CameraState {
     monitor: Option<Monitor>,
     failed_monitor: bool,
     display: Option<(Display, Canvas)>,
+    signal_rgb: Option<(Vec<u8>, Hold)>,
     generation: u64,
     attempted: bool,
     last: Option<Capture>,
     sampled: Option<[f64; 4]>,
     memory: Option<Hold>,
+    pub(super) exposed_sky: Option<SkyModel>,
     epoch: u64,
     direction: Option<(CameraView, (usize, usize), Option<Target>)>,
 }
@@ -162,13 +177,21 @@ impl Game {
         self.invalidate_camera();
         self.camera.generation = self.camera.generation.wrapping_add(1);
         self.camera.sampled = None;
-        self.camera.display = None;
+    }
+
+    pub(crate) fn aim_entered(&mut self) {
+        self.leave_camera();
+        self.views.reset_camera();
+        if let Some(maps) = self.sky_maps() { maps.turn_away(); }
     }
 
     pub(super) fn forget_picture(&mut self) {
         self.leave_camera();
         self.picture = None;
+        self.camera.signal_rgb = None;
+        self.camera.display = None;
         self.camera.memory = None;
+        self.camera.exposed_sky = None;
     }
 
     fn set_camera_width(&mut self, prefs: &Prefs) -> (usize, usize) {
@@ -185,7 +208,10 @@ impl Game {
         let dir = |c: CameraView| crate::sky::Projector::new(c.az * DEG, c.el * DEG, c.fov * DEG, size.0, size.1).rolled(c.roll * DEG);
         let target = self.camera_target();
         let b = dir(self.cam);
-        let controls = self.views.controls(self.real_t, prefs.detail_use_time_s, b);
+        self.views.controls(self.real_t, prefs.detail_use_time_s, b);
+        let framed = self.auto.framed_sky();
+        // Track the subject in its own frame. Its motion across the local sky is not mouse input.
+        if framed { self.views.controls = Default::default(); }
         if let Some(ticket) = self.camera.worker.as_ref().and_then(|w| w.busy.as_ref()) {
             if ticket.target != target || ticket.size != size || ticket.double != self.cam.two_exposures || ticket.no_air != prefs.no_air() || ticket.noise != crate::radio::noise(prefs.radio) {
                 ticket.cancel.stop();
@@ -194,9 +220,9 @@ impl Game {
         if let Some((old, dims, previous)) = self.camera.direction {
             let f = self.cam.fov.min(old.fov);
             let a = dir(old);
-            let obsolete = !controls.fetch && controls.seconds.is_finite();
+            let obsolete = !self.views.controls.fetch && self.views.controls.seconds.is_finite();
             let nearby = !obsolete && (a.fwd - b.fwd).norm() < f * DEG * 0.125 && (a.right - b.right).norm() < 0.25;
-            if size == dims && target == previous && (old.fov - self.cam.fov).abs() < f * 0.125 && (target.is_some() || nearby) {
+            if size == dims && target == previous && (old.fov - self.cam.fov).abs() < f * 0.125 && (target.is_some() || framed || nearby) {
                 return;
             }
             if let Some(ticket) = self.camera.worker.as_ref().and_then(|w| w.busy.as_ref()) {
@@ -242,9 +268,11 @@ impl Game {
         let same = ticket.epoch == self.camera.epoch;
         self.dirty = !same || frame.sky.az != self.cam.az || frame.sky.el != self.cam.el || frame.sky.fov != self.cam.fov || frame.sky.roll != self.cam.roll;
         self.camera.display = frame.screen;
+        self.camera.signal_rgb = None;
         self.picture = Some(frame.image);
         self.camera.memory = Some(frame.memory);
         self.sky_shot = Some(frame.sky);
+        self.camera.exposed_sky = Some(frame.model);
         self.picture_at = self.real_t;
         if same { (frame.interest)(self); }
         let ms = ticket.started.elapsed().as_secs_f32() * 1000.0;
@@ -280,13 +308,24 @@ impl Game {
 
     fn start_exposure(&mut self, prefs: &Prefs, ideal: Option<Display>) {
         if !self.camera.worker.as_ref().is_some_and(|w| w.busy.is_none()) { return; }
+        let (time, live) = self.view();
         let key = Capture {
-            time: self.view_time(), view: [self.cam.az, self.cam.el, self.cam.roll, self.cam.fov], mode: self.cam.mode,
+            time, view: [self.cam.az, self.cam.el, self.cam.roll, self.cam.fov], mode: self.cam.mode,
             target: self.camera_target(), resolution: self.resolution(prefs), no_air: prefs.no_air(), double: self.cam.two_exposures,
             radio: prefs.radio, useful: prefs.detail_use_time_s, sky: self.sky_maps().map(|m| m.epoch()),
             imagery: self.assets.geo.ctx.epoch(), display: ideal,
+            held: (!live).then(|| HeldSources {
+                overview: self.assets.overview().is_some(), mid: self.assets.mid().is_some(),
+                patch: self.orbit_patch().map(|g| (g.region.lon, g.region.lat)),
+                bodies: crate::bodies::finished_reads(), sky: self.sky_maps().map_or(0, |m| m.loaded_tiles()),
+            }),
         };
-        let settled = self.on_orbiter() || !self.views.detail.turning;
+        let detail = self.views.detail;
+        let settled = if live {
+            self.on_orbiter() || !detail.turning
+        } else {
+            [detail.ground, detail.sky, detail.body].iter().all(|l| l.scale == 1.0 && l.fetch)
+        };
         if settled && prefs.detail_use_time_s > 0.0 && !self.dirty && self.picture.is_some() && self.camera.last == Some(key) && self.cam.mode != CamMode::Radar {
             return;
         }
@@ -313,13 +352,16 @@ impl Game {
             size, tv: prefs.tv, radio: prefs.radio, scanlines: prefs.scanlines, generation: self.camera.generation, filtered: signal.active(),
         });
         let effects = effects.filter(|(signal, _)| signal.active());
-        if self.camera.display.as_ref().is_some_and(|(key, _)| Some(*key) != display) {
+        if effects.is_none() { self.camera.signal_rgb = None; }
+        // Keep the last complete screen while the radio processes a new band or setting.
+        if self.camera.display.as_ref().is_some_and(|(old, _)| display.is_none_or(|next| old.size != next.size || (!next.filtered && *old != next))) {
             self.camera.display = None;
         }
         if let Some(monitor) = &mut self.camera.monitor {
             match monitor.poll() {
-                Ok(Some((key, (screen, next)))) if Some(key) == display => {
+                Ok(Some((key, (screen, rgb, next)))) if Some(key) == display => {
                     if next.is_none_or(|(ticket, frame)| live && self.present(prefs, ticket, frame)) {
+                        self.camera.signal_rgb = Some(rgb);
                         self.camera.display = Some((key, screen));
                     }
                 }
@@ -356,12 +398,17 @@ impl Game {
     fn monitor_failed(&mut self) {
         self.camera.monitor = None;
         self.camera.failed_monitor = true;
+        self.camera.signal_rgb = None;
         self.camera.display = None;
         self.say("Radio worker unavailable, switching to synchronous effects");
     }
 
     pub(crate) fn signal_picture(&self) -> Option<&Canvas> {
         self.camera.display.as_ref().map(|(_, screen)| screen)
+    }
+
+    pub(crate) fn signal_rgb(&self) -> Option<&[u8]> {
+        self.camera.signal_rgb.as_ref().map(|(rgb, _)| rgb.as_slice())
     }
 
     pub(crate) fn signal_pending(&self) -> bool {
@@ -513,6 +560,75 @@ mod tests {
     }
 
     #[test]
+    fn driving_detail_uses_the_range_and_velocity_along_the_new_aim() {
+        let Some(mut g) = super::super::tests::gale_game(crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0)) else { return };
+        let prefs = Prefs { quality: 1, radio: 0.0, ..Default::default() };
+        (g.cam.az, g.cam.el, g.cam.fov) = (0.0, -20.0, 83.0);
+        assert!(g.render_camera(&prefs));
+        let img = g.picture.as_mut().unwrap();
+        let old = crate::sky::Projector::new(g.cam.az * DEG, g.cam.el * DEG, g.cam.fov * DEG, img.w, img.h);
+        let mut offset = old;
+        offset.fwd = old.dir(17.5, 23.5);
+        img.depth.fill(20.0);
+        img.depth[23 * img.w + 17] = 1700.0;
+        assert_eq!(g.rover_range(&old), 20.0);
+        assert_eq!(g.rover_range(&offset), 1700.0);
+        let behind = crate::sky::Projector::new((g.cam.az + 180.0) * DEG, -30.0 * DEG, 0.2 * DEG, old.w, old.h);
+        assert!((g.rover_range(&behind) - 2.0 * g.eye_m()).abs() < 1e-8);
+        let mut pose = g.sim.view_pose();
+        pose.heading = (g.cam.az + 180.0) as f32;
+        pose.pitch = -30.0;
+        pose.speed = 1.1;
+        let along = motion::rover_speed(&behind, &pose);
+        assert!((along - 1.1 * (0.1 * DEG).tan()).abs() < 1e-6);
+        pose.heading += 90.0;
+        pose.pitch = 0.0;
+        let across = motion::rover_speed(&behind, &pose);
+        assert!((across - 1.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn typed_aim_is_a_new_stationary_view_even_after_a_fast_turn() {
+        let Some(mut g) = super::super::tests::gale_game(crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0)) else { return };
+        let mut prefs = Prefs { params_edit: true, no_atmosphere: true, scanlines: false, radio: 0.0, quality: 1, ..Default::default() };
+        g.page = Page::Camera;
+        (g.cam.el, g.cam.fov) = (-20.0, 83.0);
+        g.sync_view(&prefs, true);
+        assert!(g.render_camera(&prefs));
+        g.update(0.02);
+        g.cam.turn(35.0, 0.0);
+        g.sync_view(&prefs, true);
+        let (old, pending) = g.prepare(&prefs).unwrap();
+        assert!(!g.views.detail.ground.fetch);
+        let old_frame = pending().unwrap();
+        let mut entry = crate::entry::open(crate::entry::Target::Aim, &g, &prefs).unwrap();
+        entry.set_focus(2);
+        entry.text("180");
+        g.update(0.02);
+        crate::entry::apply(&entry, &mut g, &mut prefs).unwrap();
+        g.sync_view(&prefs, true);
+        let (ticket, draw) = g.prepare(&prefs).unwrap();
+        assert!(g.present(&prefs, ticket, draw().unwrap()));
+        let level = g.views.detail.ground;
+        assert!(level.fetch && level.scale == 1.0, "{level:?}");
+        assert!(!g.present(&prefs, old, old_frame));
+        assert_eq!(g.sky_shot.as_ref().unwrap().fov, 180.0);
+        g.update(0.02);
+        g.cam.turn(-35.0, 0.0);
+        g.sync_view(&prefs, true);
+        assert!(!g.views.controls.fetch);
+        for key in ['g', 'b', 'h', 'n', 'u'] {
+            let mods = crate::ui::Mods::NONE;
+            assert!(crate::pages::camera_key(&mut g, crate::ui::Key::Char(key), mods));
+            g.sync_view(&prefs, true);
+            assert!(g.prepare(&prefs).is_some());
+            let level = g.views.detail.ground;
+            assert!(level.fetch && level.scale == 1.0, "{key} {level:?}");
+            g.update(0.02);
+        }
+    }
+
+    #[test]
     fn ideal_frames_are_scaled_with_their_own_direction_and_reused_only_for_an_unchanged_instant() {
         let Some(mut g) = super::super::tests::gale_game(crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0)) else { return };
         let prefs = Prefs { params_edit: true, no_atmosphere: true, scanlines: false, radio: 0.0, quality: 1, ..Default::default() };
@@ -571,6 +687,13 @@ mod tests {
         let mut expected = Canvas::new(dims.0, dims.1);
         expected.blit_rgb_scaled(0, 0, dims.0 as i32, dims.1 as i32, current.w, current.h, &rgb);
         assert!(expected.px == g.signal_picture().unwrap().px);
+        g.cam.mode = CamMode::Thermal;
+        g.sync_view(&prefs, true);
+        g.camera_tick(&prefs, false, Some((signal, dims)));
+        assert!(g.signal_picture().is_some_and(|pic| pic.px == expected.px));
+        prefs.tv = if prefs.tv == 2 { 3 } else { 2 };
+        g.camera_tick(&prefs, false, Some((signal, dims)));
+        assert!(g.signal_picture().is_some_and(|pic| pic.px == expected.px));
         let at = g.picture_at;
         signal.tv.frame += 1;
         while expected.px == g.signal_picture().unwrap().px {
@@ -579,10 +702,14 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(g.picture_at, at);
+        let displayed = g.signal_rgb().unwrap().to_vec();
+        g.camera_tick(&prefs, false, Some((signal, (640, 336))));
+        assert!(g.signal_picture().is_none());
+        assert_eq!(g.signal_rgb().unwrap(), displayed);
         prefs.radio = 0.0;
         for _ in 0..10 {
             g.camera_tick(&prefs, false, None);
-            assert!(g.signal_picture().is_none());
+            assert!(g.signal_picture().is_none() && g.signal_rgb().is_none());
             std::thread::sleep(Duration::from_millis(3));
         }
     }

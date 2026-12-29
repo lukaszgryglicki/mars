@@ -1985,6 +1985,25 @@ fn a_chunk_that_could_not_be_read_comes_into_the_ground_once_it_can_away_from_th
 }
 
 #[test]
+fn one_distant_pixel_still_requests_its_tile_after_the_near_ground_is_known() {
+    let (lon, lat) = (139.95, -5.0);
+    let world = crate::terrain::World::new(lon, lat);
+    let own = TileId::containing(lon, lat).unwrap();
+    let shot = SkyShot { az: 90.0, el: 0.0, fov: 30.0, roll: 0.0, bodies: vec![], eye: Eye::Rover { lon, lat, z: 150.0 } };
+    let (w, h) = (201, 111);
+    let mut image = crate::render::Image {
+        w, h, rgb: vec![0; w * h * 3], depth: vec![100.0; w * h], mode: crate::render::CamMode::Visible, range: None, body_ranges: vec![],
+    };
+    image.depth[w * h - 1] = 20_000.0;
+    let mut detail = crate::detail::Level::default();
+    assert_eq!(Game::rover_tiles(&image, &shot, world, detail), [(own, true), (C, false)]);
+    detail.scale = 3.0;
+    assert_eq!(Game::rover_tiles(&image, &shot, world, detail), [(own, true)]);
+    image.depth[w * (h / 2) + w / 2] = f32::INFINITY;
+    assert_eq!(Game::rover_tiles(&image, &shot, world, detail), [(own, false)]);
+}
+
+#[test]
 fn a_rover_that_zooms_onto_distant_ground_without_its_5_m_imagery_downloads_that_tile_and_its_still_camera_shows_it_when_it_is_here() {
     let (lon, lat) = (3.8, 1.0);
     let Some(fx) = Fx::at("flow_rover_view", lon, lat) else { return };
@@ -2238,7 +2257,7 @@ fn a_following_map_uses_the_same_detail_as_the_pinned_map_after_motion_stops() {
     use crate::mappage::{map, view_geom};
     use crate::pages::Draw;
     use crate::ui::Ui;
-    for (node, time) in [(Node::Lmo, 3.0), (Node::Mpo, 3.0), (Node::Lmo, 2.0), (Node::Mpo, 2.0)] {
+    for (node, time) in [(Node::Lmo, 3.0), (Node::Mpo, 3.0), (Node::Lmo, 2.0), (Node::Mpo, 2.0), (Node::Mpo, 30.0)] {
         let Some(fx) = Fx::new(if node == Node::Lmo { "map_lmo" } else { "map_mpo" }) else { return };
         fx.have(A, &checker(70, 190, 3));
         let mut g = fx.game(LON, -4.1, 0.0);
@@ -2262,8 +2281,13 @@ fn a_following_map_uses_the_same_detail_as_the_pinned_map_after_motion_stops() {
         draw(&mut g);
         let fp = view_geom(&mut g).m_per_px();
         let fast = g.views.map_level;
+        let next = crate::orbiter::fix(&g.assets.astro, g.view_time() + 1.0, node).unwrap();
+        let speed = dist_bearing(place.0, place.1, next.lon, next.lat).0;
+        assert!((fast.seconds * speed / 9000.0 - 1.0).abs() < 0.001, "{node:?} {fast:?}");
+        let travel = (time * speed / fp).max(crate::mapview::MARGIN as f64);
+        assert!((g.map.travel_px / travel - 1.0).abs() < 0.001);
         assert!((fp - 20.455).abs() < 0.01);
-        if node == Node::Mpo && time == 2.0 {
+        if node == Node::Mpo && time <= 3.0 {
             assert!(fast.fetch && fast.scale * fp <= crate::orbview::GEN_FP_M, "{fast:?}");
             wait_for("the moving map can use the tile", 30, &|| fx.server.gets(wanted) == 1);
         } else {
@@ -2271,10 +2295,11 @@ fn a_following_map_uses_the_same_detail_as_the_pinned_map_after_motion_stops() {
             assert!(fx.ctx().job(wanted).is_none());
         }
         g.paused = true;
-        for _ in 0..8 {
+        for _ in 0..(8 + (time / 0.8).ceil() as usize) {
             g.update(0.1);
             draw(&mut g);
         }
+        assert_eq!(g.map.travel_px, 0.0);
         let fine = g.views.map_level;
         assert!(fine.fetch && fine.scale == 1.0 && g.map.centre.is_none());
         wait_for("the following map asked once", 30, &|| fx.server.gets(wanted) == 1);

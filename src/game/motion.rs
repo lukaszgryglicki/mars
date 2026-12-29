@@ -8,6 +8,7 @@ pub(super) struct Views {
     ground: Motion,
     previous_eye: Option<V3>,
     previous_time: Option<f64>,
+    pub(super) orbit_live: Option<bool>,
     manual: Motion,
     pub(super) controls: Level,
     sky: Motion,
@@ -31,11 +32,32 @@ pub(super) struct View<'a> {
     pub rover: Option<(V3, f64)>,
 }
 
+fn projected(p: &Projector, delta: V3) -> (V3, f64) {
+    let along = delta.dot(p.fwd);
+    (delta - p.fwd * along, along.abs() * 0.5 * (p.w as f64 / p.f))
+}
+
+pub(super) fn rover_speed(p: &Projector, pose: &crate::telemetry::Pose) -> f64 {
+    let dir = Projector::new(pose.heading as f64 * DEG, pose.pitch as f64 * DEG, 1.0, 2, 2).fwd;
+    let (drift, radial) = projected(p, dir * pose.speed as f64);
+    drift.norm().max(radial)
+}
+
 impl Views {
     pub fn controls(&mut self, now: f64, time: f64, p: Projector) -> Level {
         let field = Field { centre: p.fwd, right: p.right, width: p.w as f64 / p.f, pixels: (p.w, p.h) };
         self.controls = self.manual.look(now, field, time);
         self.controls
+    }
+
+    pub(super) fn reset_camera(&mut self) {
+        self.ground = Motion::default();
+        self.manual = Motion::default();
+        self.controls = Level::default();
+        self.sky = Motion::default();
+        self.body = Motion::default();
+        self.previous_eye = None;
+        self.previous_time = None;
     }
 
     pub fn camera(&mut self, view: View<'_>) -> Detail {
@@ -44,7 +66,7 @@ impl Views {
         let pixels = (p.w, p.h);
         let inertial = Field { centre: sky.to_icrf.mulv(p.fwd), right: sky.to_icrf.mulv(p.right), width, pixels };
         let stars = self.sky.look(now, inertial, time);
-        let closest = sky.globes.iter().filter(|g| g.lit && g.dir.dot(p.fwd) > p.corner_angle().cos())
+        let closest = sky.globes.iter().filter(|g| g.lit && g.in_picture(&p))
             .max_by(|a, b| a.dir.dot(p.fwd).total_cmp(&b.dir.dot(p.fwd)));
         let body = if let Some(g) = closest {
             let offset = V3::new(g.dir.dot(p.right), g.dir.dot(p.up), g.dir.dot(p.fwd));
@@ -60,9 +82,8 @@ impl Views {
             // Moving across the line of sight pans the view. Moving along it changes scale. An improved
             // depth reading alone is neither, even when the previous image showed a distant ridge.
             let delta = (eye - self.previous_eye.replace(eye).unwrap_or(eye)) * (1.0 / depth);
-            let along = delta.dot(p.fwd);
             let field = Field { centre: p.fwd, right: p.right, width, pixels };
-            let eye = (delta - p.fwd * along, along.abs() * 0.5 * width);
+            let eye = projected(&p, delta);
             self.ground.measure(now, field, speed / depth, time, Some(eye), if fixed_eye { 0.0 } else { elapsed })
         } else if let Some((lon, lat, fp)) = aim {
             let (lon, lat, speed) = match target {
@@ -93,13 +114,28 @@ impl Views {
     }
 }
 
+fn map_margin(view: &crate::mapview::Geom, speed: f64, time: f64) -> f64 {
+    if speed <= 0.0 { return 0.0; }
+    let border = crate::mapview::MARGIN as f64 * view.h as f64 / crate::mappage::MAP.h as f64;
+    (speed * time / view.m_per_px()).max(border)
+}
+
 impl Game {
+    pub(super) fn orbit_ground_speed(&self) -> f64 {
+        let et = crate::clock::et_from_unix(self.view_time());
+        let position = |t| crate::comms::orbiter_bf(&self.assets.astro.frame(t), self.vehicle);
+        match (position(et - 0.5), position(et + 0.5)) {
+            (Some(a), Some(b)) => (b.unit() - a.unit()).norm() * R_MARS,
+            _ => 0.0,
+        }
+    }
+
     pub(crate) fn map_detail(&mut self, view: &mut crate::mapview::Geom, prefs: &Prefs) {
-        let follows = self.map.centre.is_none() && !self.map.is_global();
+        let follows = self.map.centre.is_none() && !self.map.is_global() && (self.view().1 || self.history().is_empty());
         let speed = if !follows || self.paused {
             0.0
         } else if self.on_orbiter() {
-            crate::orbiter::fix(&self.assets.astro, self.view_time(), self.vehicle).map_or(0.0, |f| f.speed_kms * 1000.0)
+            self.orbit_ground_speed()
         } else {
             self.sim.view_pose().speed.abs() as f64
         };
@@ -127,15 +163,19 @@ impl Game {
             self.views.map_level = level;
             self.views.map_sample = sample;
         }
-        self.map.travel_px = speed / view.m_per_px();
+        self.map.travel_px = map_margin(view, speed, time);
         view.filter_width = self.views.map_level.scale;
         self.want_map_detail(view);
     }
 
     pub(super) fn rover_range(&self, p: &Projector) -> f64 {
         let eye = self.eye_m();
-        self.picture.as_ref().and_then(|i| i.depth.get(i.w * (i.h / 2) + i.w / 2))
-            .copied().filter(|d| d.is_finite() && *d > 0.0).map(f64::from)
+        self.picture.as_ref().zip(self.sky_shot.as_ref()).and_then(|(img, shot)| {
+            let old = Projector::new(shot.az * DEG, shot.el * DEG, shot.fov * DEG, img.w, img.h).rolled(shot.roll * DEG);
+            let (x, y) = if p.fwd == old.fwd { (old.cx, old.cy) } else { old.project(p.fwd)? };
+            if x < 0.0 || y < 0.0 || x >= img.w as f64 || y >= img.h as f64 { return None; }
+            img.depth.get(y as usize * img.w + x as usize)
+        }).copied().filter(|d| d.is_finite() && *d > 0.0).map(f64::from)
             .unwrap_or_else(|| eye / (-p.fwd.z).max(0.01)).max(0.01)
     }
 }
@@ -143,6 +183,20 @@ impl Game {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn driving_map_margin_tracks_the_horizon_and_keeps_a_border_even_at_zero() {
+        for scale in [1, 2] {
+            let view = crate::mapview::Geom::local(0.0, 0.0, 0.03, 560 * scale, 440 * scale);
+            let border = (crate::mapview::MARGIN * scale) as f64;
+            assert_eq!(map_margin(&view, 0.0, 2.0), 0.0);
+            assert_eq!(map_margin(&view, 1.1, 0.0), border);
+            assert_eq!(map_margin(&view, 1.1, 0.05), border);
+            for time in [2.0, 3.0, 5.0, 10.0] {
+                assert!((map_margin(&view, 1.1, time) * view.m_per_px() - 1.1 * time).abs() < 1e-10);
+            }
+        }
+    }
 
     #[test]
     fn driving_detail_uses_the_time_between_poses_even_when_exposures_are_uneven() {

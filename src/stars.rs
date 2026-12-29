@@ -228,10 +228,13 @@ pub fn build_star_names(csv: &Path, out: &Path) -> io::Result<usize> {
             let line = line?;
             let f = csv_fields(&line);
             let name = f.get(i_name).map(|s| s.trim()).unwrap_or("");
-            let get = |i: usize| f.get(i).and_then(|s| s.trim().parse::<f32>().ok());
+            if name.is_empty() || name.contains('\t') {
+                continue;
+            }
+            let get = |i: usize| f.get(i).and_then(|s| s.trim().parse::<f64>().ok());
             let (Some(ra), Some(dec), Some(mag)) = (get(i_ra), get(i_dec), get(i_mag)) else { continue };
             // the Sun is in the catalogue as a star with a name
-            if name.is_empty() || name.contains('\t') || mag < -5.0 || mag > MAG_LIMIT {
+            if mag < -5.0 || mag > MAG_LIMIT as f64 {
                 continue;
             }
             writeln!(w, "{}\t{}\t{}\t{}\t{}", name, ra, dec, mag, get(i_ci).unwrap_or(0.65))?;
@@ -356,6 +359,21 @@ impl StarCatalog {
     /// Number of stars at or brighter than `mag_limit`.
     pub fn count_to(&self, mag_limit: f32) -> usize {
         self.stars.partition_point(|s| s.mag <= mag_limit)
+    }
+
+    pub(crate) fn direction(&self, star: &Star) -> V3 {
+        let cached = V3::new(star.dir[0] as f64, star.dir[1] as f64, star.dir[2] as f64);
+        if star.mag <= NAMED_MAG_LIMIT {
+            let first = self.named.partition_point(|n| n.deep.is_none() && n.mag < star.mag);
+            for n in self.named[first..].iter().take_while(|n| n.deep.is_none() && n.mag == star.mag) {
+                let d = V3::new(n.dir[0], n.dir[1], n.dir[2]);
+                // The compact cache rounded the catalogue angles to f32 radians.
+                if (d - cached).norm() < 1e-6 {
+                    return d;
+                }
+            }
+        }
+        cached
     }
 }
 
@@ -664,6 +682,33 @@ mod tests {
         let dec = (s.dir[2] as f64).asin() / DEG;
         assert!((ra - 6.752).abs() < 1e-3 && (dec + 16.716).abs() < 1e-3, "{} {}", ra, dec);
         fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn named_star_light_is_centred_at_one_arcsecond() {
+        use crate::sky::Projector;
+        let dir = tmp("stellar-aim");
+        fs::create_dir_all(dir.join("sky")).unwrap();
+        let data = "id,ra,dec,mag,ci,proper\n1,10.33282324,19.84185946,2.366,1.426,First\n2,19.84638927,8.86832102,2.366,0.0,Other\n3,19.0,22.0,2.366,0.5,\n";
+        let mut enc = flate2::write::GzEncoder::new(fs::File::create(dir.join(CATALOG_CSV)).unwrap(), flate2::Compression::fast());
+        enc.write_all(data.as_bytes()).unwrap();
+        enc.finish().unwrap();
+        let cat = Sky::open(&dir).unwrap().catalog;
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!((cat.stars.len(), cat.named.len()), (3, 2));
+        let m = crate::sky::tests::model(-50.0, 0.0).without_air();
+        let (w, h) = (2048, 1075);
+        for b in m.named_all(&cat) {
+            let (az, el) = crate::astro::az_el(b.dir);
+            let p = Projector::new(az, el, DEG / 3600.0, w, h);
+            let mut image = vec![[0.0; 3]; w * h];
+            m.draw_bodies(&mut image, &p, Some(&cat), 1e5, 9.0);
+            let k = h / 2 * w + w / 2;
+            let peak = image.iter().map(|px| px[1]).fold(0.0, f32::max);
+            assert!(peak > 0.0 && image[k][1].min(image[k - 1][1]) >= peak * 0.999, "{} missed the centre", b.name);
+            assert_eq!(image.iter().filter(|px| px[1] > 0.0).count(), 25);
+        }
+        assert_eq!(cat.named[0].dir, unit_radec(10.33282324 * 15.0, 19.84185946));
     }
 
     #[test]

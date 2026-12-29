@@ -83,7 +83,7 @@ impl CtxStore {
             if let Some((i, priority)) = next {
                 let job = &mut jobs[i];
                 if let Some(permit) = self.transfers.try_start(Item::Ctx(job.tile), priority, &mut waiting) {
-                    match self.can_fetch().and_then(|_| self.try_lock_tile(job.tile)) {
+                    match self.try_lock_tile(job.tile) {
                         Ok(Some(lock)) => self.launch(jobs.remove(i), lock, permit),
                         Ok(None) => {
                             job.retry = now + Duration::from_millis(500);

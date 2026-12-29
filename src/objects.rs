@@ -83,6 +83,14 @@ impl Shape {
             Shape::Box { c, .. } | Shape::CylX { c, .. } | Shape::CylY { c, .. } | Shape::CylZ { c, .. } | Shape::Sphere { c, .. } => c,
         }
     }
+    pub(crate) fn inner_radius(&self) -> f32 {
+        match *self {
+            Shape::Box { h, .. } => h[0].min(h[1]).min(h[2]),
+            Shape::CylX { r, h, .. } | Shape::CylY { r, h, .. } | Shape::CylZ { r, h, .. } => r.min(h),
+            Shape::Sphere { r, .. } => r,
+        }
+    }
+
     /// Radius of a sphere around the centre that contains the shape.
     pub fn extent(&self) -> f32 {
         match *self {

@@ -638,7 +638,7 @@ impl Game {
     /// blackout, not after the loss of the rover, not while the camera follows a target). What there is to show is listed
     /// anew every second or so (`programme`); where the thing looked at is, is worked out in every frame.
     fn drive_auto_camera(&mut self, dt: f64) {
-        if !self.auto.on || self.following().is_some() || self.sim.blackout().is_some() || self.sim.game_over().is_some() {
+        if !self.auto.on || self.following().is_some() || self.orbiter_unheard() || self.sim.blackout().is_some() || self.sim.game_over().is_some() {
             return;
         }
         self.programme_step();
@@ -1177,7 +1177,7 @@ impl Game {
         let camera = crate::sky::Projector::new(cam.yaw, cam.pitch, cam.fov, w, h);
         let rover = Some((V3::new(x, y, cam.z), self.rover_range(&camera)));
         let target = self.camera_target();
-        let mut detail = self.views.camera(motion::View { now: self.real_t, observed: self.view_time(), time: prefs.detail_use_time_s, camera, sky: &model, target, aim: None, speed: pose.speed.abs() as f64, rover });
+        let mut detail = self.views.camera(motion::View { now: self.real_t, observed: self.view_time(), time: prefs.detail_use_time_s, camera, sky: &model, target, aim: None, speed: motion::rover_speed(&camera, &pose), rover });
         detail.sky_epoch = epoch;
         detail.turning &= interactive;
         self.views.detail.turning = detail.turning;
@@ -1197,7 +1197,7 @@ impl Game {
             let scene = Scene { terrain: &terrain, sky: &model, stars: sky.map(|s| &s.catalog), milky: sky.and_then(|s| s.milkyway.as_ref()), objects: &insts, env: &env, thermal: &thermal, cloud_shift, crafts, bodies: Some(&assets.bodies) };
             let img = render_live(&scene, &cam, &set, detail, &cancel)?;
             let tiles = Self::rover_tiles(&img, &shot, world, detail.ground);
-            Some(camera::Frame::new(img, shot, move |g| g.want_rover_tiles(tiles)))
+            Some(camera::Frame::new(img, shot, model, move |g| g.want_rover_tiles(tiles)))
         }))
     }
 
@@ -1269,6 +1269,7 @@ impl Game {
     /// elevation (degrees), the magnitude and the distance (km, when it is known: a vehicle, the Sun, a planet or a moon);
     /// `None` when the sky is not known yet.
     pub fn point_at_body(&mut self, step: i32) -> Option<(&'static str, f64, f32, Option<f64>)> {
+        if self.orbiter_unheard() { return None; }
         // the camera is aimed where the body is now, not where it was when the sky was made
         self.retime_view(0.0);
         let bodies = self.sky_bodies();

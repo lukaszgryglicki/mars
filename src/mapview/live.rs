@@ -444,7 +444,7 @@ impl MapState {
         self.cache = None;
         let live = self.live.get_or_insert_with(Live::default);
         live.poll();
-        let lead = (self.travel_px * 2.0).max(view.filter_width * 6.0);
+        let lead = self.travel_px.max(view.filter_width * 6.0);
         let pad = MARGIN.max(lead.min(view.h as f64 / 3.0).ceil() as i32);
         let mut ready = false;
         let mut draw = None;

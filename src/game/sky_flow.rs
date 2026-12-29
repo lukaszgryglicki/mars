@@ -860,6 +860,8 @@ fn the_rover_finds_the_polar_orbiter_with_k_sees_it_as_a_black_sphere_2_m_across
     assert!((covered / area - 1.0).abs() < 0.05, "{:.1} pixels covered, {:.1} expected", covered, area);
     // C on it locks it by its name
     assert_eq!(g.under_cross(), Ok(Target::Body(RELAY2_NAME)));
+    g.update(0.5);
+    assert_eq!(g.under_cross(), Ok(Target::Body(RELAY2_NAME)), "the picture still shows MPO under the cross");
 
     // the rover drives off: the camera follows MPO all the way and keeps it in the middle of the picture
     let p0 = g.sim.view_pose();
@@ -916,10 +918,70 @@ fn the_polar_orbiter_finds_the_rover_with_k_follows_it_and_c_locks_its_black_sph
     for _ in 0..5 {
         g.update(2.0);
     }
+    assert_eq!(g.under_cross(), Ok(Target::Body(ROVER_NAME)), "C still sees the rover in the last exposure");
     assert_eq!(g.tracking(), Some(ROVER_NAME));
     assert!(g.render_camera(&prefs));
     let (dark, _) = black_middle(g.picture.as_ref().unwrap(), 0.0);
     assert!(dark < 0.05, "10 s later the rover is still in the middle: {:.3}", dark);
+}
+
+#[test]
+fn a_close_look_at_phobos_retains_native_detail_with_its_centre_out_of_frame() {
+    let time = crate::clock::unix_from_ymdhms(2021, 3, 10, 8, 8, 45.0);
+    let Some(mut g) = gale_game(time) else { return };
+    if !maps_of(&g, Body::Phobos, &[Band::Vis]) { return; }
+    let p = Prefs { quality: 9, detail_use_time_s: 2.0, ..Default::default() };
+    g.cam.fov = 0.0773;
+    g.page = Page::Camera;
+    g.sync_view(&p, true);
+    for step in 0..12 {
+        g.update(0.25);
+        let (az, el) = truth(&g, "Phobos").expect("Phobos is setting");
+        (g.cam.az, g.cam.el) = (az, el + 0.047);
+        if step == 11 {
+            assert!(g.render_camera(&p));
+            assert_eq!(g.under_cross(), Ok(Target::Body("Phobos")));
+        } else {
+            assert!(g.prepare_rover(&p, None, Default::default()).is_some());
+        }
+        if step >= 4 {
+            let d = g.views.detail;
+            assert!(d.sky.scale > 1.0, "the star field crosses the view rapidly");
+            assert!(d.body.fetch && d.body.scale == 1.0, "the lunar surface stays in view: {d:?}");
+        }
+    }
+}
+
+#[test]
+fn a_framed_planet_stays_sharp_while_the_auto_camera_follows_it_across_the_sky() {
+    let time = crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 28, 0.0);
+    let Some(mut g) = gale_game(time) else { return };
+    if !maps_of(&g, Body::Saturn, &[Band::Vis]) { return; }
+    let p = Prefs { quality: 9, detail_use_time_s: 2.0, ..Default::default() };
+    g.page = Page::Camera;
+    g.sync_view(&p, true);
+    assert!(g.prepare_rover(&p, None, Default::default()).is_some());
+    g.settle_programme();
+    g.auto.set_on(true);
+    g.show_these(&["Saturn"]).expect("Saturn is up");
+    for _ in 0..400 {
+        g.update(0.5);
+        g.sync_view(&p, true);
+        if g.auto.stage() == crate::autocam::Stage::Kinds { break; }
+    }
+    let az = g.cam.az;
+    for frame in 0..600 {
+        g.update(1.0 / 60.0);
+        g.sync_view(&p, true);
+        if frame % 23 != 0 { continue; }
+        assert_eq!(g.auto.stage(), crate::autocam::Stage::Kinds);
+        assert!(g.prepare_rover(&p, None, Default::default()).is_some());
+        if frame >= 120 {
+            let body = g.views.detail.body;
+            assert!(body.fetch && body.scale == 1.0, "frame {frame}: {body:?}");
+        }
+    }
+    assert!(wrap180(g.cam.az - az).abs() > g.cam.fov);
 }
 
 /// The auto camera turns to Jupiter, frames its disc, shows it in its kinds of picture, goes down to the finest of its map

@@ -89,6 +89,42 @@ fn the_objects_page_looks_at_hardware_from_the_mast_and_at_its_site_from_orbit()
 }
 
 #[test]
+fn the_automatic_camera_sees_the_wreck_at_one_arcsecond() {
+    let Some(mut g) = gale_game(morning()) else { return };
+    let p = prefs();
+    assert!(g.render_camera(&p));
+    let name = "Curiosity sky-crane crash site";
+    let pose = g.sim.view_pose();
+    let placed = g.sim.catalog.all_at(g.sim.view_time(), pose.lon, pose.lat).into_iter().find(|q| g.sim.catalog.items[q.idx].name == name).unwrap();
+    g.settle_programme();
+    g.auto.set_on(true);
+    g.show_these(&[name]).expect("the sky crane is in sight");
+    for _ in 0..800 {
+        g.update(0.25);
+        if g.auto.inspecting().is_some() && g.cam.fov <= 1.001 * CameraView::FOV_MIN {
+            break;
+        }
+    }
+    assert!(g.cam.fov <= 1.001 * CameraView::FOV_MIN);
+    assert!(g.render_camera(&p));
+    let im = g.picture.as_ref().unwrap();
+    let range = im.depth[im.h / 2 * im.w + im.w / 2] as f64;
+    let ground = range * (g.cam.el * DEG).cos();
+    assert!((ground - placed.dist_m).abs() <= g.sim.catalog.items[placed.idx].radius as f64, "aimed {ground} m away, wreck at {} m", placed.dist_m);
+    let auto = g.cam.frame().0;
+    for q in g.sim.catalog.all_at(g.sim.view_time(), pose.lon, pose.lat).iter().filter(|q| q.dist_m < 2000.0) {
+        g.look_at_object(q);
+        if q.idx == placed.idx {
+            assert!(turned(auto, g.cam.frame().0) < g.cam.fov * 0.1);
+        }
+        assert!(g.render_camera(&p));
+        let im = g.picture.as_ref().unwrap();
+        let ground = im.depth[im.h / 2 * im.w + im.w / 2] as f64 * (g.cam.el * DEG).cos();
+        assert!((ground - q.dist_m).abs() < 3.0, "F7 saw {ground} m at {}", g.sim.catalog.items[q.idx].name);
+    }
+}
+
+#[test]
 fn locking_a_distant_ridge_from_the_high_mast_stays_on_the_rendered_surface() {
     let Some(mut g) = super::tests::gale_at_height(morning(), 150.0) else { return };
     (g.cam.az, g.cam.el, g.cam.fov) = (152.0, -0.68, 0.2);
@@ -268,6 +304,7 @@ fn a_point_among_the_stars_turns_with_the_sky_and_a_body_near_the_cross_is_taken
     assert!((a1 - a0).abs() < 1e-6, "the stars stay where they were in the picture: {} then {} radians from {}", a0, a1, star);
     let turned = crate::autocam::angle_between(start.0, start.1, g.cam.az, g.cam.el);
     assert!(turned > 1.0, "the sky turned the camera by {:.2} degrees in ten minutes", turned);
+    assert_eq!(g.under_cross(), Ok(t), "the same picture still shows the same part of the sky");
 
     // a body a few pixels from the cross is taken by its name; far from it, the stars are
     assert!(g.point_at_body(1).is_some());

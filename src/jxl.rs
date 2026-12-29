@@ -120,38 +120,9 @@ pub fn spawn_decode(jxl: &Path, out: &Path, stdin: Stdio) -> io::Result<Child> {
 
 /// Decodes a grayscale JXL to (width, height, pixels) through `djxl`.
 pub fn decode_gray(jxl: &Path) -> io::Result<(usize, usize, Vec<u8>)> {
-    let tool = find_tool("djxl").ok_or_else(|| bad("djxl (libjxl tools) not found"))?;
-    let mut child = Command::new(tool)
-        .arg(jxl)
-        .arg("-")
-        .arg("--output_format")
-        .arg("pnm")
-        .arg("--num_threads=1")
-        .arg("--quiet")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let mut buf = Vec::new();
-    let read = match child.stdout.take() {
-        Some(mut out) => out.read_to_end(&mut buf).map(|_| ()),
-        None => Err(bad("no djxl pipe")),
-    };
-    if let Err(e) = read {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(e);
-    }
-    let st = child.wait()?;
-    if !st.success() {
-        return Err(bad(format!("djxl failed on {}", jxl.display())));
-    }
-    let (w, h, off) = parse_pgm_header(&buf)?;
-    buf.drain(..off);
-    buf.truncate(w * h);
-    // the read buffer grew by doubling: keep only what the picture needs, the chunk cache counts bytes
-    buf.shrink_to_fit();
-    Ok((w, h, buf))
+    let img = decode(jxl, "pnm")?;
+    if (img.channels, img.bits) != (1, 8) { return Err(bad("expected an 8 bit grayscale image")); }
+    Ok((img.w, img.h, img.data))
 }
 
 /// A picture as the encoder and the decoder exchange it: pixel-interleaved samples of 8 or 16 bits (16 bit samples
@@ -251,40 +222,42 @@ pub fn parse_pnm_header(b: &[u8]) -> io::Result<(usize, usize, usize, u8, usize)
 
 /// Decodes a JXL file (any grey, colour, with or without alpha, 8 or 16 bit) through `djxl`.
 pub fn decode_image(jxl: &Path) -> io::Result<Image> {
+    decode(jxl, "pam")
+}
+
+fn read_image(mut out: impl Read) -> io::Result<Image> {
+    let mut head = Vec::with_capacity(4096);
+    out.by_ref().take(4096).read_to_end(&mut head)?;
+    let (w, h, channels, bits, off) = parse_pnm_header(&head)?;
+    let len = w.checked_mul(h).and_then(|n| n.checked_mul(channels * (bits as usize / 8))).ok_or_else(|| bad("picture too large"))?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(len).map_err(io::Error::other)?;
+    let first = head.get(off..).ok_or_else(|| bad("truncated picture header from djxl"))?;
+    data.extend_from_slice(&first[..len.min(first.len())]);
+    out.take((len - data.len()) as u64).read_to_end(&mut data)?;
+    if data.len() != len { return Err(bad("truncated picture from djxl")); }
+    Ok(Image { w, h, channels, bits, data })
+}
+
+fn decode(jxl: &Path, format: &str) -> io::Result<Image> {
     let tool = find_tool("djxl").ok_or_else(|| bad("djxl (libjxl tools) not found"))?;
     let mut child = Command::new(tool)
         .arg(jxl)
         .arg("-")
         .arg("--output_format")
-        .arg("pam")
+        .arg(format)
         .arg("--num_threads=1")
         .arg("--quiet")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    let mut buf = Vec::new();
-    let read = match child.stdout.take() {
-        Some(mut out) => out.read_to_end(&mut buf).map(|_| ()),
-        None => Err(bad("no djxl pipe")),
-    };
-    if let Err(e) = read {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(e);
-    }
-    if !child.wait()?.success() {
-        return Err(bad(format!("djxl failed on {}", jxl.display())));
-    }
-    let (w, h, channels, bits, off) = parse_pnm_header(&buf)?;
-    let len = w * h * channels * (bits as usize / 8);
-    if buf.len() < off + len {
-        return Err(bad("truncated picture from djxl"));
-    }
-    buf.drain(..off);
-    buf.truncate(len);
-    buf.shrink_to_fit();
-    Ok(Image { w, h, channels, bits, data: buf })
+    let image = child.stdout.take().ok_or_else(|| bad("no djxl pipe")).and_then(read_image);
+    if image.is_err() { let _ = child.kill(); }
+    let status = child.wait()?;
+    let img = image.map_err(|e| bad(format!("djxl failed on {}: {e}", jxl.display())))?;
+    if !status.success() { return Err(bad(format!("djxl failed on {}", jxl.display()))); }
+    Ok(img)
 }
 
 /// Decodes a JXL file into a file whose kind `djxl` takes from its name (`.exr` keeps a floating point picture).
@@ -407,6 +380,24 @@ mod tests {
         assert!(parse_pnm_header(b"P5\n2 1\n1023\n").is_err(), "10 bit samples are not read");
         assert!(parse_pnm_header(b"P4\n2 1\n").is_err());
         assert!(parse_pnm_header(b"P7\nWIDTH 2\nHEIGHT 1\nDEPTH 5\nMAXVAL 255\nENDHDR\n").is_err());
+    }
+
+    #[test]
+    fn decoder_keeps_every_sample_across_pipe_reads() {
+        for (header, bytes) in [
+            ("P5\n# comment\n2 1\n255\n", 2),
+            ("P6\n1024 2\n65535\n", 12288),
+            ("P7\nWIDTH 32\nHEIGHT 16\nDEPTH 4\nMAXVAL 255\nENDHDR\n", 2048),
+        ] {
+            let pixels = (0..bytes).map(|i| (10 + 25 * i) as u8).collect::<Vec<_>>();
+            let read = |n: usize| read_image(header.as_bytes().chain(&pixels[..n]));
+            let img = read(bytes).unwrap();
+            assert_eq!(img.data, pixels);
+            assert!(read(bytes - 1).is_err());
+        }
+        let huge = format!("P5\n{} 2\n255\n", usize::MAX);
+        assert!(read_image(huge.as_bytes()).is_err());
+        assert!(read_image(&b"P5\n2 1\n255"[..]).is_err());
     }
 
     fn scratch(name: &str) -> PathBuf {

@@ -230,21 +230,23 @@ pub fn hash2f(ix: i64, iy: i64, seed: u32) -> f32 {
     (hash2(ix, iy, seed) >> 8) as f32 / 16_777_216.0
 }
 
-pub(crate) fn noise_corners(x: i64, y: i64, seed: u32) -> [f32; 4] {
+pub(crate) fn noise_corners(xi: f64, yi: f64, seed: u32) -> [f32; 4] {
     use std::cell::Cell;
-    type Entry = Cell<Option<(i64, i64, u32, [f32; 4])>>;
+    type Entry = Cell<Option<(u64, u64, u32, [f32; 4])>>;
     thread_local! {
         static CORNERS: [Entry; 256] = const { [const { Cell::new(None) }; 256] };
     }
     CORNERS.with(|slots| {
         let slot = &slots[(seed ^ (seed >> 16)) as u8 as usize];
-        if let Some((ix, iy, key, values)) = slot.get() {
-            if (ix, iy, key) == (x, y, seed) {
+        let (ix, iy) = (xi.to_bits(), yi.to_bits());
+        if let Some((x, y, key, values)) = slot.get() {
+            if (x, y, key) == (ix, iy, seed) {
                 return values;
             }
         }
+        let (x, y) = (xi as i64, yi as i64);
         let values = [hash2f(x, y, seed), hash2f(x + 1, y, seed), hash2f(x, y + 1, seed), hash2f(x + 1, y + 1, seed)];
-        slot.set(Some((x, y, seed, values)));
+        slot.set(Some((ix, iy, seed, values)));
         values
     })
 }
@@ -255,10 +257,9 @@ pub fn vnoise(x: f64, y: f64, seed: u32) -> f32 {
     let yi = y.floor();
     let fx = (x - xi) as f32;
     let fy = (y - yi) as f32;
-    let (ix, iy) = (xi as i64, yi as i64);
     let ux = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0);
     let uy = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0);
-    let [a, b, c, d] = noise_corners(ix, iy, seed);
+    let [a, b, c, d] = noise_corners(xi, yi, seed);
     lerp(lerp(a, b, ux), lerp(c, d, ux), uy)
 }
 
@@ -485,9 +486,9 @@ mod tests {
     #[test]
     fn neighbouring_noise_cells_and_colliding_seeds_always_get_their_own_corners() {
         for seed in [7, 7, 0x10007 ^ 1, 7, u32::MAX, 7] {
-            for (x, y) in [(-2, 0), (-1, 0), (-1, 0), (-1, -1), (0, 0), (1 << 32, -1 << 32), (0, 0)] {
+            for (x, y) in [(-2, 0), (-1, 0), (-1, 0), (-1, -1), (0, 0), (1 << 32, -1 << 32), (1 << 52, -1 << 52), ((1 << 52) + 1, -1 << 52), (0, 0)] {
                 let plain = [hash2f(x, y, seed), hash2f(x + 1, y, seed), hash2f(x, y + 1, seed), hash2f(x + 1, y + 1, seed)];
-                assert_eq!(noise_corners(x, y, seed), plain);
+                assert_eq!(noise_corners(x as f64, y as f64, seed), plain);
             }
         }
     }

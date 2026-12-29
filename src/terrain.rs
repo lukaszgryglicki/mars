@@ -190,6 +190,8 @@ fn thermal_anomaly(near: f32, far: f32) -> f64 {
 }
 
 const ROCK_CLASSES: usize = 7;
+const MAX_ROCK_CELL_M: f64 = 0.125 * (1 << (ROCK_CLASSES - 1)) as f64;
+const RIPPLE_M: f64 = 3.4;
 const CRATER_CLASSES: usize = 8;
 const OCTAVES: usize = 12;
 static ROTATIONS: std::sync::LazyLock<[(f64, f64); OCTAVES]> = std::sync::LazyLock::new(|| std::array::from_fn(|o| (0.7 * o as f64 + 0.3).sin_cos()));
@@ -215,12 +217,11 @@ fn below_data(lam: f64, native_m: f64) -> f32 {
 fn vnoise_grad(x: f64, y: f64, seed: u32) -> (f32, f32, f32) {
     let (xi, yi) = (x.floor(), y.floor());
     let (fx, fy) = ((x - xi) as f32, (y - yi) as f32);
-    let (ix, iy) = (xi as i64, yi as i64);
     let ux = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0);
     let uy = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0);
     let dux = 30.0 * fx * fx * (fx - 1.0) * (fx - 1.0);
     let duy = 30.0 * fy * fy * (fy - 1.0) * (fy - 1.0);
-    let [a, b, c, d] = noise_corners(ix, iy, seed);
+    let [a, b, c, d] = noise_corners(xi, yi, seed);
     let (lo, hi) = (lerp(a, b, ux), lerp(c, d, ux));
     (lerp(lo, hi, uy), dux * lerp(b - a, d - c, uy), duy * (hi - lo))
 }
@@ -352,6 +353,10 @@ impl Generator {
         (gx, gy)
     }
 
+    fn dune_mask(&self, x: f64, y: f64) -> f32 {
+        sstep(0.45, 0.65, self.chaos.noise(x / 7_000.0, y / 7_000.0, 0x5402) as f64) as f32
+    }
+
     /// Wind-formed ripples and dunes where the ground is sandy.
     fn aeolian(&self, x: f64, y: f64, cell: f64, sandy: f32) -> f32 {
         if sandy < 0.03 {
@@ -363,7 +368,7 @@ impl Generator {
         let mut h = 0.0f32;
         let lam_d = 45.0 + 70.0 * self.chaos.phase_noise(x / 25_000.0, y / 25_000.0, 0x5401);
         if cell < lam_d / 2.5 {
-            let mask = sstep(0.45, 0.65, self.chaos.noise(x / 7_000.0, y / 7_000.0, 0x5402) as f64) as f32 * sandy * sandy;
+            let mask = self.dune_mask(x, y) * sandy * sandy;
             if mask > 0.01 {
                 let warp = 0.45 * (vnoise(x / (2.0 * lam_d), y / (2.0 * lam_d), self.seed_misc) as f64 - 0.5);
                 let u = along / lam_d + warp;
@@ -373,7 +378,7 @@ impl Generator {
                 h += mask * 0.05 * lam_d as f32 * (prof - 0.5);
             }
         }
-        let lam_r = 3.4;
+        let lam_r = RIPPLE_M;
         if cell < lam_r / 2.3 {
             let warp = 0.35 * (vnoise(x / 8.0, y / 8.0, self.seed_misc ^ 77) as f64 - 0.5);
             let u = along / lam_r + warp;
@@ -424,7 +429,7 @@ impl Generator {
     fn rocks(&self, x: f64, y: f64, cell: f64, k: f32) -> (f32, f32) {
         // the landing site is chosen clear of big boulders
         static LARGE: std::sync::LazyLock<[f64; ROCK_CLASSES - 4]> = std::sync::LazyLock::new(|| std::array::from_fn(|i| (1.0 / (1 << i) as f64).powf(1.6)));
-        if cell > 0.125 * (1 << (ROCK_CLASSES - 1)) as f64 { return (0.0, -1.0); }
+        if cell > MAX_ROCK_CELL_M { return (0.0, -1.0); }
         let (col, row) = ((x / 1.1).floor() as i64, (y / 1.1).floor() as i64);
         let r0 = if x.abs() < 60.0 && y.abs() < 60.0 { x.hypot(y) } else { f64::INFINITY };
         let q = 1.79 + 0.152 / k as f64;
@@ -600,17 +605,25 @@ impl Generator {
     }
 
     pub(crate) fn cell_in(&self, frame: &World, x: f64, y: f64, cell_m: f64, sm: &mut Sampler) -> Cell {
-        self.cell_at(frame.to_lonlat(x, y), x, y, cell_m, sm)
+        self.point(frame, x, y).cell::<true>(cell_m, sm)
     }
 
-    pub(crate) fn shaded_cell(&self, frame: &World, x: f64, y: f64, cell_m: f64, sm: &mut Sampler) -> (Cell, f32) {
-        let place = frame.to_lonlat(x, y);
-        let c = self.cell_at(place, x, y, cell_m, sm);
-        let shade = self.detail_at(|| place, (x, y), cell_m, cell_m, 0.0, sm).shade;
-        (c, shade)
+    pub(crate) fn point(&self, frame: &World, x: f64, y: f64) -> GroundPoint<'_> {
+        let (lon, lat) = frame.to_lonlat(x, y);
+        let reg = &self.region;
+        let (dem, slope, rgb, w_far) = self.base((lon, lat), true);
+        // surface classes from brightness, slope and a little noise
+        let terrain_noise = self.chaos.noise(x / 4000.0, y / 4000.0, 0x5501) as f64;
+        // the night-time infrared mosaic (THEMIS) shows warm = high inertia: use its local anomaly against the regional mean
+        let night_anomaly = match (&reg.night_near, &reg.night_far) {
+            (Some(near), Some(far)) if w_far < 1.0 => thermal_anomaly(near.sample(0, lon, lat), far.sample(0, lon, lat)) * (1.0 - w_far as f64),
+            _ => 0.0,
+        };
+        GroundPoint { gen: self, xy: (x, y), place: (lon, lat), dem, slope, rgb, terrain_noise, thermal: (0.6 * night_anomaly).exp() }
     }
 
-    fn cell_at(&self, (lon, lat): (f64, f64), x: f64, y: f64, cell_m: f64, sm: &mut Sampler) -> Cell {
+    #[inline]
+    fn base(&self, (lon, lat): (f64, f64), colour: bool) -> (f32, f32, [f32; 3], f32) {
         let reg = &self.region;
         // the fine windows serve the surroundings, the coarse ones the rest (the elevation model and the colour at their own
         // pixels there too, where their wide windows are); they are cross-faded where they meet (measured from the centre of
@@ -624,7 +637,7 @@ impl Generator {
         let w_far = sstep(fade_from, fade_to, d_reg) as f32;
         let fetch = |dem_l: &crate::region::Layer, rgb_l: Option<&crate::region::Layer>| {
             // base colour from the Viking mosaic
-            let [mr, mg, mb] = rgb_l.map_or([118.0, 92.0, 62.0], |l| l.rgb(lon, lat));
+            let [mr, mg, mb] = rgb_l.filter(|_| colour).map_or([118.0, 92.0, 62.0], |l| l.rgb(lon, lat));
             let (dem, slope) = dem_l.height_slope(0, lon, lat);
             (dem, slope, mr, mg, mb)
         };
@@ -636,6 +649,23 @@ impl Generator {
             let (a, b) = (fetch(&reg.dem_near, reg.rgb_near.as_ref()), fetch(reg.dem_beyond(lon, lat), reg.rgb_beyond(lon, lat)));
             (lerp(a.0, b.0, w_far), lerp(a.1, b.1, w_far), lerp(a.2, b.2, w_far), lerp(a.3, b.3, w_far), lerp(a.4, b.4, w_far))
         };
+        (dem, slope, [mr, mg, mb], w_far)
+    }
+
+    #[inline]
+    fn shape<const HEIGHT: bool>(&self, x: f64, y: f64, cell_m: f64, dem: f32, slope: f32, sandy: f32) -> (f32, f32, f32) {
+        if !HEIGHT && cell_m > MAX_ROCK_CELL_M { return (0.0, 0.0, 0.0); }
+        let wild = self.wildness(x, y);
+        let age = 1.0 + 3.0 * sstep(500.0, 3000.0, dem as f64) + 1.5 * sstep(0.04, 0.15, slope as f64);
+        let (dh_crater, boulder_boost) = self.craters(x, y, cell_m, 6.0 * age);
+        if !HEIGHT { return (0.0, boulder_boost, wild); }
+        let rf = self.relief_factor(x, y, slope as f64, wild);
+        let h = dem + self.fractal(x, y, cell_m, rf) + self.aeolian(x, y, cell_m, sandy) + dh_crater;
+        (h, boulder_boost, wild)
+    }
+
+    #[inline]
+    fn brightness(&self, (lon, lat): (f64, f64), (x, y): (f64, f64), cell_m: f64, [mr, mg, mb]: [f32; 3], sm: &mut Sampler) -> ([f32; 3], f32, f32) {
         let lin = |v: f32| (v / 255.0).clamp(0.0, 1.0).powi(2) * 1.12;
         // the Viking colour mosaic is too blue for natural colour: pull blue down to the dust spectrum
         let (mut ar, mut ag, mut ab) = (lin(mr), lin(mg), lin(mb) * 0.55);
@@ -654,27 +684,65 @@ impl Generator {
         ag *= shade;
         ab *= shade;
         let lum = 0.3 * ar + 0.55 * ag + 0.15 * ab;
+        ([ar, ag, ab], shade, lum)
+    }
 
-        // surface classes from brightness, slope and a little noise
-        let terrain_noise = self.chaos.noise(x / 4000.0, y / 4000.0, 0x5501) as f64;
-        // the night-time infrared mosaic (THEMIS) shows warm = high inertia: use its local anomaly against the regional mean
-        let night_anomaly = match (&reg.night_near, &reg.night_far) {
-            (Some(near), Some(far)) if w_far < 1.0 => thermal_anomaly(near.sample(0, lon, lat), far.sample(0, lon, lat)) * (1.0 - w_far as f64),
-            _ => 0.0,
+    fn sand(lum: f32, slope: f32) -> f32 {
+        (sstep(0.17, 0.07, lum as f64) * (1.0 - sstep(0.05, 0.2, slope as f64))) as f32
+    }
+
+    pub(crate) fn height_in(&self, frame: &World, x: f64, y: f64, cell_m: f64, sm: &mut Sampler) -> f32 {
+        // Above 0.5 m, every remaining rock class is at least 2 m and its probability increases with cover.
+        if cell_m <= 0.5 || self.rocks(x, y, cell_m, 0.5).1 >= 0.0 {
+            return self.cell_in(frame, x, y, cell_m, sm).h;
+        }
+        let place = frame.to_lonlat(x, y);
+        let wind = cell_m < RIPPLE_M / 2.3 || (cell_m <= (45.0 + 70.0) / 2.5 && self.dune_mask(x, y) > 0.01);
+        let (dem, slope, rgb, _) = self.base(place, wind);
+        let sandy = if wind {
+            let (_, _, lum) = self.brightness(place, (x, y), cell_m, rgb, sm);
+            Self::sand(lum, slope)
+        } else {
+            0.0
         };
-        let ti_si = ((420.0 - 1100.0 * (lum as f64 - 0.1) + 120.0 * (terrain_noise - 0.5)) * (0.6 * night_anomaly).exp()).clamp(40.0, 700.0);
-        let k = (0.035 + 0.2 * sstep(0.08, 0.35, slope as f64) + 0.12 * sstep(180.0, 480.0, ti_si) + 0.05 * (terrain_noise - 0.5)).clamp(0.01, 0.35) as f32;
-        let sandy = (sstep(0.17, 0.07, lum as f64) * (1.0 - sstep(0.05, 0.2, slope as f64))) as f32;
-        let ice = lat.abs() > 68.0 && lum > 0.4;
+        self.shape::<true>(x, y, cell_m, dem, slope, sandy).0
+    }
+}
 
-        // relief
-        let wild = self.wildness(x, y);
-        let rf = self.relief_factor(x, y, slope as f64, wild);
-        let age = 1.0 + 3.0 * sstep(500.0, 3000.0, dem as f64) + 1.5 * sstep(0.04, 0.15, slope as f64);
-        let (dh_crater, boulder_boost) = self.craters(x, y, cell_m, 6.0 * age);
-        let mut h = dem + self.fractal(x, y, cell_m, rf) + self.aeolian(x, y, cell_m, sandy) + dh_crater;
+pub(crate) struct GroundPoint<'a> {
+    gen: &'a Generator,
+    xy: (f64, f64),
+    place: (f64, f64),
+    dem: f32,
+    slope: f32,
+    rgb: [f32; 3],
+    terrain_noise: f64,
+    thermal: f64,
+}
+
+impl GroundPoint<'_> {
+    pub(crate) fn material(&self, cell_m: f64, sm: &mut Sampler) -> ([u8; 3], u8) {
+        let c = self.cell::<false>(cell_m, sm);
+        (c.rgb, c.ti)
+    }
+
+    pub(crate) fn shaded_cell(&self, cell_m: f64, sm: &mut Sampler) -> (Cell, f32) {
+        let c = self.cell::<true>(cell_m, sm);
+        let shade = self.gen.detail_at(|| self.place, self.xy, cell_m, cell_m, 0.0, sm).shade;
+        (c, shade)
+    }
+
+    fn cell<const HEIGHT: bool>(&self, cell_m: f64, sm: &mut Sampler) -> Cell {
+        let Self { gen, xy: (x, y), dem, slope, terrain_noise, thermal, .. } = *self;
+        let ([mut ar, mut ag, mut ab], shade, lum) = gen.brightness(self.place, self.xy, cell_m, self.rgb, sm);
+        let ti_si = ((420.0 - 1100.0 * (lum as f64 - 0.1) + 120.0 * (terrain_noise - 0.5)) * thermal).clamp(40.0, 700.0);
+        let k = (0.035 + 0.2 * sstep(0.08, 0.35, slope as f64) + 0.12 * sstep(180.0, 480.0, ti_si) + 0.05 * (terrain_noise - 0.5)).clamp(0.01, 0.35) as f32;
+        let sandy = Generator::sand(lum, slope);
+        let ice = self.place.1.abs() > 68.0 && lum > 0.4;
+
+        let (mut h, boulder_boost, wild) = gen.shape::<HEIGHT>(x, y, cell_m, dem, slope, sandy);
         let boulders = k * boulder_boost * (1.0 + 2.0 * wild);
-        let (rock_h, rock_tone) = self.rocks(x, y, cell_m, boulders.min(0.5));
+        let (rock_h, rock_tone) = gen.rocks(x, y, cell_m, boulders.min(0.5));
         let mut rock_cover = 0.0f32;
         if rock_tone >= 0.0 {
             h += rock_h;
@@ -1043,7 +1111,7 @@ impl Terrain {
                 return lv.height(x, y);
             }
         }
-        self.gen.cell(x, y, 512.0, &mut self.gen.sampler()).h
+        self.gen.height_in(&self.gen.world, x, y, 512.0, &mut self.gen.sampler())
     }
 
     /// Terrain slope in degrees (steepest direction) measured over `span` metres.
@@ -1531,6 +1599,28 @@ mod tests {
         let (one, two) = (relief(1.0), relief(2.0));
         assert!(one > 0.02 && two > 1.3 * one, "mean slope of the relief: level 1 {}, level 2 {}", one, two);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn height_and_material_samples_match_the_complete_cells() {
+        let dir = crate::ctx::fixtures::scratch("height_samples");
+        let ctx = Arc::new(CtxStore::new(&dir));
+        let mut rng = crate::util::Rng::new(2048);
+        let frame = World::new(60.0, 0.0);
+        for level in [0.0, 0.7, 1.0, 2.0] {
+            let g = plain_gen(52.0, 0.0, &ctx, Chaos::new(level, 777));
+            let mut sm = g.sampler();
+            for cell in [0.05, 0.12, 0.5, 0.500_01, 0.68, 0.95, 1.0, 1.01, 1.47, RIPPLE_M / 2.3, 1.5, 2.0, 4.0, 5.0, 8.0, 8.01, 20.0, 46.0, 46.01, 100.0, 512.0] {
+                for _ in 0..1024 {
+                    let x = rng.range(-530_000.0, -420_000.0);
+                    let y = rng.range(-50_000.0, 50_000.0);
+                    let want = g.cell_in(&frame, x, y, cell, &mut sm);
+                    assert_eq!(g.height_in(&frame, x, y, cell, &mut sm).to_bits(), want.h.to_bits(), "{level} {x} {y} {cell}");
+                    assert_eq!(g.point(&frame, x, y).material(cell, &mut sm), (want.rgb, want.ti), "{level} {x} {y} {cell}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

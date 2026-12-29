@@ -75,8 +75,8 @@ interrupted CTX downloads and conversions. It can take hours.
   machines of the catalogue on the side of Mars it sees, the highest and the lowest ground, a dust storm and the clouds in view, the
   polar caps, the edge of the night and the night side, the Milky Way, the ground below and the limb ahead. A place is framed with the pixels that
   the global maps give (130 m) and looked at down to the 5 m imagery where its tile is on this computer. **The programme uses its
-  slow pace to have the finest data ready**: it asks ahead for the 5 m tiles of the places it is going to show (three tiles on their
-  way at a time, nothing offline) and for the finer tiles of the sky behind the next star or galaxy, shows other things meanwhile,
+  slow pace to have the finest data ready**: it asks ahead for the 5 m tiles of the places it is going to show (up to three tiles in
+  the queue, one transfer at a time, nothing offline) and for the finer tiles of the sky behind the next star or galaxy, shows other things meanwhile,
   and shows a place as soon as its tile has come. Its other looks at the ground keep pixels of at least 130 m. While the camera
   follows a target (C or K, below) the auto camera waits.
 * **A target that the cameras follow (C and F).** C (or the C TARGET button) locks whatever is under the cross in the middle of the
@@ -461,6 +461,9 @@ make run            # builds the optimized binary, then plays
 elevation model; `make check-data` says what each file that is still missing would add.
 
 ## Build and run
+
+By default, `make release` tunes the simulator for the local CPU. Build it on each machine where you play.
+Use `make release RUSTFLAGS=` for a binary you can copy to other CPUs of the same architecture and operating system.
 
 ```bash
 make data       # everything the game needs, from a fresh clone: the planetary data (about 67 GB to download), the maps of the bodies and the
@@ -1260,11 +1263,11 @@ for another folder. Run the same command again after an interruption. Keep a bac
   Unchanged sets are checked by SHA-256 on later runs. With `jxlinfo` it also checks bit depth and channels.
   An old installation without a digest gains a local baseline.
   This cannot prove a deleted original's historical contents or detect every upstream change.
-* It prepares the sky, verifies the survey tiles including finer orders from play, verifies the global map pyramid and
+* It checks both star caches against the catalogue revision, verifies survey tiles including finer orders from play, checks the global map pyramid and
   rebuilds missing or stale body maps. New CTX conversions and the first check of an older tile decode the
   5 m chunks, 20 m copies and overview. Each tile gets a `checksums.json` file. Later runs read every chunk and
-  check its CRC32 group. A changed native image needs a fresh download. Damaged copies and overviews
-  can be rebuilt locally. Use `make data-validation` to force another full decode.
+  check its CRC32 group. A damaged native image is rebuilt from the complete ZIP if available, or downloaded again.
+  Damaged copies and overviews can be rebuilt from the native chunks. Use `make data-validation` to force another full decode.
   The CTX list includes every preset, every installed tile and extra names retained by previous checks.
   To include areas explored on another machine, use e.g. `make ensure-data ARGS="--ctx E016_N84 E-032_N-04"`.
   The names are saved before transfer, so a plain `make ensure-data` will include them on later runs.
@@ -1462,9 +1465,8 @@ the SYSTEM page (F6, "5 m CTX imagery and other map data") say what each tile is
 
 What a tile goes through, and what the game sees of it:
 
-1. The zip is downloaded (a partial download is kept and resumed with a range request, a whole one is not fetched again) and the
-   mosaic is unpacked, a stage at a time, by one program at a time (an operating-system lock on a file in `data/_work`, which a
-   program that dies gives up by itself).
+1. A partial download resumes with a range request. When the complete ZIP is present, conversion can resume even offline.
+   Only one program can unpack and convert the tile at a time. The operating system releases the lock in `data/_work` on exit.
 2. The mosaic is converted to lossy JPEG XL chunks of 2048 x 2048 pixels (distance 1.5) and a small overview. The memory the
    converter needs is estimated before it starts (a few hundred MB per worker, far below the 32 GB budget of the other conversions).
    Every chunk is decoded again and compared with what was encoded; a chunk that does not come back as it was made fails the

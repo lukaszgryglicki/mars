@@ -276,7 +276,9 @@ pub fn setup(c: &mut Canvas, ui: &mut Ui, s: &Setup, preview: Option<&Preview>, 
     }
 
     // the places and the dates: two lists that scroll
-    list_panel(c, ui, places_rect(), &format!("PLACES {}/{}  F7/F8", s.preset + 1, PRESETS.len()), LIST_PRESET, (s.place_top, PLACE_ROWS, PRESETS.len()), Some(s.preset), &|i| PRESETS[i].name);
+    let place = s.place_selected();
+    let place_mark = place.map_or("-".to_string(), |i| (i + 1).to_string());
+    list_panel(c, ui, places_rect(), &format!("PLACES {}/{}  F7/F8", place_mark, PRESETS.len()), LIST_PRESET, (s.place_top, PLACE_ROWS, PRESETS.len()), place, &|i| PRESETS[i].name);
     let when_mark = s.when_selected().map_or("-".to_string(), |i| (i + 1).to_string());
     list_panel(c, ui, when_rect(), &format!("WHEN {}/{}  Shift F7/F8", when_mark, WHENS.len()), LIST_WHEN, (s.when_top, WHEN_ROWS, WHENS.len()), s.when_selected(), &|i| WHENS[i].name);
 
@@ -310,8 +312,11 @@ pub fn setup(c: &mut Canvas, ui: &mut Ui, s: &Setup, preview: Option<&Preview>, 
             txt(c, pv.x + 10, y, &format!("5 m imagery tile {}: on this computer, the game starts at once.", t.name()), pal::GREEN);
         }
         Some((t, false)) => {
-            txt(c, pv.x + 10, y, &format!("5 m imagery tile {}: not here yet. It is downloaded now (about 2 GB, ten minutes or more),", t.name()), pal::AMBER);
-            txt(c, pv.x + 10, y + 13, "converted to a ~300 MB JPEG XL file and kept, so the next start at this place is instant.", pal::AMBER);
+            txt(c, pv.x + 10, y, &format!("5 m imagery tile {} is missing. Starting here online downloads about 2 GB.", t.name()), pal::AMBER);
+            txt(c, pv.x + 10, y + 13, "Allow ten minutes or more. The game keeps the converted JPEG XL tiles for future visits.", pal::AMBER);
+        }
+        None if parse_lon(&s.lon.text).is_none() || parse_lat(&s.lat.text).is_none() => {
+            txt(c, pv.x + 10, y, "Enter coordinates or choose a place to check 5 m imagery.", pal::DIM);
         }
         None => {
             txt(c, pv.x + 10, y, "No 5 m imagery covers this latitude: the game uses the Viking colour map and procedural detail.", pal::DIM);
@@ -449,7 +454,8 @@ pub fn saves(c: &mut Canvas, ui: &mut Ui, mode: SaveMode, slots: &[SlotInfo], se
                 txt(c, 52, y + 5, &ellipsize(&i.label, 22), col);
                 txt(c, 202, y + 5, &i.game_time, pal::DIM);
                 txt(c, 340, y + 5, &format!("{} {}", crate::setup::lat_text(i.lat), crate::setup::lon_text(i.lon)), pal::DIM);
-                txt(c, 574, y + 5, &format!("{:.1} km", i.odometer_km), pal::DIM);
+                let distance = if i.odometer_km < 1.0 { format!("{:.0} m", i.odometer_km * 1000.0) } else { format!("{:.1} km", i.odometer_km) };
+                txt(c, 574, y + 5, &distance, pal::DIM);
                 txt(c, 640, y + 5, &if i.dead { "LOST".to_string() } else { format!("{:.0} %", i.health) }, if i.dead { pal::RED } else { pal::DIM });
                 txt(c, 690, y + 5, i.saved.get(..16).unwrap_or(""), pal::DIM);
             }
@@ -462,7 +468,9 @@ pub fn saves(c: &mut Canvas, ui: &mut Ui, mode: SaveMode, slots: &[SlotInfo], se
         txt(c, 12, 562, &ellipsize(message, 70), if armed { pal::RED } else { pal::AMBER });
     } else if let Some(game) = slots.iter().find(|s| s.slot as usize == sel).map(|s| &s.game).filter(|g| !g.is_empty()) {
         // the whole name of the game of the selected save, which the NAME column cuts short
-        txt(c, 12, 562, &ellipsize(&format!("game: {}", game), 70), pal::TEXT);
+        for (i, line) in wrap(&format!("game: {}", game), 74).iter().take(2).enumerate() {
+            txt(c, 12, 561 + i as i32 * 15, line, pal::TEXT);
+        }
     }
     let enter = if mode == SaveMode::Save { "ENTER  SAVE HERE" } else { "ENTER  LOAD" };
     ui.button(c, Rect::new(470, 558, 120, 20), enter, Act::Key(Key::Enter, Mods::NONE), true);
@@ -836,6 +844,9 @@ mod tests {
         for k in 0..30 {
             slots.push(info(save::AUTO_FIRST + k, &format!("2026-12-{:02} 10:00:00", 2 + k % 22), &format!("game {}", k)));
         }
+        let long = crate::app::game_name("4°35'22.20\"S 137°26'30.12\"E", "2026-08-31 17:43:46 UTC", 1.65e9);
+        slots[0].game.clone_from(&long);
+        slots[0].odometer_km = 0.023;
         let rows = save_rows(&slots);
         assert_eq!(rows.len(), 31 + MAX_SLOT as usize, "every autosave, then the 20 slots");
         assert_eq!(rows[31..], (1..=MAX_SLOT).collect::<Vec<_>>()[..]);
@@ -854,6 +865,10 @@ mod tests {
             assert!(crate::gfx::layout_faults(&marks).is_empty(), "slot {}: {:?}", sel, crate::gfx::layout_faults(&marks));
             let texts: Vec<String> = marks.into_iter().filter_map(|m| m.text).collect();
             assert!(texts.iter().any(|t| t.contains(" of 51 ")), "the list says it scrolls: {:?}", texts);
+            if sel == 0 {
+                assert!(texts.join(" ").contains(&format!("game: {long}")), "{texts:?}");
+                assert!(texts.iter().any(|t| t == "23 m"));
+            }
             if sel == 3 {
                 assert!(texts.iter().any(|t| t == "game: Gale crater, Curiosity lands, started 2026-12-24 08:00:00.0 UTC"), "{:?}", texts);
             }

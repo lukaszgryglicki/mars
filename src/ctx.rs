@@ -1195,6 +1195,11 @@ fn extract_from<R: Read + io::Seek>(zip: R, dest: &Path, progress: &Progress) ->
     }
     let idx = idx.ok_or_else(|| damaged("no mosaic in it"))?;
     let mut entry = z.by_index(idx).map_err(&zip_error)?;
+    let wanted = dest.file_stem().and_then(|s| s.to_str()).and_then(TileId::parse);
+    let found = entry.name().strip_suffix("_Mosaic.tif").and_then(TileId::parse);
+    if let Some((a, b)) = wanted.zip(found).filter(|(a, b)| a != b) {
+        return Err(damaged(format!("expected {}, found mosaic for {}", a.name(), b.name())));
+    }
     progress.set_stage(Stage::Extract, entry.size());
     let mut out = io::BufWriter::with_capacity(1 << 22, fs::File::create(dest)?);
     let mut buf = vec![0u8; 1 << 20];
@@ -1745,7 +1750,7 @@ impl CtxStore {
             return Err(io::Error::other("another program is preparing the tile"));
         };
         let name = t.name();
-        let zip = self.work.join(format!("MurrayLab_GlobalCTXMosaic_V01_{}.zip", name));
+        let zip = self.zip_path(t);
         for f in [zip.with_extension("zip.part"), zip, self.work.join(format!("{}.tif", name))] {
             match fs::remove_file(&f) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
@@ -1972,8 +1977,7 @@ impl CtxStore {
             }
             Err(reason) => {
                 println!("{}: {}, fetching a replacement", t.name(), reason);
-                stage.set_offline(self.offline.load(Ordering::Relaxed));
-                stage.fetch_tile_from(t, url, &progress)?;
+                self.fetch_into(&stage, t, url, &progress, &lock)?;
             }
         }
         verify_tile(&next, threads).map_err(io::Error::other)?;
@@ -1985,6 +1989,7 @@ impl CtxStore {
             fs::rename(&backup, &dir)?;
             return Err(e);
         }
+        if !rebuilt { let _ = fs::remove_file(self.zip_path(t)); }
         println!("{}: repaired, previous files in {}", t.name(), backup.display());
         self.forget(t);
         Ok(true)
@@ -1996,14 +2001,18 @@ impl CtxStore {
         TileLock::try_acquire(&self.work.join(format!("{}.lock", t.name())))
     }
 
+    fn zip_path(&self, t: TileId) -> PathBuf {
+        self.work.join(format!("MurrayLab_GlobalCTXMosaic_V01_{}.zip", t.name()))
+    }
+
+    #[cfg(test)]
     fn fetch_tile_from(&self, t: TileId, url: &str, progress: &Progress) -> io::Result<()> {
-        self.can_fetch()?;
         let lock = self.lock_tile(t, progress)?;
         self.fetch_locked(t, url, progress, lock)
     }
 
-    fn can_fetch(&self) -> io::Result<()> {
-        if self.offline.load(Ordering::Relaxed) {
+    fn can_fetch(&self, saved: bool) -> io::Result<()> {
+        if !saved && self.is_offline() {
             return Err(io::Error::other("offline mode: nothing is downloaded"));
         }
         if !jxl::tools_available() {
@@ -2023,20 +2032,33 @@ impl CtxStore {
             progress.set_stage(Stage::Done, 1);
             return Ok(());
         }
-        let name = t.name();
-        let zip = self.work.join(format!("MurrayLab_GlobalCTXMosaic_V01_{}.zip", name));
-        progress.set_message("contacting murray-lab.caltech.edu");
-        download(url, &zip, progress, &lock)?;
-        if let Err(e) = self.import_locked(t, &zip, &lock, progress) {
-            if is_damaged(&e) {
-                // a damaged download of the full size would be taken for a finished one for ever
-                let _ = fs::remove_file(&zip);
-            }
-            return Err(e);
-        }
-        let _ = fs::remove_file(&zip);
+        self.fetch_into(self, t, url, progress, &lock)?;
+        let _ = fs::remove_file(self.zip_path(t));
         progress.set_stage(Stage::Done, 1);
         Ok(())
+    }
+
+    // Repairs stage their output elsewhere but use the same locked download as gameplay.
+    fn fetch_into(&self, dest: &CtxStore, t: TileId, url: &str, progress: &Progress, lock: &TileLock) -> io::Result<()> {
+        let zip = self.zip_path(t);
+        let mut saved = zip.is_file();
+        loop {
+            self.can_fetch(saved)?;
+            if !saved {
+                progress.check()?;
+                progress.set_message("contacting murray-lab.caltech.edu");
+                download(url, &zip, progress, lock)?;
+            }
+            match dest.import_locked(t, &zip, lock, progress) {
+                Ok(()) => return Ok(()),
+                Err(e) if is_damaged(&e) && !self.is_offline() => {
+                    fs::remove_file(&zip)?;
+                    if !saved { return Err(e); }
+                    saved = false;
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// Turns a downloaded tile zip into the local compressed tile: extract, convert to lossy JXL chunks,
@@ -3294,6 +3316,38 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_archive_resumes_conversion_without_a_connection() {
+        if !jxl::tools_available() {
+            eprintln!("skipped: cjxl/djxl missing");
+            return;
+        }
+        let dir = scratch("archive_resume");
+        let store = Arc::new(CtxStore::new(&dir));
+        store.set_offline(true);
+        let t = TileId { lon0: 8, lat0: 16 };
+        let zip = dir.join("_work/MurrayLab_GlobalCTXMosaic_V01_E008_N16.zip");
+        let part = zip.with_extension("zip.part");
+        fs::rename(tile_zip(&dir, "E008_N16", 320, 256), &part).unwrap();
+        assert!(store.fetch_tile_from(t, "", &Progress::new()).is_err());
+        assert!(part.is_file() && !store.is_ready(t));
+        fs::rename(tile_zip(&dir, "E012_N16", 320, 256), &zip).unwrap();
+        assert!(store.fetch_tile_from(t, "", &Progress::new()).is_err());
+        assert!(zip.is_file() && !store.is_ready(t));
+        fs::rename(&part, &zip).unwrap();
+        let p = store.ensure(t);
+        wait_until("local conversion", 60, || p.is_finished());
+        assert_eq!(p.stage(), Stage::Done);
+        assert!(store.is_ready(t) && store.has_quarter(t) && !zip.exists());
+        assert_eq!(verify_tile(&store.tile_dir(t), 1).unwrap(), (320, 256));
+        fs::write(store.tile_dir(t).join("c_0_0.jxl"), b"broken").unwrap();
+        fs::rename(tile_zip(&dir, "E008_N16", 320, 256), &zip).unwrap();
+        assert!(store.verify_or_repair(t, "", 1).unwrap());
+        assert!(!zip.exists());
+        assert_eq!(verify_tile(&store.tile_dir(t), 1).unwrap(), (320, 256));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn a_tile_is_downloaded_converted_and_cleaned_up() {
         if !jxl::tools_available() || Command::new("curl").arg("--version").output().is_err() {
             eprintln!("skipped: cjxl/djxl or curl missing");
@@ -3307,6 +3361,7 @@ mod tests {
         // (MARS_OFFLINE may be set in the environment of whoever runs the tests)
         store.set_offline(false);
         let t = TileId { lon0: 8, lat0: 16 };
+        fs::write(dir.join("_work/MurrayLab_GlobalCTXMosaic_V01_E008_N16.zip"), b"broken local archive").unwrap();
         let (before, prog) = (store.epoch(), Progress::new());
         store.fetch_tile_from(t, &url, &prog).unwrap();
         assert!(store.is_ready(t) && prog.stage() == Stage::Done);

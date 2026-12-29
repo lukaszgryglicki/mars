@@ -26,6 +26,21 @@ pub fn mix(a: Color, b: Color, t: f32) -> Color {
     rgb(f(0), f(1), f(2))
 }
 
+pub(crate) struct Tint([Color; 256]);
+
+impl Tint {
+    pub fn new(c: Color, a: f32) -> Self {
+        Self(std::array::from_fn(|i| mix(rgb(i as u8, i as u8, i as u8), c, a)))
+    }
+
+    fn apply(&self, pixels: &mut [Color]) {
+        for p in pixels {
+            let [r, g, b] = unpack(*p);
+            *p = (self.0[r as usize] & 0xff) | (self.0[g as usize] & 0xff00) | (self.0[b as usize] & 0xffff0000);
+        }
+    }
+}
+
 pub mod pal {
     use super::{rgb, Color};
     pub const BG: Color = rgb(5, 9, 13);
@@ -287,17 +302,22 @@ impl Canvas {
         let rows = self.px[y0 as usize * self.pw..y1 as usize * self.pw].chunks_exact_mut(self.pw);
         let x = x0 as usize..x1 as usize;
         if x.len() * rows.len() >= 4096 {
-            let ramp: [Color; 256] = std::array::from_fn(|i| mix(rgb(i as u8, i as u8, i as u8), c, a));
-            for row in rows {
-                for p in &mut row[x.clone()] {
-                    let [r, g, b] = unpack(*p);
-                    *p = (ramp[r as usize] & 0xff) | (ramp[g as usize] & 0xff00) | (ramp[b as usize] & 0xffff0000);
-                }
-            }
+            let tint = Tint::new(c, a);
+            for row in rows { tint.apply(&mut row[x.clone()]); }
         } else {
             for row in rows {
                 for p in &mut row[x.clone()] { *p = mix(*p, c, a); }
             }
+        }
+    }
+
+    pub(crate) fn tint_span(&mut self, x0: i32, x1: i32, y: i32, tint: &Tint) {
+        let (x0, x1) = (x0.max(self.clip[0]), x1.min(self.clip[2]));
+        if x1 <= x0 || y < self.clip[1] || y >= self.clip[3] { return; }
+        let x = self.sx(x0) as usize..self.sx(x1) as usize;
+        for yy in self.sy(y)..self.sy(y + 1) {
+            let row = yy as usize * self.pw;
+            tint.apply(&mut self.px[row + x.start..row + x.end]);
         }
     }
 

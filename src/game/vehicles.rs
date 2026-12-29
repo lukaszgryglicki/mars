@@ -14,7 +14,8 @@ use crate::overview::Overview;
 use crate::region::Region;
 use crate::sim::Stamped;
 use crate::sky::{Craft, SkyModel};
-use crate::telemetry::{NCH, SAMPLE_PERIOD};
+use crate::telemetry::NCH;
+pub use crate::sim::LIVE_GAP_S;
 use crate::terrain::{Generator, World};
 
 /// The weather of the planet seen from orbit is worked out again after this much game time (s).
@@ -38,8 +39,6 @@ const MAP_MODEL_SLACK_M: f64 = 30_000.0;
 /// (`orbview::GEN_FP_M`), so that its own looks do not download the 5 m imagery of every place they pass. Only its look
 /// at the finest of a place goes closer (`Game::orbit_show`).
 pub(super) const AUTO_ORBIT_FP_M: f64 = 1.3 * orbview::GEN_FP_M;
-/// The data of an orbiter come in live while the newest sample on Earth is at most this much older than its moment (s).
-pub const LIVE_GAP_S: f64 = 2.0 * SAMPLE_PERIOD + 1.0;
 
 pub(super) fn patch_world(rover: &World, lon: f64, lat: f64) -> World {
     crate::terrain::patch_frame(Some(rover), lon, lat)
@@ -252,17 +251,7 @@ impl Game {
     /// moment that came. An orbiter nothing of which has reached Earth yet (a game begun in a solar conjunction) has no
     /// moment to show, also once its way is open again and its first data are on their way.
     pub fn view(&self) -> (f64, bool) {
-        match self.vehicle {
-            Node::Rover => (self.sim.view_time(), true),
-            n => {
-                let live = self.sim.view_time_of(n);
-                match self.sim.history_of(n).last() {
-                    Some(s) if live - s.t > LIVE_GAP_S => (s.t, false),
-                    Some(_) => (live, true),
-                    None => (live, false),
-                }
-            }
-        }
+        self.sim.view_of(self.vehicle)
     }
 
     /// Whether nothing at all of the orbiter on show has reached Earth and it has no way there now (a game begun in a solar
@@ -312,8 +301,8 @@ impl Game {
             return None;
         }
         let n = self.vehicle;
-        let tv = self.view_time();
-        if self.orbit.reading.as_ref().is_none_or(|(m, t, _)| *m != n || (tv - t).abs() >= 1.0) {
+        let (tv, live) = self.view();
+        if self.orbit.reading.as_ref().is_none_or(|(m, t, _)| *m != n || (tv - t).abs() >= 1.0 || (!live && tv != *t)) {
             let link = self.sim.orbiter_link_at(tv, n).or_else(|| self.sim.orbiter(n).map(|o| o.link));
             if let Some(r) = link.and_then(|link| orbiter::reading(&self.assets.astro, &self.sim.chaos, tv, n, link, self.sim.start_e)) {
                 self.orbit.reading = Some((n, tv, r));
@@ -378,9 +367,12 @@ impl Game {
 
     pub(super) fn prepare_orbit(&mut self, prefs: &Prefs, epoch: Option<u64>, cancel: Arc<crate::detail::Cancel>) -> Option<camera::Draw> {
         if self.orbiter_unheard() { return None; }
-        let tv = self.view_time();
+        let (tv, live) = self.view();
+        if self.views.orbit_live.replace(live).is_some_and(|was| was != live) {
+            self.views.reset_camera();
+        }
         // the orbiter moves some 3 km a second: its place is that of the picture's own moment
-        self.refresh_orbit(tv, 0.01);
+        self.refresh_orbit(tv, 0.0);
         let (Some(weather), Some(thermal)) = (self.orbit.weather.clone(), self.orbit.thermal.clone()) else { return None };
         let os = self.orbit.sky.as_ref().filter(|s| s.node == self.vehicle)?;
         let (w, h) = self.resolution(prefs);
@@ -392,8 +384,22 @@ impl Game {
         let aim = orbview::aim(&os.fix, &os.enu, &cam, w, overview.as_deref());
         let target = self.camera_target();
         let camera = crate::sky::Projector::new(cam.yaw, cam.pitch, cam.fov, w, h).rolled(cam.roll);
-        let speed = if self.paused { 0.0 } else { os.fix.speed_kms * 1000.0 };
-        let mut detail = self.views.camera(super::motion::View { now: self.real_t, observed: self.view_time(), time: prefs.detail_use_time_s, camera, sky: &model, target, aim, speed, rover: None });
+        let speed = if !live || self.paused || matches!(target, Some(Target::Ground { .. })) {
+            0.0
+        } else if let Some((lon, lat, fp)) = aim {
+            let dt = 0.5;
+            let next = orbiter::fix(&self.assets.astro, tv + dt, self.vehicle)
+                .and_then(|f| orbview::aim(&f, &enu(f.lon, f.lat), &cam, w, overview.as_deref()));
+            if let Some((x, y, px)) = next {
+                let drift = (enu(x, y).u - enu(lon, lat).u).norm() * R_MARS;
+                drift.max((px - fp).abs() * w as f64 * 0.5) / dt
+            } else {
+                self.orbit_ground_speed()
+            }
+        } else {
+            0.0
+        };
+        let mut detail = self.views.camera(super::motion::View { now: self.real_t, observed: tv, time: prefs.detail_use_time_s, camera, sky: &model, target, aim, speed, rover: None });
         detail.sky_epoch = epoch;
         detail.orbit_moving = !self.paused && self.sky_shot.as_ref().is_none_or(|s| !matches!(s.eye, Eye::Orbit { pos, .. } if pos == os.fix.pos));
         let (fix, enu, crafts, seed) = (os.fix, os.enu, os.crafts.clone(), self.orbit_seed());
@@ -418,7 +424,7 @@ impl Game {
             let fine = if detail.ground.fetch {
                 orbview::ground_grid(&fix, &enu, &cam, w, h, CLOSE_GRID, overview.as_deref())
             } else { Vec::new() };
-            Some(camera::Frame::new(img, shot, move |g| {
+            Some(camera::Frame::new(img, shot, model, move |g| {
                 g.orbit.aim = aim;
                 if detail.ground.fetch {
                     let filtered = |(lon, lat, fp): (f64, f64, f64)| (lon, lat, fp * detail.ground.scale);
@@ -469,10 +475,9 @@ impl Game {
             let meridian = ((2.0 - wrap180(lon - clon).abs()) * DEG).sin() * (lat * DEG).cos();
             R_MARS * meridian.min((2.0 - (lat - clat).abs()) * DEG)
         });
-        let tile = |k: usize| {
-            let d = img.depth[k] as f64;
-            if !d.is_finite() {
-                return None;
+        let tile = |k: usize, d: f64| {
+            if d < inside && d * detail.scale <= orbview::GEN_FP_M * proj.f {
+                return own;
             }
             let (x, y) = ((k % w) as f64 + 0.5, (k / w) as f64 + 0.5);
             if d * detail.scale > orbview::GEN_FP_M * proj.f && d * detail.scale * proj.footprint(x, y) > orbview::GEN_FP_M {
@@ -488,8 +493,12 @@ impl Game {
         // A sliver of a distant ridge can fall between every pair of grid probes.
         let middle = w * (h / 2) + w / 2;
         let mut tiles = Vec::new();
+        let mut have_own = false;
         for k in std::iter::once(middle).chain(0..img.depth.len()) {
-            if let Some(t) = tile(k) {
+            let d = img.depth[k] as f64;
+            if !d.is_finite() || (have_own && d < inside) { continue; }
+            if let Some(t) = tile(k, d) {
+                have_own |= Some(t) == own;
                 if !tiles.iter().any(|&(id, _)| id == t) {
                     tiles.push((t, k == middle));
                 }
@@ -691,8 +700,6 @@ impl Game {
         self.orbit.job.is_some()
     }
 
-    /// The ground model read around the place an orbiter looked at closely, for the tests.
-    #[cfg(test)]
     pub(super) fn orbit_patch(&self) -> Option<Arc<Generator>> {
         self.orbit.patch.clone()
     }

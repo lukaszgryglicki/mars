@@ -419,6 +419,13 @@ impl Setup {
         self.message = format!("{}: {}", p.name, p.note);
     }
 
+    pub(crate) fn place_selected(&self) -> Option<usize> {
+        let p = PRESETS.get(self.preset)?;
+        let lon = parse_lon(&self.lon.text)?;
+        let lat = parse_lat(&self.lat.text)?;
+        (wrap180(p.lon - lon).abs() < 1e-4 && (p.lat - lat).abs() < 1e-4).then_some(self.preset)
+    }
+
     pub fn next_preset(&mut self, step: i32) {
         let n = PRESETS.len() as i32;
         self.apply_preset((self.preset as i32 + step).rem_euclid(n) as usize);
@@ -836,6 +843,27 @@ mod tests {
             let c = s.choice(now, None).unwrap_or_else(|e| panic!("{}: {}", w.name, e));
             assert_eq!(c.spec.unix, clock::parse_utc(w.utc).unwrap());
         }
+    }
+
+    #[test]
+    fn a_place_is_marked_only_while_both_coordinates_match() {
+        let mut s = Setup::new(1.0, 1.6e9, None);
+        for i in 0..PRESETS.len() {
+            s.apply_preset(i);
+            assert_eq!(s.place_selected(), Some(i));
+        }
+        s.apply_preset(1);
+        s.lat.set("");
+        assert_eq!(s.place_selected(), None);
+        s.lat.set(&PRESETS[1].lat.to_string());
+        assert_eq!(s.place_selected(), Some(1));
+        s.lon.set(&PRESETS[0].lon.to_string());
+        assert_eq!(s.place_selected(), None);
+        s.next_preset(1);
+        assert_eq!(s.place_selected(), Some(2));
+        s.seed.set("789");
+        s.random_place();
+        assert_eq!(s.place_selected(), None);
     }
 
     #[test]

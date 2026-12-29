@@ -257,6 +257,7 @@ fn run(sdl: &sdl2::Sdl, video: &sdl2::VideoSubsystem, app: &mut App, opts: &Opti
     let mut presented = Presented::default();
     'main: loop {
         let (win_w, win_h) = window.size();
+        let pointer = |x: i32, y: i32| Gl::window_to_picture_f(W, H, win_w as i32, win_h as i32, x, y).unwrap_or((x as f32, y as f32));
         let to_picture = |x: i32, y: i32| Gl::window_to_picture_i(W, H, win_w as i32, win_h as i32, x, y);
         for ev in pump.poll_iter() {
             match ev {
@@ -270,16 +271,12 @@ fn run(sdl: &sdl2::Sdl, video: &sdl2::VideoSubsystem, app: &mut App, opts: &Opti
                     }
                 }
                 Event::TextInput { text, .. } => app.handle(Ev::Text(text)),
-                Event::MouseMotion { x, y, .. } => {
-                    let (px, py) = to_picture(x, y);
-                    app.handle(Ev::Move { x: px, y: py });
-                }
+                Event::MouseMotion { x, y, .. } => app.pointer(pointer(x, y), None),
                 Event::MouseButtonDown { mouse_btn, x, y, .. } => {
                     if let Some(b) = button_number(mouse_btn) {
-                        let (px, py) = to_picture(x, y);
                         // a click with Shift held is the coarse step of what it adjusts, with Ctrl the finest
                         app.handle(Ev::Mods(mods_of(keyboard.mod_state())));
-                        app.handle(Ev::Click { x: px, y: py, button: b });
+                        app.pointer(pointer(x, y), Some(b));
                     }
                 }
                 Event::MouseButtonUp { mouse_btn, x, y, .. } => {

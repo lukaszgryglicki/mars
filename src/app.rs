@@ -18,7 +18,7 @@ use crate::screens::{self, SaveMode, MenuItem, LIST_FIELD, LIST_PRESET, LIST_SLO
 use crate::session::{self, Assets, Job, Loaded, Request};
 use crate::skymaps::{Resuming, TileKey};
 use crate::transfers::Item;
-use crate::setup::{self, Preview, Setup, F_DATE, F_LON, FIELDS};
+use crate::setup::{self, Preview, Setup, F_DATE, FIELDS};
 use crate::ui::*;
 use crate::util::*;
 use std::collections::HashMap;
@@ -121,10 +121,10 @@ enum Modal {
     Entry,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Drag {
     None,
-    Camera(i32, i32),
+    Camera(f32, f32),
     Map,
 }
 
@@ -227,7 +227,7 @@ impl App {
         let mut setup = Setup::with_params(prefs.level, prefs.radio, prefs.slope, now, Some(&*assets.astro));
         setup.mast.set(&setup::mast_text(prefs.mast));
         assets.start_overview();
-        let slots = save::list_slots(&root);
+        let slots = save::operator_slots(&root);
         let resume = interrupted_tiles(&root).into_iter().map(|t| (t, assets.geo.ctx.ensure(t))).collect();
         let resume_sky = interrupted_sky(&root);
         if let Some(key) = resume_sky {
@@ -763,7 +763,7 @@ impl App {
     }
 
     fn refresh_slots(&mut self) {
-        self.slots = save::list_slots(&self.root);
+        self.slots = save::operator_slots(&self.root);
     }
 
     /// Writes the game on the console (one that is not over) into its own autosave slot (`save::auto_slot`), named after it.
@@ -837,9 +837,9 @@ impl App {
             Ev::Key(k, m) => self.on_key(k, m),
             Ev::Text(s) if eat.is_some_and(|c| s.to_lowercase() == c.to_lowercase().to_string()) => {}
             Ev::Text(s) => self.on_text(&s),
-            Ev::Click { x, y, button } => self.on_click(x, y, button),
+            Ev::Click { x, y, button } => self.pointer((x as f32, y as f32), Some(button)),
             Ev::Release { x, y, button } => self.on_release(x, y, button),
-            Ev::Move { x, y } => self.on_move(x, y),
+            Ev::Move { x, y } => self.pointer((x as f32, y as f32), None),
             Ev::Wheel { x, y, dy } => self.on_wheel(x, y, dy),
         }
     }
@@ -860,6 +860,7 @@ impl App {
         }
         let f = self.setup.focus;
         self.setup.field(f).insert(&clean);
+        self.setup.message.clear();
     }
 
     fn on_key(&mut self, k: Key, m: Mods) {
@@ -914,8 +915,11 @@ impl App {
         true
     }
 
-    fn on_click(&mut self, x: i32, y: i32, button: u8) {
+    pub(crate) fn pointer(&mut self, pos: (f32, f32), button: Option<u8>) {
+        self.eat_text = None;
+        let (x, y) = (pos.0.floor() as i32, pos.1.floor() as i32);
         self.ui.mouse = (x, y);
+        let Some(button) = button else { return self.on_move(pos) };
         let Some(hit) = self.ui.at(x, y) else { return };
         match hit.act {
             Act::Key(k, m) => {
@@ -925,7 +929,7 @@ impl App {
                 }
             }
             Act::Row(list, i) => self.on_row(list, i, button),
-            Act::Area(a) => self.on_area(a, x, y, button),
+            Act::Area(a) => self.on_area(a, pos, button),
         }
     }
 
@@ -1012,7 +1016,7 @@ impl App {
         }
     }
 
-    fn on_area(&mut self, area: u16, x: i32, y: i32, button: u8) {
+    fn on_area(&mut self, area: u16, (x, y): (f32, f32), button: u8) {
         let Some(g) = self.game.as_mut() else { return };
         if self.screen != Screen::Game || self.modal != Modal::None || g.sim.blackout().is_some() {
             return;
@@ -1020,7 +1024,7 @@ impl App {
         match area {
             AREA_CAMERA if button == 1 => self.drag = Drag::Camera(x, y),
             AREA_MAP => {
-                map_press(g, x, y, button);
+                map_press(g, self.ui.mouse.0, self.ui.mouse.1, button);
                 if button == 1 {
                     self.drag = Drag::Map;
                 }
@@ -1029,16 +1033,16 @@ impl App {
         }
     }
 
-    fn on_move(&mut self, x: i32, y: i32) {
-        self.ui.mouse = (x, y);
+    fn on_move(&mut self, (px, py): (f32, f32)) {
+        let (x, y) = self.ui.mouse;
         let Some(g) = self.game.as_mut() else { return };
         if self.screen != Screen::Game || self.modal != Modal::None {
             return;
         }
         match self.drag {
             Drag::Camera(lx, ly) => {
-                camera_drag(g, x - lx, y - ly);
-                self.drag = Drag::Camera(x, y);
+                camera_motion(g, (px - lx) as f64, (py - ly) as f64);
+                self.drag = Drag::Camera(px, py);
             }
             Drag::Map => map_move(g, x, y, true),
             Drag::None => {
@@ -1208,6 +1212,9 @@ impl App {
     fn setup_key(&mut self, k: Key, m: Mods) {
         let now = clock::now_unix();
         let astro = self.assets.astro.clone();
+        if matches!(k, Key::Backspace | Key::Delete | Key::F(1 | 5 | 6 | 9 | 10 | 12)) {
+            self.setup.message.clear();
+        }
         match k {
             Key::Escape => self.screen = self.setup_back,
             Key::Enter => self.start_from_setup(),
@@ -1255,9 +1262,6 @@ impl App {
                 if matches!(other, Key::Backspace | Key::Delete) && f == F_DATE {
                     self.date_auto = false;
                 }
-                if matches!(other, Key::Backspace | Key::Delete) && f == F_LON {
-                    self.setup.message.clear();
-                }
                 self.setup.field(f).key(other);
             }
         }
@@ -1284,10 +1288,7 @@ impl App {
                     if choice.autosave_min > 0 { format!("   autosave every {} min", choice.autosave_min) } else { String::new() }
                 );
                 self.begin(Request::New { spec: choice.spec, chaos: choice.chaos }, title, Screen::Setup, None, Some(choice.radio));
-                let place = setup::PRESETS
-                    .get(self.setup.preset)
-                    .filter(|p| (p.lon - choice.spec.lon).abs() < 1e-4 && (p.lat - choice.spec.lat).abs() < 1e-4)
-                    .map_or_else(|| format!("{} {}", setup::lat_text(choice.spec.lat), setup::lon_text(choice.spec.lon)), |p| p.name.to_string());
+                let place = self.setup.place_selected().map_or_else(|| format!("{} {}", setup::lat_text(choice.spec.lat), setup::lon_text(choice.spec.lon)), |i| setup::PRESETS[i].name.to_string());
                 let moment = self.setup.when_selected().map_or_else(|| format!("{} UTC", clock::format_utc(choice.spec.unix)), |i| setup::WHENS[i].name.to_string());
                 self.pending_name = Some(game_name(&place, &moment, now));
             }
@@ -1297,7 +1298,12 @@ impl App {
 
     fn refresh_preview(&mut self) {
         let key = format!("{}|{}|{}|{}|{}", self.setup.lon.text, self.setup.lat.text, self.setup.date.text, self.setup.level.text, self.setup.seed.text);
-        if self.preview.as_ref().is_some_and(|(k, _, _)| *k == key) {
+        if let Some((_, _, tile)) = self.preview.as_mut().filter(|(k, _, _)| *k == key) {
+            if let Some((t, ready)) = tile {
+                if !*ready && self.frame.is_multiple_of(60) {
+                    *ready = self.assets.geo.ctx.is_ready(*t);
+                }
+            }
             return;
         }
         let concrete = self.setup.concrete();
@@ -1399,7 +1405,7 @@ impl App {
 
     fn place_label(&self) -> String {
         let Some(g) = self.game.as_ref() else { return String::new() };
-        let p = g.sim.truth_pose();
+        let p = g.sim.view_pose();
         let near = setup::PRESETS.iter().map(|pr| (pr.name, dist_bearing(p.lon, p.lat, pr.lon, pr.lat).0)).min_by(|a, b| a.1.total_cmp(&b.1));
         match near {
             Some((name, d)) if d < 150_000.0 => format!("near {}", name),
@@ -1894,7 +1900,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::setup::{F_LEVEL, F_RADIO};
+    use crate::setup::{F_LEVEL, F_LON, F_RADIO};
     use crate::ui::Key::*;
 
     /// An app on the real data, or `None` (and a line that says so) when the data set is not downloaded; data that is there
@@ -2271,6 +2277,16 @@ mod tests {
             press(&mut a, Enter);
             assert_eq!(a.screen, Screen::Setup, "{:?} starts no game", bad);
             assert!(a.job.is_none() && a.setup.message.contains("radio level"), "{:?}: {}", bad, a.setup.message);
+        }
+        a.setup.focus = F_RADIO;
+        a.handle(Ev::Text("0".into()));
+        assert!(a.setup.valid(F_RADIO) && a.setup.message.is_empty(), "{}", a.setup.message);
+        for k in [Backspace, Delete, F(1), F(12)] {
+            a.setup.radio.set("-1");
+            press(&mut a, Enter);
+            assert!(a.setup.message.contains("radio level"));
+            press(&mut a, k);
+            assert!(a.setup.message.is_empty(), "{k:?} leaves the warning");
         }
         assert_eq!(a.prefs.tv, tv, "the Old-TV effect is another setting");
     }
@@ -3246,6 +3262,36 @@ mod tests {
         g.map.centre = Some((-43.0, 89.95));
         press(&mut a, Char('w'));
         assert_eq!(a.game().unwrap().plan.last(), Some(&(-43.0, 89.95)), "{:?}", a.game().unwrap().toast_text());
+    }
+
+    #[test]
+    fn a_single_physical_pixel_can_steer_the_fullscreen_camera() {
+        let Some((mut a, _dir)) = gale_app("0") else { return };
+        a.update(0.2);
+        a.draw();
+        let pointer = |x, y| crate::gl::Gl::window_to_picture_f(W, H, 2880, 1800, x, y).unwrap();
+        let start = a.game().unwrap().cam;
+        a.pointer(pointer(1440, 900), Some(1));
+        for n in [1, 2, 3, 5, 10, 4, 1, 0] {
+            a.pointer(pointer(1440 + n, 900 + n), None);
+            let cam = a.game().unwrap().cam;
+            let turn = start.fov * n as f64 / 2048.0;
+            assert!(crate::util::wrap180(cam.az - start.az + turn).abs() < 1e-8);
+            assert!((cam.el - start.el - turn).abs() < 1e-8);
+        }
+        a.handle(Ev::Release { x: 400, y: 300, button: 1 });
+        a.pointer(pointer(1400, 810), None);
+        let cam = a.game().unwrap().cam;
+        assert!(crate::util::wrap180(cam.az - start.az).abs() < 1e-8);
+        assert!((cam.el - start.el).abs() < 1e-8);
+
+        press(&mut a, F(3));
+        a.draw();
+        a.pointer((200.99, 150.25), Some(1));
+        assert_eq!(a.game().unwrap().map.drag_from, Some((200, 150)));
+        a.pointer((201.99, 151.9), None);
+        assert_eq!(a.ui.mouse, (201, 151));
+        assert!(!a.game().unwrap().map.drag_moved);
     }
 
     #[test]

@@ -340,6 +340,41 @@ fn geometry(site: &Site, snap: &Snapshot, enu: &Enu, sun_up: bool) -> Geometry {
     Geometry { sun, sun_radius, discs, points, globes, to_local }
 }
 
+// Only local rays depend solely on the projection and its ground mask. Survey coverage,
+// sky rotation and the requested pixel size still follow each exposure.
+#[derive(Default)]
+pub(crate) struct SkyGrid(std::sync::OnceLock<Box<[(V3, f64)]>>);
+
+impl SkyGrid {
+    const STEP: usize = 24;
+
+    pub(crate) fn max_bytes((w, h): (usize, usize)) -> usize {
+        (w.div_ceil(Self::STEP) + 1) * (h.div_ceil(Self::STEP) + 1) * std::mem::size_of::<(V3, f64)>()
+    }
+
+    fn rays(&self, proj: &Projector, visible: impl Fn(usize, usize) -> bool + Sync) -> &[(V3, f64)] {
+        self.0.get_or_init(|| {
+            use rayon::prelude::*;
+            let cells = crate::skymaps::grid(proj.w, proj.h, Self::STEP, |x, y| (x, y));
+            let half = Self::STEP / 2;
+            let nearby = |x: f64, y: f64| {
+                let (i, j) = (x as usize, y as usize);
+                if visible(i, j) { return Some((x, y)); }
+                for b in j.saturating_sub(half)..(j + half + 1).min(proj.h) {
+                    for a in i.saturating_sub(half)..(i + half + 1).min(proj.w) {
+                        if visible(a, b) { return Some((a as f64 + 0.5, b as f64 + 0.5)); }
+                    }
+                }
+                None
+            };
+            cells.par_iter().with_min_len(32).filter_map(|&(x, y)| {
+                let (x, y) = nearby(x, y)?;
+                Some((proj.dir(x, y), proj.footprint(x, y).max(1e-12)))
+            }).collect()
+        })
+    }
+}
+
 impl SkyModel {
     pub fn new(site: &Site, sky: &SkyState, env: &Env, snap: &Snapshot, enu: &Enu, seed: u32) -> SkyModel {
         let mu = sky.sun_el.sin().max(0.0);
@@ -572,28 +607,16 @@ impl SkyModel {
     /// The views of the detailed maps of the sky (`skymaps`) that a picture of the projection `proj` needs in the bands
     /// `bands`: none when the Milky Way picture has no maps. The stars of `stars` are drawn by the game, not taken from the maps.
     pub fn sky_views<'m>(&self, mw: Option<&'m MilkyWay>, stars: Option<&crate::stars::StarCatalog>, proj: &Projector, bands: &[crate::skymaps::SkyBand]) -> Vec<(crate::skymaps::SkyBand, crate::skymaps::View<'m>)> {
-        self.sky_views_where(mw, stars, proj, bands, |_, _| true)
+        self.sky_views_where(mw, stars, proj, bands, &SkyGrid::default(), |_, _| true)
     }
 
     pub(crate) fn sky_views_where<'m>(&self, mw: Option<&'m MilkyWay>, stars: Option<&crate::stars::StarCatalog>, proj: &Projector,
-        bands: &[crate::skymaps::SkyBand], visible: impl Fn(usize, usize) -> bool + Sync) -> Vec<(crate::skymaps::SkyBand, crate::skymaps::View<'m>)> {
+        bands: &[crate::skymaps::SkyBand], grid: &SkyGrid, visible: impl Fn(usize, usize) -> bool + Sync) -> Vec<(crate::skymaps::SkyBand, crate::skymaps::View<'m>)> {
         let Some(maps) = mw.and_then(|m| m.maps.as_deref()) else { return Vec::new() };
         maps.keep_frame_bands(bands, proj.detail.sky_epoch);
         if bands.is_empty() { return Vec::new(); }
-        use rayon::prelude::*;
-        let cells = crate::skymaps::grid(proj.w, proj.h, 24, |x, y| (x, y));
-        let points: Vec<_> = cells.par_iter().with_min_len(32).map(|&(x, y)| {
-            let (i, j) = (x as usize, y as usize);
-            if visible(i, j) { return Some((x, y)); }
-            for b in j.saturating_sub(12)..(j + 13).min(proj.h) {
-                for a in i.saturating_sub(12)..(i + 13).min(proj.w) {
-                    if visible(a, b) { return Some((a as f64 + 0.5, b as f64 + 0.5)); }
-                }
-            }
-            None
-        }).collect();
-        let (dirs, footprints): (Vec<V3>, Vec<f64>) = points.into_iter().flatten().map(|(x, y)| {
-            (self.to_icrf.mulv(proj.dir(x, y)), proj.footprint(x, y).max(1e-12) * proj.detail.sky.scale)
+        let (dirs, footprints): (Vec<V3>, Vec<f64>) = grid.rays(proj, visible).iter().map(|&(dir, px)| {
+            (self.to_icrf.mulv(dir), px * proj.detail.sky.scale)
         }).unzip();
         if dirs.is_empty() {
             maps.keep_frame_bands(&[], proj.detail.sky_epoch);
@@ -621,7 +644,7 @@ impl SkyModel {
             // dust dims every star by at least 1.086 tau magnitudes (at the zenith)
             let n = cat.count_to(lim - 1.086 * self.tau);
             for s in &cat.stars[..n] {
-                let d = self.to_local.mulv(V3::new(s.dir[0] as f64, s.dir[1] as f64, s.dir[2] as f64));
+                let d = self.to_local.mulv(cat.direction(s));
                 if let Some((x, y)) = proj.project(d) {
                     if x > -3.0 && y > -3.0 && x < proj.w as f64 + 3.0 && y < proj.h as f64 + 3.0 {
                         let y_lum = 0.2126 * s.rgb[0] + 0.7152 * s.rgb[1] + 0.0722 * s.rgb[2];
@@ -1167,6 +1190,16 @@ pub(crate) mod tests {
         let n = Projector::new(0.0, 0.0, 1.0, 100, 100);
         assert!(n.fwd.y > 0.999);
         assert!(Projector::new(PI / 2.0, 0.0, 1.0, 100, 100).fwd.x > 0.999);
+    }
+
+    #[test]
+    fn a_single_visible_pixel_between_sky_probes_keeps_its_ray_for_the_same_horizon() {
+        let proj = Projector::new(0.7, -0.01, 180.0 * DEG, 101, 63);
+        let grid = SkyGrid::default();
+        let rays = grid.rays(&proj, |x, y| (x, y) == (11, 13));
+        assert_eq!(rays, &[(proj.dir(11.5, 13.5), proj.footprint(11.5, 13.5))]);
+        assert_eq!(grid.rays(&proj, |_, _| unreachable!()), rays);
+        assert!(SkyGrid::default().rays(&proj, |_, _| false).is_empty());
     }
 
     #[test]

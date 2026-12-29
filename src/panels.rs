@@ -301,15 +301,21 @@ pub fn system(d: &mut Draw, g: &mut Game) {
     label_value(c, x0, power.y + 152, "Power to spare", &u.fmt(Q::Power, (r.rtg_w - r.use_w).max(0.0)), pal::TEXT, 150);
 
     let link = Rect::new(400, CONTENT_Y + 4, 396, 168);
-    panel(c, link, "RADIO LINK");
+    let live = g.view().1;
+    panel(c, link, if live { "RADIO LINK" } else { "RADIO LINK (last report)" });
     let l = &r.link;
-    let rq = g.radio_of(d.prefs, l.quality);
+    let rq = if live { g.radio_of(d.prefs, l.quality) } else { l.quality };
     // the rate is what the quality leaves of the real link's, never more
     let rate = l.rate_kbps * if l.quality > 0.0 { (rq / l.quality).min(1.0) } else { 0.0 };
     let x1 = link.x + 8;
     let path = if l.up() { l.route.text() } else { "NONE".to_string() };
     label_value(c, x1, link.y + 10, "Path", &ellipsize(&path, 40), link_colour(l.kind), 170);
-    label_value(c, x1, link.y + 24, "Quality", &format!("{:.0} %   {:.0} kbit/s   radio {:.2}", rq * 100.0, rate, d.prefs.radio), pal::TEXT, 170);
+    let quality = if live {
+        format!("{:.0} %   {:.0} kbit/s   radio {:.2}", rq * 100.0, rate, d.prefs.radio)
+    } else {
+        format!("{:.0} %   {:.0} kbit/s   raw", rq * 100.0, rate)
+    };
+    label_value(c, x1, link.y + 24, "Quality", &quality, pal::TEXT, 170);
     bar(c, Rect::new(x1, link.y + 40, 370, 10), rq, if rq < 0.35 { pal::AMBER } else { pal::GREEN });
     let yn = |b: bool| if b { "yes" } else { "no" };
     match orbiter.map(|(n, _)| n) {

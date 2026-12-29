@@ -61,6 +61,14 @@ impl Fx {
         Fx::at(name, LON, -4.0)
     }
 
+    fn live_orbit(name: &str, node: Node) -> Option<Fx> {
+        let mut fx = Self::new(name)?;
+        if node == Node::Lmo {
+            fx.start -= 300.0;
+        }
+        Some(fx)
+    }
+
     /// The little world, with a start (UTC) from which the link to Earth stays up for hours at (`lon`, `lat`).
     fn at(name: &str, lon: f64, lat: f64) -> Option<Fx> {
         // sixteen waves round the planet: the elevation model is the same on both sides of the antimeridian
@@ -1532,12 +1540,45 @@ fn a_tile_stopped_at_the_quit_is_finished_at_the_next_start_before_a_game_can_be
 }
 
 #[test]
+fn a_gap_in_lmo_reports_keeps_fine_imagery_at_the_last_reported_position() {
+    let Some(fx) = Fx::new("held_lmo") else { return };
+    fx.have(A, &checker(70, 190, 3));
+    let mut g = fx.game(LON, -4.0, 0.0);
+    g.look_through(Node::Lmo);
+    let at = g.history().last().unwrap().t;
+    assert_eq!(g.view(), (at, false));
+    let place = g.vehicle_place();
+    let t = TileId::containing(place.0, place.1).unwrap();
+    let n = fx.serve(t, &checker(70, 190, 3));
+    fx.server.set(t, Mode::Gate { after: n / 2 });
+    let prefs = Prefs { quality: 1, ..Prefs::default() };
+    (g.cam.el, g.cam.roll, g.cam.fov) = (-90.0, 0.0, CameraView::FOV_MIN);
+    assert!(g.render_camera(&prefs));
+    let (lon, lat, _) = g.orbit_aim().unwrap();
+    assert_eq!(TileId::containing(lon, lat), Some(t));
+    wait_for("the held camera requests the tile", 30, &|| fx.server.gets(t) == 1);
+    g.update(1.0);
+    assert_eq!(g.view(), (at, false));
+    g.map.extent_km = 9.0;
+    let mut view = crate::mappage::view_geom(&mut g);
+    g.map_detail(&mut view, &prefs);
+    for level in [g.views.detail.ground, g.views.map_level] {
+        assert!(level.seconds.is_infinite() && level.fetch && level.scale == 1.0, "{level:?}");
+    }
+    assert_eq!(g.map.travel_px, 0.0);
+    fx.server.open(t);
+    wait_for("the held tile is ready", 120, &|| fx.ctx().is_ready(t));
+    assert_eq!(fx.server.gets(t), 1);
+}
+
+#[test]
 fn an_orbiter_that_looks_closely_at_a_place_without_its_5_m_imagery_downloads_it_in_the_background_and_says_so() {
-    let Some(fx) = Fx::new("flow_orbit_close") else { return };
+    let Some(fx) = Fx::live_orbit("flow_orbit_close", Node::Lmo) else { return };
     fx.have(A, &checker(70, 190, 3));
     let mut g = fx.game(LON, -4.0, 0.0);
     let prefs = Prefs { quality: 1, ..Prefs::default() };
     g.look_through(Node::Lmo);
+    assert!(g.view().1);
     // a wide look straight down: its pixels are far coarser than the 5 m imagery, nothing is asked for
     (g.cam.el, g.cam.roll, g.cam.fov) = (-90.0, 0.0, CameraView::ORBIT_FOV);
     assert!(g.render_camera(&prefs));
@@ -2258,11 +2299,12 @@ fn a_following_map_uses_the_same_detail_as_the_pinned_map_after_motion_stops() {
     use crate::pages::Draw;
     use crate::ui::Ui;
     for (node, time) in [(Node::Lmo, 3.0), (Node::Mpo, 3.0), (Node::Lmo, 2.0), (Node::Mpo, 2.0), (Node::Mpo, 30.0)] {
-        let Some(fx) = Fx::new(if node == Node::Lmo { "map_lmo" } else { "map_mpo" }) else { return };
+        let Some(fx) = Fx::live_orbit(if node == Node::Lmo { "map_lmo" } else { "map_mpo" }, node) else { return };
         fx.have(A, &checker(70, 190, 3));
         let mut g = fx.game(LON, -4.1, 0.0);
         g.interactive_camera();
         g.look_through(node);
+        assert!(g.view().1);
         g.page = Page::Map;
         g.map.extent_km = 9.0;
         g.map.layer = crate::mapview::Layer::Colour;

@@ -51,6 +51,28 @@ pub enum Eye {
     Orbit { pos: V3, enu: Enu },
 }
 
+impl SkyShot {
+    pub(crate) fn projector(&self, w: usize, h: usize) -> Projector {
+        Projector::new(self.az * DEG, self.el * DEG, self.fov * DEG, w, h).rolled(self.roll * DEG)
+    }
+
+    pub(super) fn orbit_aim(&self, img: &Image) -> Option<(f64, f64, f64)> {
+        let Eye::Orbit { pos, enu } = self.eye else { return None };
+        let proj = self.projector(img.w, img.h);
+        let (dir, depth) = centre_ray(&proj, &img.depth, img.w, img.h);
+        if !depth.is_finite() { return None; }
+        let (lon, lat, _) = orbit_point(pos, enu, dir, depth);
+        Some((lon, lat, depth / proj.f))
+    }
+}
+
+fn orbit_point(pos: V3, e: Enu, dir: V3, depth: f64) -> (f64, f64, f64) {
+    let q = pos + (e.e * dir.x + e.n * dir.y + e.u * dir.z).unit() * (depth / 1000.0);
+    let r = q.norm();
+    let lat = (q.z / r).clamp(-1.0, 1.0).asin() / DEG;
+    (q.y.atan2(q.x) / DEG, lat, r * 1000.0 - surface_radius(lat))
+}
+
 /// The line of sight through the very middle of a picture (the cross) and how far it meets the ground (infinite: it does
 /// not). The middle lies between pixels: the depth there is that of the pixels round it, weighed by how near their middles
 /// are; where some of them see the sky (the cross on a skyline or the limb), the nearest ground of them is taken, along
@@ -157,7 +179,7 @@ impl Game {
             return Err("no picture yet: C locks what is under the cross in the middle of the picture".to_string());
         };
         let (w, h) = (img.w, img.h);
-        let proj = Projector::new(shot.az * DEG, shot.el * DEG, shot.fov * DEG, w, h).rolled(shot.roll * DEG);
+        let proj = shot.projector(w, h);
         let (dir, depth) = centre_ray(&proj, &img.depth, w, h);
         let ground = depth.is_finite();
         let model = self.camera.exposed_sky.as_ref();
@@ -199,10 +221,8 @@ impl Game {
                 Target::Ground { lon, lat, h_m: z + dir.z * depth + sag(dx.hypot(dy)) }
             }
             Eye::Orbit { pos, enu: e } => {
-                let q = pos + (e.e * dir.x + e.n * dir.y + e.u * dir.z).unit() * (depth / 1000.0);
-                let r = q.norm();
-                let lat = (q.z / r).clamp(-1.0, 1.0).asin() / DEG;
-                Target::Ground { lon: q.y.atan2(q.x) / DEG, lat, h_m: r * 1000.0 - surface_radius(lat) }
+                let (lon, lat, h_m) = orbit_point(pos, e, dir, depth);
+                Target::Ground { lon, lat, h_m }
             }
         })
     }

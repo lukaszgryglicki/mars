@@ -425,7 +425,6 @@ impl Game {
                 orbview::ground_grid(&fix, &enu, &cam, w, h, CLOSE_GRID, overview.as_deref())
             } else { Vec::new() };
             Some(camera::Frame::new(img, shot, model, move |g| {
-                g.orbit.aim = aim;
                 if detail.ground.fetch {
                     let filtered = |(lon, lat, fp): (f64, f64, f64)| (lon, lat, fp * detail.ground.scale);
                     let aim = aim.map(filtered);
@@ -706,9 +705,9 @@ impl Game {
 
     /// Where a place on the ground is in the orbiter's picture (on a screen rectangle of `w` x `h`) and how far it is (km).
     pub fn orbit_project(&self, lon: f64, lat: f64, h_m: f64, w: usize, h: usize) -> Option<(f64, f64, f64)> {
-        let s = self.orbit.sky.as_ref().filter(|s| s.node == self.vehicle)?;
-        let cam = OrbitCam { yaw: self.cam.az * DEG, pitch: self.cam.el * DEG, fov: self.cam.fov * DEG, roll: self.cam.roll * DEG };
-        orbview::project_ground(&s.fix, &s.enu, &cam, w, h, lon, lat, h_m)
+        let shot = self.sky_shot.as_ref()?;
+        let Eye::Orbit { pos, enu } = shot.eye else { return None };
+        orbview::project_site(pos, &enu, &shot.projector(w, h), lon, lat, h_m)
     }
 
     /// The weather of the planet as the orbiter on show draws it, once it is worked out.

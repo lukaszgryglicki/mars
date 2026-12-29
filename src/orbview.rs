@@ -557,7 +557,7 @@ fn cast(ground: &Ground, p: V3, d: V3, px_ang: f64) -> Cast {
     let gap_at = |t: f64| {
         let q = p + d * t;
         let (lon, lat, r) = lonlat(q);
-        let fp = (px_ang * t * 1000.0).max(0.01);
+        let fp = px_ang * t * 1000.0;
         let h = match ground.surface(lon, lat, fp) {
             Some((_, lv, x, y)) => lv.height(x, y) as f64,
             None => Ground::height(ground.raster(lon, lat, fp), lon, lat),
@@ -1045,15 +1045,18 @@ pub fn rover_craft(fix: &Fix, e: &Enu, lon: f64, lat: f64, ground_m: f64) -> Opt
 /// Where a place on the ground (longitude, latitude, height in m) is in a picture of `w` x `h` of the camera `cam` of the orbiter
 /// at `fix` (frame `e`), and how far it is (km): None when it is on the far side of Mars or out of the picture.
 pub fn project_ground(fix: &Fix, e: &Enu, cam: &OrbitCam, w: usize, h: usize, lon: f64, lat: f64, h_m: f64) -> Option<(f64, f64, f64)> {
+    let proj = Projector::new(cam.yaw, cam.pitch, cam.fov, w, h).rolled(cam.roll);
+    project_site(fix.pos, e, &proj, lon, lat, h_m)
+}
+
+pub(crate) fn project_site(pos: V3, e: &Enu, proj: &Projector, lon: f64, lat: f64, h_m: f64) -> Option<(f64, f64, f64)> {
     let q = enu(lon, lat).u * ground_r(lat, h_m);
-    let rel = q - fix.pos;
-    // the place sees the orbiter above its horizon
-    if (fix.pos - q).dot(q.unit()) <= 0.0 {
+    let rel = q - pos;
+    if (pos - q).dot(q.unit()) <= 0.0 {
         return None;
     }
-    let proj = Projector::new(cam.yaw, cam.pitch, cam.fov, w, h).rolled(cam.roll);
     let (x, y) = proj.project(e.local(rel.unit()))?;
-    (x >= 0.0 && y >= 0.0 && x < w as f64 && y < h as f64).then_some((x, y, rel.norm()))
+    (x >= 0.0 && y >= 0.0 && x < proj.w as f64 && y < proj.h as f64).then_some((x, y, rel.norm()))
 }
 
 /// Where the middle of the picture of `cam` (`w` pixels wide) meets the ground of the global map, and the size of a pixel

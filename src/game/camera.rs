@@ -28,7 +28,14 @@ impl Frame {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct Marks {
+    time: f64,
+    target: Option<(Target, V3)>,
+}
+
 struct Ticket {
+    marks: Marks,
     cancel: Arc<Cancel>,
     moving: bool,
     target: Option<Target>,
@@ -147,6 +154,7 @@ pub(super) struct CameraState {
     sampled: Option<[f64; 4]>,
     memory: Option<Hold>,
     pub(super) exposed_sky: Option<SkyModel>,
+    marks: Marks,
     epoch: u64,
     direction: Option<(CameraView, (usize, usize), Option<Target>)>,
 }
@@ -192,6 +200,15 @@ impl Game {
         self.camera.display = None;
         self.camera.memory = None;
         self.camera.exposed_sky = None;
+        self.camera.marks = Marks::default();
+    }
+
+    pub(crate) fn picture_target(&self) -> Option<V3> {
+        self.camera.marks.target.filter(|(t, _)| Some(*t) == self.target).map(|(_, d)| d)
+    }
+
+    pub(crate) fn picture_time(&self) -> f64 {
+        self.camera.marks.time
     }
 
     fn set_camera_width(&mut self, prefs: &Prefs) -> (usize, usize) {
@@ -248,14 +265,19 @@ impl Game {
         let angles = [self.cam.az, self.cam.el, self.cam.roll, self.cam.fov];
         let moving = self.camera.sampled.replace(angles).is_some_and(|old| old != angles)
             || self.views.controls.seconds.is_finite() || self.views.controls.scale > 1.0;
-        let ticket = Ticket {
-            cancel: cancel.clone(), moving, target: self.camera_target(), size,
-            started: Instant::now(), vehicle: self.vehicle, epoch: self.camera.epoch, generation: self.camera.generation,
-            no_air: prefs.no_air(), noise: crate::radio::noise(prefs.radio), double: self.cam.two_exposures,
-        };
         self.detail_time = prefs.detail_use_time_s;
         let epoch = self.sky_maps().map(|m| m.epoch());
-        let draw = if self.on_orbiter() { self.prepare_orbit(prefs, epoch, cancel)? } else { self.prepare_rover(prefs, epoch, cancel)? };
+        let started = Instant::now();
+        let draw = if self.on_orbiter() { self.prepare_orbit(prefs, epoch, cancel.clone())? } else { self.prepare_rover(prefs, epoch, cancel.clone())? };
+        let marks = Marks {
+            time: self.view_time(),
+            target: self.target.and_then(|t| self.target_dir(t).ok().map(|(d, _)| (t, d))),
+        };
+        let ticket = Ticket {
+            marks, cancel, moving, target: self.camera_target(), size,
+            started, vehicle: self.vehicle, epoch: self.camera.epoch, generation: self.camera.generation,
+            no_air: prefs.no_air(), noise: crate::radio::noise(prefs.radio), double: self.cam.two_exposures,
+        };
         Some((ticket, draw))
     }
 
@@ -271,6 +293,8 @@ impl Game {
         self.dirty = !same || frame.sky.az != self.cam.az || frame.sky.el != self.cam.el || frame.sky.fov != self.cam.fov || frame.sky.roll != self.cam.roll;
         self.camera.display = frame.screen;
         self.camera.signal_rgb = None;
+        self.camera.marks = ticket.marks;
+        self.orbit.aim = frame.sky.orbit_aim(&frame.image);
         self.picture = Some(frame.image);
         self.camera.memory = Some(frame.memory);
         self.sky_shot = Some(frame.sky);

@@ -220,6 +220,62 @@ fn the_ground_under_the_cross_is_locked_and_followed_while_the_rover_drives_unti
 }
 
 #[test]
+fn the_target_and_surface_marks_stay_with_the_exposure_while_lmo_flies() {
+    let Some(mut g) = gale_game(morning()) else { return };
+    if !overview_ready(&g) { return; }
+    let prefs = prefs();
+    let marks = |g: &mut Game| {
+        use crate::gfx::{pal, Canvas, H, W};
+        use crate::pages::{camera, Draw, CAM_H, CONTENT_Y};
+        let mut c = Canvas::new(W, H);
+        let mut ui = crate::ui::Ui::default();
+        let previous = g.picture_at;
+        g.paused = true;
+        camera(&mut Draw { c: &mut c, ui: &mut ui, prefs: &prefs, frame: 0, t: 0.0 }, g);
+        g.paused = false;
+        assert_eq!(g.picture_at, previous);
+        let y = CONTENT_Y + CAM_H / 2;
+        c.px.iter().enumerate().filter(|(p, v)| **v == pal::MAGENTA && (*p / W).abs_diff(y as usize) < 70)
+            .map(|(p, _)| (p % W, p / W)).collect::<Vec<_>>()
+    };
+    g.look_through(Node::Lmo);
+    (g.cam.az, g.cam.el, g.cam.fov) = (60.0, -72.0, 0.2);
+    assert!(g.render_camera(&prefs));
+    let target = g.lock_target().unwrap();
+    assert!(g.render_camera(&prefs));
+    let Target::Ground { lon, lat, h_m } = g.under_cross().unwrap() else { panic!("no ground") };
+    let place = |g: &Game| g.orbit_project(lon, lat, h_m, 800, 420);
+    let at = place(&g).unwrap();
+    let shown = marks(&mut g);
+    assert!(shown.len() >= 32 && shown.iter().all(|&(x, _)| x.abs_diff(400) <= 13));
+    g.update(0.5);
+    assert_eq!(g.following(), Some(target));
+    assert_eq!(marks(&mut g), shown);
+    g.stop_tracking();
+    g.cam.az += 1.0;
+    assert_eq!(place(&g), Some(at));
+    assert_eq!(marks(&mut g), shown);
+    assert!(g.render_camera(&prefs));
+    assert!(marks(&mut g).is_empty());
+}
+
+#[test]
+fn the_orbital_aim_reports_the_ground_and_true_pixel_size_of_the_exposure() {
+    let Some(mut g) = gale_game(morning()) else { return };
+    if !overview_ready(&g) { return; }
+    g.look_through(Node::Lmo);
+    (g.cam.az, g.cam.el, g.cam.fov) = (60.0, -72.0, CameraView::FOV_MIN);
+    assert!(g.render_camera(&prefs()));
+    let (a, b, px) = g.orbit_aim().expect("LMO looks down");
+    let Target::Ground { lon, lat, .. } = g.under_cross().unwrap() else { panic!("no ground") };
+    let img = g.picture.as_ref().unwrap();
+    let range = img.depth[img.w * (img.h / 2) + img.w / 2] as f64;
+    let expected = range * g.cam.fov * DEG / img.w as f64;
+    assert!(expected < 0.005 && (px / expected - 1.0).abs() < 0.001, "a pixel is {expected} m, got {px}");
+    assert!(dist_bearing(a, b, lon, lat).0 < px, "aim {a},{b}, under the cross {lon},{lat}");
+}
+
+#[test]
 fn an_orbiter_follows_the_ground_it_locked_as_it_flies_and_its_picture_does_not_spin() {
     let Some(mut g) = gale_game(morning()) else { return };
     if !overview_ready(&g) {

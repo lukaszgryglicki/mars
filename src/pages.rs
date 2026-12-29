@@ -531,9 +531,8 @@ fn camera_overlay(d: &mut Draw, g: &mut Game, reading: &Option<Reading>, pic: Re
             c.text_aligned(inside(x, &label, pic), y - 22, &label, *col, &SMALL, 1, Align::Center);
         }
     }
-    let view = g.sim.view_pose();
-    let tv = g.sim.view_time();
-    for p in g.sim.catalog.near(tv, view.lon, view.lat, 20_000.0) {
+    let Some(SkyShot { eye: Eye::Rover { lon, lat, .. }, .. }) = &g.sky_shot else { return };
+    for p in g.sim.catalog.near(g.picture_time(), *lon, *lat, 20_000.0) {
         if let Some((x, y, dist)) = project(g, p.lon, p.lat, pic) {
             let o = &g.sim.catalog.items[p.idx];
             c.frame(x - 6, y - 24, 12, 12, pal::CYAN);
@@ -549,14 +548,13 @@ fn camera_overlay(d: &mut Draw, g: &mut Game, reading: &Option<Reading>, pic: Re
 
 /// The target (C, K) where it is in the picture: the corners of a square round it.
 fn target_mark(c: &mut Canvas, g: &Game, pic: Rect) {
-    let (Some(t), Some(shot)) = (g.target(), g.sky_shot.as_ref()) else { return };
-    let Ok((dir, _)) = g.target_dir(t) else { return };
-    let proj = Projector::new(shot.az * DEG, shot.el * DEG, shot.fov * DEG, pic.w as usize, pic.h as usize).rolled(shot.roll * DEG);
+    let (Some(dir), Some(shot)) = (g.picture_target(), g.sky_shot.as_ref()) else { return };
+    let proj = shot.projector(pic.w as usize, pic.h as usize);
     let Some((x, y)) = proj.project(dir) else { return };
     if x < 0.0 || y < 40.0 || x >= pic.w as f64 || y >= pic.h as f64 {
         return;
     }
-    let (x, y) = (pic.x + x as i32, pic.y + y as i32);
+    let (x, y) = (pic.x + x.round() as i32, pic.y + y.round() as i32);
     for (sx, sy) in [(-1, -1), (1, -1), (1, 1), (-1, 1)] {
         c.hline(if sx < 0 { x - 12 } else { x + 8 }, y + 12 * sy, 5, pal::MAGENTA);
         c.vline(x + 12 * sx, if sy < 0 { y - 12 } else { y + 8 }, 5, pal::MAGENTA);
@@ -590,7 +588,8 @@ fn orbit_overlay(c: &mut Canvas, g: &Game, reading: &Option<Reading>, pic: Rect,
             c.text_aligned(x, y - 13, &format!("{}", n + 1), *col, &SMALL, 1, Align::Center);
         }
     }
-    let tv = g.view_time();
+    let Some(shot) = &g.sky_shot else { return };
+    let tv = g.picture_time();
     // a name is written where no other is: the rover's first, then the landers nearest the middle of the picture
     let mut taken: Vec<Rect> = Vec::new();
     let mut label = |c: &mut Canvas, x: i32, y: i32, text: &str, col: Color| {
@@ -600,11 +599,13 @@ fn orbit_overlay(c: &mut Canvas, g: &Game, reading: &Option<Reading>, pic: Rect,
             taken.push(r);
         }
     };
-    if g.sim.game_over().is_none() {
-        let p = g.sim.pose_at(tv);
-        if let Some((x, y, d)) = at(p.lon, p.lat, p.alt as f64) {
-            c.ring(x, y, 8, pal::GREEN);
-            label(c, x + 11, y - 6, &format!("ROVER {}", u.fmt(Q::Length, d * 1000.0)), pal::GREEN);
+    if let Some(rover) = shot.bodies.iter().find(|b| b.name == ROVER_NAME) {
+        if let (Some((px, py)), Some(d)) = (shot.projector(w, h).project(rover.dir), rover.range_km) {
+            if px >= 0.0 && py >= 40.0 && px < w as f64 && py < h as f64 {
+                let (x, y) = (pic.x + px as i32, pic.y + py as i32);
+                c.ring(x, y, 8, pal::GREEN);
+                label(c, x + 11, y - 6, &format!("ROVER {}", u.fmt(Q::Length, d * 1000.0)), pal::GREEN);
+            }
         }
     }
     if let Some((lon, lat, fp)) = g.orbit_aim() {
@@ -695,7 +696,7 @@ fn free_row(placed: &[Rect], x: i32, y: i32, w: i32, top: i32, bottom: i32) -> i
 /// a hill is left out. The sky is that of the picture, not of the camera controls.
 fn sky_labels(c: &mut Canvas, g: &Game, pic: Rect, u: &Units) {
     let (Some(img), Some(shot)) = (g.picture.as_ref(), g.sky_shot.as_ref()) else { return };
-    let proj = Projector::new(shot.az * DEG, shot.el * DEG, shot.fov * DEG, pic.w as usize, pic.h as usize).rolled(shot.roll * DEG);
+    let proj = shot.projector(pic.w as usize, pic.h as usize);
     let mut placed: Vec<Rect> = Vec::new();
     for b in shot.bodies.iter().filter(|b| b.name != ROVER_NAME) {
         let Some((px, py)) = proj.project(b.dir) else { continue };
@@ -762,13 +763,14 @@ fn inside(x: i32, text: &str, pic: Rect) -> i32 {
 }
 
 fn project(g: &Game, lon: f64, lat: f64, pic: Rect) -> Option<(i32, i32, f64)> {
-    let p = g.sim.view_pose();
+    let shot = g.sky_shot.as_ref()?;
+    let Eye::Rover { lon: x, lat: y, z } = shot.eye else { return None };
     let world = g.terrain.gen.world;
-    let (cx, cy) = world.to_xy(p.lon, p.lat);
-    let cz = g.terrain.height(cx, cy) as f64 + g.eye_m();
+    let (cx, cy) = world.to_xy(x, y);
     let (px, py) = world.to_xy(lon, lat);
     let pz = g.terrain.height(px, py) as f64;
-    mark_at(&g.cam, V3::new(px - cx, py - cy, pz - cz), pic)
+    let cam = CameraView { az: shot.az, el: shot.el, fov: shot.fov, roll: shot.roll, ..g.cam };
+    mark_at(&cam, V3::new(px - cx, py - cy, pz - z), pic)
 }
 
 /// Where a point `rel` metres from the camera (east, north, up) falls in the picture and how far it is, if the camera

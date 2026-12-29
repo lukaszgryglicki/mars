@@ -41,6 +41,33 @@ fn apart(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
 }
 
 #[test]
+fn a_driving_map_keeps_its_detail_on_the_first_tick_after_zooming_in() {
+    let Some(mut g) = gale_game(morning()) else { return };
+    let p = g.sim.view_pose();
+    for r in &mut g.sim.ring {
+        r.pose.speed = 1.1;
+        (r.pose.lon, r.pose.lat) = destination(p.lon, p.lat, 90.0, 1.1 * (r.pose.t - p.t));
+    }
+    for time in [2.0, 5.0, 10.0, 60.0, 0.0] {
+        let prefs = Prefs { detail_use_time_s: time, ..Prefs::default() };
+        g.sim.step_acc = 0.09;
+        for extent in [12.0, 0.03, 0.03] {
+            g.map.extent_km = extent;
+            let p = g.sim.view_pose();
+            let mut view = crate::mapview::Geom::for_extent(extent, p.lon, p.lat, 1434, 1126);
+            g.map_detail(&mut view, &prefs);
+            if extent == 0.03 {
+                let level = g.views.map_level;
+                assert!((26.0..28.0).contains(&level.seconds), "{time}: {level:?}");
+                assert_eq!(level.fetch, time < 60.0, "{time}: {level:?}");
+                assert_eq!(view.filter_width == 1.0, level.fetch, "{time}: {level:?}");
+                g.update(1.0 / 60.0);
+            }
+        }
+    }
+}
+
+#[test]
 fn the_map_follows_the_rover_as_it_drives_and_its_dart_points_the_way_it_goes() {
     let Some(mut g) = gale_game(morning()) else { return };
     g.map.extent_km = 0.5;

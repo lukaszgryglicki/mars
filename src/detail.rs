@@ -77,6 +77,12 @@ impl Motion {
         self.measure(now, field, 0.0, time, Some((V3::default(), 0.0)), 0.0)
     }
 
+    pub fn keep_full_detail(&mut self) -> Level {
+        self.level.scale = 1.0;
+        self.since = None;
+        self.level
+    }
+
     pub fn measure(&mut self, now: f64, field: Field, initial_speed: f64, time: f64, eye: Option<(V3, f64)>, elapsed: f64) -> Level {
         let wall = self.last.map_or(0.0, |(at, _)| now - at);
         // Pose samples advance in simulation ticks. Mouse and lens controls use the real display interval.

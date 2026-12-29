@@ -90,8 +90,9 @@ interrupted CTX downloads and conversions. It can take hours.
   crater and the rover a rock; with the views shared (Ctrl+O) one target goes along to all three. A place
   keeps its longitude and latitude, and its height is that of the finest ground the vehicle on show draws there (finer data that
   arrives later is used at once). F (or F FOLLOW) stops the following and starts it again (the camera turns back to the target);
-  a turn by hand (a key, a drag, a typed aim) ends it and says so, and a target that sets or goes behind Mars is let go with a word.
+  a turn by hand (a key, a drag, a typed aim) ends it and says so. The camera lets go of a sky target when it sets or goes behind Mars.
   The overlay says `FOLLOWING ...` or `TARGET ...`, and four magenta corners mark the target where it is in the picture.
+  An orbiter keeps a ground target on the far side selected and shows `BEHIND MARS` until the site comes back into view.
 * **Forward view (G, the G FORWARD button of the F1 camera page).** The camera looks the way the vehicle goes, in azimuth and
   elevation, and turns with it, at the moment the picture shows: the rover along its heading, tilted up or down with the slope of
   the ground under it (a rover standing still looks the way it faces, level with the ground), an orbiter along its velocity

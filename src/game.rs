@@ -238,8 +238,9 @@ impl CameraView {
 
     /// Takes the direction `f` the camera looks in and the top `u` of its picture as an azimuth, an elevation and a roll.
     fn set_frame(&mut self, f: V3, u: V3) {
-        let el = f.z.clamp(-1.0, 1.0).asin() / DEG;
-        let az = if f.x.hypot(f.y) > 1e-6 {
+        let horizontal = f.x.hypot(f.y);
+        let el = f.z.atan2(horizontal) / DEG;
+        let az = if horizontal > 32.0 * f64::EPSILON {
             f.x.atan2(f.y) / DEG
         } else {
             // straight down the top of the picture is the azimuth of the camera, straight up its bottom
@@ -370,6 +371,7 @@ pub struct Game {
     prog: programme::Programme,
     /// What the cameras follow (keys C, F and K: see `target`) and whether they follow it now.
     target: Option<Target>,
+    object_point: Option<(usize, V3)>,
     follow: bool,
     /// Where the following put the camera last (azimuth, elevation, roll): a camera that is elsewhere has been turned by a
     /// hand, and the following ends.
@@ -475,6 +477,7 @@ impl Game {
             auto_width: crate::gfx::W,
             prog: programme::Programme::default(),
             target: None,
+            object_point: None,
             follow: false,
             aimed: None,
             dark: false,
@@ -1195,9 +1198,10 @@ impl Game {
                 })
                 .collect();
             let scene = Scene { terrain: &terrain, sky: &model, stars: sky.map(|s| &s.catalog), milky: sky.and_then(|s| s.milkyway.as_ref()), objects: &insts, env: &env, thermal: &thermal, cloud_shift, crafts, bodies: Some(&assets.bodies) };
-            let img = render_live(&scene, &cam, &set, detail, &cancel)?;
+            let (img, mut centre) = render_live(&scene, &cam, &set, detail, &cancel)?;
+            if let Some((idx, _)) = &mut centre.object { *idx = placed[*idx].idx; }
             let tiles = Self::rover_tiles(&img, &shot, world, detail.ground);
-            Some(camera::Frame::new(img, shot, model, move |g| g.want_rover_tiles(tiles)))
+            Some(camera::Frame::new(img, centre, shot, model, move |g| g.want_rover_tiles(tiles)))
         }))
     }
 
@@ -1282,6 +1286,7 @@ impl Game {
         let (name, dir, mag) = (b.name, b.dir, b.mag);
         let range = b.range_km.or_else(|| self.sky_model().and_then(|m| m.globes.iter().find(|g| g.name == name)).map(|g| g.dist_km));
         self.take_target(Target::Body(name));
+        self.mark_selection(Target::Body(name));
         self.aim_at(dir);
         self.dirty = true;
         Some((name, az_el(dir).1 / DEG, mag, range))
@@ -1521,6 +1526,25 @@ mod tests {
         assert!(!r.free() && CameraView::orbiter().free());
         r.steer(5.0, -200.0);
         assert_eq!((r.az, r.el, r.roll), (15.0, CameraView::EL_MIN, 0.0));
+    }
+
+    #[test]
+    fn one_pixel_at_full_zoom_moves_an_orbiters_picture_even_at_the_nadir_and_zenith() {
+        let step = CameraView::FOV_MIN / 2048.0;
+        for el in [-90.0, -89.99999, 89.99999, 90.0] {
+            for (az, roll) in [(0.0, 0.0), (155.0, -37.0), (270.0, 90.0)] {
+                for (dx, dy) in [(1.0, 0.0), (0.0, -1.0), (-1.0, 1.0)] {
+                    let mut c = CameraView { az, el, roll, fov: CameraView::FOV_MIN, ..CameraView::orbiter() };
+                    let (f, r, u) = c.frame();
+                    c.steer(dx * step, dy * step);
+                    let d = (c.frame().0 - f) * (1.0 / (step * DEG));
+                    assert!((d.dot(r) - dx).abs() < 1e-5 && (d.dot(u) - dy).abs() < 1e-5, "from {az} {el} {roll}, expected {dx} {dy}, got {} {}", d.dot(r), d.dot(u));
+                    c.steer(-dx * step, -dy * step);
+                    let (back, _, top) = c.frame();
+                    assert!((back - f).norm() < 1e-5 * step * DEG && (top - u).norm() < 1e-10);
+                }
+            }
+        }
     }
 
     #[test]

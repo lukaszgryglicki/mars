@@ -158,9 +158,8 @@ impl Game {
             }
             let elapsed = sample.zip(self.views.map_sample).map_or(0.0, |(at, prev)| at.0 - prev.0);
             let eye = (!self.on_orbiter() || !follows).then_some((V3::default(), 0.0));
-            let mut level = self.views.map.measure(self.real_t, field, speed, time, eye, elapsed);
-            if follows && !self.on_orbiter() && level.fetch { level.scale = 1.0; }
-            self.views.map_level = level;
+            let level = self.views.map.measure(self.real_t, field, speed, time, eye, elapsed);
+            self.views.map_level = if follows && !self.on_orbiter() && level.fetch { self.views.map.keep_full_detail() } else { level };
             self.views.map_sample = sample;
         }
         self.map.travel_px = map_margin(view, speed, time);

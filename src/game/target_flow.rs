@@ -89,6 +89,47 @@ fn the_objects_page_looks_at_hardware_from_the_mast_and_at_its_site_from_orbit()
 }
 
 #[test]
+fn c_and_f_keep_the_visible_part_of_a_wreck_under_the_cross_as_the_rover_drives() {
+    let Some(mut g) = super::tests::gale_at_height(morning(), 150.0) else { return };
+    g.fit_el_min();
+    g.cam.fov = CameraView::FOV_MIN;
+    let prefs = prefs();
+    assert!(crate::panels::objects_key(&mut g, Key::Char('c')));
+    assert!(g.render_camera(&prefs));
+    let before = g.cam.frame().0;
+    let name = "CURIOSITY SKY-CRANE CRASH SITE";
+    press(&mut g, 'c', Mods::NONE);
+    let target = g.following().unwrap();
+    assert!(g.toast_text().unwrap().contains(name), "{:?}", g.toast_text());
+    let shift = |g: &Game| turned(before, g.cam.frame().0) * 2048.0 / g.cam.fov;
+    assert!(shift(&g) < 0.25, "C shifted the aim by {} pixels", shift(&g));
+    g.toggle_follow();
+    assert!(g.toast_text().unwrap().contains(name));
+    g.cam.steer(4.0, 0.0);
+    g.look_through(Node::Lmo);
+    g.look_through(Node::Rover);
+    g.toggle_follow();
+    assert!(g.toast_text().unwrap().contains(name));
+    assert!(shift(&g) < 0.25, "F shifted the aim by {} pixels", shift(&g));
+    let start = g.sim.view_pose();
+    let (lon, lat) = destination(start.lon, start.lat, 45.0, 150.0);
+    g.add_waypoint(lon, lat).unwrap();
+    g.send_plan().unwrap();
+    for _ in 0..500 {
+        g.update(10.0);
+        let p = g.sim.view_pose();
+        if dist_bearing(start.lon, start.lat, p.lon, p.lat).0 < 10.0 { continue; }
+        assert_eq!(g.following(), Some(target));
+        assert!(turned(before, g.cam.frame().0) > 0.1);
+        assert!(g.render_camera(&prefs));
+        let miss = apart(target, g.under_cross().unwrap());
+        assert!(miss < 0.001, "missed the locked part by {miss} m");
+        return;
+    }
+    panic!("rover did not drive");
+}
+
+#[test]
 fn the_automatic_camera_sees_the_wreck_at_one_arcsecond() {
     let Some(mut g) = gale_game(morning()) else { return };
     let p = prefs();
@@ -140,6 +181,54 @@ fn locking_a_distant_ridge_from_the_high_mast_stays_on_the_rendered_surface() {
     assert!(g.render_camera(&prefs()));
     let drift = apart(target, g.under_cross().unwrap());
     assert!(drift < 0.01, "zoom drifted {drift} m across the ridge");
+}
+
+#[test]
+fn locking_during_a_turn_at_one_arcsecond_keeps_the_slope_under_the_cross() {
+    let Some(mut g) = super::tests::gale_at_height(morning(), 150.0) else { return };
+    g.fit_el_min();
+    g.interactive_camera();
+    let prefs = Prefs { quality: 1, detail_use_time_s: 2.0, ..prefs() };
+    (g.cam.az, g.cam.el, g.cam.fov) = (150.0, -53.0, CameraView::FOV_MIN);
+    for dx in [1.0, 12.0, 74.0] {
+        g.stop_tracking();
+        g.real_t += 0.1;
+        assert!(g.render_camera(&prefs));
+        g.cam.steer(g.cam.fov * dx / 320.0, 0.0);
+        g.real_t += 1.0 / 60.0;
+        assert!(g.render_camera(&prefs));
+        assert!(g.views.detail.turning);
+        let before = g.cam.frame().0;
+        assert!(matches!(g.lock_target().unwrap(), Target::Ground { .. }));
+        let shift = turned(before, g.cam.frame().0) * 2048.0 / g.cam.fov;
+        assert!(shift < 0.25, "C after a {dx} pixel turn moved the cross by {shift} pixels at 2048");
+    }
+}
+
+#[test]
+fn locking_sloping_ground_at_one_arcsecond_keeps_the_centre_on_all_three_vehicles() {
+    let Some(mut g) = super::tests::gale_at_height(morning(), 150.0) else { return };
+    if !overview_ready(&g) { return; }
+    g.fit_el_min();
+    let prefs = Prefs { quality: 1, detail_use_time_s: 0.0, ..prefs() };
+    for (node, az, el) in [(Node::Rover, 150.0, -53.0), (Node::Lmo, 60.0, -47.0), (Node::Mpo, 121.0, -86.0)] {
+        g.look_through(node);
+        (g.cam.az, g.cam.el, g.cam.fov) = (az, el, CameraView::FOV_MIN);
+        assert!(g.render_camera(&prefs));
+        let before = g.cam.frame().0;
+        let t = g.lock_target().unwrap();
+        assert!(matches!(t, Target::Ground { .. }), "{node:?} saw {t:?}");
+        for key in ["C", "F"] {
+            if key == "F" {
+                g.stop_tracking();
+                g.cam.steer(g.cam.fov, 0.0);
+                g.toggle_follow();
+            }
+            assert_eq!(g.following(), Some(t));
+            let shift = turned(before, g.cam.frame().0) * 2048.0 / g.cam.fov;
+            assert!(shift < 0.25, "{node:?} {key} moved the cross by {shift} pixels at 2048");
+        }
+    }
 }
 
 #[test]
@@ -241,7 +330,10 @@ fn the_target_and_surface_marks_stay_with_the_exposure_while_lmo_flies() {
     g.look_through(Node::Lmo);
     (g.cam.az, g.cam.el, g.cam.fov) = (60.0, -72.0, 0.2);
     assert!(g.render_camera(&prefs));
+    g.update(0.5);
     let target = g.lock_target().unwrap();
+    let held = marks(&mut g);
+    assert!(held.len() >= 32 && held.iter().all(|&(x, _)| x.abs_diff(400) <= 13), "C marks the picture already on screen");
     assert!(g.render_camera(&prefs));
     let Target::Ground { lon, lat, h_m } = g.under_cross().unwrap() else { panic!("no ground") };
     let place = |g: &Game| g.orbit_project(lon, lat, h_m, 800, 420);
@@ -257,6 +349,19 @@ fn the_target_and_surface_marks_stay_with_the_exposure_while_lmo_flies() {
     assert_eq!(marks(&mut g), shown);
     assert!(g.render_camera(&prefs));
     assert!(marks(&mut g).is_empty());
+    let (name, ..) = g.point_at_body(1).unwrap();
+    let shown = g.sky_shot.as_ref().unwrap().bodies.iter().find(|b| b.name == name).unwrap();
+    assert_eq!(g.picture_target(), Some(shown.dir));
+
+    let f = g.orbiter_fix().unwrap();
+    let hidden = Target::Ground { lon: wrap180(f.lon + 180.0), lat: -f.lat, h_m: 0.0 };
+    g.take_target(hidden);
+    g.follow_target();
+    assert!(g.render_camera(&prefs));
+    assert_eq!(g.following(), Some(hidden));
+    assert!(off_target(&g, hidden) < 1e-6);
+    assert!(marks(&mut g).is_empty(), "the near side must not carry a mark for the far side");
+    assert!(g.target_label(hidden).contains("BEHIND MARS"));
 }
 
 #[test]

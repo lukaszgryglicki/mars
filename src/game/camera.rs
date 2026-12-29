@@ -14,6 +14,7 @@ pub(super) type Draw = Job<Option<Frame>>;
 
 pub(super) struct Frame {
     image: Image,
+    centre: Centre,
     sky: SkyShot,
     model: SkyModel,
     interest: Finish,
@@ -22,9 +23,9 @@ pub(super) struct Frame {
 }
 
 impl Frame {
-    pub(super) fn new(image: Image, sky: SkyShot, model: SkyModel, interest: impl FnOnce(&mut Game) + Send + 'static) -> Self {
+    pub(super) fn new(image: Image, centre: Centre, sky: SkyShot, model: SkyModel, interest: impl FnOnce(&mut Game) + Send + 'static) -> Self {
         let memory = reserve(Work::Frame, image.rgb.capacity() + image.depth.capacity() * 4);
-        Self { image, sky, model, interest: Box::new(interest), memory, screen: None }
+        Self { image, centre, sky, model, interest: Box::new(interest), memory, screen: None }
     }
 }
 
@@ -154,6 +155,7 @@ pub(super) struct CameraState {
     sampled: Option<[f64; 4]>,
     memory: Option<Hold>,
     pub(super) exposed_sky: Option<SkyModel>,
+    pub(super) centre: Centre,
     marks: Marks,
     epoch: u64,
     direction: Option<(CameraView, (usize, usize), Option<Target>)>,
@@ -200,11 +202,32 @@ impl Game {
         self.camera.display = None;
         self.camera.memory = None;
         self.camera.exposed_sky = None;
+        self.camera.centre = Centre::default();
         self.camera.marks = Marks::default();
     }
 
     pub(crate) fn picture_target(&self) -> Option<V3> {
-        self.camera.marks.target.filter(|(t, _)| Some(*t) == self.target).map(|(_, d)| d)
+        let (t, dir) = self.camera.marks.target?;
+        (Some(t) == self.target && !self.ground_behind_mars(t)).then_some(dir)
+    }
+
+    pub(super) fn ground_behind_mars(&self, t: Target) -> bool {
+        let Target::Ground { lon, lat, .. } = t else { return false };
+        let Some(SkyShot { eye: Eye::Orbit { enu, .. }, .. }) = &self.sky_shot else { return false };
+        self.camera.marks.target.is_some_and(|(marked, d)| marked == t && d.dot(enu.local(crate::astro::enu(lon, lat).u)) >= 0.0)
+    }
+
+    pub(super) fn mark_selection(&mut self, t: Target) {
+        let (Some(shot), Some(img)) = (&self.sky_shot, &self.picture) else { return };
+        let dir = match t {
+            Target::Body(name) => shot.bodies.iter().find(|b| b.name == name).map(|b| b.dir).or_else(|| {
+                if self.on_orbiter() { return None; }
+                let model = self.camera.exposed_sky.as_ref()?;
+                model.named_bodies(&self.assets.sky.as_ref()?.catalog).into_iter().find(|b| b.name == name).map(|b| b.dir)
+            }),
+            _ => Some(super::target::centre_ray(&shot.projector(img.w, img.h), img, self.camera.centre.depth).0),
+        };
+        self.camera.marks.target = dir.map(|d| (t, d));
     }
 
     pub(crate) fn picture_time(&self) -> f64 {
@@ -294,7 +317,8 @@ impl Game {
         self.camera.display = frame.screen;
         self.camera.signal_rgb = None;
         self.camera.marks = ticket.marks;
-        self.orbit.aim = frame.sky.orbit_aim(&frame.image);
+        self.camera.centre = frame.centre;
+        self.orbit.aim = frame.sky.orbit_aim(&frame.image, frame.centre.depth);
         self.picture = Some(frame.image);
         self.camera.memory = Some(frame.memory);
         self.sky_shot = Some(frame.sky);

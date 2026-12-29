@@ -56,10 +56,10 @@ impl SkyShot {
         Projector::new(self.az * DEG, self.el * DEG, self.fov * DEG, w, h).rolled(self.roll * DEG)
     }
 
-    pub(super) fn orbit_aim(&self, img: &Image) -> Option<(f64, f64, f64)> {
+    pub(super) fn orbit_aim(&self, img: &Image, centre_depth: Option<f64>) -> Option<(f64, f64, f64)> {
         let Eye::Orbit { pos, enu } = self.eye else { return None };
         let proj = self.projector(img.w, img.h);
-        let (dir, depth) = centre_ray(&proj, &img.depth, img.w, img.h);
+        let (dir, depth) = centre_ray(&proj, img, centre_depth);
         if !depth.is_finite() { return None; }
         let (lon, lat, _) = orbit_point(pos, enu, dir, depth);
         Some((lon, lat, depth / proj.f))
@@ -68,28 +68,23 @@ impl SkyShot {
 
 fn orbit_point(pos: V3, e: Enu, dir: V3, depth: f64) -> (f64, f64, f64) {
     let q = pos + (e.e * dir.x + e.n * dir.y + e.u * dir.z).unit() * (depth / 1000.0);
-    let r = q.norm();
-    let lat = (q.z / r).clamp(-1.0, 1.0).asin() / DEG;
-    (q.y.atan2(q.x) / DEG, lat, r * 1000.0 - surface_radius(lat))
+    let (lon, lat, r) = crate::orbview::lonlat(q);
+    (lon, lat, r * 1000.0 - surface_radius(lat))
 }
 
-/// The line of sight through the very middle of a picture (the cross) and how far it meets the ground (infinite: it does
-/// not). The middle lies between pixels: the depth there is that of the pixels round it, weighed by how near their middles
-/// are; where some of them see the sky (the cross on a skyline or the limb), the nearest ground of them is taken, along
-/// its own line of sight.
-fn centre_ray(proj: &Projector, depth: &[f32], w: usize, h: usize) -> (V3, f64) {
-    let (u, v) = (proj.cx - 0.5, proj.cy - 0.5);
-    let (i0, j0) = (u.floor().clamp(0.0, (w - 1) as f64) as usize, v.floor().clamp(0.0, (h - 1) as f64) as usize);
-    let (fx, fy) = ((u - i0 as f64).clamp(0.0, 1.0), (v - j0 as f64).clamp(0.0, 1.0));
-    let (i1, j1) = ((i0 + 1).min(w - 1), (j0 + 1).min(h - 1));
-    let px = [(i0, j0, (1.0 - fx) * (1.0 - fy)), (i1, j0, fx * (1.0 - fy)), (i0, j1, (1.0 - fx) * fy), (i1, j1, fx * fy)];
-    let d = |i: usize, j: usize| depth[j * w + i] as f64;
-    if px.iter().all(|&(i, j, _)| d(i, j).is_finite()) {
-        return (proj.dir(proj.cx, proj.cy), px.iter().map(|&(i, j, k)| d(i, j) * k).sum());
+/// The exposed centre ray and its range. At a skyline or limb use the nearest visible ground pixel and its ray.
+pub(super) fn centre_ray(proj: &Projector, img: &Image, centre_depth: Option<f64>) -> (V3, f64) {
+    if let Some(depth) = centre_depth {
+        return (proj.fwd, depth);
     }
-    match px.iter().filter(|&&(i, j, _)| d(i, j).is_finite()).min_by(|a, b| d(a.0, a.1).total_cmp(&d(b.0, b.1))) {
-        Some(&(i, j, _)) => (proj.dir(i as f64 + 0.5, j as f64 + 0.5), d(i, j)),
-        None => (proj.dir(proj.cx, proj.cy), f64::INFINITY),
+    let px = img.centre_pixels();
+    let d = |k: usize| img.depth[k] as f64;
+    if px.iter().all(|&k| d(k).is_finite()) {
+        return (proj.fwd, px.into_iter().map(d).sum::<f64>() * 0.25);
+    }
+    match px.into_iter().filter(|&k| d(k).is_finite()).min_by(|&a, &b| d(a).total_cmp(&d(b))) {
+        Some(k) => (proj.dir((k % img.w) as f64 + 0.5, (k / img.w) as f64 + 0.5), d(k)),
+        None => (proj.fwd, f64::INFINITY),
     }
 }
 
@@ -102,6 +97,16 @@ impl Game {
     /// The target that C, K or F set last (it stays when the following ends).
     pub fn target(&self) -> Option<Target> {
         self.target
+    }
+
+    pub(crate) fn target_label(&self, t: Target) -> String {
+        if self.ground_behind_mars(t) { return format!("{} (BEHIND MARS)", t.label()); }
+        if !self.on_orbiter() && Some(t) == self.target {
+            if let Some((idx, _)) = self.object_point {
+                return self.sim.catalog.items[idx].name.to_uppercase();
+            }
+        }
+        t.label()
     }
 
     /// The target the camera follows now: none when the following is off, or a hand has turned the camera since the
@@ -127,6 +132,7 @@ impl Game {
     /// Takes `t` as the target and follows it from now on.
     pub(super) fn take_target(&mut self, t: Target) {
         if self.following() != Some(t) { self.aim_entered(); }
+        if self.target != Some(t) { self.object_point = None; }
         self.target = Some(t);
         self.follow = true;
         self.cam.forward = None;
@@ -141,6 +147,8 @@ impl Game {
     pub fn lock_target(&mut self) -> Result<Target, String> {
         let t = self.under_cross()?;
         self.take_target(t);
+        self.object_point = self.camera.centre.object;
+        self.mark_selection(t);
         self.follow_target();
         Ok(t)
     }
@@ -154,13 +162,13 @@ impl Game {
         if self.following().is_some() {
             self.stop_tracking();
             self.aim_entered();
-            self.say(&format!("the camera stays where it is (F follows {} again)", t.label()));
+            self.say(&format!("the camera stays where it is (F follows {} again)", self.target_label(t)));
             return;
         }
         self.take_target(t);
         self.follow_target();
         if self.follow {
-            self.say(&format!("the camera follows {} (F stops it; + and - zoom as usual)", t.label()));
+            self.say(&format!("the camera follows {} (F stops it; + and - zoom as usual)", self.target_label(t)));
         }
     }
 
@@ -180,7 +188,7 @@ impl Game {
         };
         let (w, h) = (img.w, img.h);
         let proj = shot.projector(w, h);
-        let (dir, depth) = centre_ray(&proj, &img.depth, w, h);
+        let (dir, depth) = centre_ray(&proj, img, self.camera.centre.depth);
         let ground = depth.is_finite();
         let model = self.camera.exposed_sky.as_ref();
         let globe = |name: &str| model.and_then(|m| m.globes.iter().find(|g| g.name == name));
@@ -262,6 +270,12 @@ impl Game {
                     return Ok((enu(f.lon, f.lat).local((at(h) - f.pos).unit()), false));
                 }
                 let p = self.sim.view_pose();
+                if let Some((idx, point)) = self.object_point.filter(|_| Some(t) == self.target) {
+                    if let Some(obj) = self.sim.catalog.placed(idx, self.sim.view_time(), p.lon, p.lat) {
+                        let d = self.object_vector(&obj, crate::astro::to_grid(point, -obj.heading * DEG));
+                        if d.norm() >= 0.5 { return Ok((d.unit(), false)); }
+                    }
+                }
                 let world = self.terrain.gen.world;
                 let (cx, cy) = world.to_xy(p.lon, p.lat);
                 let (px, py) = world.to_xy(lon, lat);
@@ -282,8 +296,17 @@ impl Game {
         let parts = &self.sim.catalog.items[p.idx].parts;
         let [front, left, up] = parts.iter().max_by(|a, b| a.shape.inner_radius().total_cmp(&b.shape.inner_radius()))
             .map_or([0.0; 3], |part| part.shape.centre()).map(f64::from);
-        let (s, c) = (p.heading * DEG).sin_cos();
-        V3::new(s * front - c * left, c * front + s * left, up)
+        crate::astro::to_grid(V3::new(-left, front, up), -p.heading * DEG)
+    }
+
+    fn object_vector(&self, p: &crate::objects::Placed, offset: V3) -> V3 {
+        let pose = self.sim.view_pose();
+        let world = self.terrain.gen.world;
+        let (x, y) = world.to_xy(pose.lon, pose.lat);
+        let (ox, oy) = world.to_xy(p.lon, p.lat);
+        let (dx, dy) = (ox - x, oy - y);
+        let dz = self.terrain.height(ox, oy) as f64 - self.terrain.height(x, y) as f64 - self.eye_m() - sag(dx.hypot(dy));
+        V3::new(dx, dy, dz) + offset
     }
 
     pub(crate) fn look_at_object(&mut self, p: &crate::objects::Placed) {
@@ -316,12 +339,7 @@ impl Game {
             self.cam.el = 0.0;
             self.say("looking along the bearing, beyond camera range");
         } else {
-            let world = self.terrain.gen.world;
-            let (x, y) = world.to_xy(pose.lon, pose.lat);
-            let (ox, oy) = world.to_xy(lon, lat);
-            let (dx, dy) = (ox - x, oy - y);
-            let dz = self.terrain.height(ox, oy) as f64 - self.terrain.height(x, y) as f64 - self.eye_m() - sag(dx.hypot(dy));
-            let d = V3::new(dx, dy, dz) + self.object_offset(p);
+            let d = self.object_vector(p, self.object_offset(p));
             if d.norm() > 0.0 {
                 self.aim_at(d);
             }
@@ -358,7 +376,7 @@ impl Game {
         if self.orbiter_unheard() { return; }
         if self.following().is_none() {
             self.stop_tracking();
-            self.say(&format!("the camera is in your hand now (F follows {} again)", t.label()));
+            self.say(&format!("the camera is in your hand now (F follows {} again)", self.target_label(t)));
             return;
         }
         // the sky of this very moment, not of the one made a few seconds ago

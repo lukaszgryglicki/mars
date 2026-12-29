@@ -91,9 +91,11 @@ impl World {
             return (self.lon0, self.lat0);
         }
         let (sc, cc) = (rho / R_MARS).sin_cos();
-        let lat = (cc * self.sin0 + y * sc * self.cos0 / rho).clamp(-1.0, 1.0).asin();
-        let dlon = (x * sc).atan2(rho * self.cos0 * cc - y * self.sin0 * sc);
-        (wrap180(self.lon0 + dlon / DEG), lat / DEG)
+        let east = x * sc;
+        let meridian = rho * self.cos0 * cc - y * self.sin0 * sc;
+        let sin = cc * self.sin0 + y * sc * self.cos0 / rho;
+        let lat = if sin.abs() < 0.99 { sin.asin() } else { (rho * sin).atan2((east * east + meridian * meridian).sqrt()) };
+        (wrap180(self.lon0 + east.atan2(meridian) / DEG), lat / DEG)
     }
 
     pub fn to_xy(&self, lon: f64, lat: f64) -> (f64, f64) {
@@ -392,7 +394,9 @@ impl Generator {
         let (mut dh, mut boost) = (0.0f32, 1.0f32);
         // Each grid doubles its spacing, so signed shifts give the same floor on either side of zero.
         let (col, row) = ((x / 24.0).floor() as i64, (y / 24.0).floor() as i64);
+        if 3.0 * cell > 6.0 * (1 << (CRATER_CLASSES - 1)) as f64 { return (dh, boost); }
         let p = 12.0 * 3e-4 * density;
+        let draws: [f32; CRATER_CLASSES] = std::array::from_fn(|c| hash2f(col >> c, row >> c, self.seed_crater[c]));
         for (c, &seed) in self.seed_crater.iter().enumerate() {
             let dc = 6.0 * (1u32 << c) as f64;
             if dc < 3.0 * cell {
@@ -400,7 +404,7 @@ impl Generator {
             }
             let s = 4.0 * dc;
             let (ix, iy) = (col >> c, row >> c);
-            if hash2f(ix, iy, seed) as f64 >= p {
+            if draws[c] as f64 >= p {
                 continue;
             }
             let u = |n: i64| hash2f(ix, iy, seed ^ (0x9E37 * n as u32 + 1)) as f64;
@@ -628,13 +632,15 @@ impl Generator {
         // the fine windows serve the surroundings, the coarse ones the rest (the elevation model and the colour at their own
         // pixels there too, where their wide windows are); they are cross-faded where they meet (measured from the centre of
         // the windows, which need not be the origin of the frame)
-        let d_reg = {
-            let dy = (lat - reg.lat) * M_PER_DEG;
-            let dx = wrap180(lon - reg.lon) * M_PER_DEG * (0.5 * (lat + reg.lat) * DEG).cos();
-            dx.hypot(dy)
-        };
+        let dy = (lat - reg.lat) * M_PER_DEG;
+        let dx = wrap180(lon - reg.lon) * M_PER_DEG;
         let (fade_from, fade_to) = reg.near_fade();
-        let w_far = sstep(fade_from, fade_to, d_reg) as f32;
+        let w_far = if dx.abs() + dy.abs() < fade_from {
+            0.0
+        } else {
+            let east = dx * (0.5 * (lat + reg.lat) * DEG).cos();
+            sstep(fade_from, fade_to, east.hypot(dy)) as f32
+        };
         let fetch = |dem_l: &crate::region::Layer, rgb_l: Option<&crate::region::Layer>| {
             // base colour from the Viking mosaic
             let [mr, mg, mb] = rgb_l.filter(|_| colour).map_or([118.0, 92.0, 62.0], |l| l.rgb(lon, lat));
@@ -1320,11 +1326,11 @@ mod tests {
         for (lon0, lat0) in [(30.0, 90.0), (-120.0, -90.0), (0.0, 89.99)] {
             let w = World::new(lon0, lat0);
             assert_eq!((w.lon0, w.lat0), (wrap180(lon0), lat0), "the pole is not moved off the pole");
-            for (x, y) in [(0.0, 0.0), (1000.0, 0.0), (0.0, -5000.0), (-3000.0, 4000.0), (60_000.0, 1_000.0), (-420_000.0, -10.0)] {
+            for (x, y) in [(0.0, 0.0), (0.005, -0.003), (-1.0, 1.0), (85.0, -43.0), (1000.0, 0.0), (0.0, -5000.0), (-3000.0, 4000.0), (60_000.0, 1_000.0), (-420_000.0, -10.0)] {
                 let (lon, lat) = w.to_lonlat(x, y);
                 assert!((-180.0..=180.0).contains(&lon) && lat.abs() <= 90.0, "{:?}: ({},{}) -> ({},{})", (lon0, lat0), x, y, lon, lat);
                 let (bx, by) = w.to_xy(lon, lat);
-                assert!((bx - x).hypot(by - y) < 0.01, "{:?}: ({},{}) -> ({},{}) -> ({},{})", (lon0, lat0), x, y, lon, lat, bx, by);
+                assert!((bx - x).hypot(by - y) < 5e-9, "{:?}: ({},{}) -> ({},{}) -> ({},{})", (lon0, lat0), x, y, lon, lat, bx, by);
                 let (d, _) = dist_bearing(w.lon0, w.lat0, lon, lat);
                 assert!((d - x.hypot(y)).abs() < 0.5 + 1e-6 * d, "distance from the pole is exact: {} vs {}", d, x.hypot(y));
             }
@@ -1600,6 +1606,38 @@ mod tests {
         let (one, two) = (relief(1.0), relief(2.0));
         assert!(one > 0.02 && two > 1.3 * one, "mean slope of the relief: level 1 {}, level 2 {}", one, two);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn seeded_craters_survive_through_their_last_visible_scale() {
+        let dir = crate::ctx::fixtures::scratch("crater_scale");
+        let ctx = Arc::new(CtxStore::new(&dir));
+        let g = plain_gen(52.0, 0.0, &ctx, Chaos::deterministic());
+        for (x, y, cell, depth) in [
+            (-10.15, 4139.67, 2.0, 0.63), (-3468.68, 117.23, 4.0, 1.96),
+            (-3224.52, 714.82, 8.0, 1.84), (-3941.54, 268.63, 16.0, 3.03),
+            (-263.1, 4505.66, 32.0, 8.76), (-2064.82, 8883.43, 64.0, 23.65),
+            (-5454.14, 5587.1, 128.0, 46.88), (-881.9, 1079.77, 256.0, 92.67),
+        ] {
+            let (dh, boost) = g.craters(x, y, cell, 6.0);
+            assert!((dh + depth).abs() < 0.01 && boost > 1.0, "{cell} m: {dh} {boost}");
+            assert_eq!(g.craters(x, y, cell + 0.0001, 6.0), (0.0, 1.0));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn regional_fade_uses_ground_distance_across_the_longitude_seam() {
+        let dir = crate::ctx::fixtures::scratch("region_fade");
+        let ctx = Arc::new(CtxStore::new(&dir));
+        let g = plain_gen(179.95, 60.0, &ctx, Chaos::deterministic());
+        let (from, to) = g.region.near_fade();
+        for d in [0.0, 0.25 * from, from, (from + to) * 0.5, to + 1.0] {
+            let lon = wrap180(g.region.lon + 2.0 * d / M_PER_DEG);
+            let weight = g.base((lon, g.region.lat), false).3;
+            assert!((weight - sstep(from, to, d) as f32).abs() < 1e-6, "{d} m: {weight}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

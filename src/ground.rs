@@ -194,19 +194,35 @@ impl HorizonSamples {
     }
 
     pub(crate) fn new(g: &dyn Ground, x: f64, y: f64) -> Self {
-        use rayon::prelude::*;
         let key = Self::key(g, x, y);
         let steps: Vec<_> = horizon_steps(HORIZON_REACH_M).collect();
         let count = MASK_N * steps.len();
         let memory = crate::memcap::reserve(crate::memcap::Work::Data, count * std::mem::size_of::<f32>() + steps.capacity() * std::mem::size_of::<f64>());
         let mut heights = vec![0.0; count];
         if let Some(gen) = g.generator() {
-            heights.par_chunks_mut(steps.len()).enumerate().for_each_init(|| gen.sampler(), |sm, (i, row)| {
-                let (u, v) = ray(i);
-                for (h, &d) in row.iter_mut().zip(&steps) {
-                    *h = gen.height_in(&gen.world, x + u * d, y + v * d, horizon_cell(d), sm);
+            let workers = crate::memcap::background().min(rayon::current_num_threads()).min(4);
+            let rows = MASK_N.div_ceil(workers);
+            let sample = |start: usize, band: &mut [f32]| {
+                let mut sm = gen.sampler();
+                for (i, row) in band.chunks_exact_mut(steps.len()).enumerate() {
+                    let (u, v) = ray(start + i);
+                    for (h, &d) in row.iter_mut().zip(&steps) {
+                        *h = gen.height_in(&gen.world, x + u * d, y + v * d, horizon_cell(d), &mut sm);
+                    }
                 }
+            };
+            // A live radio update cannot queue behind a camera exposure or a terrain rebuild.
+            let result = std::thread::scope(|s| -> std::io::Result<()> {
+                let (first, rest) = heights.split_at_mut(rows * steps.len());
+                for (i, band) in rest.chunks_mut(rows * steps.len()).enumerate() {
+                    std::thread::Builder::new().spawn_scoped(s, move || sample((i + 1) * rows, band))?;
+                }
+                sample(0, first);
+                Ok(())
             });
+            if result.is_err() {
+                sample(0, &mut heights);
+            }
         } else {
             for (i, row) in heights.chunks_exact_mut(steps.len()).enumerate() {
                 let (u, v) = ray(i);
@@ -326,6 +342,25 @@ mod tests {
         }
         let flat = FnGround::flat(0.0, 0.0, 0.0);
         assert_eq!(HorizonMask::measured(&flat, 0.01, 0.5, 75.0, &mut profile).el_deg, [0.0; MASK_N]);
+    }
+
+    #[test]
+    fn every_generated_horizon_ray_matches_the_ground_at_its_bearing_and_scale() {
+        let dir = crate::ctx::fixtures::scratch("horizon_rays");
+        let ctx = Arc::new(crate::ctx::CtxStore::new(&dir));
+        let region = crate::region::Region::flat(52.0, 0.0, 0.0);
+        let gen = Generator::new(World::new(52.0, 0.0), region, ctx, crate::chaos::Chaos::new(1.5, 777));
+        let g = PlanetGround::new(Arc::new(gen));
+        let (x, y) = (123.25, -93.5);
+        let profile = HorizonSamples::new(&g, x, y);
+        assert_eq!(profile.heights.len(), MASK_N * profile.steps.len());
+        for (i, row) in profile.heights.chunks_exact(profile.steps.len()).enumerate() {
+            let (u, v) = ray(i);
+            for (&height, &d) in row.iter().zip(&profile.steps) {
+                assert_eq!(height, g.height_at(x + u * d, y + v * d, horizon_cell(d)), "ray {i} at {d} m");
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

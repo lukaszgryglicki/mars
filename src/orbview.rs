@@ -22,7 +22,7 @@ use crate::orbiter::Fix;
 use crate::mid::Mid;
 use crate::overview::Overview;
 use crate::region::Region;
-use crate::render::{active_of, analysis_sky, band_of, draw_crafts, hillshade, ironbow, lidar_body, lum, rainbow, tone, CamMode, Image, PixelRays, Settings, NIGHT_SKY_RADIANCE};
+use crate::render::{active_of, analysis_sky, band_of, draw_crafts, hillshade, ironbow, lidar_body, lum, rainbow, tone, CamMode, Centre, Image, PixelRays, Settings, NIGHT_SKY_RADIANCE};
 use crate::sky::{mix3, tint, Craft, Projector, Rgb, SkyBody, SkyModel, CRAFT_RADIUS_M};
 use crate::stars::{MilkyWay, StarCatalog};
 use crate::ctx::Sampler;
@@ -408,9 +408,11 @@ pub fn within_near(g: &Generator, lon: f64, lat: f64) -> bool {
 }
 
 /// Where a body-fixed point is: longitude, latitude (degrees) and its distance from the centre of Mars (km).
-fn lonlat(q: V3) -> (f64, f64, f64) {
+pub(crate) fn lonlat(q: V3) -> (f64, f64, f64) {
     let r = q.norm();
-    (q.y.atan2(q.x) / DEG, (q.z / r).clamp(-1.0, 1.0).asin() / DEG, r)
+    let sin = q.z / r;
+    let lat = if sin.abs() < 0.99 { sin.asin() } else { q.z.atan2((q.x * q.x + q.y * q.y).sqrt()) };
+    (q.y.atan2(q.x) / DEG, lat / DEG, r)
 }
 
 /// The radius of the ground (km) at a place with a height (m).
@@ -1156,19 +1158,23 @@ pub fn render(scene: &OrbitScene, cam: &OrbitCam, set: &Settings) -> Image {
 }
 
 pub(crate) fn render_detail(scene: &OrbitScene, cam: &OrbitCam, set: &Settings, detail: crate::detail::Detail) -> Image {
-    render_live(scene, cam, set, detail, &crate::detail::Cancel::default()).expect("uninterrupted camera")
+    render_live(scene, cam, set, detail, &crate::detail::Cancel::default()).expect("uninterrupted camera").0
 }
 
-pub(crate) fn render_live(scene: &OrbitScene, cam: &OrbitCam, set: &Settings, detail: crate::detail::Detail, cancel: &crate::detail::Cancel) -> Option<Image> {
+pub(crate) fn render_live(scene: &OrbitScene, cam: &OrbitCam, set: &Settings, detail: crate::detail::Detail, cancel: &crate::detail::Cancel) -> Option<(Image, Centre)> {
     cancel.check()?;
     let (w, h) = (set.w, set.h);
     let mut proj = Projector::new(cam.yaw, cam.pitch, cam.fov, w, h).rolled(cam.roll);
     proj.detail = detail;
-    if set.mode == CamMode::Multispectrum {
+    let image = if set.mode == CamMode::Multispectrum {
         render_bands(scene, cam, set, proj, [CamMode::Nir, CamMode::Visible, CamMode::Uv], cancel)
     } else {
         render_bands(scene, cam, set, proj, [set.mode], cancel)
-    }
+    }?;
+    let depth = if image.centre_pixels().iter().all(|&k| image.depth[k].is_finite()) {
+        cast(&scene.ground, scene.fix.pos, scene.to_bf(proj.fwd), detail.ground.scale / proj.f).hit.map(|hit| hit.t_km * 1000.0)
+    } else { None };
+    Some((image, Centre { depth, object: None }))
 }
 
 fn render_bands<const N: usize>(scene: &OrbitScene, cam: &OrbitCam, set: &Settings, proj: Projector, modes: [CamMode; N], cancel: &crate::detail::Cancel) -> Option<Image> {
@@ -1495,6 +1501,18 @@ mod tests {
     }
 
     const FLAT: Ground = Ground { overview: None, mid: None, regions: Vec::new(), terrain: None, gens: Vec::new() };
+
+    #[test]
+    fn rays_within_centimetres_of_either_pole_keep_their_own_ground_positions() {
+        for z in [MARS_B, -MARS_B] {
+            for x in [0.001, -0.01, 0.05, 1.0, 120.0] {
+                let q = V3::new(x, 0.5 * x, z) * 0.001;
+                let (lon, lat, r) = lonlat(q);
+                let miss = (enu(lon, lat).u * r - q).norm() * 1000.0;
+                assert!(miss < 5e-9, "{q:?} at {lon} {lat} missed by {miss} m");
+            }
+        }
+    }
 
     #[test]
     fn open_sky_blocks_never_cover_a_ray_through_the_ground_or_atmosphere() {

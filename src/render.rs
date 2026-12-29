@@ -297,6 +297,20 @@ pub struct Image {
     pub body_ranges: Vec<(&'static str, (f32, f32))>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Centre {
+    pub depth: Option<f64>,
+    pub object: Option<(usize, V3)>,
+}
+
+impl Image {
+    pub(crate) fn centre_pixels(&self) -> [usize; 4] {
+        let (x, y) = ((self.w - 1) / 2, (self.h - 1) / 2);
+        let (u, v) = (self.w / 2, self.h / 2);
+        [y * self.w + x, y * self.w + u, v * self.w + x, v * self.w + u]
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // terrain access across the clipmap levels
 
@@ -475,6 +489,7 @@ struct GroundPass {
     preview: bool,
     stamp: Stamp,
     key: GroundKey,
+    centre_depth: Option<f64>,
     surfaces: Vec<Surface>,
     material: Vec<GPix>,
     ground_seen: bool,
@@ -657,11 +672,12 @@ impl March<'_> {
             }
             (surfaces, material, ground_seen)
         };
+        cancel.check()?;
+        let centre_depth = ground_seen.then(|| self.intersect(proj.fwd, &grid).depth).filter(|&t| t >= 0.0);
         drop(grid);
         drop(grid_memory);
-        cancel.check()?;
         let sky_seen = surfaces.par_iter().any(|s| s.cover < 0.995);
-        let mut pass = GroundPass { preview, stamp, key, surfaces, material, ground_seen, sky_seen, sky_grid: Default::default(), sun, colours: Default::default(), sunlight: Default::default(), shadows: Default::default() };
+        let mut pass = GroundPass { preview, stamp, key, centre_depth, surfaces, material, ground_seen, sky_seen, sky_grid: Default::default(), sun, colours: Default::default(), sunlight: Default::default(), shadows: Default::default() };
         if !preview && key.scale == 1.0 && ground_seen && self.sun_up {
             let light = self.sunlight(proj, &pass);
             let groups = w.div_ceil(SUN_GROUP);
@@ -1371,8 +1387,8 @@ struct Visible {
     rad: f64,
 }
 
-/// Where the ray of the pixel (i, j) in the direction `dir` meets the object of `v`, with the object's front and left.
-fn cast_visible(objects: &[ObjInst], v: &Visible, dir: V3, i: i64, j: i64) -> Option<(rayobj::Hit, V3, V3)> {
+/// Local hit, front and left of the object, and the distance already travelled by the ray.
+fn cast_visible(objects: &[ObjInst], v: &Visible, dir: V3, i: i64, j: i64) -> Option<(rayobj::Hit, V3, V3, f64)> {
     if i < v.x0 || i > v.x1 || j < v.y0 || j > v.y1 {
         return None;
     }
@@ -1390,10 +1406,7 @@ fn cast_visible(objects: &[ObjInst], v: &Visible, dir: V3, i: i64, j: i64) -> Op
     let rel = dir * advance - v.rel;
     let o = [rel.dot(fwd) as f32, rel.dot(left) as f32, rel.z as f32];
     let d = [dir.dot(fwd) as f32, dir.dot(left) as f32, dir.z as f32];
-    rayobj::cast(ob.parts, o, d).map(|mut hit| {
-        hit.t += advance as f32;
-        (hit, fwd, left)
-    })
+    rayobj::cast(ob.parts, o, d).map(|hit| (hit, fwd, left, advance))
 }
 
 struct Frame<'a> {
@@ -1906,14 +1919,14 @@ impl Frame<'_> {
     fn object_pixel(&self, dir: V3, i: i64, j: i64, ground_depth: f32) -> Option<(f32, [f32; 3])> {
         let mut best: Option<(f32, [f32; 3])> = None;
         for v in self.vis {
-            let Some((hit, fwd, left)) = cast_visible(self.scene.objects, v, dir, i, j) else { continue };
-            if best.is_some_and(|b| b.0 <= hit.t) || hit.t >= ground_depth {
+            let Some((hit, fwd, left, advance)) = cast_visible(self.scene.objects, v, dir, i, j) else { continue };
+            let hit_d = hit.t + advance as f32;
+            if best.is_some_and(|b| b.0 <= hit_d) || hit_d >= ground_depth {
                 continue;
             }
             let ob = &self.scene.objects[v.obj];
             let part = &ob.parts[hit.part];
             let nw = fwd * hit.n[0] as f64 + left * hit.n[1] as f64 + V3::new(0.0, 0.0, hit.n[2] as f64);
-            let hit_d = hit.t;
             let dust = (ob.dust * 0.85).clamp(0.0, 1.0);
             let dust_col = [0.30, 0.17, 0.11];
             let mut alb = [0.0f32; 3];
@@ -1921,7 +1934,7 @@ impl Frame<'_> {
                 alb[c] = part.color[c] * (1.0 - dust) + dust_col[c] * dust;
             }
             let value = self.object_value(ob, part.mat, part.heat, alb, nw, dir, hit_d);
-            best = Some((hit.t, value));
+            best = Some((hit_d, value));
         }
         best
     }
@@ -2038,10 +2051,10 @@ pub fn render(scene: &Scene, cam: &Camera, set: &Settings) -> Image {
 }
 
 pub(crate) fn render_detail(scene: &Scene, cam: &Camera, set: &Settings, detail: crate::detail::Detail) -> Image {
-    render_live(scene, cam, set, detail, &crate::detail::Cancel::default()).expect("uninterrupted camera")
+    render_live(scene, cam, set, detail, &crate::detail::Cancel::default()).expect("uninterrupted camera").0
 }
 
-pub(crate) fn render_live(scene: &Scene, cam: &Camera, set: &Settings, detail: crate::detail::Detail, cancel: &crate::detail::Cancel) -> Option<Image> {
+pub(crate) fn render_live(scene: &Scene, cam: &Camera, set: &Settings, detail: crate::detail::Detail, cancel: &crate::detail::Cancel) -> Option<(Image, Centre)> {
     cancel.check()?;
     let (w, h) = (set.w, set.h);
     let mut proj = Projector::new(cam.yaw, cam.pitch, cam.fov, w, h);
@@ -2305,7 +2318,21 @@ pub(crate) fn render_live(scene: &Scene, cam: &Camera, set: &Settings, detail: c
         Some(l) if elevation => globe::elevation_scales(&resolved, &proj, l, &depth),
         _ => Vec::new(),
     };
-    Some(Image { w, h, rgb, depth, mode: set.mode, range: (elevation && ground_seen).then_some(elev), body_ranges })
+    let image = Image { w, h, rgb, depth, mode: set.mode, range: (elevation && ground_seen).then_some(elev), body_ranges };
+    let pixels = image.centre_pixels();
+    let depth = pass.centre_depth.filter(|_| pixels.iter().all(|&k| g[k].depth >= 0.0));
+    let mut centre = Centre { depth, object: None };
+    if !vis.is_empty() && pixels.iter().any(|&k| image.depth[k].is_finite() && image.depth[k] != g[k].depth as f32) {
+        for v in &vis {
+            let Some((hit, fwd, left, advance)) = cast_visible(scene.objects, v, proj.fwd, (w / 2) as i64, (h / 2) as i64) else { continue };
+            let t = advance + hit.t as f64;
+            if centre.depth.is_some_and(|d| d <= t) { continue; }
+            let point = proj.fwd * t - v.rel;
+            centre.depth = Some(t);
+            centre.object = Some((v.obj, V3::new(-point.dot(left), point.dot(fwd), point.z)));
+        }
+    }
+    Some((image, centre))
 }
 
 /// Draws the vehicles of `crafts` into a finished picture as the black spheres they are shown as (`sky::Craft`), in every
@@ -2962,6 +2989,28 @@ pub(crate) mod tests {
                 last = m;
             }
         }
+    }
+
+    #[test]
+    fn the_centre_ray_keeps_the_exact_point_on_a_distant_object() {
+        let world = Lookout::new(|_, _| 0.0);
+        let y = 24_971.123_4;
+        let parts = [Part { shape: crate::objects::Shape::Box { c: [0.0, 0.0, 6.0], h: [0.5, 2.0, 6.0] }, color: [0.8; 3], mat: Material::Metal, heat: 60.0 }];
+        let objects = [ObjInst { parts: &parts, x: 0.0, y, z: 0.0, heading: 0.0, dust: 0.0, warm: false }];
+        let scene = Scene {
+            terrain: &world.terrain, sky: &world.sky, stars: None, milky: None, objects: &objects, env: &world.env,
+            thermal: &world.thermal, cloud_shift: (0.0, 0.0), crafts: vec![], bodies: None,
+        };
+        let (north, height) = (y - 0.5, 6.0 - sag(y) - 150.0);
+        let cam = Camera { x: 0.0, y: 0.0, z: 150.0, yaw: 0.0, pitch: height.atan2(north), fov: DEG / 3600.0 };
+        let set = Settings { w: 320, h: 168, mode: CamMode::Visible, gain: 1.0, frame: 1, speckle: 0.0, max_range: 80_000.0, two_exposures: true };
+        let (img, centre) = render_live(&scene, &cam, &set, Default::default(), &Default::default()).unwrap();
+        let range = north.hypot(height);
+        assert!(img.depth.iter().all(|&d| (d as f64 - range).abs() < 0.01));
+        let (index, point) = centre.object.unwrap();
+        assert_eq!(index, 0);
+        assert!((point - V3::new(0.0, -0.5, 6.0)).norm() < 5e-6, "{point:?}");
+        assert!((centre.depth.unwrap() - range).abs() < 5e-6);
     }
 
     #[test]

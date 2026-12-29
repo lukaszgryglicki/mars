@@ -500,8 +500,8 @@ fn camera_overlay(d: &mut Draw, g: &mut Game, reading: &Option<Reading>, pic: Re
     }
     if let Some(t) = g.target() {
         let (text, col) = match g.following() {
-            Some(_) => (format!("FOLLOWING {}  (F STOPS)", t.label()), pal::CYAN),
-            None => (format!("TARGET {}  (F FOLLOWS IT)", t.label()), pal::TEXT),
+            Some(_) => (format!("FOLLOWING {}  (F STOPS)", g.target_label(t)), pal::CYAN),
+            None => (format!("TARGET {}  (F FOLLOWS IT)", g.target_label(t)), pal::TEXT),
         };
         c.text_shadow(pic.x + 22, line, &text, col, &SMALL);
     }
@@ -958,7 +958,7 @@ pub fn camera_key(g: &mut Game, k: Key, m: Mods) -> bool {
         Key::Char('u') if m.shift => (g.cam.el, g.cam.roll) = (g.cam.el_min, 0.0),
         Key::Char('u') => (g.cam.el, g.cam.roll) = (CameraView::EL_MAX, 0.0),
         Key::Char('c') => match g.lock_target() {
-            Ok(t) => g.say(&format!("target {}: the camera follows it (F stops and starts it; + and - zoom as usual)", t.label())),
+            Ok(t) => g.say(&format!("target {}: the camera follows it (F stops and starts it; + and - zoom as usual)", g.target_label(t))),
             Err(e) => g.say(&e),
         },
         Key::Char('f') => g.toggle_follow(),

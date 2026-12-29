@@ -104,6 +104,7 @@ pub(super) struct Parked {
     cam: CameraView,
     auto: bool,
     target: Option<Target>,
+    object_point: Option<(usize, V3)>,
     follow: bool,
     obj_sel: usize,
     sens_sel: usize,
@@ -116,7 +117,7 @@ pub(super) struct Parked {
 impl Parked {
     pub(super) fn new(cam: CameraView) -> Parked {
         let m = crate::mapview::MapState::default();
-        Parked { cam, auto: false, target: None, follow: false, obj_sel: 0, sens_sel: 0, chart: ChartState::default(), map: (m.layer, m.extent_km, m.centre, m.polar_up), units: None }
+        Parked { cam, auto: false, target: None, object_point: None, follow: false, obj_sel: 0, sens_sel: 0, chart: ChartState::default(), map: (m.layer, m.extent_km, m.centre, m.polar_up), units: None }
     }
 }
 
@@ -193,6 +194,7 @@ impl Game {
             cam: self.cam,
             auto: self.auto.on,
             target: self.target,
+            object_point: self.object_point,
             follow: self.follow,
             obj_sel: self.obj_sel,
             sens_sel: self.sens_sel,
@@ -204,6 +206,7 @@ impl Game {
 
     /// Puts the settings of a vehicle that are its own only while the views are apart on show (the K body among them).
     fn put_settings(&mut self, p: &Parked) {
+        self.object_point = p.object_point;
         (self.target, self.follow, self.obj_sel, self.sens_sel, self.chart, self.cam.body) = (p.target, p.follow, p.obj_sel, p.sens_sel, p.chart, p.cam.body);
         (self.map.layer, self.map.extent_km, self.map.centre, self.map.polar_up) = p.map;
         self.aimed = None;
@@ -420,11 +423,11 @@ impl Game {
                 ground: orbview::Ground { overview: overview.as_deref(), mid: mid.as_deref(), regions, terrain: Some(&terrain), gens },
                 weather: &weather, thermal: &thermal, seed,
             };
-            let img = orbview::render_live(&scene, &cam, &set, detail, &cancel)?;
+            let (img, centre) = orbview::render_live(&scene, &cam, &set, detail, &cancel)?;
             let fine = if detail.ground.fetch {
                 orbview::ground_grid(&fix, &enu, &cam, w, h, CLOSE_GRID, overview.as_deref())
             } else { Vec::new() };
-            Some(camera::Frame::new(img, shot, model, move |g| {
+            Some(camera::Frame::new(img, centre, shot, model, move |g| {
                 if detail.ground.fetch {
                     let filtered = |(lon, lat, fp): (f64, f64, f64)| (lon, lat, fp * detail.ground.scale);
                     let aim = aim.map(filtered);

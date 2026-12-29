@@ -127,11 +127,19 @@ fn a_tile_that_arrives_is_taken_in_once_and_grounds_made_before_it_do_not_see_it
     assert!(before.contains(A) && !before.contains(B) && before.fresh().is_empty());
 
     // the tile arrives: the ground that is on show, and the one that is built from the set it has, do not see it
+    let mut live = store.sampler();
+    assert_eq!(live.tile_pixel_m(B), None);
     install(&store, &dir, B, 64, 64, &flat(160));
+    assert!(live.tile_pixel_m(B).is_some());
+    assert_eq!(live.pixel_m(-222.0, -4.0), live.tile_pixel_m(B));
     assert!(!game.view().contains(B), "nothing is taken in by itself");
     let mut old = store.sampler_in(&before);
     assert!(old.sample(138.0, -6.0, 5.0).is_some());
     assert!(old.sample(138.0, -2.0, 5.0).is_none(), "a sampler of the old set does not read the new tile");
+    assert!(matches!(old.tile, Some((B, false, None, _))));
+    assert_eq!(old.tile_pixel_m(B), None);
+    assert_eq!(old.pixel_m(138.0, -4.0), None);
+    assert_eq!(old.pixel_m(138.0, -4.0001), live.tile_pixel_m(A));
     assert!(store.sample(138.0, -2.0, 5.0).is_some(), "the store itself has it");
 
     // the game takes it in once, with the place the rover is expected at (it is near the next tile east of B too)

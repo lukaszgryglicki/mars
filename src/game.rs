@@ -775,7 +775,7 @@ impl Game {
             let job = Arc::new(RebaseJob { result: Mutex::new(None), done: AtomicBool::new(false), gen: self.sim.ground_gen(), chaos, started: std::time::Instant::now(), refresh });
             let (j, assets, tiles) = (job.clone(), self.assets.clone(), self.tiles.view());
             std::thread::spawn(move || {
-                let r = build_world(&assets, tiles, chaos, anchor, lon, lat);
+                let r = crate::region::on_raster_workers(|| build_world(&assets, tiles, chaos, anchor, lon, lat));
                 if let Ok(mut g) = j.result.lock() {
                     *g = Some(r);
                 }

@@ -566,7 +566,7 @@ impl Generator {
         let (mut seen, mut native) = (0.0f32, BASE_IMAGE_M);
         // (the imagery that `sm` reads: a model drawn from every tile that is here has the tiles that came after it was made)
         if let Some(t) = TileId::containing(lon, lat) {
-            if let Some(m) = sm.pixel_m(lon, lat) {
+            if let Some(m) = sm.tile_pixel_m(t) {
                 seen = self.tiles.weight(t, lon, lat);
                 native = m;
                 // cells as fine as the pixels of the imagery hold all it has
@@ -1078,7 +1078,8 @@ impl Terrain {
                 let (old, new, cell, size, gen) = ((lv.ix0, lv.iy0), (origin_for(cx, lv.cell, lv.n), origin_for(cy, lv.cell, lv.n)), lv.cell, lv.n, self.gen.clone());
                 let (tx, rx) = channel();
                 std::thread::spawn(move || {
-                    let _ = tx.send(make_patch(&gen, cell, size, old, new));
+                    let patch = crate::region::on_raster_workers(|| make_patch(&gen, cell, size, old, new));
+                    let _ = tx.send(patch);
                 });
                 self.pending[k] = Some(Mutex::new(rx));
             }

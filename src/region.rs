@@ -226,7 +226,12 @@ impl Layer {
         let (x, y) = (gx.floor(), gy.floor());
         let (fx, fy) = ((gx - x) as f32, (gy - y) as f32);
         let (x, y) = (x as i64, y as i64);
-        let (a, b, c, d) = (self.index(x, y), self.index(x + 1, y), self.index(x, y + 1), self.index(x + 1, y + 1));
+        let (a, b, c, d) = if (x as usize) < self.nx - 1 && (y as usize) < self.ny - 1 {
+            let a = y as usize * self.nx + x as usize;
+            (a, a + 1, a + self.nx, a + self.nx + 1)
+        } else {
+            (self.index(x, y), self.index(x + 1, y), self.index(x, y + 1), self.index(x + 1, y + 1))
+        };
         planes.map(|i| {
             let p = &self.planes[i];
             lerp(lerp(p[a], p[b], fx), lerp(p[c], p[d], fx), fy)
@@ -247,12 +252,20 @@ impl Layer {
         let (fx, fy) = (gx.floor(), gy.floor());
         let (tx, ty) = ((gx - fx) as f32, (gy - fy) as f32);
         let (x0, y0) = (fx as i64, fy as i64);
-        let xs: [usize; 4] = std::array::from_fn(|i| self.index(x0 - 1 + i as i64, 0));
         let p = &self.planes[plane];
-        let z: [[f32; 4]; 4] = std::array::from_fn(|j| {
-            let row = (y0 - 1 + j as i64).clamp(0, self.ny as i64 - 1) as usize * self.nx;
-            xs.map(|i| p[row + i])
-        });
+        let z: [[f32; 4]; 4] = if x0 >= 1 && y0 >= 1 && (x0 as usize + 2) < self.nx && (y0 as usize + 2) < self.ny {
+            let start = (y0 as usize - 1) * self.nx + x0 as usize - 1;
+            std::array::from_fn(|j| {
+                let i = start + j * self.nx;
+                p[i..i + 4].try_into().unwrap()
+            })
+        } else {
+            let xs: [usize; 4] = std::array::from_fn(|i| self.index(x0 - 1 + i as i64, 0));
+            std::array::from_fn(|j| {
+                let row = (y0 - 1 + j as i64).clamp(0, self.ny as i64 - 1) as usize * self.nx;
+                xs.map(|i| p[row + i])
+            })
+        };
         let wx = cubic_weights(tx);
         let wy = cubic_weights(ty);
         let mut acc = 0.0;
@@ -466,15 +479,26 @@ const POLE_TAPER_M: f64 = 10_000.0;
 /// The ground this close to a pole is as high as the ground just outside it.
 const POLE_FLAT_M: f64 = 800.0;
 
+fn raster_workers() -> Option<&'static rayon::ThreadPool> {
+    static READERS: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    READERS.get_or_init(|| {
+        let count = crate::memcap::background().min(rayon::current_num_threads()).min(10);
+        rayon::ThreadPoolBuilder::new().num_threads(count).thread_name(|i| format!("raster-{i}")).build().ok()
+    }).as_ref()
+}
+
+// Reuse the map readers for background terrain jobs to leave the camera workers available.
+pub(crate) fn on_raster_workers<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    match raster_workers() {
+        Some(pool) => pool.install(work),
+        None => work(),
+    }
+}
+
 impl Region {
     pub fn load(geo: &Geo, lon: f64, lat: f64) -> io::Result<Region> {
         let dem = geo.dem.as_ref().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "elevation model (DEM) is missing"))?;
         use rayon::prelude::*;
-        static READERS: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
-        let readers = READERS.get_or_init(|| {
-            let count = crate::memcap::background().min(rayon::current_num_threads()).min(10);
-            rayon::ThreadPoolBuilder::new().num_threads(count).thread_name(|i| format!("raster-{i}")).build().ok()
-        });
         let half = near_half(geo, lat);
         let (rgb, night, day) = (geo.mdim.as_ref(), geo.themis_night.as_ref(), geo.themis_day.as_ref());
         enum Window { Near, Far, Wide }
@@ -495,7 +519,7 @@ impl Region {
             .unwrap_or_else(|_| Err(io::Error::other("terrain loader thread panicked")))
             .unwrap_or_else(|e| { eprintln!("note: raster window failed: {e}"); None });
         };
-        if let Some(pool) = readers {
+        if let Some(pool) = raster_workers() {
             pool.install(|| jobs.into_par_iter().zip(&mut parts).for_each(read));
         } else {
             jobs.into_iter().zip(&mut parts).for_each(read);
@@ -619,6 +643,15 @@ mod tests {
                 for y in [-1.0, -0.48, 0.2, 1.0] {
                     let lon = 180.0 + x;
                     assert_eq!(l.rgb(lon, y), [0, 1, 2].map(|i| l.sample(i, lon, y)));
+                    let (u, v) = l.grid(lon, y);
+                    let (col, row) = (u.floor() as i64, v.floor() as i64);
+                    let at = |i, j| l.planes[0][l.index(col + i, row + j)];
+                    let (_, tx, ty, _, z) = l.cubic(0, lon, y);
+                    for (j, r) in z.iter().enumerate() {
+                        assert_eq!(*r, [-1, 0, 1, 2].map(|i| at(i, j as i64 - 1)));
+                    }
+                    let row = |j| lerp(at(0, j), at(1, j), tx);
+                    assert_eq!(l.sample(0, lon, y), lerp(row(0), row(1), ty));
                     assert_eq!(l.height_slope(0, lon, y), l.height_slope(0, lon - 360.0, y));
                 }
             }

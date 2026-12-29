@@ -2321,9 +2321,6 @@ impl Sampler<'_> {
     }
 
     fn tile_state(&mut self, t: TileId) -> (bool, Option<TileMeta>) {
-        if self.set.as_ref().is_some_and(|s| !s.contains(t)) {
-            return (false, None);
-        }
         let epoch = self.gained();
         if let Some((id, ready, meta, at)) = self.tile {
             // a tile that was not there (or not readable, or has been replaced) is looked at again once the store has
@@ -2332,7 +2329,7 @@ impl Sampler<'_> {
                 return (ready, meta);
             }
         }
-        let ready = self.store.is_ready(t);
+        let ready = self.set.as_ref().is_none_or(|s| s.contains(t)) && self.store.is_ready(t);
         let meta = if ready { self.store.tile_meta(t) } else { None };
         self.tile = Some((t, ready, meta, epoch));
         (ready, meta)
@@ -2390,7 +2387,10 @@ impl Sampler<'_> {
 
     /// The size (m) of the pixels of the imagery at a position, at its finest (that of its tile); None without data.
     pub fn pixel_m(&mut self, lon: f64, lat: f64) -> Option<f64> {
-        let t = TileId::containing(lon, lat)?;
+        self.tile_pixel_m(TileId::containing(lon, lat)?)
+    }
+
+    pub(crate) fn tile_pixel_m(&mut self, t: TileId) -> Option<f64> {
         let (ready, meta) = self.tile_state(t);
         let m = meta.filter(|_| ready)?;
         Some(4.0 * M_PER_DEG / m.w.max(m.h).max(1) as f64)

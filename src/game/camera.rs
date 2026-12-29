@@ -213,7 +213,9 @@ impl Game {
         // Track the subject in its own frame. Its motion across the local sky is not mouse input.
         if framed { self.views.controls = Default::default(); }
         if let Some(ticket) = self.camera.worker.as_ref().and_then(|w| w.busy.as_ref()) {
-            if ticket.target != target || ticket.size != size || ticket.double != self.cam.two_exposures || ticket.no_air != prefs.no_air() || ticket.noise != crate::radio::noise(prefs.radio) {
+            // A short drag can interrupt a still exposure without invalidating nearby tiles.
+            let turn = !ticket.moving && target.is_none() && self.views.controls.seconds.is_finite();
+            if turn || ticket.target != target || ticket.size != size || ticket.double != self.cam.two_exposures || ticket.no_air != prefs.no_air() || ticket.noise != crate::radio::noise(prefs.radio) {
                 ticket.cancel.stop();
             }
         }
@@ -495,6 +497,34 @@ mod tests {
         assert!(g.present(&prefs, ticket, frame));
         assert!(g.dirty && g.view_wanted.is_empty());
         assert_eq!(g.picture.as_ref().map(|img| img.w), Some(320));
+        g.leave_camera();
+    }
+
+    #[test]
+    fn short_drags_release_a_still_exposure_without_forgetting_nearby_tiles() {
+        let Some(mut g) = super::super::tests::gale_game(crate::clock::unix_from_ymdhms(2021, 3, 10, 6, 0, 0.0)) else { return };
+        let prefs = Prefs { quality: 1, radio: 0.0, ..Default::default() };
+        g.interactive_camera();
+        g.page = Page::Camera;
+        g.cam.el = -30.0;
+        g.sync_view(&prefs, true);
+        let epoch = g.camera.epoch;
+        let (ticket, still) = g.prepare(&prefs).unwrap();
+        assert!(!ticket.moving);
+        g.camera.worker.as_mut().unwrap().busy = Some(ticket);
+        let nudge = |g: &mut Game| {
+            g.cam.turn(g.cam.fov / 960.0, 0.0);
+            g.update(1.0 / 60.0);
+            g.sync_view(&prefs, true);
+            assert_eq!(g.camera.epoch, epoch);
+        };
+        nudge(&mut g);
+        assert!(still().is_none());
+        let (ticket, moving) = g.prepare(&prefs).unwrap();
+        assert!(ticket.moving);
+        g.camera.worker.as_mut().unwrap().busy = Some(ticket);
+        nudge(&mut g);
+        assert!(moving().is_some());
         g.leave_camera();
     }
 

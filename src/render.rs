@@ -488,6 +488,7 @@ struct GroundPass {
 
 #[derive(Default)]
 pub(crate) struct GroundCache {
+    rays: std::sync::Mutex<Option<crate::memcap::Cached<WideAngle>>>,
     recent: std::sync::Mutex<Vec<crate::memcap::Cached<GroundPass>>>,
 }
 
@@ -529,6 +530,57 @@ impl GroundCache {
         recent.retain(|v| v.get().is_some_and(|p| !p.preview && p.key.scale == 1.0));
         recent.insert(0, entry);
         recent.truncate(if pass.preview || pass.key.scale > 1.0 { 4 } else { 3 });
+    }
+}
+
+// Lens coefficients are symmetric in both axes and independent of camera orientation.
+struct WideAngle {
+    key: (usize, usize, f64, f64),
+    grid: Vec<[f64; 4]>,
+}
+
+#[derive(Default)]
+pub(crate) struct PixelRays(Option<Arc<WideAngle>>);
+
+impl GroundCache {
+    pub(crate) fn pixel_rays(&self, p: &Projector) -> PixelRays {
+        if p.s == 1.0 { return PixelRays::default(); }
+        let key = (p.w, p.h, p.f, p.s);
+        if let Some(old) = self.rays.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|v| v.get()).filter(|v| v.key == key) {
+            return PixelRays(Some(old));
+        }
+        let w = p.w.div_ceil(2);
+        let count = w * p.h.div_ceil(2);
+        let bytes = count * std::mem::size_of::<[f64; 4]>();
+        let buffer = crate::memcap::reserve(crate::memcap::Work::Frame, bytes);
+        let grid = (0..count).into_par_iter().map(|k| {
+            let (x, y) = (p.cx - ((k % w) as f64 + 0.5), p.cy - ((k / w) as f64 + 0.5));
+            let r = x.hypot(y);
+            if r == 0.0 { return [0.0; 4]; }
+            let (st, ct) = ((r * p.s / p.f).atan() / p.s).sin_cos();
+            [x / r, y / r, st, ct]
+        }).collect();
+        let rays = Arc::new(WideAngle { key, grid });
+        drop(buffer);
+        *self.rays.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::memcap::Cached::new(&rays, bytes));
+        PixelRays(Some(rays))
+    }
+}
+
+impl PixelRays {
+    #[inline]
+    pub(crate) fn dir(&self, p: &Projector, i: usize, j: usize) -> V3 {
+        if let Some(rays) = &self.0 {
+            if rays.key == (p.w, p.h, p.f, p.s) {
+                let (x, y) = (p.w - i - 1, p.h - j - 1);
+                let [a, b, st, ct] = rays.grid[j.min(y) * p.w.div_ceil(2) + i.min(x)];
+                if st == 0.0 { return p.fwd; }
+                let dx = if i < x { -a } else { a };
+                let dy = if j < y { -b } else { b };
+                return (p.fwd * ct + (p.right * dx - p.up * dy) * st).unit();
+            }
+        }
+        p.dir(i as f64 + 0.5, j as f64 + 0.5)
     }
 }
 
@@ -576,8 +628,8 @@ impl March<'_> {
             let (mut surfaces, mut material) = buffers.unwrap_or_default();
             (0..w * h).into_par_iter().map_init(|| self.gen.sampler(), |sm, k| {
                 if cancel.stopped() { return (Surface::SKY, GPix::default()); }
-                if let Some(sample) = old.sample(proj, k) { return sample; }
-                let d = proj.dir((k % w) as f64 + 0.5, (k / w) as f64 + 0.5);
+                if let Some(sample) = old.sample(proj, &self.rays, k) { return sample; }
+                let d = self.rays.dir(proj, k % w, k / w);
                 let s = self.intersect(d, &grid);
                 let mut hit = self.material(proj, k, s, key.scale, Some(d), sm);
                 if s.depth >= 0.0 && self.sun_up { hit.shadow = -1.0; }
@@ -590,7 +642,7 @@ impl March<'_> {
             let (mut surfaces, mut material) = buffers.unwrap_or_default();
             (0..w * h).into_par_iter().map(|k| {
                 if cancel.stopped() { return Surface::SKY; }
-                let dir = proj.dir((k % w) as f64 + 0.5, (k / w) as f64 + 0.5);
+                let dir = self.rays.dir(proj, k % w, k / w);
                 self.intersect(dir, &grid)
             }).collect_into_vec(&mut surfaces);
             cancel.check()?;
@@ -617,7 +669,7 @@ impl March<'_> {
                 if cancel.stopped() { return; }
                 for (i, h) in row.iter_mut().enumerate() {
                     if pass.surfaces[j * w + i].depth >= 0.0 {
-                        *h = self.light(*h, || proj.dir(i as f64 + 0.5, j as f64 + 0.5), light.steps[j * groups + i / SUN_GROUP]);
+                        *h = self.light(*h, || self.rays.dir(proj, i, j), light.steps[j * groups + i / SUN_GROUP]);
                     }
                 }
             });
@@ -641,7 +693,7 @@ impl March<'_> {
             let (row, first) = (k / groups, (k % groups) * SUN_GROUP);
             let start = row * proj.w + first;
             let n = SUN_GROUP.min(proj.w - first);
-            self.shadow_steps(&pass.material[start..start + n], |i| proj.dir((first + i) as f64 + 0.5, row as f64 + 0.5))
+            self.shadow_steps(&pass.material[start..start + n], |i| self.rays.dir(proj, first + i, row))
         }).collect();
         let sun = Arc::new(Sunlight { horizontal: self.sun_h, min_tan: self.sun_tan - SUN_DRIFT, steps });
         *pass.sunlight.lock().unwrap_or_else(|e| e.into_inner()) = Some(sun.clone());
@@ -654,7 +706,7 @@ impl March<'_> {
             if cancel.stopped() || span.iter().all(|hit| hit.shadow >= 0.0) { return; }
             let direction = |i| {
                 let k = index(group * SUN_GROUP + i);
-                proj.dir((k % proj.w) as f64 + 0.5, (k / proj.w) as f64 + 0.5)
+                self.rays.dir(proj, k % proj.w, k / proj.w)
             };
             let steps = self.shadow_steps(span, direction);
             for (i, hit) in span.iter_mut().enumerate() {
@@ -735,7 +787,7 @@ impl March<'_> {
     fn material(&self, proj: &Projector, k: usize, s: Surface, scale: f64, ray: Option<V3>, sm: &mut Sampler) -> GPix {
         if s.depth < 0.0 { return GPix::default(); }
         let (x, y) = ((k % proj.w) as f64 + 0.5, (k / proj.w) as f64 + 0.5);
-        let dir = ray.unwrap_or_else(|| proj.dir(x, y));
+        let dir = ray.unwrap_or_else(|| self.rays.dir(proj, k % proj.w, k / proj.w));
         let h = (dir.x * dir.x + dir.y * dir.y).sqrt().max(1e-12);
         let d = h * s.depth;
         let z = if self.fine_rays() { self.cam.z + dir.z * s.depth + sag(d) } else { s.h as f64 };
@@ -750,8 +802,8 @@ impl March<'_> {
         let _memory = crate::memcap::reserve(crate::memcap::Work::Frame, n * std::mem::size_of::<(Surface, GPix)>());
         let sample = |k: usize, sm: &mut Sampler| {
             if cancel.stopped() { return (Surface::SKY, GPix::default()); }
-            if let Some(hit) = overlap.and_then(|old| old.sample(proj, k)) { return hit; }
-            let d = proj.dir((k % proj.w) as f64 + 0.5, (k / proj.w) as f64 + 0.5);
+            if let Some(hit) = overlap.and_then(|old| old.sample(proj, &self.rays, k)) { return hit; }
+            let d = self.rays.dir(proj, k % proj.w, k / proj.w);
             let surface = self.intersect(d, depth);
             let mut hit = self.material(proj, k, surface, proj.detail.ground.scale, Some(d), sm);
             if surface.depth >= 0.0 && self.sun_up { hit.shadow = -1.0; }
@@ -766,7 +818,7 @@ impl March<'_> {
             if let Some(corner) = blend.knot() {
                 return (points[idx[corner]], hits[idx[corner]]);
             }
-            if let Some(hit) = overlap.and_then(|old| old.sample(proj, k)) { return hit; }
+            if let Some(hit) = overlap.and_then(|old| old.sample(proj, &self.rays, k)) { return hit; }
             let points = idx.map(|i| points[i]);
             let weights = blend.weights();
             let covered: [f32; 4] = std::array::from_fn(|i| weights[i] * points[i].cover);
@@ -1038,6 +1090,7 @@ fn next_post(x: f64, dx: f64, cell: f64) -> f64 {
 }
 
 struct March<'a> {
+    rays: PixelRays,
     tv: TView<'a>,
     /// The ground model of the terrain, for what a pixel finer than its cells shows (`Generator::detail`).
     gen: &'a Generator,
@@ -2003,6 +2056,7 @@ pub(crate) fn render_live(scene: &Scene, cam: &Camera, set: &Settings, detail: c
     };
     let analysis = set.mode.is_analysis();
     let march = March {
+        rays: scene.terrain.camera_cache.pixel_rays(&proj),
         tv: TView::at(&scene.terrain.levels, cam),
         gen: &scene.terrain.gen,
         cam: *cam,
@@ -2191,7 +2245,7 @@ pub(crate) fn render_live(scene: &Scene, cam: &Camera, set: &Settings, detail: c
         for i in 0..w {
             let k = j * w + i;
             let cover = g[k].cover;
-            let ray = || proj.dir(i as f64 + 0.5, j as f64 + 0.5);
+            let ray = || march.rays.dir(&proj, i, j);
             let material = |dir: Option<V3>| {
                 let h = pass.material[k];
                 if relight { march.light(h, || dir.unwrap_or_else(ray), steps.map_or(SUN_STEPS, |s| s[i / SUN_GROUP])) } else { h }
@@ -2404,6 +2458,30 @@ pub fn albedo_to_srgb(a: [f32; 3]) -> [u8; 3] {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn wide_pixel_directions_are_exact_after_turning_rolling_and_zooming() {
+        let cache = GroundCache::default();
+        for (w, h) in [(1, 1), (64, 32), (65, 33), (2048, 1075)] {
+            let at = |fov| Projector::new(0.31, -1.42, fov * DEG, w, h);
+            assert!(cache.pixel_rays(&at(110.0)).0.is_none());
+            for fov in [110.01, 144.0, 180.0] {
+                let lens = at(fov);
+                let rays = cache.pixel_rays(&lens);
+                let turned = Projector::new(-1.28, 1.21, fov * DEG, w, h).rolled(-1.7);
+                let same = cache.pixel_rays(&turned);
+                assert!(Arc::ptr_eq(rays.0.as_ref().unwrap(), same.0.as_ref().unwrap()));
+                let indices = |n: usize| (0..n).step_by((n / 64).max(1)).chain([n / 2, n - 1]);
+                for p in [lens, turned, at(125.0), at(0.2)] {
+                    for j in indices(h) {
+                        for i in indices(w) {
+                            assert_eq!(rays.dir(&p, i, j), p.dir(i as f64 + 0.5, j as f64 + 0.5));
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     /// A flat ground round (2, 2) whose levels for the given distances are filled from a 5 m imagery tile of columns of
     /// `stripe` (the rows are all alike), with the store the tile is in.
@@ -3245,6 +3323,7 @@ pub(crate) mod tests {
             let cam = pass.key.camera;
             let geo = GGeo::new(&proj, cam.yaw);
             let mut march = March {
+                rays: PixelRays::default(),
                 tv: TView { covered: false, lv: &world.terrain.levels }, gen: &world.terrain.gen, cam, geo: &geo,
                 sun_up: true, plain: false, sun_h: (1.0, 0.0), sun_tan: 0.0,
                 ceiling: (world.terrain.h_ceiling as f64).max(cam.z), max_range: pass.key.range,

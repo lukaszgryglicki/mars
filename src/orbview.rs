@@ -22,7 +22,7 @@ use crate::orbiter::Fix;
 use crate::mid::Mid;
 use crate::overview::Overview;
 use crate::region::Region;
-use crate::render::{active_of, analysis_sky, band_of, draw_crafts, hillshade, ironbow, lidar_body, lum, rainbow, tone, CamMode, Image, Settings, NIGHT_SKY_RADIANCE};
+use crate::render::{active_of, analysis_sky, band_of, draw_crafts, hillshade, ironbow, lidar_body, lum, rainbow, tone, CamMode, Image, PixelRays, Settings, NIGHT_SKY_RADIANCE};
 use crate::sky::{mix3, tint, Craft, Projector, Rgb, SkyBody, SkyModel, CRAFT_RADIUS_M};
 use crate::stars::{MilkyWay, StarCatalog};
 use crate::ctx::Sampler;
@@ -501,7 +501,7 @@ struct Pass {
 pub(crate) struct RayCache(std::sync::Mutex<Option<crate::memcap::Cached<Pass>>>);
 
 impl OrbitScene<'_> {
-    fn rays(&self, cam: &OrbitCam, proj: &Projector, cancel: &crate::detail::Cancel) -> Option<Arc<Pass>> {
+    fn rays(&self, cam: &OrbitCam, proj: &Projector, rays: &PixelRays, cancel: &crate::detail::Cancel) -> Option<Arc<Pass>> {
         let ground = &self.ground;
         let (w, h) = (proj.w, proj.h);
         let terrain = ground.terrain.filter(|_| !proj.detail.orbit_moving)?;
@@ -527,7 +527,7 @@ impl OrbitScene<'_> {
         let pixels = (0..w * h).into_par_iter().map_init(|| None, |sm, k| {
             if cancel.stopped() { return Ray::Sky(None); }
             let (x, y) = ((k % w) as f64 + 0.5, (k / w) as f64 + 0.5);
-            self.trace(self.to_bf(proj.dir(x, y)), proj.footprint(x, y) * key.scale, sm)
+            self.trace(self.to_bf(rays.dir(proj, k % w, k / w)), proj.footprint(x, y) * key.scale, sm)
         }).collect();
         cancel.check()?;
         let pass = Arc::new(Pass { key, ground: stamp, pixels });
@@ -897,9 +897,9 @@ impl<'a> OrbitScene<'a> {
         Sample::Ready(Ray::Ground(g, alb, Ground::inertia(src, g.lon, g.lat, alb)))
     }
 
-    fn pixel<const N: usize>(&self, proj: &Projector, k: usize, cached: Option<Ray>, looks: &[Look; N], sm: &mut Option<Sampler<'a>>) -> Px<N> {
+    fn pixel<const N: usize>(&self, proj: &Projector, rays: &PixelRays, k: usize, cached: Option<Ray>, looks: &[Look; N], sm: &mut Option<Sampler<'a>>) -> Px<N> {
         let (x, y) = ((k % proj.w) as f64 + 0.5, (k / proj.w) as f64 + 0.5);
-        let dl = proj.dir(x, y);
+        let dl = rays.dir(proj, k % proj.w, k / proj.w);
         let d = self.to_bf(dl);
         let ray = cached.unwrap_or_else(|| self.trace(d, proj.footprint(x, y) * proj.detail.ground.scale, sm));
         let centre = N / 2;
@@ -958,12 +958,12 @@ impl<'a> OrbitScene<'a> {
         sky
     }
 
-    fn moving<const N: usize>(&self, proj: &Projector, grid: &crate::detail::Grid, looks: &[Look; N], cancel: &crate::detail::Cancel) -> Vec<Px<N>> {
+    fn moving<const N: usize>(&self, proj: &Projector, rays: &PixelRays, grid: &crate::detail::Grid, looks: &[Look; N], cancel: &crate::detail::Cancel) -> Vec<Px<N>> {
         let n = grid.len();
         let _memory = crate::memcap::reserve(crate::memcap::Work::Frame, n * std::mem::size_of::<Px<N>>());
         let samples: Vec<_> = (0..n).into_par_iter().map_init(|| None, |sm, i| {
             if cancel.stopped() { return Px::OPEN; }
-            self.pixel(proj, grid.index(i), None, looks, sm)
+            self.pixel(proj, rays, grid.index(i), None, looks, sm)
         }).collect();
         (0..proj.w * proj.h).into_par_iter().map_init(|| None, |sm, k| {
             if cancel.stopped() { return Px::OPEN; }
@@ -972,7 +972,7 @@ impl<'a> OrbitScene<'a> {
             let px = idx.map(|i| samples[i]);
             let base = px[0];
             if px.iter().any(|a| a.ground != base.ground || a.lit != base.lit || (a.ground && (a.depth - base.depth).abs() > 0.02 * base.depth)) {
-                return self.pixel(proj, k, None, looks, sm);
+                return self.pixel(proj, rays, k, None, looks, sm);
             }
             Px {
                 v: std::array::from_fn(|b| std::array::from_fn(|c| blend.mix(px.map(|p| p.v[b][c])))),
@@ -1169,24 +1169,25 @@ pub(crate) fn render_live(scene: &OrbitScene, cam: &OrbitCam, set: &Settings, de
 }
 
 fn render_bands<const N: usize>(scene: &OrbitScene, cam: &OrbitCam, set: &Settings, proj: Projector, modes: [CamMode; N], cancel: &crate::detail::Cancel) -> Option<Image> {
+    let rays = scene.ground.terrain.map_or_else(Default::default, |t| t.camera_cache.pixel_rays(&proj));
     let (w, h) = (proj.w, proj.h);
     let sky = scene.sky;
     let looks = modes.map(|m| Look::of(m, scene.fix.sun));
     let _frame = crate::memcap::reserve(crate::memcap::Work::Frame, w * h * (std::mem::size_of::<Px<N>>() + 40));
     let mut main = if let Some(grid) = crate::detail::Grid::moving(w, h, proj.detail.ground.scale) {
-        scene.moving(&proj, &grid, &looks, cancel)
+        scene.moving(&proj, &rays, &grid, &looks, cancel)
     } else if !proj.detail.exact && scene.close_grid(&proj) {
-        scene.close_pixels(&proj, cancel, Px::OPEN, |k, ray| scene.pixel(&proj, k, Some(ray), &looks, &mut None))
+        scene.close_pixels(&proj, cancel, Px::OPEN, |k, ray| scene.pixel(&proj, &rays, k, Some(ray), &looks, &mut None))
     } else {
-        let pass = scene.rays(cam, &proj, cancel);
+        let pass = scene.rays(cam, &proj, &rays, cancel);
         cancel.check()?;
         let cols = w.div_ceil(SKY_BLOCK);
         let open = if pass.is_none() && !set.mode.is_analysis() { open_sky(scene.fix, &scene.enu, &proj) } else { Vec::new() };
-        let empty = scene.pixel(&proj, 0, Some(Ray::Sky(None)), &looks, &mut None);
+        let empty = scene.pixel(&proj, &rays, 0, Some(Ray::Sky(None)), &looks, &mut None);
         (0..w * h).into_par_iter().map_init(|| None, |sm, k| {
             if cancel.stopped() { return Px::OPEN; }
             if !open.is_empty() && open[(k / w / SKY_BLOCK) * cols + k % w / SKY_BLOCK] { return empty; }
-            scene.pixel(&proj, k, pass.as_ref().map(|p| p.pixels[k]), &looks, sm)
+            scene.pixel(&proj, &rays, k, pass.as_ref().map(|p| p.pixels[k]), &looks, sm)
         }).collect()
     };
     cancel.check()?;
@@ -1307,7 +1308,7 @@ fn render_bands<const N: usize>(scene: &OrbitScene, cam: &OrbitCam, set: &Settin
                 if p.ground || tbodies.get(k).is_some_and(|b| b[0] > 0.0) {
                     return f32::NAN;
                 }
-                let dl = proj.dir((k % w) as f64 + 0.5, (k / w) as f64 + 0.5);
+                let dl = rays.dir(&proj, k % w, k / w);
                 sky.infrared_kelvin(view, dl).map_or(p.v[0][0], |t| p.v[0][0] + (t - 3.0) * p.trans[0])
             })
             .collect()
@@ -1335,7 +1336,7 @@ fn render_bands<const N: usize>(scene: &OrbitScene, cam: &OrbitCam, set: &Settin
     let compose = |band: usize, k: usize, dir: Option<V3>| -> [f32; 3] {
         let p = &main[k];
         let (m, value, trans) = (modes[band], p.v[band], p.trans[band]);
-        let dl = || dir.unwrap_or_else(|| proj.dir((k % w) as f64 + 0.5, (k / w) as f64 + 0.5));
+        let dl = || dir.unwrap_or_else(|| rays.dir(&proj, k % w, k / w));
         match m {
             CamMode::Thermal => {
                 if p.ground {
@@ -1414,7 +1415,7 @@ fn render_bands<const N: usize>(scene: &OrbitScene, cam: &OrbitCam, set: &Settin
             let n = hash2f(i as i64, j as i64, 0xD17) - 0.5;
             let c = match set.mode {
                 CamMode::Multispectrum => {
-                    let dir = (!main[k].ground && scene.milky.is_some()).then(|| proj.dir(i as f64 + 0.5, j as f64 + 0.5));
+                    let dir = (!main[k].ground && scene.milky.is_some()).then(|| rays.dir(&proj, i, j));
                     let (r, v, b) = (compose(0, k, dir), compose(1, k, dir), compose(2, k, dir));
                     tone.rgb([lum(r), lum(v), lum(b)], gain, n)
                 }
@@ -1703,10 +1704,10 @@ mod tests {
         let looks = [CamMode::Nir, CamMode::Visible, CamMode::Uv].map(|m| Look::of(m, fix.sun));
         let (mut land, mut air, mut space) = (0, 0, 0);
         for k in (0..proj.w * proj.h).step_by(7) {
-            let all = scene.pixel(&proj, k, None, &looks, &mut None);
+            let all = scene.pixel(&proj, &Default::default(), k, None, &looks, &mut None);
             if all.ground { land += 1; } else if all.trans[1] < 1.0 { air += 1; } else { space += 1; }
             for (i, &look) in looks.iter().enumerate() {
-                let one = scene.pixel(&proj, k, None, &[look], &mut None);
+                let one = scene.pixel(&proj, &Default::default(), k, None, &[look], &mut None);
                 assert_eq!((all.v[i], all.trans[i], all.depth, all.n), (one.v[0], one.trans[0], one.depth, one.n));
                 if i == 1 { assert_eq!(all.seen, one.seen); }
             }

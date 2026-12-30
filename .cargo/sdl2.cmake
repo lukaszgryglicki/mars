@@ -1,0 +1,11 @@
+set(CMAKE_C_STANDARD 99)
+if(CMAKE_HOST_SYSTEM_NAME STREQUAL "FreeBSD")
+    # SDL 2.26's USB and Linux evdev backends conflict with FreeBSD's headers.
+    set(SDL_HIDAPI OFF CACHE BOOL "" FORCE)
+    set(SDL_JOYSTICK OFF CACHE BOOL "" FORCE)
+    set(SDL_HAPTIC OFF CACHE BOOL "" FORCE)
+    set(HAVE_INPUT_EVENTS OFF CACHE INTERNAL "")
+    set(HAVE_INPUT_KBIO OFF CACHE INTERNAL "")
+elseif(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
+    add_compile_options(-fcommon)
+endif()

@@ -7,14 +7,23 @@ PYTHON ?= python3
 ARGS ?=
 BUILD_PATH = $(HOME)/.cargo/bin:$(PATH):/opt/homebrew/bin:/usr/local/bin
 BINARY = target/release/marsrover
+STATIC_BINARY = target/static/marsrover
+RELEASE_BUILD = export PATH="$(BUILD_PATH)" RUSTFLAGS="$(RUSTFLAGS)"; \
+	case "$$(uname -m)" in arm64|aarch64) cpu=-mcpu=native;; *) cpu=-march=native;; esac; \
+	case "$$RUSTFLAGS" in *target-cpu=native*) export CFLAGS="$${CFLAGS:-$$cpu}";; esac; \
+	$(CARGO) build --locked -j $(JOBS)
 
 all: test build
 
 build: release
 
 release:
-	PATH="$(BUILD_PATH)" RUSTFLAGS="$(RUSTFLAGS)" $(CARGO) build --locked --release -j $(JOBS)
+	$(RELEASE_BUILD) --release
 	@echo "built $(BINARY): play with ./$(BINARY) play, all options with ./$(BINARY) help"
+
+static:
+	$(RELEASE_BUILD) --profile static --features static
+	@echo "built $(STATIC_BINARY): play with ./$(STATIC_BINARY) play, all options with ./$(STATIC_BINARY) help"
 
 debug:
 	PATH="$(BUILD_PATH)" $(CARGO) build --locked -j $(JOBS)
@@ -98,4 +107,4 @@ lint:
 clean:
 	PATH="$(BUILD_PATH)" $(CARGO) clean
 
-.PHONY: all build release debug run selftest data ensure-data bodies convert check-data data-validation clean-data saves clean-saves test test-real-data test-tools lint clean
+.PHONY: all build release static debug run selftest data ensure-data bodies convert check-data data-validation clean-data saves clean-saves test test-real-data test-tools lint clean

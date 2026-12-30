@@ -432,7 +432,9 @@ interrupted CTX downloads and conversions. It can take hours.
 
 * Rust (edition 2021, stable; built and tested with 1.98.1) and SDL2 (found through `pkg-config`). **FreeBSD 15 and Linux
   (x86-64) are the platforms this is made for**: it is written, played and tested with the real data on FreeBSD; on Linux it builds,
-  passes the tests and plays (an independent review did that on Debian); `make test` and `make lint` need none of the big data. macOS has not been tried.
+  passes the tests and plays (an independent review did that on Debian). Both release targets also build on macOS
+  (Apple silicon) with Rust, the Xcode Command Line Tools and `brew install pkgconf sdl2 cmake`.
+  Neither build needs the game data. `make test` and `make lint` also work without it.
 * The libjxl command line tools `cjxl` and `djxl` (packages `libjxl-tools`, `libjxl`, `jpeg-xl`). **The data is stored as JPEG XL**
   (see Data below), so `djxl` reads the elevation model, the maps and the 5 m imagery back and `cjxl` makes them when the data is
   downloaded, converted or fetched while you drive. Without `djxl` the game has nothing but the original files that were not converted yet
@@ -463,14 +465,20 @@ elevation model; `make check-data` says what each file that is still missing wou
 
 ## Build and run
 
-By default, `make release` tunes the simulator for the local CPU. Build it on each machine where you play.
-Use `make release RUSTFLAGS=` for a binary you can copy to other CPUs of the same architecture and operating system.
+`make release` and `make static` tune for the build machine's CPU by default. Both use optimization level 3,
+full Rust link-time optimization and one code generation unit. For a generic CPU on the same architecture and
+operating system, use `make release RUSTFLAGS=` or `make static RUSTFLAGS=`.
+
+`make static` also needs CMake (`cmake`), C/C++ compilers and the development headers for your display and OpenGL.
+It links the bundled SDL2 into the executable. The system runtime and display, OpenGL and audio drivers stay
+dynamic. Game data and tools such as `djxl`, `cjxl` and `curl` stay separate.
 
 ```bash
 make data       # everything the game needs, from a fresh clone: the planetary data (about 67 GB to download), the maps of the bodies and the
                 # 5 m tiles of the 89 places of the New game list (81 tiles, about 146 GB to download); run it again at any time: it only
                 # fetches and makes what is missing, then says what is there (check-data). See Data below
 make release    # only compile the final optimized binary: target/release/marsrover (make build is the same); then ./target/release/marsrover play
+make static     # optimized build with SDL2 linked in, then ./target/static/marsrover play
 make            # tests, then the release build
 make run        # build if needed, then play: target/release/marsrover play
 make run ARGS="--new --lon 137.4417 --lat -4.5895 --date best --random-level 0.755"

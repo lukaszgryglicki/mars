@@ -15,6 +15,9 @@ path = "src/lib.rs"
 name = "marsrover"
 path = "src/main.rs"
 
+[features]
+static = ["sdl2/bundled", "sdl2/static-link"]
+
 [dependencies]
 sdl2 = { version = "0.38", features = ["use-pkgconfig"] }
 png = "0.17"
@@ -33,6 +36,9 @@ opt-level = 1
 
 [profile.release]
 opt-level = 3
-lto = "thin"
-codegen-units = 4
+lto = "fat"
+codegen-units = 1
 debug = false
+
+[profile.static]
+inherits = "release"

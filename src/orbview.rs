@@ -456,12 +456,20 @@ fn open_sky(fix: &Fix, e: &Enu, proj: &Projector) -> Vec<bool> {
 
 /// What a ray of a pixel meets.
 #[derive(Clone, Copy)]
-struct Cast {
-    /// The ground: distance (km), place, height (m), the normal in the frame of the place (east, north, up), its frame and
-    /// the size of a pixel there (m).
-    hit: Option<GroundHit>,
+struct Cast<'a> {
+    hit: Option<Intersection<'a>>,
     /// The ray misses the ground: how near it passes over it (km above the ellipsoid) and where.
     limb: Option<(f64, f64, f64, V3)>,
+}
+
+#[derive(Clone, Copy)]
+struct Intersection<'a> {
+    t_km: f64,
+    lon: f64,
+    lat: f64,
+    h_m: f64,
+    fp_m: f64,
+    src: Src<'a>,
 }
 
 #[derive(Clone, Copy)]
@@ -542,7 +550,7 @@ impl OrbitScene<'_> {
 
 /// The ray of a pixel against the ground: marched through the shell of the relief in steps that no hill of `SLOPE_GUARD`
 /// can hide between, and the crossing found by halving.
-fn cast(ground: &Ground, p: V3, d: V3, px_ang: f64) -> Cast {
+fn cast<'a>(ground: &Ground<'a>, p: V3, d: V3, px_ang: f64) -> Cast<'a> {
     let r_top = MARS_A / 1000.0 + RELIEF_TOP_KM;
     let limb = || {
         let tc = -p.dot(d);
@@ -560,43 +568,45 @@ fn cast(ground: &Ground, p: V3, d: V3, px_ang: f64) -> Cast {
         let q = p + d * t;
         let (lon, lat, r) = lonlat(q);
         let fp = px_ang * t * 1000.0;
-        let h = match ground.surface(lon, lat, fp) {
-            Some((_, lv, x, y)) => lv.height(x, y) as f64,
-            None => Ground::height(ground.raster(lon, lat, fp), lon, lat),
+        let (h, src) = match ground.surface(lon, lat, fp) {
+            Some((t, lv, x, y)) => (lv.height(x, y) as f64, Src::Terrain(t)),
+            None => {
+                let src = ground.raster(lon, lat, fp);
+                (Ground::height(src, lon, lat), src)
+            }
         };
         let sin = q.z / r;
         let radius = MARS_A * MARS_B / (MARS_B * MARS_B + (MARS_A * MARS_A - MARS_B * MARS_B) * sin * sin).sqrt();
-        (r - (radius + h) * 0.001, lon, lat, h, fp, r)
+        (r - (radius + h) * 0.001, r, Intersection { t_km: t, lon, lat, h_m: h, fp_m: fp, src })
     };
     let (mut t, mut prev, mut above) = (t0, t0, 0.0);
-    let mut hit = None;
     let centre = -p.dot(d);
     for _ in 0..MAX_MARCH {
         let sample = gap_at(t);
         let gap = sample.0;
         if gap <= 0.0 {
-            let (mut a, mut b, mut below) = (prev, t, sample);
+            let (mut a, mut below) = (prev, sample);
             // Keep the 1 mm bracket at grazing angles and across discontinuities.
             for i in 0..30 {
+                let b = below.2.t_km;
                 if b - a < 1e-6 { break; }
                 let secant = i < 6 && above > 0.0 && centre - b > 0.6 * r_top;
                 let m = if secant { a + (b - a) * (above / (above - below.0)) } else { 0.5 * (a + b) };
                 let z = gap_at(m);
                 if secant && z.0.abs() < 1e-8 {
-                    (b, below) = (m, z);
+                    below = z;
                     break;
                 }
                 if z.0 > 0.0 {
                     (a, above) = (m, z.0);
                 } else {
-                    (b, below) = (m, z);
+                    below = z;
                 }
             }
-            hit = Some((b, below));
-            break;
+            return Cast { hit: Some(below.2), limb: None };
         }
         above = gap;
-        let mu = (centre - t) / sample.5;
+        let mu = (centre - t) / sample.1;
         let fp_km = px_ang * t;
         let step = (gap / (mu.max(0.0) + SLOPE_GUARD * (1.0 - mu * mu).max(0.0).sqrt())).max(0.5 * fp_km).max(1e-5);
         prev = t;
@@ -605,13 +615,11 @@ fn cast(ground: &Ground, p: V3, d: V3, px_ang: f64) -> Cast {
             break;
         }
     }
-    let Some((t, (_, lon, lat, h, fp, _))) = hit else { return Cast { hit: None, limb: limb() } };
-    let up = (p + d * t).unit();
-    Cast { hit: Some(GroundHit { t_km: t, lon, lat, h_m: h, n_local: [0.0, 0.0, 1.0], n_bf: up, up, fp_m: fp }), limb: None }
+    Cast { hit: None, limb: limb() }
 }
 
-fn surface_normal(src: Src, g: &GroundHit) -> V3 {
-    let (lon, lat, fp) = (g.lon, g.lat, g.fp_m);
+fn surface_normal(g: &Intersection) -> V3 {
+    let (src, lon, lat, fp) = (g.src, g.lon, g.lat, g.fp_m);
     let dm = fp.max(Ground::native_m(src));
     let (dl, dp) = (dm / (M_PER_DEG * (lat * DEG).cos().abs().max(0.02)), dm / M_PER_DEG);
     let hx = (Ground::height(src, lon + dl, lat) - Ground::height(src, lon - dl, lat)) / (2.0 * dm);
@@ -879,15 +887,15 @@ impl<'a> OrbitScene<'a> {
 
     fn sample(&self, d: V3, px_ang: f64, sm: &mut Option<Sampler<'a>>) -> Sample<'a> {
         let c = cast(&self.ground, self.fix.pos, d, px_ang);
-        let Some(mut g) = c.hit else { return Sample::Ready(Ray::Sky(c.limb)) };
-        let src = self.ground.pick(g.lon, g.lat, g.fp_m);
+        let Some(g) = c.hit else { return Sample::Ready(Ray::Sky(c.limb)) };
+        let src = g.src;
         if !matches!(src, Src::Terrain(_)) {
             if let Some(point) = self.ground.close(g.lon, g.lat, g.fp_m, sm) {
                 return Sample::Near(g, point);
             }
         }
         let mut alb = self.ground.albedo(src, g.lon, g.lat);
-        let mut n = surface_normal(src, &g);
+        let mut n = surface_normal(&g);
         if let Src::Terrain(t) = src {
             let (shade, fine) = Ground::terrain_detail(t, g.lon, g.lat, g.fp_m, n, sm);
             n = fine;
@@ -895,8 +903,7 @@ impl<'a> OrbitScene<'a> {
         } else if let Some(d) = self.ground.imagery_detail(g.lon, g.lat, g.fp_m, sm) {
             alb = alb.map(|a| a * d);
         }
-        g.set_normal(n);
-        Sample::Ready(Ray::Ground(g, alb, Ground::inertia(src, g.lon, g.lat, alb)))
+        Sample::Ready(Ray::Ground(g.with_normal(n), alb, Ground::inertia(src, g.lon, g.lat, alb)))
     }
 
     fn pixel<const N: usize>(&self, proj: &Projector, rays: &PixelRays, k: usize, cached: Option<Ray>, looks: &[Look; N], sm: &mut Option<Sampler<'a>>) -> Px<N> {
@@ -1680,6 +1687,7 @@ mod tests {
             let mut edge = adj;
             if let Sample::Near(_, ref mut p) = edge[0] { p.y += 0.5; }
             assert!(point.gradient(edge.each_ref()).is_none());
+            let full: Vec<_> = (0..w * h).map(|k| sample(k % w, k / w)).collect();
             let (mut sq, mut worst) = (0.0, 0.0f64);
             for (k, ray) in out.iter().enumerate() {
                 let (x, y) = ((k % w) as f64 + 0.5, (k / w) as f64 + 0.5);
@@ -1689,6 +1697,10 @@ mod tests {
                 let error = (a.n_bf - b.n_bf).norm();
                 if yaw != 0.0 || k % w == 0 || k % w == w - 1 || k < w || k + w >= w * h {
                     assert_eq!(error, 0.0);
+                } else {
+                    let around = [k - 1, k + 1, k - w, k + w].map(|i| &full[i]);
+                    let Ray::Ground(c, ..) = full[k].resolve(&mut sm, Some(around)) else { panic!() };
+                    assert_eq!(b.n_bf, c.n_bf, "normal at pixel {k}");
                 }
                 sq += error * error;
                 worst = worst.max(error);
@@ -1805,7 +1817,7 @@ mod tests {
         let hit = cast(&FLAT, f.pos, -f.pos.unit(), 1e-4).hit.expect("the ground below");
         assert!((hit.t_km - 400.0).abs() < 0.01, "{} km", hit.t_km);
         assert!((hit.lon - 30.0).abs() < 1e-6 && (hit.lat - 10.0).abs() < 1e-6, "{} {}", hit.lon, hit.lat);
-        assert!(surface_normal(Src::Flat, &hit).z > 0.9999);
+        assert!(surface_normal(&hit).z > 0.9999);
         // straight up there is nothing, not even air
         let up = cast(&FLAT, f.pos, f.pos.unit(), 1e-4);
         assert!(up.hit.is_none() && up.limb.is_none());
@@ -1817,13 +1829,18 @@ mod tests {
         let g = Ground { overview: None, mid: None, regions: vec![&t.gen.region], terrain: Some(&t), gens: vec![&*t.gen] };
         let from = |g: &Ground<'_>, east_m: f64, fp: f64| {
             let (lon, lat) = t.gen.world.to_lonlat(east_m, 0.0);
-            matches!(g.pick(lon, lat, fp), Src::Terrain(_))
+            let f = fix_at(lon, lat, 400.0);
+            let hit = cast(g, f.pos, -f.pos.unit(), fp / f.alt_m).hit.unwrap();
+            let terrain = matches!(g.pick(lon, lat, fp), Src::Terrain(_));
+            assert_eq!(matches!(hit.src, Src::Terrain(_)), terrain, "{east_m} m, pixel {fp} m");
+            terrain
         };
         // 100 m from the rover the cells are 0.5 m, 3 km from it 16 m, 50 km from it 128 m: pixels of 10 m are the 3D
         // ground's in the first place only; the ground model made for the pixel (`close`) has more elsewhere
         assert!(t.levels.iter().find(|l| l.covers(3_000.0, 0.0)).is_some_and(|l| l.cell == 16.0));
         assert!(from(&g, 100.0, 10.0) && !from(&g, 3_000.0, 10.0) && !from(&g, 50_000.0, 10.0));
         assert!(from(&g, 3_000.0, 16.0) && from(&g, 3_000.0, 20.0) && !from(&g, 3_000.0, 40.0), "pixels coarser than 25 m are the windows' anyway");
+        assert!(!from(&g, 100.0, 25.1));
         // beyond the fine windows: the elevation model at its own pixels (waves 2 km long, which pixels of 800 m do not
         // hold) for pixels finer than the coarse window's, the coarse window for coarser ones
         let waves = |lon: f64, _: f64| (300.0 * (lon * M_PER_DEG / 2000.0 * std::f64::consts::TAU).sin()) as f32;

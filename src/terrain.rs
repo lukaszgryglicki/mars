@@ -55,8 +55,14 @@ const PATCH_FRAME_M: f64 = 1_500_000.0;
 /// detail at a place, wherever its windows are centred and however often they are read again; farther away the frame of
 /// the nearest point of a fixed lattice over the planet (30 degrees apart, 60 in the high latitudes, and the poles).
 pub(crate) fn patch_frame(rover: Option<&World>, lon: f64, lat: f64) -> World {
-    if let Some(rover) = rover.filter(|r| (r.lat0 - lat).abs() * M_PER_DEG <= PATCH_FRAME_M && dist_bearing(r.lon0, r.lat0, lon, lat).0 <= PATCH_FRAME_M) {
-        return *rover;
+    if let Some(r) = rover.filter(|r| (r.lat0 - lat).abs() * M_PER_DEG <= PATCH_FRAME_M) {
+        let dl = wrap180(lon - r.lon0).abs();
+        let upper = dl + (r.lat0 - lat).abs();
+        // The equatorial arc is at most the distance between the sites plus both trips to the equator.
+        let lower = dl - r.lat0.abs() - lat.abs();
+        if upper * M_PER_DEG < PATCH_FRAME_M - 1.0 || (lower * M_PER_DEG <= PATCH_FRAME_M + 1.0 && dist_bearing(r.lon0, r.lat0, lon, lat).0 <= PATCH_FRAME_M) {
+            return *r;
+        }
     }
     let node_lat = (lat / 30.0).round() * 30.0;
     let step = if node_lat.abs() > 75.0 {
@@ -732,10 +738,12 @@ impl GroundPoint<'_> {
         (c.rgb, c.ti)
     }
 
+    pub(crate) fn shade(&self, cell_m: f64, sm: &mut Sampler) -> f32 {
+        self.gen.detail_at(|| self.place, self.xy, cell_m, cell_m, 0.0, sm).shade
+    }
+
     pub(crate) fn shaded_cell(&self, cell_m: f64, sm: &mut Sampler) -> (Cell, f32) {
-        let c = self.cell::<true>(cell_m, sm);
-        let shade = self.gen.detail_at(|| self.place, self.xy, cell_m, cell_m, 0.0, sm).shade;
-        (c, shade)
+        (self.cell::<true>(cell_m, sm), self.shade(cell_m, sm))
     }
 
     fn cell<const HEIGHT: bool>(&self, cell_m: f64, sm: &mut Sampler) -> Cell {
@@ -1311,6 +1319,14 @@ mod tests {
                 assert!((bx - x).abs() < 1e-3 && (by - y).abs() < 1e-3, "{:?}: ({},{}) -> ({},{})", (lon0, lat0), x, y, bx, by);
                 let (d, _) = dist_bearing(lon0, lat0, lon, lat);
                 assert!((d - x.hypot(y)).abs() < 0.5 + 1e-6 * d, "distance from centre is exact: {} vs {}", d, x.hypot(y));
+            }
+            for bearing in [0.0, 37.0, 90.0, 180.0, 270.0] {
+                for d in [1.0, PATCH_FRAME_M - 0.01, PATCH_FRAME_M + 0.01, 3.0 * PATCH_FRAME_M] {
+                    let (lon, lat) = destination(lon0, lat0, bearing, d);
+                    let frame = patch_frame(Some(&w), lon, lat);
+                    let want = if d < PATCH_FRAME_M { w } else { patch_frame(None, lon, lat) };
+                    assert_eq!((frame.lon0, frame.lat0), (want.lon0, want.lat0), "{lon0} {lat0} {bearing} {d}");
+                }
             }
         }
         // east is east, north is north

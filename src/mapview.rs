@@ -517,8 +517,10 @@ fn model_sampler(gen: &Generator) -> Sampler<'_> {
 /// what a pixel shows below the finest imagery of the place (`Generator::detail`), as the cameras draw it.
 fn model_colour(gen: &Generator, frame: &World, lon: f64, lat: f64, cell: f64, sm: &mut Sampler) -> [u8; 3] {
     let (x, y) = frame.to_xy(lon, lat);
-    let (c, shade) = gen.point(frame, x, y).shaded_cell(cell, sm);
-    albedo_to_srgb(c.rgb.map(|v| dec_albedo(v) * shade))
+    let point = gen.point(frame, x, y);
+    let (rgb, _) = point.material(cell, sm);
+    let shade = point.shade(cell, sm);
+    albedo_to_srgb(rgb.map(|v| dec_albedo(v) * shade))
 }
 
 /// The brightness of an infrared mosaic (0 to 255) at a place in the fine (or the coarse) windows of a ground model; `None`
@@ -1560,6 +1562,14 @@ mod tests {
         assert!(drawn.rgb.chunks(3).all(|c| c != [20, 20, 26]));
         let colours: std::collections::HashSet<&[u8]> = drawn.rgb.chunks(3).collect();
         assert!(colours.len() > 20, "{} colours on the map", colours.len());
+        let mut sm = far.sampler();
+        let (lon, lat) = geom.to_lonlat(60.5, 45.5);
+        let (x, y) = far.world.to_xy(lon, lat);
+        for cell in [0.125, 0.68, 2.0, 5.0, 8.0, 8.01, 20.0, 80.0, 100.0] {
+            let (c, shade) = far.point(&far.world, x, y).shaded_cell(cell, &mut sm);
+            let want = albedo_to_srgb(c.rgb.map(|v| dec_albedo(v) * shade));
+            assert_eq!(model_colour(&far, &far.world, lon, lat, cell, &mut sm), want, "{cell} m");
+        }
         // and it is the same ground when the model is read again around another centre (the frame is the game's, not its own)
         let again = Arc::new(Generator::new(far.world, Region::flat(30.02, 10.01, 700.0), far.ctx.clone(), far.chaos));
         let models = [again];

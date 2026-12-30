@@ -196,7 +196,8 @@ impl Gl {
             let bytes = &rgba[src.start * w * 4..src.end * w * 4];
             (self.tex_sub_image)(GL_TEXTURE_2D, 0, 0, src.start as i32, w as i32, src.len() as i32, GL_RGBA, GL_UNSIGNED_BYTE, bytes.as_ptr() as *const c_void);
         };
-        if grow || rows.is_empty() {
+        let full = grow || rows.is_empty();
+        if full {
             update(0..h);
         } else {
             for span in rows { update(span.clone()); }
@@ -206,7 +207,7 @@ impl Gl {
             let col: Vec<u8> = (0..h).flat_map(|y| rgba[(y * w + w - 1) * 4..(y * w + w) * 4].iter().copied()).collect();
             (self.tex_sub_image)(GL_TEXTURE_2D, 0, w as i32, 0, 1, h as i32, GL_RGBA, GL_UNSIGNED_BYTE, col.as_ptr() as *const c_void);
         }
-        if h < tex {
+        if h < tex && (full || rows.iter().any(|r| r.end == h)) {
             let last = &rgba[(h - 1) * w * 4..h * w * 4];
             let mut row = last.to_vec();
             row.extend_from_slice(&last[(w - 1) * 4..w * 4]);

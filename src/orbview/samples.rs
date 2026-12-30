@@ -17,15 +17,16 @@ pub(super) struct Point<'a> {
 #[derive(Clone, Copy)]
 pub(super) enum Sample<'a> {
     Ready(Ray),
-    Near(GroundHit, Point<'a>),
+    Near(Intersection<'a>, Point<'a>),
 }
 
-impl GroundHit {
-    pub(super) fn set_normal(&mut self, n: V3) {
-        let e = enu(self.lon, self.lat);
-        self.up = e.u;
-        self.n_local = [n.x as f32, n.y as f32, n.z as f32];
-        self.n_bf = (e.e * n.x + e.n * n.y + e.u * n.z).unit();
+impl Intersection<'_> {
+    pub(super) fn with_normal(self, n: V3) -> GroundHit {
+        let Self { t_km, lon, lat, h_m, fp_m, .. } = self;
+        let e = enu(lon, lat);
+        let n_local = [n.x as f32, n.y as f32, n.z as f32];
+        let n_bf = (e.e * n.x + e.n * n.y + e.u * n.z).unit();
+        GroundHit { t_km, lon, lat, h_m, fp_m, up: e.u, n_local, n_bf }
     }
 }
 
@@ -72,10 +73,7 @@ impl<'a> Sample<'a> {
     pub(super) fn resolve(&self, sm: &mut Option<Sampler<'a>>, adj: Option<[&Sample<'a>; 4]>) -> Ray {
         match *self {
             Self::Ready(v) => v,
-            Self::Near(mut hit, p) => {
-                hit.set_normal(p.normal(sm, adj));
-                Ray::Ground(hit, p.alb, p.ti)
-            }
+            Self::Near(hit, p) => Ray::Ground(hit.with_normal(p.normal(sm, adj)), p.alb, p.ti),
         }
     }
 }
@@ -87,12 +85,12 @@ impl OrbitScene<'_> {
         }
         let Some(hit) = cast(&self.ground, self.fix.pos, self.to_bf(proj.fwd), 1.0 / proj.f).hit else { return false };
         (0.098..=GEN_FP_M).contains(&hit.fp_m) && self.ground.gens.iter().any(|g| within_near(g, hit.lon, hit.lat))
-            && !matches!(self.ground.pick(hit.lon, hit.lat, hit.fp_m), Src::Terrain(_))
+            && !matches!(hit.src, Src::Terrain(_))
     }
 
     pub(super) fn close_pixels<T: Copy + Send>(&self, proj: &Projector, cancel: &crate::detail::Cancel, empty: T, shade: impl Fn(usize, Ray) -> T + Sync) -> Vec<T> {
         let (w, h) = (proj.w, proj.h);
-        let rows = (h / (2 * rayon::current_num_threads())).clamp(4, 32);
+        let rows = h.div_ceil(2 * rayon::current_num_threads()).max(4);
         let mut out = vec![empty; w * h];
         out.par_chunks_mut(w * rows).enumerate().for_each(|(band, dest)| {
             if cancel.stopped() { return; }
